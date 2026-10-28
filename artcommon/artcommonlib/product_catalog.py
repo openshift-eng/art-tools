@@ -50,6 +50,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
     ProductConfig(
         product_id=ProductId.ACM,
         build_data_group_prefix="acm",
+        aliases=("rhacm5",),
         namespace="art-acm-tenant",
         kubeconfig_env="ACM_KONFLUX_SA_KUBECONFIG",
         base_image_release=ReleaseTarget(
