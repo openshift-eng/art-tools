@@ -1,7 +1,10 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+from artcommonlib import git_helper
 from doozerlib.backend.build_repo import BuildRepo
 
 
@@ -13,6 +16,26 @@ class TestBuildRepo(IsolatedAsyncioTestCase):
             local_dir="/path/to/repo",
             logger=None,
         )
+
+    @pytest.mark.subprocess_calls_legit(
+        reason="Exercise Git's effective fetch and multiple push URLs without a network"
+    )
+    async def test_private_checkout_rejects_wrong_fetch_or_push_remote(self):
+        with TemporaryDirectory() as directory:
+            private = "https://git.example.com/private.git"
+            public = "https://git.example.com/public.git"
+            repo = BuildRepo(private, None, directory, verify_remote=True)
+            await repo.init()
+            await repo.set_remote_url(public)
+            with self.assertRaisesRegex(ValueError, "Unexpected Git origin"):
+                await repo.ensure_source()
+
+            await repo.set_remote_url(private)
+            await repo.ensure_source()
+            await git_helper.run_git_async(["-C", directory, "remote", "set-url", "--push", "origin", private])
+            await git_helper.run_git_async(["-C", directory, "remote", "set-url", "--add", "--push", "origin", public])
+            with self.assertRaisesRegex(ValueError, "Unexpected Git origin"):
+                await repo.push()
 
     @patch("pathlib.Path.exists", return_value=False)
     async def test_exists(self, _):

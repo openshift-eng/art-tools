@@ -3,6 +3,7 @@ import concurrent
 import inspect
 import logging
 import pprint
+import re
 import threading
 import types
 import typing
@@ -985,7 +986,7 @@ class KonfluxDb:
         :param engine: 'brew' | 'konflux'
         :param completed_before: cut off timestamp for builds completion time
         :param embargoed: filter by embargoed status
-        :param extra_patterns: e.g. {'release': 'b45ea65'} for LIKE queries
+        :param extra_patterns: e.g. {'release': 'b45ea65'} for regex matching
         :param strict: If True, raise IOError if build not found
         :param use_cache: If True, check appropriate cache first (small_columns or all_columns based on exclude_large_columns).
                          Default True.
@@ -1079,9 +1080,11 @@ class KonfluxDb:
                             if build_value != expected_bool:
                                 self.logger.debug(f"Cached build doesn't match extra_pattern {col_name}={col_value}")
                                 break
+                        elif col_name == 'art_job_url':
+                            if build_value != col_value:
+                                break
                         else:
-                            # String columns use substring matching
-                            if build_value is None or col_value not in str(build_value):
+                            if build_value is None or not re.search(col_value, str(build_value)):
                                 self.logger.debug(f"Cached build doesn't match extra_pattern {col_name}={col_value}")
                                 break
                     else:
