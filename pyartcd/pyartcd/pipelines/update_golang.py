@@ -519,10 +519,21 @@ class UpdateGolangPipeline:
             )
             # Plashet assembly requires every included package to be signed. Request signing
             # directly (no tagging into the override/build tag, no availability wait) since
-            # process_build() is intentionally skipped on this path.
+            # process_build() is intentionally skipped on this path. ensure_signed() is a no-op
+            # for non-production (test) assemblies, but the golang group's plashets always
+            # require signed content regardless of assembly (see get_signing_mode), so for a
+            # non-production assembly we fail fast instead of requesting a signature that would
+            # never be requested and letting the plashet build hang/time out.
             for el_v, nvr in el_nvr_map.items():
-                await self.ensure_signed(el_v, nvr)
-                await self.ensure_plashet_packages_signed(el_v)
+                if self.is_production_assembly:
+                    await self.ensure_signed(el_v, nvr)
+                    await self.ensure_plashet_packages_signed(el_v)
+                elif not self.is_rpm_signed(parse_nvr(nvr)):
+                    raise ValueError(
+                        f"--force-plashet-build with --assembly {self.assembly} requires {nvr} to already be "
+                        "signed: signing is only requested for the production 'stream' assembly, but golang "
+                        "plashets always require signed content."
+                    )
             await self._build_golang_plashets(go_version, el_nvr_map.keys(), override_nvrs=el_nvr_map)
 
         # Check if openshift-golang-builder image builds exist for the provided compiler builds
