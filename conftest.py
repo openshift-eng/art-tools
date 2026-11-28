@@ -82,8 +82,9 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     Using a setup/teardown hook pair rather than an autouse fixture matters: fixture scope
     ordering means a function-scoped autouse fixture installs its patches *after*
     session/module/class-scoped fixtures have already run, so those broader-scoped fixtures
-    would be able to spawn real subprocesses unnoticed. These hooks run before every fixture
-    of any scope for the item, and the matching teardown hook runs after all of them.
+    would be able to spawn real subprocesses unnoticed. This hook runs before every fixture
+    of any scope for the item; pytest_runtest_teardown below keeps the guard active through
+    fixture finalization too, for the same reason.
     """
     if _is_exempt(item) or item.get_closest_marker('subprocess_calls_legit') is not None:
         return
@@ -92,10 +93,23 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     asyncio.subprocess.create_subprocess_shell = _blocked_create_subprocess_shell
 
 
-def pytest_runtest_teardown() -> None:
-    subprocess.Popen.__init__ = _real_popen_init
-    asyncio.subprocess.create_subprocess_exec = _real_create_subprocess_exec
-    asyncio.subprocess.create_subprocess_shell = _real_create_subprocess_shell
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown():
+    """Keep the guard active through fixture finalizers, then restore the real functions.
+
+    A plain (non-wrapper) implementation of this hook would run *before* pytest's own
+    builtin pytest_runtest_teardown -- the one that actually invokes yield-fixtures'
+    post-yield finalizer code -- so restoring the real subprocess functions here
+    unconditionally would let a finalizer's subprocess call through unguarded. Wrapping lets
+    us restore only after every other pytest_runtest_teardown implementation, including
+    fixture finalization, has already run.
+    """
+    try:
+        return (yield)
+    finally:
+        subprocess.Popen.__init__ = _real_popen_init
+        asyncio.subprocess.create_subprocess_exec = _real_create_subprocess_exec
+        asyncio.subprocess.create_subprocess_shell = _real_create_subprocess_shell
 
 
 def _is_exempt(item: pytest.Item) -> bool:

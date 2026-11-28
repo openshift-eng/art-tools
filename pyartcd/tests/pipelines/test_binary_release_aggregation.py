@@ -319,9 +319,14 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
             os.environ,
             {
                 "DOOZER_DATA_PATH": public_url,
-                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_COUNT": "2",
                 "GIT_CONFIG_KEY_0": f"url.{public_repo.as_uri()}.insteadOf",
                 "GIT_CONFIG_VALUE_0": public_url,
+                # Also cover the real git checkout/fetch operations build_aggregate performs
+                # through GitRepository below, not just the fixture commit above -- a developer's
+                # globally configured post-checkout hook would otherwise still fire here.
+                "GIT_CONFIG_KEY_1": "core.hooksPath",
+                "GIT_CONFIG_VALUE_1": "/dev/null",
             },
         ):
             self.assertEqual(await self.pipeline.build_aggregate(self.source), AGGREGATE_NVR)
