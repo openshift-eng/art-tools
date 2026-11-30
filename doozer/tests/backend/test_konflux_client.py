@@ -1912,6 +1912,7 @@ class TestSkipTasks(IsolatedAsyncioTestCase):
         self.assertNotIn("sast-unicode-check", task_names)
         self.assertNotIn("sast-shell-check", task_names)
         self.assertIn("clair-scan", task_names)
+        self.assertNotIn("sast-unicode-check", [s["pipelineTaskName"] for s in result["spec"]["taskRunSpecs"]])
 
     async def test_legacy_skip_fips_check_still_removes_task(self):
         result = await self._build_plr(build_params=ImageBuildParams(skip_fips_check=True))
@@ -2195,11 +2196,10 @@ class TestEnsureComponent(IsolatedAsyncioTestCase):
         self.assertIs(result, new_resource)
 
 
-class TestRpmsSignatureScanMemoryOverride(IsolatedAsyncioTestCase):
-    """Tests for rpms-signature-scan 2Gi memory override in _new_pipelinerun_for_image_build."""
+class TestScanMemoryOverrides(IsolatedAsyncioTestCase):
+    """Tests for scanner step memory overrides in _new_pipelinerun_for_image_build."""
 
-    # Template that includes rpms-signature-scan task (present in real Konflux pipelines)
-    _TEMPLATE_WITH_RPM_SCAN = jinja2.Template(
+    _TEMPLATE_WITH_SCANS = jinja2.Template(
         """
 apiVersion: tekton.dev/v1
 kind: PipelineRun
@@ -2238,6 +2238,8 @@ spec:
       params: []
     - name: clone-repository
       params: []
+    - name: sast-unicode-check
+      params: []
     - name: rpms-signature-scan
       params: []
   taskRunTemplate:
@@ -2253,9 +2255,8 @@ spec:
     @patch("doozerlib.backend.konflux_client.KonfluxClient._get_pipelinerun_template")
     async def test_rpms_signature_scan_gets_2gi_memory(self, mock_get_template):
         """Test that rpms-signature-scan task gets a 2Gi memory override when present in the pipeline."""
-        mock_get_template.return_value = self._TEMPLATE_WITH_RPM_SCAN
-        client = KonfluxClient.__new__(KonfluxClient)
-        client._logger = MagicMock()
+        client = _make_mock_client(mock_get_template)
+        mock_get_template.return_value = self._TEMPLATE_WITH_SCANS
 
         result = await client._new_pipelinerun_for_image_build(**_COMMON_KWARGS)
 
@@ -2277,6 +2278,46 @@ spec:
         task_run_specs = result["spec"]["taskRunSpecs"]
         rpm_scan_specs = [s for s in task_run_specs if s["pipelineTaskName"] == "rpms-signature-scan"]
         self.assertEqual(len(rpm_scan_specs), 0, "Expected no rpms-signature-scan override when task is absent")
+
+    @patch("doozerlib.backend.konflux_client.KonfluxClient._get_pipelinerun_template")
+    async def test_unicode_scan_gets_4gi_memory(self, mock_get_template):
+        client = _make_mock_client(mock_get_template)
+        mock_get_template.return_value = self._TEMPLATE_WITH_SCANS
+
+        result = await client._new_pipelinerun_for_image_build(**_COMMON_KWARGS)
+
+        task_spec = next(s for s in result["spec"]["taskRunSpecs"] if s["pipelineTaskName"] == "sast-unicode-check")
+        self.assertEqual(
+            task_spec["stepSpecs"],
+            [
+                {
+                    "name": "sast-unicode-check",
+                    "computeResources": {
+                        "requests": {"cpu": "600m", "memory": "4Gi"},
+                        "limits": {"memory": "4Gi"},
+                    },
+                }
+            ],
+        )
+
+    @patch("doozerlib.backend.konflux_client.KonfluxClient._get_pipelinerun_template")
+    async def test_no_unicode_scan_override_when_task_absent(self, mock_get_template):
+        client = _make_mock_client(mock_get_template)
+
+        result = await client._new_pipelinerun_for_image_build(**_COMMON_KWARGS)
+
+        self.assertNotIn("sast-unicode-check", [s["pipelineTaskName"] for s in result["spec"]["taskRunSpecs"]])
+
+    @patch("doozerlib.backend.konflux_client.KonfluxClient._get_pipelinerun_template")
+    async def test_no_unicode_scan_override_when_task_skipped(self, mock_get_template):
+        client = _make_mock_client(mock_get_template)
+        mock_get_template.return_value = self._TEMPLATE_WITH_SCANS
+
+        result = await client._new_pipelinerun_for_image_build(
+            **_COMMON_KWARGS, build_params=ImageBuildParams(skip_tasks=["sast-unicode-check"])
+        )
+
+        self.assertNotIn("sast-unicode-check", [s["pipelineTaskName"] for s in result["spec"]["taskRunSpecs"]])
 
 
 class TestBuildPriorityLabel(IsolatedAsyncioTestCase):

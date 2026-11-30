@@ -2063,6 +2063,23 @@ class KonfluxClient:
                 }
             ]
 
+        if "sast-unicode-check" in remaining_task_names:
+            # Bundle 0.4.1 reduced the scanner's memory to 256Mi, which can OOM on large source trees.
+            task_run_specs.append(
+                {
+                    "pipelineTaskName": "sast-unicode-check",
+                    "stepSpecs": [
+                        {
+                            "name": "sast-unicode-check",
+                            "computeResources": {
+                                "requests": {"cpu": "600m", "memory": "4Gi"},
+                                "limits": {"memory": "4Gi"},
+                            },
+                        }
+                    ],
+                }
+            )
+
         has_rpms_signature_scan = "rpms-signature-scan" in remaining_task_names
         if has_rpms_signature_scan:
             task_run_specs += [
