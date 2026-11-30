@@ -4,6 +4,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Callable
 from enum import Enum
 from html import escape
 from typing import Optional
@@ -374,6 +375,7 @@ def start_build(
     watch_building_delay: int = 5,
     return_build_url: bool = False,
     strict_parameters: bool = False,
+    on_enqueue_attempt: Callable[[], None] | None = None,
 ) -> Optional[str] | tuple[Optional[str], str]:
     """
     Starts a new Jenkins build
@@ -386,6 +388,7 @@ def start_build(
     :param watch_building_delay: Poll rate for building state
     :param return_build_url: Return the started build URL with its result
     :param strict_parameters: Reject parameters the job does not define
+    :param on_enqueue_attempt: Called after job lookup and before sending the enqueue request
 
     Returns the build result if block_until_complete is True, None otherwise. When
     return_build_url is True, also returns the URL for the started build.
@@ -395,10 +398,12 @@ def start_build(
     job_name = job.value
     logger.info('Starting new build for job: %s', job_name)
     job = jenkins_client.get_job(job_name)
+    # Jenkins validates names on the build form. buildWithParameters silently ignores unknown names.
+    if strict_parameters and not job.has_params():
+        raise ValueError(f'Jenkins job {job_name} does not accept build parameters')
+    if on_enqueue_attempt:
+        on_enqueue_attempt()
     if strict_parameters:
-        # Jenkins validates names on the build form. buildWithParameters silently ignores unknown names.
-        if not job.has_params():
-            raise ValueError(f'Jenkins job {job_name} does not accept build parameters')
         build_url = f'{job.baseurl.rstrip("/")}/build'
         response = jenkins_client.requester.post_and_confirm_status(
             build_url,

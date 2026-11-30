@@ -3,7 +3,7 @@
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import yaml
 from pyartcd.pipelines.ocp4_scan_konflux import Ocp4ScanPipeline
@@ -51,14 +51,42 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         reserve.side_effect = [True, None]
         await pipeline.handle_public_rebuilds()
         await pipeline.handle_public_rebuilds()
-        reserve.assert_awaited_with('set', 'public-rebuild:openshift-4.21:stream', 'requested', nx=True, ex=6 * 3600)
+        reserve.assert_awaited_with('set', 'public-rebuild:openshift-4.21:stream', ANY, nx=True, ex=6 * 3600)
         enqueue.assert_called_once_with(
             build_version='4.21',
             assembly='stream',
             image_list=['installer', 'machine-os-images'],
             public_rebuild=True,
             block_until_building=False,
+            on_enqueue_attempt=ANY,
         )
+
+    @patch('pyartcd.jenkins.start_ocp4_konflux')
+    @patch('pyartcd.jenkins.is_ocp4_public_rebuild_queued', return_value=False)
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.redis.call', new_callable=AsyncMock, return_value=True)
+    async def test_public_rebuild_releases_only_its_own_reservation_before_enqueue(self, redis_call, queued, enqueue):
+        self.runtime.dry_run = False
+        pipeline = self._make_pipeline()
+        pipeline.report = {'public_rebuild': {'images': ['installer'], 'retry_interval_seconds': 3600}}
+
+        for attempted in (False, True):
+            with self.subTest(attempted=attempted):
+                redis_call.reset_mock()
+
+                def fail_enqueue(**kwargs):
+                    if attempted:
+                        kwargs['on_enqueue_attempt']()
+                    raise RuntimeError('Jenkins unavailable')
+
+                enqueue.side_effect = fail_enqueue
+                with self.assertRaisesRegex(RuntimeError, 'Jenkins unavailable'):
+                    await pipeline.handle_public_rebuilds()
+
+                _, key, reservation = redis_call.await_args_list[0].args
+                if attempted:
+                    redis_call.assert_awaited_once()
+                else:
+                    redis_call.assert_awaited_with('eval', ANY, 1, key, reservation)
 
     @patch('pyartcd.jenkins.update_description')
     async def test_public_dispatch_failure_preserves_rhcos_and_issue_reporting(self, update_description):

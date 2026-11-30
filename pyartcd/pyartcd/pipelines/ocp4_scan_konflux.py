@@ -1,5 +1,6 @@
 import logging
 import os
+from uuid import uuid4
 
 import click
 import yaml
@@ -340,16 +341,40 @@ class Ocp4ScanPipeline:
 
         # Keep retries scoped to public work, even when rebasing fails before a build record exists.
         retry_key = f'public-rebuild:openshift-{self.version}:{self.assembly}'
-        if not await redis.call('set', retry_key, 'requested', nx=True, ex=request['retry_interval_seconds']):
+        reservation = uuid4().hex
+        if not await redis.call('set', retry_key, reservation, nx=True, ex=request['retry_interval_seconds']):
             self.logger.info('A public rebuild was recently requested for %s', self.version)
             return
-        jenkins.start_ocp4_konflux(
-            build_version=self.version,
-            assembly=self.assembly,
-            image_list=images,
-            public_rebuild=True,
-            block_until_building=False,
-        )
+
+        enqueue_attempted = False
+
+        def mark_enqueue_attempt():
+            nonlocal enqueue_attempted
+            enqueue_attempted = True
+
+        try:
+            jenkins.start_ocp4_konflux(
+                build_version=self.version,
+                assembly=self.assembly,
+                image_list=images,
+                public_rebuild=True,
+                block_until_building=False,
+                on_enqueue_attempt=mark_enqueue_attempt,
+            )
+        except Exception:
+            # Once Jenkins might have queued the build, keep the retry window.
+            if not enqueue_attempted:
+                try:
+                    await redis.call(
+                        'eval',
+                        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end",
+                        1,
+                        retry_key,
+                        reservation,
+                    )
+                except Exception:
+                    self.logger.exception('Could not release the public rebuild reservation for %s', self.version)
+            raise
 
     @start_as_current_span_async(TRACER, "ocp4-scan-konflux.handle-rhcos-changes")
     async def handle_rhcos_changes(self):

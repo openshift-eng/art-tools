@@ -101,7 +101,9 @@ class TestJenkinsStartBuild(unittest.TestCase):
         params = {"param1": "value1", "param2": "value2"}
         mock_job = mock.MagicMock()
         mock_client.get_job.return_value = mock_job
-        jenkins.start_build(job, params, block_until_building=False)
+        on_enqueue_attempt = mock.Mock()
+        mock_job.invoke.side_effect = lambda **kwargs: on_enqueue_attempt.assert_called_once()
+        jenkins.start_build(job, params, block_until_building=False, on_enqueue_attempt=on_enqueue_attempt)
 
         mock_init_jenkins.assert_called_once()
         mock_client.get_job.assert_called_once_with(job.value)
