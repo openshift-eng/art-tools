@@ -140,6 +140,17 @@ mapping. A repository listed under another component does not satisfy the check.
 Registry hosts are removed before comparing repository paths. Image and bundle
 component names honor Doozer's explicit overrides.
 
+LP image release preparation supplies assembly-based tags for every image
+shipment, so RPA validation automatically rejects conflicting
+``{{ labels.version }}`` templates for LP applications. No shipment file or
+additional CLI option is needed. Checks cover mapping defaults, selected image
+and bundle components, and their repository tags, including NVR templates
+containing ``com.redhat.component``. Errors identify the RPA file and mapping
+location. Literal version aliases, digest tags and stage timestamps remain valid.
+Separate stage-auto RPAs and unrelated FBC/base components retain their tag
+policy. OCP applications (``openshift-*``) retain their existing image-version
+policy because they use a separate release preparation path.
+
 Components delivered to the CDN, such as OVE ISOs, can instead use a nonempty
 ``files`` mapping and ``contentGateway`` configuration. The expected component
 must still be present in both stage and production; container and bundle

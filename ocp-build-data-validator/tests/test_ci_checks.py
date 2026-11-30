@@ -180,6 +180,123 @@ def admission(environment, components):
     }
 
 
+@pytest.mark.parametrize('environment', ['stage', 'prod'])
+@pytest.mark.parametrize('location', ['defaults', 'component', 'repository', 'bundle'])
+@pytest.mark.parametrize(
+    'tag',
+    [
+        'v{{labels.version}}',
+        'v{{ labels.version }}-{{release_timestamp}}',
+        "{{labels['com.redhat.component']}}-{{labels.version}}-{{labels.release}}",
+    ],
+)
+def test_coo_16_rejects_advisory_version_tags(tmp_path, environment, location, tag):
+    """Assembly shipments must catch even component NVR tags in either admission."""
+    from ruamel.yaml import YAML
+
+    data = image()
+    data['delivery']['bundle_delivery_repo_name'] = 'product/operator-bundle'
+    for env in ('stage', 'prod'):
+        components = [
+            {'name': 'coo-1-6-operator', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]},
+            {
+                'name': 'coo-1-6-operator-bundle',
+                'repositories': [{'url': 'registry.redhat.io/product/operator-bundle'}],
+            },
+        ]
+        rpa = admission(env, components)
+        rpa['metadata'] = {'name': f'coo-advisory-{env}-1-6'}
+        rpa['spec']['applications'] = ['coo-1-6']
+        mapping = rpa['spec']['data']['mapping']
+        mapping['defaults'] = {'tags': ['v1.6', 'sha-{{ digest_sha }}']}
+        if env == 'stage':
+            mapping['defaults']['tags'].append('{{ release_timestamp }}')
+        if env == environment:
+            source = {
+                'defaults': mapping['defaults'],
+                'component': components[0],
+                'repository': components[0]['repositories'][0],
+                'bundle': components[1],
+            }[location]
+            source['tags'] = [tag]
+        YAML().dump(rpa, tmp_path / f'{env}.yaml')
+
+    errors = checks.validate_admissions({'operator': data}, tmp_path, 'coo-1-6')
+    assert len(errors) == 1, errors
+    assert f'{environment}.yaml' in errors[0]
+    assert 'mapping.' in errors[0] and '.tags' in errors[0]
+    assert tag in errors[0] and 'assembly' in errors[0]
+
+
+@pytest.mark.parametrize('application', ['product-1-0', 'openshift-4-22'])
+def test_advisory_tag_policy_preserves_other_workflows(tmp_path, application):
+    """Only assembly shipments reject version tags; stage-auto and other components keep theirs."""
+    from ruamel.yaml import YAML
+
+    assembly_tags = application == 'product-1-0'
+    component = 'product-1-0-operator' if assembly_tags else 'ose-4-22-operator'
+    for environment in ('stage', 'prod', 'stage-auto'):
+        components = [
+            {'name': component, 'repositories': [{'url': 'registry.redhat.io/product/operator'}]},
+            {
+                'name': 'unrelated',
+                'tags': ['v{{ labels.version }}'],
+                'repositories': [{'url': 'registry.redhat.io/product/unrelated'}],
+            },
+        ]
+        rpa = admission('stage' if environment == 'stage-auto' else environment, components)
+        rpa['spec']['applications'] = [application]
+        rpa['metadata'] = {'name': f'product-advisory-{environment}-1-0'}
+        rpa['spec']['data']['mapping']['defaults'] = {
+            'tags': ['v1.0', 'sha-{{ digest_sha }}', '{{ release_timestamp }}']
+            if assembly_tags and environment != 'stage-auto'
+            else ['v{{labels.version}}']
+        }
+        YAML().dump(rpa, tmp_path / f'{environment}.yaml')
+    assert checks.validate_admissions({'operator': image()}, tmp_path, application) == []
+
+
+def test_assembly_policy_ignores_unrelated_rpa_defaults(tmp_path):
+    """FBC/base admissions with another component must not inherit the image shipment policy."""
+    from ruamel.yaml import YAML
+
+    for environment in ('stage', 'prod'):
+        image_rpa = admission(
+            environment,
+            [
+                {'name': 'product-1-0-operator', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]},
+            ],
+        )
+        other_rpa = admission(
+            environment,
+            [
+                {'name': 'product-1-0-catalog', 'repositories': [{'url': 'registry.redhat.io/product/catalog'}]},
+            ],
+        )
+        other_rpa['spec']['data']['mapping']['defaults'] = {'tags': ['v{{ labels.version }}']}
+        YAML().dump(image_rpa, tmp_path / f'image-{environment}.yaml')
+        YAML().dump(other_rpa, tmp_path / f'fbc-{environment}.yaml')
+    assert checks.validate_admissions({'operator': image()}, tmp_path, 'product-1-0') == []
+
+
+@pytest.mark.parametrize('location', ['defaults', 'component', 'repository'])
+@pytest.mark.parametrize('tags', ['v{{labels.version}}', None, [None]])
+def test_assembly_policy_reports_malformed_tag_lists(tmp_path, location, tags):
+    """Malformed tag lists must fail closed, rather than hide conflicting templates."""
+    from ruamel.yaml import YAML
+
+    for environment in ('stage', 'prod'):
+        component = {'name': 'product-1-0-operator', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}
+        rpa = admission(environment, [component])
+        defaults = rpa['spec']['data']['mapping']['defaults'] = {}
+        source = {'defaults': defaults, 'component': component, 'repository': component['repositories'][0]}[location]
+        source['tags'] = tags
+        YAML().dump(rpa, tmp_path / f'{environment}.yaml')
+    errors = checks.validate_admissions({'operator': image()}, tmp_path, 'product-1-0')
+    assert len(errors) == 2
+    assert all('tags must be a list of strings' in error for error in errors)
+
+
 def cdn_component(name='product-1-0-operator'):
     """Represent the file delivery mapping used by OVE ISO and oc-mirror."""
     return {
