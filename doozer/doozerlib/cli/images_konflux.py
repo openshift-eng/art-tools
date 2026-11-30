@@ -1166,6 +1166,30 @@ async def images_konflux_bundle(
     await cli.run()
 
 
+# rh-advisories collect-data concatenates mapping.components instead of merging
+# entries that share a name. check-data-keys rejects a component that has
+# componentTags and no repositories. Put the stage delivery repos on this
+# component so the CSV version tag is accepted.
+_STAGE_IMAGE_REGISTRY = "registry.stage.redhat.io"
+
+
+def _stage_delivery_repositories(operator_meta) -> list[dict]:
+    names = operator_meta.config.delivery.delivery_repo_names
+    if names is Missing or not names:
+        raise DoozerFatalError(
+            f"Operator {operator_meta.distgit_key} has no delivery.delivery_repo_names; "
+            "cannot tag its stage release"
+        )
+    repositories = []
+    for name in names:
+        if not isinstance(name, str) or "/" not in name:
+            raise DoozerFatalError(
+                f"Operator {operator_meta.distgit_key} has an invalid delivery repo name: {name!r}"
+            )
+        repositories.append({"url": f"{_STAGE_IMAGE_REGISTRY}/{name}"})
+    return repositories
+
+
 class BundleStageReleaseRelatedImagesCli:
     """Stage-release operator + operand images (bundle related images) via a Konflux advisory-stage ReleasePlan.
 
@@ -1371,7 +1395,13 @@ class BundleStageReleaseRelatedImagesCli:
                 )
             release_data = {
                 "mapping": {
-                    "components": [{"name": record.get_konflux_component_name(), "componentTags": [tag]}],
+                    "components": [
+                        {
+                            "name": record.get_konflux_component_name(),
+                            "componentTags": [tag],
+                            "repositories": _stage_delivery_repositories(operator_meta),
+                        }
+                    ],
                 },
             }
 

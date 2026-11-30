@@ -860,6 +860,8 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         runtime.konflux_db.get_build_records_by_nvrs = mock.AsyncMock(return_value=operators)
         meta = mock.Mock()
         meta.get_olm_bundle_short_name.return_value = "some-bundle"
+        meta.distgit_key = "operator"
+        meta.config.delivery.delivery_repo_names = ["rhacm2/operator-rhel9"]
         runtime.image_map = {name: meta for name in operator_names}
         return operators
 
@@ -920,7 +922,13 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(release["spec"]["releasePlan"], "acm-advisory-stage-2-16")
         self.assertEqual(
             release["spec"]["data"]["mapping"]["components"],
-            [{"name": "operator-a-component", "componentTags": ["v2.16.7-rc.1_build.9"]}],
+            [
+                {
+                    "name": "operator-a-component",
+                    "componentTags": ["v2.16.7-rc.1_build.9"],
+                    "repositories": [{"url": "registry.stage.redhat.io/rhacm2/operator-rhel9"}],
+                }
+            ],
         )
         self.assertEqual(release["metadata"]["annotations"]["art.redhat.com/operator-nvr"], "operator-a-1-1")
         client.wait_for_release.assert_awaited_once_with("release-xyz")
@@ -1028,11 +1036,23 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.kwargs["operator_nvr"], "operator-b-1-1")
         self.assertEqual(
             first.kwargs["release_data"]["mapping"]["components"],
-            [{"name": "operator-a-component", "componentTags": ["v2.16.1"]}],
+            [
+                {
+                    "name": "operator-a-component",
+                    "componentTags": ["v2.16.1"],
+                    "repositories": [{"url": "registry.stage.redhat.io/rhacm2/operator-rhel9"}],
+                }
+            ],
         )
         self.assertEqual(
             second.kwargs["release_data"]["mapping"]["components"],
-            [{"name": "operator-b-component", "componentTags": ["v2.16.2"]}],
+            [
+                {
+                    "name": "operator-b-component",
+                    "componentTags": ["v2.16.2"],
+                    "repositories": [{"url": "registry.stage.redhat.io/rhacm2/operator-rhel9"}],
+                }
+            ],
         )
 
         statuses = [call.kwargs["status"] for call in runtime.record_logger.add_record.call_args_list]
