@@ -926,3 +926,32 @@ def test_enabled_repos_skip_unresolved_branch_target():
         )
         == []
     )
+
+
+def test_rpm_profile_selector_resolves_group_variables():
+    group = {
+        'vars': {'PROFILE': 'el9'},
+        'default_rpm_build_profile': '{PROFILE}',
+        'build_profiles': {'rpm': {'el9': {'targets': ['rhaos-4.9-rhel-9-candidate']}}},
+        'branch': 'rhaos-4.9-rhel-8',
+    }
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-9-baseos-rpms']}, group, rpm=True) == []
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group, rpm=True)
+
+
+@pytest.mark.parametrize('rpm', [False, True])
+def test_enabled_repo_name_resolves_group_variables(rpm):
+    group = {'vars': {'REPO_EL': 8}, 'branch': 'rhaos-4.18-rhel-9'}
+    errors = checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-{REPO_EL}-baseos-rpms']}, group, rpm=rpm)
+    assert len(errors) == 1
+    assert 'rhel-8-baseos-rpms' in errors[0]
+
+
+def test_enabled_repo_name_with_unresolved_variable_is_skipped():
+    group = {'vars': {'EL': 8}, 'branch': 'rhaos-4.18-rhel-9'}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-{EL}-{UNKNOWN}']}, group) == []
+
+
+def test_unresolved_rpm_profile_does_not_assume_branch_target():
+    group = {'default_rpm_build_profile': '{UNKNOWN}', 'branch': 'rhaos-4.9-rhel-8'}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-9-baseos-rpms']}, group, rpm=True) == []

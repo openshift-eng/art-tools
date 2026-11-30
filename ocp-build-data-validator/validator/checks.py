@@ -131,12 +131,19 @@ def validate_registry_pullspecs(data: dict, variables: dict | None = None) -> li
 
 def validate_enabled_repo_targets(data: dict, group: dict, *, rpm: bool = False) -> list[str]:
     """Check RHEL repository names against the component's configured build target."""
+    variables = group.get('vars') or {}
     targets = data.get('targets') if rpm else None
     if rpm and not targets:
         profile = group.get('default_rpm_build_profile')
+        if isinstance(profile, str):
+            try:
+                profile = SafeFormatter().format(profile, **variables)
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                return []
+            if '{' in profile or '}' in profile:
+                return []
         targets = group.get('build_profiles', {}).get('rpm', {}).get(profile, {}).get('targets') if profile else None
     if targets:
-        variables = group.get('vars') or {}
         versions = set()
         for build_target in targets:
             try:
@@ -151,7 +158,6 @@ def validate_enabled_repo_targets(data: dict, group: dict, *, rpm: bool = False)
         target = data.get('el_target', group.get('el_target')) if not rpm else None
         if target is None:
             branch = data.get('distgit', {}).get('branch') or group.get('branch', '')
-            variables = group.get('vars') or {}
             if variables and isinstance(branch, str):
                 try:
                     branch = SafeFormatter().format(branch, **variables)
@@ -165,6 +171,12 @@ def validate_enabled_repo_targets(data: dict, group: dict, *, rpm: bool = False)
     errors = []
     for repo in data.get('enabled_repos', []):
         if not isinstance(repo, str):
+            continue
+        try:
+            repo = SafeFormatter().format(repo, **variables)
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            continue
+        if '{' in repo or '}' in repo:
             continue
         match = re.match(r'^rhel-(10|[789])(?:[0-9])?(?:-|$)', repo)
         if match and match.group(1) not in versions:
