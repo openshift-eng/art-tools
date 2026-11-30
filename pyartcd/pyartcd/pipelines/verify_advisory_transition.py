@@ -141,7 +141,7 @@ async def verify_advisory_transition_cli(runtime: Runtime, version: str, assembl
         completed = await VerifyAdvisoryTransitionPipeline(runtime, version, assembly).run()
     except Exception:
         if report_to_slack:
-            await notify_verify_result(runtime, version, assembly, passed=False)
+            await notify_verify_result(runtime, version, assembly, passed=False, job_name="verify-advisory-transition")
         raise
     if report_to_slack and completed:
-        await notify_verify_result(runtime, version, assembly, passed=True)
+        await notify_verify_result(runtime, version, assembly, passed=True, job_name="verify-advisory-transition")

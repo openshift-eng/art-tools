@@ -367,10 +367,10 @@ async def verify_release_cli(
         result = await pipeline.run()
     except Exception:
         if report_to_slack:
-            await notify_verify_result(runtime, version, assembly, passed=False)
+            await notify_verify_result(runtime, version, assembly, passed=False, job_name="verify-release")
         raise
     if report_to_slack:
-        await notify_verify_result(runtime, version, assembly, passed=result.passed)
+        await notify_verify_result(runtime, version, assembly, passed=result.passed, job_name="verify-release")
     click.echo(render_result(result, output, version, assembly))
     if not result.passed:
         raise SystemExit(1)

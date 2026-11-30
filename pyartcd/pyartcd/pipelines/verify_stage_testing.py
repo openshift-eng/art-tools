@@ -222,10 +222,12 @@ async def verify_stage_testing_cli(
         result = await pipeline.run()
     except Exception:
         if report_to_slack:
-            await notify_verify_result(runtime, version, assembly, passed=False)
+            await notify_verify_result(runtime, version, assembly, passed=False, job_name="verify-stage-testing")
         raise
     if report_to_slack and not result.get("already_passed"):
-        await notify_verify_result(runtime, version, assembly, passed=result.get("passed", False))
+        await notify_verify_result(
+            runtime, version, assembly, passed=result.get("passed", False), job_name="verify-stage-testing"
+        )
 
     if output == "json":
         click.echo(json.dumps(result, indent=2))
