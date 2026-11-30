@@ -14,6 +14,8 @@ from elliottlib.shipment_model import ComponentSource, GitSource, Snapshot, Snap
 from pyartcd.git import GitRepository
 from pyartcd.pipelines import binary_release_konflux as release
 
+from conftest import subprocess_calls_legit
+
 SOURCE_NVR = "oc-mirror-container-2.0-202611121200.p2.assembly.stream.el9"
 AGGREGATE_NVR = "oc-mirror-aggregate-binaries-container-2.0.0-202611121300.p2.assembly.stream.el9"
 IMAGE_REPO = "quay.io/example/oc-mirror-builds"
@@ -237,6 +239,9 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
             await self.pipeline.build_aggregate(self.source)
         self.commands.assert_not_awaited()
 
+    @subprocess_calls_legit(
+        "builds a real local git fixture repo under a tmp dir to test public-upstream lookup; no network"
+    )
     async def test_recipe_alias_fetches_public_upstream_for_the_private_fix_check(self):
         branch = self.pipeline.group
         member = self.pipeline.aggregation_profile.member
@@ -257,6 +262,8 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
                 "user.name=Test",
                 "-c",
                 "user.email=test@example.com",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "commit",
                 "-m",
                 "Add recipe",
@@ -312,9 +319,14 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
             os.environ,
             {
                 "DOOZER_DATA_PATH": public_url,
-                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_COUNT": "2",
                 "GIT_CONFIG_KEY_0": f"url.{public_repo.as_uri()}.insteadOf",
                 "GIT_CONFIG_VALUE_0": public_url,
+                # Also cover the real git checkout/fetch operations build_aggregate performs
+                # through GitRepository below, not just the fixture commit above -- a developer's
+                # globally configured post-checkout hook would otherwise still fire here.
+                "GIT_CONFIG_KEY_1": "core.hooksPath",
+                "GIT_CONFIG_VALUE_1": "/dev/null",
             },
         ):
             self.assertEqual(await self.pipeline.build_aggregate(self.source), AGGREGATE_NVR)
