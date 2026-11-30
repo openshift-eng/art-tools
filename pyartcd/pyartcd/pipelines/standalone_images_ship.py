@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from functools import cached_property
 from io import StringIO
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 import click
@@ -47,6 +47,45 @@ SILENT_BY_DEFAULT_COMPONENTS = {
     "operator-registry-container",
 }
 
+# Extra one-line context appended to the shipment MR description for specific NVR
+# components, e.g. to explain *why* a shipment is silent to the human approvers who
+# review the MR. This is independent of ocp-build-data's config/advisory_templates.yml,
+# which supplies real advisory/release-notes boilerplate for advisory_required=true
+# shipments only -- a silent shipment (release_notes_in_rpa=True, no data.releaseNotes)
+# never reads that file, so component-specific MR context belongs here instead.
+COMPONENT_MR_CONTEXT = {
+    "operator-registry-container": (
+        "Registry-only availability fix: lets FBC builds across RH pull this image "
+        "without hitting a 'manifest unknown' error once the y-stream starts building "
+        "successfully. No customer-facing advisory is involved."
+    ),
+}
+
+
+def _ocp_art_silent_release_plan_names(group: str) -> Tuple[str, str]:
+    """
+    ocp-art-tenant's silent stage/prod ReleasePlans follow
+    `ocp-art-{stage,prod}-silent-<suffix>`, where <suffix> is the openshift y-stream
+    with '.' replaced by '-' (e.g. 'openshift-5.2' -> '5-2'). Every ReleasePlan and
+    ReleasePlanAdmission for this tenant in konflux-release-data uses hyphens only --
+    a period here (e.g. 'ocp-art-stage-silent-5.2') looks plausible but doesn't match
+    any real object and 404s at release time (see ART-25199 postmortem).
+    """
+    if not group.startswith("openshift-"):
+        raise ValueError(f"Don't know the ocp-art-tenant silent ReleasePlan naming convention for group {group!r}")
+    suffix = group.removeprefix("openshift-").replace(".", "-")
+    return f"ocp-art-stage-silent-{suffix}", f"ocp-art-prod-silent-{suffix}"
+
+
+# For components in SILENT_BY_DEFAULT_COMPONENTS, a (group) -> (stage_plan, prod_plan)
+# function used to auto-fill --stage-release-plan/--prod-release-plan when the caller
+# doesn't pass them explicitly. Keyed by component rather than hardcoded globally,
+# since a future silent-by-default component in a different tenant would have its own
+# naming convention.
+DEFAULT_SILENT_RELEASE_PLANS = {
+    "operator-registry-container": _ocp_art_silent_release_plan_names,
+}
+
 
 class StandaloneImagesShipPipeline:
     """
@@ -80,8 +119,8 @@ class StandaloneImagesShipPipeline:
         group: str,
         assembly: str,
         nvrs: List[str],
-        stage_release_plan: str,
-        prod_release_plan: str,
+        stage_release_plan: Optional[str] = None,
+        prod_release_plan: Optional[str] = None,
         jiras: Optional[List[str]] = None,
         create_mr: bool = False,
         shipment_data_repo_url: Optional[str] = None,
@@ -93,8 +132,6 @@ class StandaloneImagesShipPipeline:
         self.group = group
         self.assembly = assembly
         self.nvrs = nvrs
-        self.stage_release_plan = stage_release_plan
-        self.prod_release_plan = prod_release_plan
         self.jiras = jiras or []
         self.create_mr = create_mr
         self.dry_run = self.runtime.dry_run
@@ -105,6 +142,9 @@ class StandaloneImagesShipPipeline:
             raise ValueError(f"Invalid Jira issue key(s): {', '.join(invalid_jiras)}")
 
         self.silent = self._resolve_silent(silent)
+        self.stage_release_plan, self.prod_release_plan = self._resolve_release_plans(
+            stage_release_plan, prod_release_plan
+        )
 
         # Setup working directories
         self.working_dir = self.runtime.working_dir.absolute()
@@ -170,6 +210,10 @@ class StandaloneImagesShipPipeline:
             return ""
         return key
 
+    def _nvr_component_names(self) -> set:
+        """Brew/Konflux component (package) names for self.nvrs, e.g. {'operator-registry-container'}."""
+        return {parse_nvr(nvr)['name'] for nvr in self.nvrs}
+
     def _resolve_silent(self, silent_override: Optional[bool]) -> bool:
         """
         Determine whether this run should be a silent (non-advisory) shipment.
@@ -182,7 +226,7 @@ class StandaloneImagesShipPipeline:
         if silent_override is not None:
             return silent_override
 
-        components = {parse_nvr(nvr)['name'] for nvr in self.nvrs}
+        components = self._nvr_component_names()
         defaults = {component in SILENT_BY_DEFAULT_COMPONENTS for component in components}
         if len(defaults) > 1:
             raise ValueError(
@@ -190,6 +234,41 @@ class StandaloneImagesShipPipeline:
                 "classifications; pass --silent or --public explicitly to disambiguate."
             )
         return defaults.pop()
+
+    def _resolve_release_plans(self, stage_override: Optional[str], prod_override: Optional[str]) -> Tuple[str, str]:
+        """
+        Determine the stage/prod ReleasePlan names for this run.
+
+        Explicit --stage-release-plan/--prod-release-plan always win (both must be
+        given together). Otherwise, for a silent shipment of a component in
+        DEFAULT_SILENT_RELEASE_PLANS, derive them from the known naming convention
+        (e.g. ocp-art-tenant's `ocp-art-{stage,prod}-silent-<y-stream>`) instead of
+        requiring the caller to type out and risk mistyping them -- ART-25199's first
+        live run used a period ('ocp-art-stage-silent-5.2') instead of the real
+        hyphenated object name ('ocp-art-stage-silent-5-2') and 404'd at release time.
+        """
+        if stage_override and prod_override:
+            return stage_override, prod_override
+        if stage_override or prod_override:
+            raise ValueError(
+                "Pass both --stage-release-plan and --prod-release-plan, or neither to use "
+                "the known default for a silent-by-default component."
+            )
+
+        if not self.silent:
+            raise ValueError(
+                "No default release plans for a public shipment; pass --stage-release-plan "
+                "and --prod-release-plan explicitly."
+            )
+
+        components = self._nvr_component_names()
+        providers = {DEFAULT_SILENT_RELEASE_PLANS[c] for c in components if c in DEFAULT_SILENT_RELEASE_PLANS}
+        if len(providers) != 1:
+            raise ValueError(
+                f"No single default release-plan convention for component(s) {sorted(components)}; "
+                "pass --stage-release-plan and --prod-release-plan explicitly."
+            )
+        return providers.pop()(self.group)
 
     def check_env_vars(self):
         """
@@ -376,16 +455,41 @@ class StandaloneImagesShipPipeline:
         self.logger.info(f"Created shipment file: {filepath}")
         return filepath
 
+    def _display_component_names(self) -> str:
+        """Component names for the MR title/description, e.g. 'operator-registry-container'."""
+        return ", ".join(sorted(self._nvr_component_names()))
+
+    def _mr_title(self) -> str:
+        kind = "Silent" if self.silent else "Public"
+        return f"{kind} shipment: {self._display_component_names()} for {self.group} ({self.assembly})"
+
     def _mr_description(self) -> str:
         kind = "Silent" if self.silent else "Public"
-        description = f"Created by job: {self.job_url}\n\n" if self.job_url else ""
-        description += f"{kind} image shipment for {self.product} {self.assembly} using standalone-images-ship command"
+        lines = []
+        if self.job_url:
+            lines.append(f"Created by job: {self.job_url}\n")
+        lines.append(f"{kind} image shipment for {self.product} {self.assembly} using standalone-images-ship command.")
+        lines.append("")
+        lines.append(f"NVR(s): {', '.join(self.nvrs)}")
+        lines.append(f"Stage ReleasePlan: {self.stage_release_plan}")
+        lines.append(f"Prod ReleasePlan: {self.prod_release_plan}")
+
+        extra_context = [
+            COMPONENT_MR_CONTEXT[component]
+            for component in sorted(self._nvr_component_names())
+            if component in COMPONENT_MR_CONTEXT
+        ]
+        if extra_context:
+            lines.append("")
+            lines.extend(extra_context)
+
         if self.jiras:
-            description += "\n\nTracking ticket(s):"
+            lines.append("")
+            lines.append("Tracking ticket(s):")
             for jira_ref in self.jiras:
                 issue_key = self._parse_jira_key(jira_ref)
-                description += f"\n- {self._JIRA_BROWSE_URL}/{issue_key}"
-        return description
+                lines.append(f"- {self._JIRA_BROWSE_URL}/{issue_key}")
+        return "\n".join(lines)
 
     async def create_shipment_mr(self, shipment_config: ShipmentConfig) -> str:
         """
@@ -415,7 +519,7 @@ class StandaloneImagesShipPipeline:
         source_project = self._get_gitlab_project(self.shipment_data_repo_push_url)
         target_project = self._get_gitlab_project(self.shipment_data_repo_pull_url)
 
-        mr_title = f"Draft: {kind} shipment for {self.product} {self.assembly}"
+        mr_title = f"Draft: {self._mr_title()}"
         mr_description = self._mr_description()
 
         if self.dry_run:
@@ -537,14 +641,16 @@ class StandaloneImagesShipPipeline:
 @click.option(
     "--stage-release-plan",
     metavar="RELEASE_PLAN",
-    required=True,
-    help="Konflux ReleasePlan name to use for the stage environment.",
+    default=None,
+    help="Konflux ReleasePlan name to use for the stage environment. Required unless the NVR's "
+    "component has a known default (see DEFAULT_SILENT_RELEASE_PLANS in standalone_images_ship.py).",
 )
 @click.option(
     "--prod-release-plan",
     metavar="RELEASE_PLAN",
-    required=True,
-    help="Konflux ReleasePlan name to use for the prod environment.",
+    default=None,
+    help="Konflux ReleasePlan name to use for the prod environment. Required unless the NVR's "
+    "component has a known default (see DEFAULT_SILENT_RELEASE_PLANS in standalone_images_ship.py).",
 )
 @click.option(
     "--silent/--public",
@@ -581,8 +687,8 @@ async def standalone_images_ship(
     assembly: str,
     nvrs: tuple,
     jiras: tuple,
-    stage_release_plan: str,
-    prod_release_plan: str,
+    stage_release_plan: Optional[str],
+    prod_release_plan: Optional[str],
     silent: Optional[bool],
     create_mr: bool,
     shipment_data_repo_url: Optional[str],
@@ -597,19 +703,19 @@ async def standalone_images_ship(
     advisory release; components listed in SILENT_BY_DEFAULT_COMPONENTS (e.g.
     operator-registry) instead default to a silent shipment, with
     `metadata.advisory_required` set to false so shipment-ci treats it as a
-    registry-push-only release. Either can be forced with --silent/--public. This
-    command does not create any Konflux Snapshot or Release object itself —
-    shipment-ci's existing generated CI jobs do that once the MR is reviewed and
-    merged.
+    registry-push-only release. Either can be forced with --silent/--public. For a
+    silent-by-default component with a known naming convention (see
+    DEFAULT_SILENT_RELEASE_PLANS), --stage-release-plan/--prod-release-plan can be
+    omitted and are derived automatically; otherwise both are required. This command
+    does not create any Konflux Snapshot or Release object itself — shipment-ci's
+    existing generated CI jobs do that once the MR is reviewed and merged.
 
     \b
-    # Operator-registry silent release for 5.2 (silent is the default for this component):
+    # Operator-registry silent release for 5.2 (release plans auto-derived):
     $ artcd standalone-images-ship \\
         --group openshift-5.2 --assembly stream \\
         --nvr operator-registry-container-v5.2.0-202611252026.p2.gffec6b4.assembly.stream.el9 \\
         --jira ART-25199 \\
-        --stage-release-plan ocp-art-stage-silent-5.2 \\
-        --prod-release-plan ocp-art-prod-silent-5.2 \\
         --create-mr
 
     \b

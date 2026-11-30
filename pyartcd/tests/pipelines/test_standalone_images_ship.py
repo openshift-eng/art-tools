@@ -12,6 +12,9 @@ def _make_pipeline(
     create_mr=False,
     dry_run=False,
     silent=None,
+    group="openshift-5.2",
+    stage_release_plan="ocp-art-stage-silent-5-2",
+    prod_release_plan="ocp-art-prod-silent-5-2",
 ):
     runtime = MagicMock()
     runtime.dry_run = dry_run
@@ -21,11 +24,11 @@ def _make_pipeline(
 
     pipeline = StandaloneImagesShipPipeline(
         runtime=runtime,
-        group="openshift-5.2",
+        group=group,
         assembly="stream",
         nvrs=nvrs or ["operator-registry-container-v5.2.0-202611252026.p2.gffec6b4.assembly.stream.el9"],
-        stage_release_plan="ocp-art-stage-silent-5.2",
-        prod_release_plan="ocp-art-prod-silent-5.2",
+        stage_release_plan=stage_release_plan,
+        prod_release_plan=prod_release_plan,
         jiras=jiras,
         create_mr=create_mr,
         silent=silent,
@@ -100,6 +103,54 @@ class TestResolveSilent(unittest.TestCase):
         self.assertIn("operator-registry-container", SILENT_BY_DEFAULT_COMPONENTS)
 
 
+class TestResolveReleasePlans(unittest.TestCase):
+    """
+    ART-25199's first live run used --stage-release-plan=ocp-art-stage-silent-5.2 (a
+    period), which doesn't match any real ReleasePlan (the real object is named with a
+    hyphen: ocp-art-stage-silent-5-2) and 404'd at release time. Auto-deriving these
+    for known silent-by-default components removes that whole class of typo.
+    """
+
+    def test_auto_derives_hyphenated_names_for_silent_operator_registry(self):
+        pipeline = _make_pipeline(stage_release_plan=None, prod_release_plan=None)
+        self.assertEqual(pipeline.stage_release_plan, "ocp-art-stage-silent-5-2")
+        self.assertEqual(pipeline.prod_release_plan, "ocp-art-prod-silent-5-2")
+
+    def test_auto_derivation_uses_the_given_group(self):
+        pipeline = _make_pipeline(stage_release_plan=None, prod_release_plan=None, group="openshift-4.22")
+        self.assertEqual(pipeline.stage_release_plan, "ocp-art-stage-silent-4-22")
+        self.assertEqual(pipeline.prod_release_plan, "ocp-art-prod-silent-4-22")
+
+    def test_public_shipment_requires_explicit_release_plans(self):
+        with self.assertRaises(ValueError) as ctx:
+            _make_pipeline(
+                nvrs=["some-other-image-container-v1.0.0-1.el9"],
+                stage_release_plan=None,
+                prod_release_plan=None,
+            )
+        self.assertIn("No default release plans for a public shipment", str(ctx.exception))
+
+    def test_silent_component_without_known_provider_raises(self):
+        with self.assertRaises(ValueError) as ctx:
+            _make_pipeline(
+                nvrs=["some-other-image-container-v1.0.0-1.el9"],
+                silent=True,
+                stage_release_plan=None,
+                prod_release_plan=None,
+            )
+        self.assertIn("No single default release-plan convention", str(ctx.exception))
+
+    def test_only_one_override_given_raises(self):
+        with self.assertRaises(ValueError) as ctx:
+            _make_pipeline(stage_release_plan="some-plan", prod_release_plan=None)
+        self.assertIn("Pass both", str(ctx.exception))
+
+    def test_explicit_overrides_win_even_for_silent_default_component(self):
+        pipeline = _make_pipeline(stage_release_plan="custom-stage", prod_release_plan="custom-prod")
+        self.assertEqual(pipeline.stage_release_plan, "custom-stage")
+        self.assertEqual(pipeline.prod_release_plan, "custom-prod")
+
+
 class TestCreateShipmentConfig(unittest.TestCase):
     def _snapshot(self, application="openshift-5-2"):
         from elliottlib.shipment_model import ComponentSource, GitSource, Snapshot, SnapshotComponent, SnapshotSpec
@@ -143,8 +194,8 @@ class TestCreateShipmentConfig(unittest.TestCase):
         pipeline.product = "ocp"
         config = pipeline.create_shipment_config(self._snapshot())
 
-        self.assertEqual(config.shipment.environments.stage.releasePlan, "ocp-art-stage-silent-5.2")
-        self.assertEqual(config.shipment.environments.prod.releasePlan, "ocp-art-prod-silent-5.2")
+        self.assertEqual(config.shipment.environments.stage.releasePlan, "ocp-art-stage-silent-5-2")
+        self.assertEqual(config.shipment.environments.prod.releasePlan, "ocp-art-prod-silent-5-2")
 
     def test_application_derived_from_snapshot(self):
         pipeline = _make_pipeline()
@@ -255,8 +306,8 @@ def _make_pipeline_for_run(nvrs):
         group="openshift-5.2",
         assembly="stream",
         nvrs=nvrs,
-        stage_release_plan="ocp-art-stage-silent-5.2",
-        prod_release_plan="ocp-art-prod-silent-5.2",
+        stage_release_plan="ocp-art-stage-silent-5-2",
+        prod_release_plan="ocp-art-prod-silent-5-2",
         create_mr=False,
     )
 
@@ -275,6 +326,34 @@ class TestMrWordingReflectsSilent(unittest.TestCase):
         pipeline.product = "ocp"
         self.assertIn("Public image shipment", pipeline._mr_description())
         self.assertNotIn("Silent", pipeline._mr_description())
+
+    def test_mr_title_includes_component_and_group(self):
+        pipeline = _make_pipeline()  # defaults to silent (operator-registry)
+        title = pipeline._mr_title()
+        self.assertEqual(title, "Silent shipment: operator-registry-container for openshift-5.2 (stream)")
+
+    def test_mr_title_public_component(self):
+        pipeline = _make_pipeline(nvrs=["some-other-image-container-v1.0.0-1.el9"])
+        title = pipeline._mr_title()
+        self.assertEqual(title, "Public shipment: some-other-image-container for openshift-5.2 (stream)")
+
+    def test_mr_description_includes_nvrs_and_release_plans(self):
+        pipeline = _make_pipeline()
+        pipeline.product = "ocp"
+        description = pipeline._mr_description()
+        self.assertIn(pipeline.nvrs[0], description)
+        self.assertIn("ocp-art-stage-silent-5-2", description)
+        self.assertIn("ocp-art-prod-silent-5-2", description)
+
+    def test_mr_description_has_operator_registry_context(self):
+        pipeline = _make_pipeline()  # defaults to silent (operator-registry)
+        pipeline.product = "ocp"
+        self.assertIn("manifest unknown", pipeline._mr_description())
+
+    def test_mr_description_omits_context_for_other_components(self):
+        pipeline = _make_pipeline(nvrs=["some-other-image-container-v1.0.0-1.el9"])
+        pipeline.product = "ocp"
+        self.assertNotIn("manifest unknown", pipeline._mr_description())
 
     def _make_pipeline_for_mr(self, silent):
         nvrs = (
@@ -375,15 +454,41 @@ class TestCliValidation(unittest.TestCase):
             "--assembly",
             "stream",
             "--stage-release-plan",
-            "ocp-art-stage-silent-5.2",
+            "ocp-art-stage-silent-5-2",
             "--prod-release-plan",
-            "ocp-art-prod-silent-5.2",
+            "ocp-art-prod-silent-5-2",
         ]
         return runner.invoke(standalone_images_ship, base_args + extra_args, obj=mock_runtime, standalone_mode=False)
 
     def test_missing_nvr_raises_error(self):
         result = self._invoke([])
         self.assertIsInstance(result.exception, (click.UsageError, SystemExit))
+
+    @patch("pyartcd.pipelines.standalone_images_ship.StandaloneImagesShipPipeline")
+    def test_release_plans_are_not_required_at_the_cli_level(self, mock_pipeline_cls):
+        # They can be auto-derived by the pipeline for silent-by-default components, so
+        # Click must not require them up front the way it requires --group/--nvr.
+        from click.testing import CliRunner
+        from pyartcd.pipelines.standalone_images_ship import standalone_images_ship
+        from pyartcd.runtime import Runtime
+
+        mock_pipeline_cls.return_value.run = AsyncMock()
+        asyncio.set_event_loop(asyncio.new_event_loop())
+        mock_runtime = MagicMock(spec=Runtime)
+        mock_runtime.dry_run = False
+        mock_runtime.working_dir = MagicMock()
+        mock_runtime.working_dir.absolute.return_value = MagicMock()
+        mock_runtime.config = {}
+        result = CliRunner().invoke(
+            standalone_images_ship,
+            ["--group", "openshift-5.2", "--assembly", "stream", "--nvr", "operator-registry-container-v5.2.0-1.el9"],
+            obj=mock_runtime,
+            standalone_mode=False,
+        )
+        self.assertIsNone(result.exception)
+        kwargs = mock_pipeline_cls.call_args.kwargs
+        self.assertIsNone(kwargs["stage_release_plan"])
+        self.assertIsNone(kwargs["prod_release_plan"])
 
     @patch("pyartcd.pipelines.standalone_images_ship.StandaloneImagesShipPipeline")
     def test_valid_single_nvr_does_not_raise(self, mock_pipeline_cls):
