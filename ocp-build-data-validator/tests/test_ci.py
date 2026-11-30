@@ -13,6 +13,75 @@ pytestmark = subprocess_calls_legit(
 )
 
 
+@pytest.mark.parametrize('application,expected_status', [('coo-1-6', 1), ('openshift-4-22', 0)])
+def test_cli_checks_lp_advisory_tags_without_shipment_input(tmp_path, application, expected_status):
+    """Existing Prow arguments must enforce LP assembly tags while preserving OCP tags."""
+    repository(tmp_path)
+    (tmp_path / 'images/operator.yml').write_text(
+        json.dumps(
+            {
+                'name': 'product/operator',
+                'from': {},
+                'owners': ['owner@redhat.com'],
+                'delivery': {'delivery_repo_names': ['product/operator']},
+            }
+        )
+    )
+    rpa_root = tmp_path / 'rpas'
+    rpa_root.mkdir()
+    component = 'coo-1-6-operator' if application == 'coo-1-6' else 'ose-4-22-operator'
+    for environment in ('stage', 'prod'):
+        (rpa_root / f'{environment}.yaml').write_text(
+            json.dumps(
+                {
+                    'kind': 'ReleasePlanAdmission',
+                    'metadata': {'name': f'{application}-advisory-{environment}'},
+                    'spec': {
+                        'applications': [application],
+                        'data': {
+                            'intention': environment,
+                            'mapping': {
+                                'defaults': {
+                                    'tags': ["{{labels['com.redhat.component']}}-{{labels.version}}-{{labels.release}}"]
+                                },
+                                'components': [
+                                    {
+                                        'name': component,
+                                        'repositories': [{'url': 'registry.redhat.io/product/operator'}],
+                                    }
+                                ],
+                            },
+                        },
+                    },
+                }
+            )
+        )
+    report = tmp_path / 'report.json'
+    assert (
+        ci.main(
+            [
+                '--repo',
+                str(tmp_path),
+                '--schema-only',
+                '--rpa-root',
+                str(rpa_root),
+                '--application',
+                application,
+                '--report',
+                str(report),
+            ]
+        )
+        == expected_status
+    )
+    errors = json.loads(report.read_text())['errors']
+    if expected_status:
+        assert len(errors) == 2, errors
+        for environment in ('stage', 'prod'):
+            assert any(f'{environment}.yaml' in error and 'labels.version' in error for error in errors)
+    else:
+        assert errors == []
+
+
 @pytest.mark.parametrize('host', ['registry.access.redhat.com', 'registry.access.redhat.io'])
 @pytest.mark.parametrize('port', ['', ':443'])
 @pytest.mark.parametrize('location', ['stream', 'parent', 'builder'])

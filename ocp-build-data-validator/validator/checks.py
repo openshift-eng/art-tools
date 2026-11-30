@@ -478,6 +478,36 @@ def valid_admission_component(component: object) -> bool:
     return repositories is not None
 
 
+def validate_admission_tags(mapping: dict, component_names: set[str]) -> list[str]:
+    """Find additive image-version tags that conflict with assembly shipment tags."""
+    if not any(component['name'] in component_names for component in mapping['components']):
+        return []
+    sources = [('mapping.defaults', mapping.get('defaults') or {})]
+    for component in mapping['components']:
+        if component['name'] not in component_names:
+            continue
+        path = f"mapping.components[{component['name']}]"
+        sources.append((path, component))
+        for index, repository in enumerate(component.get('repositories', [])):
+            sources.append((f'{path}.repositories[{index}]', repository))
+    errors = []
+    for path, source in sources:
+        if not isinstance(source, dict):
+            errors.append(f'{path} must be a mapping')
+            continue
+        tags = source.get('tags', [])
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            errors.append(f'{path}.tags must be a list of strings')
+            continue
+        for tag in tags:
+            if re.search(r'\{\{\s*labels\.version\s*\}\}', tag):
+                errors.append(
+                    f'{path}.tags: {tag!r} conflicts with assembly-based shipment tags; '
+                    'remove the labels.version tag template'
+                )
+    return errors
+
+
 def validate_admissions(images: dict[str, dict], root: Path, application: str) -> list[str]:
     """Require image and bundle delivery under their own components in stage and prod."""
     images = {
@@ -487,6 +517,15 @@ def validate_admissions(images: dict[str, dict], root: Path, application: str) -
     }
     if not images:
         return []
+    # prepare_release_lp supplies assembly tags for every LP image shipment.
+    # OCP uses a separate release path and retains its own image-version tag policy.
+    assembly_tags = not application.startswith('openshift-')
+    component_names = {component_name(application, name, data) for name, data in images.items()}
+    component_names.update(
+        component_name(application, name, data, bundle=True)
+        for name, data in images.items()
+        if data.get('delivery', {}).get('bundle_delivery_repo_name')
+    )
     admissions = {'stage': [], 'prod': []}
     errors = []
     for path in sorted(root.rglob('*.yaml')):
@@ -515,6 +554,12 @@ def validate_admissions(images: dict[str, dict], root: Path, application: str) -
                     errors.append(f'{path.name}: invalid RPA component/repository mapping')
                 else:
                     admissions[environment].extend(components)
+                    name = rpa.get('metadata', {}).get('name', '')
+                    if assembly_tags and not re.search(r'-(?:stage|staging)-auto(?:-|$)', name):
+                        errors.extend(
+                            f'{path.name}: {error}'
+                            for error in validate_admission_tags(data['mapping'], component_names)
+                        )
         except (ValueError, TypeError, KeyError, AttributeError, YAMLError) as error:
             errors.append(f'{path.name}: invalid admission: {error}')
     for environment, components in admissions.items():
