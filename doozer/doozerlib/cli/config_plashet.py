@@ -878,7 +878,7 @@ def from_tags(
     signable_components = set()  # a set of RPM component names, which we are allowed to sign.
     historical_nvres = set()
     nvr_product_version = {}
-    applied_replace_packages: set = set()  # component names whose --replace override matched at least one tag
+    applied_replace_build_ids: set = set()  # IDs of --replace builds that matched at least one tag
     for tag, product_version in brew_tag:
         released_build_ids = set()
         released_package_nvre_obj = {}  # maps released package names to the most recently released package nvr object (e.g { 'name': ...,  }
@@ -985,7 +985,7 @@ def from_tags(
             pinned_nvres[component] = to_nvre(replace_build)
             component_builds[component] = replace_build
         signable_components |= applicable_replace_builds.keys()
-        applied_replace_packages |= applicable_replace_builds.keys()
+        applied_replace_build_ids |= {build["id"] for build in applicable_replace_builds.values()}
 
         for build in component_builds.values():
             package_name = build['package_name']
@@ -1094,16 +1094,12 @@ def from_tags(
                     nvr_product_version[strip_epoch(history_nvre)] = product_version
 
     # An explicit --replace must either land in the plashet or fail loudly -- never be silently
-    # dropped because none of the given --brew-tag(s) matched its RHEL version.
-    all_replace_packages = {pkg for builds in replace_builds_by_el.values() for pkg in builds}
-    unapplied_replace_packages = all_replace_packages - applied_replace_packages
-    if unapplied_replace_packages:
-        unapplied_nvrs = [
-            to_nvre(build)
-            for builds in replace_builds_by_el.values()
-            for pkg, build in builds.items()
-            if pkg in unapplied_replace_packages
-        ]
+    # dropped because none of the given --brew-tag(s) matched its RHEL version. Tracked by build
+    # ID (not package name) so that two --replace NVRs for the same package but different RHEL
+    # versions are reported independently instead of masking each other.
+    all_replace_builds = [build for builds in replace_builds_by_el.values() for build in builds.values()]
+    unapplied_nvrs = [to_nvre(build) for build in all_replace_builds if build["id"] not in applied_replace_build_ids]
+    if unapplied_nvrs:
         raise IOError(
             f'The following --replace NVR(s) did not match any --brew-tag by RHEL version and were not '
             f'applied to the plashet: {unapplied_nvrs}. Pass a --brew-tag whose RHEL version matches.'
