@@ -604,11 +604,26 @@ async def _fetch_builds_by_kind_rpm(
 
     pinned_nvrs = set()
     if member_only:  # Sweep only member rpms
+        rpm_targets = [
+            (rpm, [target for target in rpm.determine_targets() if isinstance(target, str)])
+            for rpm in runtime.rpm_metas()
+            if rpm.distgit_key not in excluded
+        ]
+        all_targets = sorted({target for _, targets in rpm_targets for target in targets})
+        # Resolve current target routing even when the assembly pins build selection to an older Brew event.
+        with brew_session.multicall(strict=True) as m:
+            target_tasks = {target: m.getBuildTarget(target, event=None) for target in all_targets}
+        destination_tags = {}
+        for target, task in target_tasks.items():
+            target_info = task.result
+            # Some RPM metadata lists a tag directly without a corresponding build target.
+            destination_tags[target] = target_info["dest_tag_name"] if target_info else target
+
         for tag in tag_pv_map:
             tasks = [
                 rpm.get_latest_build(default=None, el_target=tag, exclude_large_columns=True)
-                for rpm in runtime.rpm_metas()
-                if tag in rpm.determine_targets() and rpm.distgit_key not in excluded
+                for rpm, targets in rpm_targets
+                if any(destination_tags[target] == tag for target in targets)
             ]
             builds_for_tag = await asyncio.gather(*tasks)
             builds.extend(filter(lambda b: b is not None, builds_for_tag))
