@@ -10,6 +10,7 @@ from pyartcd.pipelines.verify_release import StepResult, StepStatus, VerifyRelea
 from pyartcd.pipelines.verify_stage_testing import verify_stage_testing_cli
 from pyartcd.runtime import Runtime
 from pyartcd.verify_common import report_verify_job_start
+from requests.exceptions import Timeout
 
 MODULE = "pyartcd.verify_common"
 BUILD_URL = "https://jenkins.example.com/job/verify/42"
@@ -77,7 +78,7 @@ class TestVerifyMrReporting(unittest.TestCase):
     def test_comment_contains_only_normalized_build_url(self):
         self.report()
         self.config.assert_awaited_once_with(group="openshift-4.22", assembly="4.22.9")
-        self.gitlab.assert_called_once_with(MR_URL)
+        self.gitlab.assert_called_once_with(MR_URL, timeout=60)
         self.comment.assert_called_once_with(MR_URL, BUILD_URL)
         self.slack.assert_not_called()
 
@@ -177,6 +178,28 @@ class TestVerifyMrReporting(unittest.TestCase):
                     if exception:
                         self.assertIs(result.exception, exception)
                     self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+
+    def test_auth_and_comment_timeouts_preserve_worker_results(self):
+        for boundary in (self.gitlab, self.comment):
+            boundary.side_effect = Timeout("GitLab request timed out")
+            try:
+                for module, command, pipeline, success, failed in COMMANDS:
+                    error = RuntimeError("Verification failed")
+                    for outcome, exception, exit_code in ((success, None, 0), (failed, None, 1), (None, error, 1)):
+                        if outcome is None and exception is None:
+                            continue
+                        with self.subTest(
+                            command=command.name, boundary=boundary, exit_code=exit_code, error=exception
+                        ):
+                            with patch(f"{module}.{pipeline}") as worker, self.assertLogs(MODULE, level="WARNING"):
+                                worker.return_value.run = AsyncMock(return_value=outcome, side_effect=exception)
+                                result = self.invoke(command)
+                            self.assertEqual(result.exit_code, exit_code, result.output)
+                            worker.return_value.run.assert_awaited_once()
+                            if exception:
+                                self.assertIs(result.exception, exception)
+            finally:
+                boundary.side_effect = None
 
     def test_dry_run_workers_never_comment_on_success_or_error(self):
         self.runtime.dry_run = True

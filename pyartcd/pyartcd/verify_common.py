@@ -42,6 +42,6 @@ async def report_verify_job_start(runtime: Runtime, version: str, assembly: str)
         mr_url = config.get("shipment", {}).get("url")
         if not mr_url:
             raise ValueError(f"No shipment MR configured for openshift-{version}/{assembly}")
-        GitLabClient.from_url(mr_url).add_mr_comment(mr_url, build_url)
+        GitLabClient.from_url(mr_url, timeout=60).add_mr_comment(mr_url, build_url)
     except Exception:
         LOGGER.warning("Unable to post verification job link for %s/%s", version, assembly, exc_info=True)
