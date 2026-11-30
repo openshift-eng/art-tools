@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+import yaml
 from artcommonlib.config.plashet import PlashetConfig
 from artcommonlib.config.repo import BrewSource, BrewTag, PlashetRepo, Repo
 from pyartcd.pipelines.scan_plashet_rpms import ScanPlashetRpmsPipeline
@@ -569,6 +570,130 @@ class TestScanPlashetRpmsPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertIn('el9', pipeline.repos_to_rebuild)
         self.assertIn('rhel-rhcos', pipeline.repos_to_rebuild)
         self.assertNotIn('el8', pipeline.repos_to_rebuild)
+
+
+class _FakeTask:
+    def __init__(self, result):
+        self.result = result
+
+
+class TestScanPlashetRpmsEmbargoed(unittest.IsolatedAsyncioTestCase):
+    """Finding #1: embargoed flavor scanning (embargoed tags + non-regressing event floor)."""
+
+    def setUp(self):
+        self.runtime = MagicMock(dry_run=False)
+        self.runtime.logger = MagicMock()
+        self.pipeline = ScanPlashetRpmsPipeline(runtime=self.runtime, group='openshift-4.17', assembly='stream')
+
+    @staticmethod
+    def _embargoed_repo():
+        return Repo(
+            name='rhel-9-server-ose-rpms-embargoed',
+            type='plashet',
+            plashet=PlashetRepo(
+                slug='el9-embargoed',
+                include_embargoed=True,
+                embargoed_sibling='rhel-9-server-ose-rpms',
+                symlink_when_unembargoed=True,
+                source=BrewSource(
+                    type='brew',
+                    from_tags=[BrewTag(name='rhaos-4.17-rhel-9-candidate', product_version='OSE-4.17-RHEL-9')],
+                    embargoed_tags=['rhaos-4.17-rhel-9-embargoed'],
+                ),
+            ),
+        )
+
+    @staticmethod
+    def _plashet_config():
+        return PlashetConfig(
+            base_dir='rhocp-rhel-4.17/$runtime_assembly/$slug',
+            plashet_dir='$yyyy-$MM/$revision',
+            symlink_name='latest',
+            base_url='https://ocp-artifacts.engineering.redhat.com/pub/RHOCP/plashets',
+        )
+
+    def _make_koji(self, change_tag, change_event):
+        """Koji mock whose queryHistory honors afterEvent: a change appears only when the scan's
+        floor is below change_event. Captures the tags and afterEvent values queried."""
+        captured = {'tags': [], 'after': []}
+
+        def query_history(table, tag, afterEvent, queryOpts):
+            captured['tags'].append(tag)
+            captured['after'].append(afterEvent)
+            if tag == change_tag and afterEvent < change_event:
+                return _FakeTask({'tag_listing': [{'create_event': change_event}]})
+            return _FakeTask({'tag_listing': []})
+
+        koji_api = MagicMock()
+        koji_api.gssapi_login = MagicMock()
+        ctx = MagicMock()
+        ctx.__enter__.return_value.queryHistory.side_effect = query_history
+        ctx.__exit__.return_value = None
+        koji_api.multicall.return_value = ctx
+        return koji_api, captured
+
+    def _http_side_effect(self, *, plashet_event_id, floor_event_id):
+        """Return an httpx GET side effect: plashet.yml carries plashet_event_id; the floor marker
+        carries floor_event_id (or 404 when floor_event_id is None)."""
+
+        async def _get(url, *args, **kwargs):
+            resp = MagicMock()
+            resp.raise_for_status = MagicMock()
+            if url.endswith('plashet.yml'):
+                resp.status_code = 200
+                resp.text = yaml.dump({'assemble': {'arches': ['x86_64'], 'brew_event': {'id': plashet_event_id}}})
+            elif url.endswith('embargoed_event_floor.yml'):
+                if floor_event_id is None:
+                    resp.status_code = 404
+                else:
+                    resp.status_code = 200
+                    resp.text = yaml.dump({'brew_event': {'id': floor_event_id}})
+            else:
+                resp.status_code = 404
+            return resp
+
+        return _get
+
+    async def test_embargoed_tags_are_checked_and_floor_prevents_regression(self):
+        # A same-release public retry advanced the shared plashet.yml event to 20000, but the
+        # embargoed flavor's preserved floor is 10000. An embargoed-tag change landed at 15000 (in
+        # the window the retry skipped). The floor must be used AND the -embargoed tag checked, so
+        # the embargoed flavor IS rebuilt.
+        repo = self._embargoed_repo()
+        koji_api, captured = self._make_koji(change_tag='rhaos-4.17-rhel-9-embargoed', change_event=15000)
+        with patch(
+            'httpx.AsyncClient.get',
+            side_effect=self._http_side_effect(plashet_event_id=20000, floor_event_id=10000),
+        ):
+            await self.pipeline._scan_repo(
+                repo=repo, plashet_config=self._plashet_config(), group_arches=['x86_64'], koji_api=koji_api
+            )
+
+        # (a) The -embargoed tag was included in the change check.
+        self.assertIn('rhaos-4.17-rhel-9-embargoed', captured['tags'])
+        self.assertIn('rhaos-4.17-rhel-9-candidate', captured['tags'])
+        # (b) The preserved floor (10000) was used, NOT the advanced plashet.yml event (20000).
+        self.assertTrue(captured['after'])
+        self.assertTrue(all(a == 10000 for a in captured['after']), captured['after'])
+        # Net effect: the embargoed flavor is rebuilt (self-heals).
+        self.assertIn('rhel-9-server-ose-rpms-embargoed', self.pipeline.repos_to_rebuild)
+
+    async def test_without_floor_regression_would_miss_change(self):
+        # Fallback: when the floor marker is absent (404), the scan uses the plashet.yml event
+        # (20000). An embargoed change at 15000 then falls below the floor and is NOT detected --
+        # demonstrating exactly the regression the marker prevents.
+        repo = self._embargoed_repo()
+        koji_api, captured = self._make_koji(change_tag='rhaos-4.17-rhel-9-embargoed', change_event=15000)
+        with patch(
+            'httpx.AsyncClient.get',
+            side_effect=self._http_side_effect(plashet_event_id=20000, floor_event_id=None),
+        ):
+            await self.pipeline._scan_repo(
+                repo=repo, plashet_config=self._plashet_config(), group_arches=['x86_64'], koji_api=koji_api
+            )
+
+        self.assertTrue(all(a == 20000 for a in captured['after']), captured['after'])
+        self.assertNotIn('rhel-9-server-ose-rpms-embargoed', self.pipeline.repos_to_rebuild)
 
 
 if __name__ == '__main__':
