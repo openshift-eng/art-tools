@@ -183,6 +183,17 @@ class TestRepoListValidator(unittest.TestCase):
             RepoList.model_validate([first, second])
         self.assertIn("dup-repo", str(ctx.exception))
 
+    def test_duplicate_repo_names_rejected(self):
+        # Two entries sharing a name make embargoed_sibling resolution ambiguous (the last-wins
+        # lookup here could resolve to a different Repo than a builder that skips disabled entries).
+        first = _public_repo(name="dup", slug="el9")
+        second = _public_repo(name="dup", slug="el8")
+        with self.assertRaises(ValidationError) as ctx:
+            RepoList.model_validate([first, second])
+        msg = str(ctx.exception)
+        self.assertIn("Duplicate repo name", msg)
+        self.assertIn("dup", msg)
+
     def test_no_sibling_declared_is_fine(self):
         # Ordinary repos without embargoed_sibling are unaffected.
         repo_list = RepoList.model_validate([_public_repo()])

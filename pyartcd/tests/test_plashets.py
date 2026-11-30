@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import yaml
 from pyartcd.plashets import (
     CLEANUP_SCRIPT,
@@ -626,6 +627,7 @@ class TestBuildPlashetFromTagsSymlinkCleanup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, os.path.abspath(repo_path))
 
 
+@pytest.mark.subprocess_calls_legit(reason="exercises the real cleanup_plashets.sh script against tmp_path; no network")
 class TestCleanupScriptEmbargoProtection(unittest.TestCase):
     def test_protects_revision_referenced_by_sibling_embargoed_latest(self):
         # Finding #3: the cleanup must not prune a public revision that a live sibling embargoed

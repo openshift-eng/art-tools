@@ -184,8 +184,14 @@ class Repo(BaseModel):
 class RepoList(RootModel[list[Repo]]):
     @model_validator(mode="after")
     def _validate_embargoed_siblings(self) -> "RepoList":
-        # Build a lookup of repo name -> Repo for sibling resolution.
-        repos_by_name = {repo.name: repo for repo in self.root}
+        # Build a lookup of repo name -> Repo for sibling resolution. Reject duplicate names:
+        # a repeated name makes embargoed_sibling resolution ambiguous (the last-wins lookup here
+        # could resolve to a different Repo than code that filters disabled entries).
+        repos_by_name: dict[str, Repo] = {}
+        for repo in self.root:
+            if repo.name in repos_by_name:
+                raise ValueError(f"Duplicate repo name {repo.name!r}; repo names must be unique.")
+            repos_by_name[repo.name] = repo
 
         # Fields that must be identical between an embargoed repo and its public sibling.
         # The pair may only differ by flavor: include_embargoed / slug /
