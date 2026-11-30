@@ -167,6 +167,7 @@ def validate(
     registry_auth_file: Path | None = None,
     pyxis_root: Path | None = None,
     source_files: set[Path] | None = None,
+    audit_warnings: list[str] | None = None,
 ) -> list[str]:
     """Collect file and repository errors while keeping WIP findings nonblocking."""
     errors = []
@@ -230,7 +231,25 @@ def validate(
                 and relative.parts[0] in {'images', 'rpms'}
                 and (source_files is None or relative in source_files)
             ):
-                file_errors.extend(checks.validate_sources(data, group, client, image=relative.parts[0] == 'images'))
+                audit_labels = (
+                    relative.parts[0] == 'images' and application and not application.startswith('openshift-')
+                )
+                resolved_sources = []
+                file_errors.extend(
+                    checks.validate_sources(
+                        data,
+                        group,
+                        client,
+                        image=relative.parts[0] == 'images',
+                        resolved_sources=resolved_sources if audit_labels else None,
+                    )
+                )
+                if audit_labels:
+                    for warning in checks.audit_source_labels(data, relative.stem, client, resolved_sources):
+                        message = f'{relative} (Containerfile labels, audit): {warning}'
+                        print(f'WARNING: {message}')
+                        if audit_warnings is not None:
+                            audit_warnings.append(message)
         except (ValueError, KeyError, TypeError, OSError, YAMLError) as error:
             file_errors.append(str(error))
         if isinstance(data, dict) and data.get('mode') == 'wip':
@@ -281,6 +300,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     root = args.repo.resolve()
     selected = []
+    audit_warnings = []
     try:
         if not root.is_dir() or not (root / 'group.yml').is_file():
             raise ValueError('Expected a build-data release branch containing group.yml; main is not a release branch')
@@ -302,6 +322,7 @@ def main(argv=None) -> int:
             args.registry_auth_file,
             args.pyxis_root,
             source_files,
+            audit_warnings,
         )
         if base:
             errors.extend(validate_version_change(root, base))
@@ -316,7 +337,10 @@ def main(argv=None) -> int:
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(
-            json.dumps({'files': [str(path) for path in selected], 'errors': errors}, indent=2) + '\n'
+            json.dumps(
+                {'files': [str(path) for path in selected], 'errors': errors, 'warnings': audit_warnings}, indent=2
+            )
+            + '\n'
         )
     return 1 if errors else 0
 

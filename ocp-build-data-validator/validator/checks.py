@@ -1,5 +1,7 @@
 """Product-independent checks used by Prow, separate from legacy CLI policy."""
 
+import base64
+import binascii
 import posixpath
 import re
 import subprocess
@@ -300,7 +302,9 @@ class GitHubClient:
         retries = Retry(total=3, backoff_factor=1, status_forcelist=(500, 502, 503, 504))
         self.session.mount('https://api.github.com/', HTTPAdapter(max_retries=retries))
         self.session.mount('https://github.com/', HTTPAdapter(max_retries=retries))
+        self.session.mount('https://raw.githubusercontent.com/', HTTPAdapter(max_retries=retries))
         self.cache = {}
+        self.file_contents = {}
 
     def exists(self, repository: str, path: str | None, ref: str, *, kind: str | None = None) -> bool:
         """Check a branch or typed contents entry, caching successful authoritative responses."""
@@ -314,13 +318,44 @@ class GitHubClient:
             self.cache[key] = self._fetch(repository, path, ref, kind)
         return self.cache[key]
 
+    def read_file(self, repository: str, path: str, ref: str) -> str | None:
+        """Reuse Contents payloads from source checks; download each unique source file once."""
+        repository = repository_name(f'https://github.com/{repository}')
+        if not relative_path(path):
+            raise ValueError('GitHub contents path must stay inside the repository')
+        path = posixpath.normpath(path)
+        key = (repository, path, ref, 'file')
+        if self.authenticated:
+            if not self.exists(repository, path, ref, kind='file'):
+                return None
+        elif key not in self.file_contents:
+            # A previous public HEAD can establish absence, but cannot supply labels.
+            if self.cache.get(key) is False:
+                return None
+            self.cache[key] = self._fetch(repository, path, ref, 'file', read_content=True)
+        if not self.cache.get(key):
+            return None
+        content = self.file_contents.get(key)
+        if isinstance(content, str):
+            return content
+        if isinstance(content, dict) and content.get('encoding') == 'base64':
+            value = content.get('content')
+            if isinstance(value, str) and len(value) <= 2_000_000:
+                try:
+                    return base64.b64decode(''.join(value.split()), validate=True).decode('utf-8')
+                except (ValueError, binascii.Error, UnicodeDecodeError):
+                    pass
+        raise RemoteError(f'GitHub file content unavailable or invalid for {repository}/{path} at {ref}')
+
     @retry(
         reraise=True,
         stop=stop_after_attempt(5),
         wait=_github_rate_limit_wait,
         retry=retry_if_exception_type(RateLimitedError),
     )
-    def _fetch(self, repository: str, path: str | None, ref: str, kind: str | None) -> bool:
+    def _fetch(
+        self, repository: str, path: str | None, ref: str, kind: str | None, *, read_content: bool = False
+    ) -> bool:
         """Perform the GitHub request, retrying with backoff when GitHub signals a rate limit."""
         try:
             if self.authenticated:
@@ -334,6 +369,11 @@ class GitHubClient:
                     timeout=(10, 30),
                     allow_redirects=False,
                 )
+            elif read_content:
+                endpoint = (
+                    f'https://raw.githubusercontent.com/{repository}/{quote(ref, safe="")}/{quote(path, safe="/")}'
+                )
+                response = self.session.get(endpoint, timeout=(10, 30), allow_redirects=False)
             else:
                 # Match the existing OCP validator without using the anonymous REST quota.
                 view = 'blob' if path is not None and kind == 'file' else 'tree'
@@ -384,10 +424,21 @@ class GitHubClient:
             found = (kind == 'dir' and isinstance(content, list)) or (
                 isinstance(content, dict) and content.get('type') == kind
             )
+            if found and kind == 'file':
+                self.file_contents[(repository, path, ref, 'file')] = content
+        elif found and read_content:
+            self.file_contents[(repository, path, ref, 'file')] = response.text
         return found
 
 
-def validate_sources(data: dict, group: dict, client: GitHubClient, image: bool = True) -> list[str]:
+def validate_sources(
+    data: dict,
+    group: dict,
+    client: GitHubClient,
+    image: bool = True,
+    *,
+    resolved_sources: list[tuple[str, str]] | None = None,
+) -> list[str]:
     """Check refs, Dockerfiles and manifests in both midstream and public upstream sources."""
     if errors := validate_source_paths(data, image=image):
         return errors
@@ -418,6 +469,8 @@ def validate_sources(data: dict, group: dict, client: GitHubClient, image: bool 
                         f'{repository}: no configured branch exists or is accessible ({", ".join(filter(None, candidates))})'
                     )
                     continue
+                if resolved_sources is not None:
+                    resolved_sources.append((repository, branch))
                 paths = []
                 if image:
                     paths.append((source.get('dockerfile', 'Dockerfile'), 'file'))
@@ -444,6 +497,47 @@ def component_name(application: str, image: str, data: dict, *, bundle: bool = F
         image = data.get('bundle_name_override') or f'{image}-bundle'
     name = f'{application}-{image}'.replace('.', '-').replace('_', '-')
     return f'ose-{name[10:]}' if name.startswith('openshift-') else name
+
+
+def audit_source_labels(
+    data: dict, image: str, client: GitHubClient, resolved_sources: list[tuple[str, str]]
+) -> list[str]:
+    """Audit resolved source labels without changing source or RPA validation failures."""
+    from artcommonlib.metadata import MetadataBase
+    from artcommonlib.model import Model
+
+    from .containerfile_labels import audit_labels
+
+    source = data.get('content', {}).get('source', {})
+    distgit = data.get('distgit', {})
+    # The image rebaser writes the Brew/NVR component, not the Konflux resource name.
+    name = distgit.get('name') or image.split('.')[0]
+    _, component = MetadataBase.extract_component_info('image', name, Model(data))
+    bundle_component = distgit.get('bundle_component') or component.replace('-container', '-metadata-container')
+    filenames = (
+        [source['dockerfile']]
+        if source.get('dockerfile')
+        else ['Dockerfile', 'Containerfile', 'konflux.Dockerfile', 'Containerfile.art']
+    )
+    warnings = []
+    for repository, branch in dict.fromkeys(resolved_sources):
+        for filename in filenames:
+            path = posixpath.join(source.get('path', ''), filename)
+            location = f'{repository}@{branch}:{path}'
+            try:
+                content = client.read_file(repository, path, branch)
+                if content is None:
+                    continue
+                warnings.extend(
+                    f'{location}: {warning}'
+                    for warning in audit_labels(content, data, component=component, bundle_component=bundle_component)
+                )
+            except (RemoteError, ValueError) as error:
+                warnings.append(f'{location}: label audit unavailable: {error}')
+            break
+        else:
+            warnings.append(f'{repository}@{branch}: no supported Containerfile found for label audit')
+    return warnings
 
 
 def valid_admission_component(component: object) -> bool:
