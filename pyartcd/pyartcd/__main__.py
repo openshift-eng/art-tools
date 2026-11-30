@@ -68,6 +68,7 @@ from pyartcd.pipelines.scheduled import (
     schedule_scan_operator,
     schedule_scan_plashet_rpms,
     schedule_sync_ci_images,
+    schedule_tag_rpms,
     schedule_verify_advisory_transition_scan,
     schedule_verify_release_scan,
     schedule_verify_stage_testing_scan,
@@ -141,6 +142,7 @@ __all__ = [
     "schedule_verify_stage_testing_scan",
     "schedule_verify_release_scan",
     "schedule_sync_ci_images",
+    "schedule_tag_rpms",
 ]
 
 

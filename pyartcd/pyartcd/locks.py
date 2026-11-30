@@ -61,6 +61,7 @@ class Lock(enum.Enum):
     SCAN_OKD = 'lock:scan-okd:{version}'
     SCAN_PLASHET_RPMS = 'lock:scan-plashet-rpms:{assembly}:{group}'
     SCAN_OPERATOR = 'lock:scan-operator:{version}'
+    TAG_RPMS = 'lock:tag-rpms:{version}'
     SYNC_CI_IMAGES = 'lock:sync-ci-images:{version}'
     MIRROR_IMAGES_TO_CI = 'lock:mirror-images-to-ci:{version}'
     SYNC_CI_BUILDCONFIGS = 'lock:sync-ci-buildconfigs:{version}'
@@ -181,6 +182,11 @@ LOCK_POLICY = {
         'retry_count': 36000,
         'retry_delay_min': 0.1,
         'lock_timeout': DEFAULT_LOCK_TIMEOUT,
+    },
+    Lock.TAG_RPMS: {
+        'retry_count': 60,
+        'retry_delay_min': 1,
+        'lock_timeout': 30 * 60,
     },
     Lock.SCAN_PLASHET_RPMS: {
         'retry_count': 36000,

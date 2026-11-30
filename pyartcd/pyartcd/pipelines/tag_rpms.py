@@ -7,7 +7,7 @@ import click
 from artcommonlib import exectools, redis
 from artcommonlib.util import isolate_major_minor_in_group
 
-from pyartcd import constants
+from pyartcd import constants, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.jenkins import get_build_url
 from pyartcd.runtime import Runtime
@@ -131,15 +131,51 @@ class TagRPMsPipeline:
     required=True,
     help="The group of components on which to operate. e.g. openshift-4.12",
 )
+@click.option("--scheduled", is_flag=True, help="Apply scheduled freeze policy to this Tekton run")
 @pass_runtime
 @click_coroutine
-async def tag_rpms_cli(runtime: Runtime, data_path: Optional[str], group: str):
+async def tag_rpms_cli(runtime: Runtime, data_path: Optional[str], group: str, scheduled: bool) -> None:
     pipeline = TagRPMsPipeline(runtime=runtime, data_path=data_path, group=group)
 
+    if not tekton.is_tekton_context() or runtime.dry_run:
+        await _run_and_report(pipeline, runtime)
+        return
+
+    await _run_from_tekton(pipeline, runtime, scheduled)
+
+
+async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, scheduled: bool) -> None:
+    """
+    Serialize Tekton runs for the same OCP version and check freeze before writing to Brew.
+    """
+    major, minor = isolate_major_minor_in_group(pipeline.group)
+    lock = locks.Lock.TAG_RPMS
+    manager = locks.LockManager.from_lock(lock)
+    try:
+        async with await manager.lock(
+            resource=lock.value.format(version=f'{major}.{minor}'), lock_identifier=locks.get_run_lock_owner()
+        ):
+            data_path = pipeline.data_path or os.getenv('DOOZER_DATA_PATH') or constants.OCP_BUILD_DATA_URL
+            freeze = await util.get_freeze_automation(
+                group=pipeline.group, doozer_data_path=data_path, doozer_working=runtime.doozer_working
+            )
+            if not util.is_freeze_state_build_permitted(freeze, is_manual=not scheduled):
+                runtime.logger.info('Skipping tag-rpms for %s due to freeze_automation=%s', pipeline.group, freeze)
+                return
+            await _run_and_report(pipeline, runtime)
+    finally:
+        await manager.destroy()
+
+
+async def _run_and_report(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
+    """
+    Run the tagger and record production outcomes in the existing failure counter.
+    """
     try:
         await pipeline.run()
-        await pipeline.handle_success()
-
     except ChildProcessError:
-        await pipeline.handle_failure()
+        if not runtime.dry_run:
+            await pipeline.handle_failure()
         raise
+    if not runtime.dry_run:
+        await pipeline.handle_success()
