@@ -91,6 +91,7 @@ class TestRepoArchConsumers(IsolatedAsyncioTestCase):
         """Use real backend/repo selection and a minimal image RPM request."""
         runtime = SimpleNamespace(repos=self.repos, group_config=Model({}))
         metadata = SimpleNamespace(
+            kind=ImageMetadata.kind,
             runtime=runtime,
             logger=logging.getLogger(__name__),
             config=Model(
@@ -201,10 +202,14 @@ class TestRepoArchConsumers(IsolatedAsyncioTestCase):
         self.logger.error.assert_called_once_with('repodata base-ppc64le not found while fetching modules')
 
     async def test_legacy_opt_out_and_supported_url_errors_propagate(self):
-        """Keep the old opt-out failure and do not suppress malformed supported URLs."""
+        """Keep the upstream opt-out failure and do not suppress malformed supported URLs."""
         legacy = RpmInfoCollector(make_repos(opt_in=False))
-        with self.assertRaisesRegex(ValueError, 'unsigned is not a valid repotype'):
+        # Upstream rejects unsupported arches at the per-arch metadata lock lookup.
+        with self.assertRaises(KeyError) as error:
             await legacy._load_repos({'restricted'}, 'ppc64le')
+        self.assertEqual(error.exception.args, ('ppc64le',))
+        self.load.assert_not_awaited()
+        self.assertEqual(legacy.loaded_repos, {})
         self.repos['restricted']._data.conf.baseurl = Model({'unsigned': {'aarch64': 'https://example.com'}})
         with self.assertRaisesRegex(ValueError, 'No baseurl available for arch x86_64'):
             await self.generator.builder._load_repos({'restricted'}, 'x86_64')

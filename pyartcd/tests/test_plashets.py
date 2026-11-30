@@ -111,6 +111,7 @@ class TestBuildPlashetsRepoArches(unittest.IsolatedAsyncioTestCase):
         )
         self.command = self.enterContext(patch('pyartcd.plashets.exectools.cmd_assert_async', new_callable=AsyncMock))
         self.copy = self.enterContext(patch('pyartcd.plashets.copy_to_remote', new_callable=AsyncMock))
+        self.cleanup = self.enterContext(patch('pyartcd.plashets.run_cleanup_script', new_callable=AsyncMock))
         self.symlink = self.enterContext(patch('pyartcd.plashets.create_latest_symlink'))
 
     def add_repo(self, name, arches=None):
@@ -148,6 +149,7 @@ class TestBuildPlashetsRepoArches(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[command.index('--repo-subdir') + 1], 'os')
         self.assertEqual(list(result), ['restricted'])
         self.copy.assert_awaited_once()
+        self.cleanup.assert_awaited_once()
         self.symlink.assert_called_once()
 
     async def test_no_repo_override_preserves_effective_arches(self):
@@ -213,6 +215,7 @@ class TestBuildPlashetsRepoArches(unittest.IsolatedAsyncioTestCase):
         self.compose.assert_not_awaited()
         self.command.assert_not_awaited()
         self.copy.assert_not_awaited()
+        self.cleanup.assert_not_awaited()
         self.symlink.assert_not_called()
 
     async def test_disjoint_repo_does_not_skip_other_repos(self):
