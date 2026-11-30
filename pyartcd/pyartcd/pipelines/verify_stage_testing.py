@@ -216,7 +216,7 @@ async def verify_stage_testing_cli(
         artcd verify-stage-testing --version 4.22 --assembly 4.22.9
     """
     if report_to_mr:
-        await report_verify_job_link(runtime, version, assembly)
+        await report_verify_job_link(runtime, version, assembly, job_name="verify-stage-testing")
     try:
         pipeline = StageTestingPipeline(
             runtime=runtime,

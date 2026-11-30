@@ -75,13 +75,13 @@ class TestVerifyMrReporting(unittest.TestCase):
         return CliRunner().invoke(command, args, obj=self.runtime)
 
     def report(self):
-        self.loop.run_until_complete(report_verify_job_link(self.runtime, "4.22", "4.22.9"))
+        self.loop.run_until_complete(report_verify_job_link(self.runtime, "4.22", "4.22.9", job_name="verify-release"))
 
-    def test_comment_contains_only_normalized_build_url(self):
+    def test_comment_identifies_worker_and_normalized_build_url(self):
         self.report()
         self.config.assert_awaited_once_with(group="openshift-4.22", assembly="4.22.9")
         self.gitlab.assert_called_once_with(MR_URL, timeout=60)
-        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+        self.comment.assert_called_once_with(MR_URL, f"verify-release Jenkins job: {BUILD_URL}")
         self.slack.assert_not_called()
 
     def test_each_retry_creates_a_new_comment(self):
@@ -90,7 +90,8 @@ class TestVerifyMrReporting(unittest.TestCase):
             self.report()
         self.assertEqual(self.comment.call_count, 2)
         self.assertEqual(
-            [call.args[1] for call in self.comment.call_args_list], [BUILD_URL, BUILD_URL.replace("/42", "/43")]
+            [call.args[1] for call in self.comment.call_args_list],
+            [f"verify-release Jenkins job: {url}" for url in (BUILD_URL, BUILD_URL.replace("/42", "/43"))],
         )
 
     def test_dry_run_does_not_load_config_or_initialize_gitlab(self):
@@ -142,14 +143,14 @@ class TestVerifyMrReporting(unittest.TestCase):
                         if command is verify_advisory_transition_cli:
                             self.comment.assert_not_called()
                         else:
-                            self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                            self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
                         return outcome
 
                     with patch(f"{module}.{pipeline}") as worker:
                         worker.return_value.run = AsyncMock(side_effect=run)
                         result = self.invoke(command)
                     self.assertEqual(result.exit_code, exit_code, result.output)
-                    self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                    self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
         self.slack.assert_not_called()
 
     def test_worker_initialization_failures_preserve_error_and_link(self):
@@ -162,13 +163,13 @@ class TestVerifyMrReporting(unittest.TestCase):
                     if command is verify_advisory_transition_cli:
                         self.comment.assert_not_called()
                     else:
-                        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                        self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
                     raise error
 
                 with patch(f"{module}.{pipeline}", side_effect=initialize):
                     result = self.invoke(command)
                 self.assertIs(result.exception, error)
-                self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
 
     def test_reporting_errors_preserve_success_failure_and_original_exception(self):
         for module, command, pipeline, success, failed in COMMANDS:
@@ -185,7 +186,7 @@ class TestVerifyMrReporting(unittest.TestCase):
                     self.assertEqual(result.exit_code, exit_code, result.output)
                     if exception:
                         self.assertIs(result.exception, exception)
-                    self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                    self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
 
     def test_auth_and_comment_timeouts_preserve_worker_results(self):
         for boundary in (self.gitlab, self.comment):
@@ -226,7 +227,7 @@ class TestVerifyMrReporting(unittest.TestCase):
             worker.return_value.run = AsyncMock(return_value={"passed": True, "already_passed": True})
             invocation = self.invoke(verify_stage_testing_cli)
         self.assertEqual(invocation.exit_code, 0, invocation.output)
-        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+        self.comment.assert_called_once_with(MR_URL, f"verify-stage-testing Jenkins job: {BUILD_URL}")
         self.slack.assert_not_called()
 
     def test_skipped_advisory_jobs_do_not_comment(self):
@@ -280,7 +281,7 @@ class TestVerifyMrReporting(unittest.TestCase):
                     command.side_effect = run_command
                     result = self.invoke(verify_advisory_transition_cli)
                     self.assertEqual(result.exit_code, 0 if final_check_passes else 1, result.output)
-                    self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                    self.comment.assert_called_once_with(MR_URL, f"verify-advisory-transition Jenkins job: {BUILD_URL}")
                     final_checks = [call for call in command.call_args_list if call.args[0][-1] == "--mark"]
                     self.assertEqual(len(final_checks), 1)
         self.slack.assert_not_called()

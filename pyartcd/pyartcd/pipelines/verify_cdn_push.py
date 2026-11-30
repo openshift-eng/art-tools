@@ -145,7 +145,7 @@ async def verify_cdn_push_cli(
     depend on others being pushed first are retried on each poll iteration.
     """
     if report_to_mr:
-        await report_verify_job_link(runtime, version, assembly)
+        await report_verify_job_link(runtime, version, assembly, job_name="verify-cdn-push")
     try:
         pipeline = VerifyCdnPushPipeline(
             runtime=runtime,

@@ -362,7 +362,7 @@ async def verify_release_cli(
     report_to_mr: bool,
 ):
     if report_to_mr:
-        await report_verify_job_link(runtime, version, assembly)
+        await report_verify_job_link(runtime, version, assembly, job_name="verify-release")
     try:
         pipeline = VerifyReleasePipeline(
             runtime=runtime,
