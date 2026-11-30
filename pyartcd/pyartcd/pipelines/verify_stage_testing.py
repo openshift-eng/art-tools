@@ -8,7 +8,7 @@ from artcommonlib import exectools
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
-from pyartcd.verify_common import notify_verify_result
+from pyartcd.verify_common import notify_verify_result, report_verify_job_start
 
 LOGGER = logging.getLogger(__name__)
 
@@ -181,6 +181,9 @@ class StageTestingPipeline:
 @click.option(
     "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
 )
+@click.option(
+    "--report-to-mr", is_flag=True, default=False, help="Post this Jenkins build link to the shipment MR at startup."
+)
 @pass_runtime
 @click_coroutine
 async def verify_stage_testing_cli(
@@ -191,6 +194,7 @@ async def verify_stage_testing_cli(
     timeout: int,
     output: str,
     report_to_slack: bool,
+    report_to_mr: bool,
 ):
     """Trigger a stage testing Prow job and poll until completion.
 
@@ -211,6 +215,8 @@ async def verify_stage_testing_cli(
     Example:
         artcd verify-stage-testing --version 4.22 --assembly 4.22.9
     """
+    if report_to_mr:
+        await report_verify_job_start(runtime, version, assembly)
     try:
         pipeline = StageTestingPipeline(
             runtime=runtime,

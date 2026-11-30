@@ -11,7 +11,7 @@ from artcommonlib.gitlab import GitLabClient
 from pyartcd import constants, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
-from pyartcd.verify_common import notify_verify_result
+from pyartcd.verify_common import notify_verify_result, report_verify_job_start
 
 LOGGER = logging.getLogger(__name__)
 STAGE_RELEASE_SUCCESS_LABEL = "stage-release-success"
@@ -121,9 +121,14 @@ class VerifyAdvisoryTransitionPipeline:
 @click.option(
     "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
 )
+@click.option(
+    "--report-to-mr", is_flag=True, default=False, help="Post this Jenkins build link to the shipment MR at startup."
+)
 @pass_runtime
 @click_coroutine
-async def verify_advisory_transition_cli(runtime: Runtime, version: str, assembly: str, report_to_slack: bool):
+async def verify_advisory_transition_cli(
+    runtime: Runtime, version: str, assembly: str, report_to_slack: bool, report_to_mr: bool
+):
     """Verify metadata URLs, move QE advisories (excluding MicroShift), and label the MR.
 
     Requires stage-release-success, prod-release-success and verify-release-success
@@ -137,6 +142,8 @@ async def verify_advisory_transition_cli(runtime: Runtime, version: str, assembl
     retry replaces fail with success. Dry runs check metadata and use
     change-state --dry-run without updating the MR.
     """
+    if report_to_mr:
+        await report_verify_job_start(runtime, version, assembly)
     try:
         completed = await VerifyAdvisoryTransitionPipeline(runtime, version, assembly).run()
     except Exception:
