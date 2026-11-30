@@ -563,7 +563,7 @@ def get_weekday() -> str:
     return datetime.today().strftime("%A")
 
 
-def is_freeze_state_build_permitted(freeze_automation: str) -> bool:
+def is_freeze_state_build_permitted(freeze_automation: str, *, is_manual: bool | None = None) -> bool:
     """
     Decide whether build-producing work is permitted right now given an already
     resolved freeze_automation state, honoring manual vs scheduled runs and the
@@ -571,7 +571,8 @@ def is_freeze_state_build_permitted(freeze_automation: str) -> bool:
 
     This is the single source of truth for interpreting a freeze_automation
     value and is shared by is_build_permitted and build_plashets'
-    is_compose_build_permitted so the two cannot drift apart. Semantics:
+    is_compose_build_permitted so the two cannot drift apart. Tekton callers
+    can pass is_manual explicitly. Semantics:
         - 'yes'/'True'  -> never permitted (hard freeze, including manual runs)
         - 'scheduled'   -> permitted only for manual runs
         - 'weekdays'    -> manual runs always permitted; non-manual runs permitted
@@ -586,17 +587,19 @@ def is_freeze_state_build_permitted(freeze_automation: str) -> bool:
         logger.info('Automation is disabled by the global or group freeze_automation setting.')
         return False
 
-    # Only manual runs are permitted.
-    if freeze_automation == FREEZE_AUTOMATION_SCHEDULED and not is_manual_build():
-        logger.info(
-            'Only manual runs are permitted according to freeze_automation and this run appears to be non-manual.'
-        )
-        return False
+    if freeze_automation == FREEZE_AUTOMATION_SCHEDULED:
+        manual = is_manual_build() if is_manual is None else is_manual
+        if not manual:
+            logger.info(
+                'Only manual runs are permitted according to freeze_automation and this run appears to be non-manual.'
+            )
+        return manual
 
     # Automated runs are permitted only on weekends; manual runs are always permitted.
     if freeze_automation == FREEZE_AUTOMATION_WEEKDAYS:
         # Manual builds are always permitted
-        if is_manual_build():
+        manual = is_manual_build() if is_manual is None else is_manual
+        if manual:
             logger.info('Current build is permitted as it has been triggered manually')
             return True
 
