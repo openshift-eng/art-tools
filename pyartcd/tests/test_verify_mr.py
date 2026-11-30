@@ -1,4 +1,6 @@
 import asyncio
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -9,7 +11,7 @@ from pyartcd.pipelines.verify_cdn_push import verify_cdn_push_cli
 from pyartcd.pipelines.verify_release import StepResult, StepStatus, VerifyReleaseResult, verify_release_cli
 from pyartcd.pipelines.verify_stage_testing import verify_stage_testing_cli
 from pyartcd.runtime import Runtime
-from pyartcd.verify_common import report_verify_job_start
+from pyartcd.verify_common import report_verify_job_link
 from requests.exceptions import Timeout
 
 MODULE = "pyartcd.verify_common"
@@ -73,7 +75,7 @@ class TestVerifyMrReporting(unittest.TestCase):
         return CliRunner().invoke(command, args, obj=self.runtime)
 
     def report(self):
-        self.loop.run_until_complete(report_verify_job_start(self.runtime, "4.22", "4.22.9"))
+        self.loop.run_until_complete(report_verify_job_link(self.runtime, "4.22", "4.22.9"))
 
     def test_comment_contains_only_normalized_build_url(self):
         self.report()
@@ -128,7 +130,7 @@ class TestVerifyMrReporting(unittest.TestCase):
         self.gitlab.assert_not_called()
         self.slack.assert_not_called()
 
-    def test_each_worker_comments_once_before_running_and_keeps_result(self):
+    def test_workers_comment_at_expected_point_and_keep_result(self):
         for module, command, pipeline, success, failed in COMMANDS:
             for outcome, exit_code in ((success, 0), (failed, 1)):
                 if outcome is None:
@@ -137,7 +139,10 @@ class TestVerifyMrReporting(unittest.TestCase):
                     self.comment.reset_mock()
 
                     async def run():
-                        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                        if command is verify_advisory_transition_cli:
+                            self.comment.assert_not_called()
+                        else:
+                            self.comment.assert_called_once_with(MR_URL, BUILD_URL)
                         return outcome
 
                     with patch(f"{module}.{pipeline}") as worker:
@@ -147,14 +152,17 @@ class TestVerifyMrReporting(unittest.TestCase):
                     self.comment.assert_called_once_with(MR_URL, BUILD_URL)
         self.slack.assert_not_called()
 
-    def test_worker_initialization_failure_keeps_start_link_and_original_error(self):
+    def test_worker_initialization_failures_preserve_error_and_link(self):
         for module, command, pipeline, _, _ in COMMANDS:
             with self.subTest(command=command.name):
                 self.comment.reset_mock()
                 error = OSError("Unable to initialize verification")
 
                 def initialize(*args, **kwargs):
-                    self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                    if command is verify_advisory_transition_cli:
+                        self.comment.assert_not_called()
+                    else:
+                        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
                     raise error
 
                 with patch(f"{module}.{pipeline}", side_effect=initialize):
@@ -213,21 +221,66 @@ class TestVerifyMrReporting(unittest.TestCase):
         self.config.assert_not_called()
         self.gitlab.assert_not_called()
 
-    def test_started_noop_workers_still_get_one_start_link(self):
-        for module, command, pipeline, result in (
-            (
-                COMMANDS[2][0],
-                verify_stage_testing_cli,
-                "StageTestingPipeline",
-                {"passed": True, "already_passed": True},
-            ),
-            (COMMANDS[3][0], verify_advisory_transition_cli, "VerifyAdvisoryTransitionPipeline", False),
+    def test_already_passed_stage_testing_keeps_start_link(self):
+        with patch("pyartcd.pipelines.verify_stage_testing.StageTestingPipeline") as worker:
+            worker.return_value.run = AsyncMock(return_value={"passed": True, "already_passed": True})
+            invocation = self.invoke(verify_stage_testing_cli)
+        self.assertEqual(invocation.exit_code, 0, invocation.output)
+        self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+        self.slack.assert_not_called()
+
+    def test_skipped_advisory_jobs_do_not_comment(self):
+        module = "pyartcd.pipelines.verify_advisory_transition"
+        with (
+            patch(f"{module}.exectools.cmd_assert_async", new_callable=AsyncMock) as command,
+            patch(f"{module}.exectools.cmd_gather_async", new_callable=AsyncMock) as inspect,
         ):
-            with self.subTest(command=command.name):
-                self.comment.reset_mock()
-                with patch(f"{module}.{pipeline}") as worker:
-                    worker.return_value.run = AsyncMock(return_value=result)
-                    invocation = self.invoke(command)
-                self.assertEqual(invocation.exit_code, 0, invocation.output)
-                self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+            for labels in (
+                ["advisory-transition-success"],
+                ["verify-release-success"],
+                ["stage-release-success", "verify-release-success"],
+            ):
+                with self.subTest(labels=labels):
+                    self.gitlab.return_value.get_mr_from_url.return_value.labels = labels
+                    result = self.invoke(verify_advisory_transition_cli)
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    self.comment.assert_not_called()
+                    command.assert_not_called()
+                    inspect.assert_not_called()
+        self.slack.assert_not_called()
+
+    def test_advisory_comments_once_after_final_success_or_failure(self):
+        module = "pyartcd.pipelines.verify_advisory_transition"
+        with (
+            tempfile.TemporaryDirectory() as workdir,
+            patch.object(self.runtime, "working_dir", Path(workdir)),
+            patch.dict("os.environ", {"QUAY_AUTH_FILE": "/tmp/test-quay-auth.json"}),
+            patch(
+                f"{module}.exectools.cmd_gather_async",
+                new_callable=AsyncMock,
+                return_value=(1, json.dumps({"advisories": [{"advisory_id": 100, "status": "QE"}]}), ""),
+            ),
+            patch(f"{module}.exectools.cmd_assert_async", new_callable=AsyncMock) as command,
+        ):
+            self.gitlab.return_value.get_mr_from_url.return_value.labels = [
+                "stage-release-success",
+                "prod-release-success",
+                "verify-release-success",
+            ]
+            for final_check_passes in (True, False):
+                with self.subTest(final_check_passes=final_check_passes):
+                    self.comment.reset_mock()
+                    command.reset_mock()
+
+                    async def run_command(cmd):
+                        self.comment.assert_not_called()
+                        if cmd[-1] == "--mark" and not final_check_passes:
+                            raise ChildProcessError("Advisory remains in QE")
+
+                    command.side_effect = run_command
+                    result = self.invoke(verify_advisory_transition_cli)
+                    self.assertEqual(result.exit_code, 0 if final_check_passes else 1, result.output)
+                    self.comment.assert_called_once_with(MR_URL, BUILD_URL)
+                    final_checks = [call for call in command.call_args_list if call.args[0][-1] == "--mark"]
+                    self.assertEqual(len(final_checks), 1)
         self.slack.assert_not_called()

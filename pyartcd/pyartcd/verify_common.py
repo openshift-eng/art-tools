@@ -28,7 +28,7 @@ async def notify_verify_result(runtime: Runtime, version: str, assembly: str, pa
         LOGGER.warning("Unable to send verification Slack result for %s/%s", version, assembly, exc_info=True)
 
 
-async def report_verify_job_start(runtime: Runtime, version: str, assembly: str) -> None:
+async def report_verify_job_link(runtime: Runtime, version: str, assembly: str) -> None:
     """Append only the current Jenkins build URL to the shipment MR, best effort."""
     if runtime.dry_run:
         LOGGER.info("[DRY-RUN] Skipping verification job comment for %s/%s", version, assembly)

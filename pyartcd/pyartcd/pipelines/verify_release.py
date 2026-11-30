@@ -14,7 +14,7 @@ from artcommonlib.registry_config import RegistryConfig
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
-from pyartcd.verify_common import notify_verify_result, report_verify_job_start
+from pyartcd.verify_common import notify_verify_result, report_verify_job_link
 
 LOGGER = logging.getLogger(__name__)
 
@@ -362,7 +362,7 @@ async def verify_release_cli(
     report_to_mr: bool,
 ):
     if report_to_mr:
-        await report_verify_job_start(runtime, version, assembly)
+        await report_verify_job_link(runtime, version, assembly)
     try:
         pipeline = VerifyReleasePipeline(
             runtime=runtime,
