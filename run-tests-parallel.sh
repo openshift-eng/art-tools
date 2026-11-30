@@ -5,6 +5,7 @@
 #
 # Usage:
 #     ./run-tests-parallel.sh
+# Set ARTIFACT_DIR to collect a separate JUnit report for each package.
 #
 
 set -euo pipefail
@@ -20,9 +21,17 @@ echo ""
 packages=("artcommon" "doozer" "elliott" "pyartcd" "ocp-build-data-validator")
 pids=()
 
+if [ -n "${ARTIFACT_DIR:-}" ]; then
+    mkdir -p "$ARTIFACT_DIR"
+fi
+
 for pkg in "${packages[@]}"; do
     echo "  Starting: $pkg"
-    uv run pytest --verbose --color=no "$pkg/tests/" > "$tmpdir/$pkg.out" 2>&1 &
+    pytest_args=()
+    if [ -n "${ARTIFACT_DIR:-}" ]; then
+        pytest_args+=("--junitxml=$ARTIFACT_DIR/junit-$pkg.xml")
+    fi
+    uv run pytest --verbose --color=no "${pytest_args[@]}" "$pkg/tests/" > "$tmpdir/$pkg.out" 2>&1 &
     pids+=($!)
 done
 
