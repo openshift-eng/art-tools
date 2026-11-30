@@ -2,7 +2,7 @@ import logging
 import pathlib
 import tempfile
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from artcommonlib.arch_util import brew_arch_for_go_arch, go_arch_for_brew_arch
 from artcommonlib.build_priority import BuildPriorityPolicy
@@ -629,6 +629,36 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
     def test_priority_never_goes_below_1(self):
         metadata = self._make_metadata(children=self.is_parent, phase="pre-release")
         self.assertGreaterEqual(int(util.get_konflux_build_priority(metadata, "openshift-4.19")), 1)
+
+
+class TestImageExtractArchitecture(unittest.IsolatedAsyncioTestCase):
+    @patch('doozerlib.util.exectools.cmd_assert_async', new_callable=AsyncMock)
+    async def test_architecture_filter_is_optional_and_anchored(self, run):
+        await util.oc_image_extract_async('pullspec', ['file:dest'], go_arch='arm64')
+        await util.oc_image_extract_async('pullspec', ['file:dest'])
+        self.assertEqual(
+            run.await_args_list[0].args[0],
+            [
+                'oc',
+                'image',
+                'extract',
+                '--filter-by-os=^linux/arm64(/[^/]+)?$',
+                '--path',
+                'file:dest',
+                '--',
+                'pullspec',
+            ],
+        )
+        self.assertEqual(
+            run.await_args_list[1].args[0], ['oc', 'image', 'extract', '--path', 'file:dest', '--', 'pullspec']
+        )
+
+    @patch('doozerlib.util.exectools.cmd_assert_async', new_callable=AsyncMock)
+    async def test_rejects_non_architecture_filter(self, run):
+        for architecture in ('amd64|.*', 'multi', ''):
+            with self.subTest(architecture=architecture), self.assertRaises(ValueError):
+                await util.oc_image_extract_async('pullspec', ['file:dest'], go_arch=architecture)
+        run.assert_not_awaited()
 
 
 class TestIsCommitInPublicUpstreamAsync(unittest.IsolatedAsyncioTestCase):
