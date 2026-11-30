@@ -17,6 +17,7 @@ from artcommonlib.constants import BREW_HUB
 
 from pyartcd import constants, jenkins, locks, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
+from pyartcd.plashets import EMBARGOED_EVENT_FLOOR_FILENAME
 from pyartcd.runtime import Runtime
 
 
@@ -190,10 +191,24 @@ class ScanPlashetRpmsPipeline:
 
         # Check 2: Tag changes?
         plashet_event_id = assemble.get('brew_event', {}).get('id', 0)
+        # An embargoed flavor can be published as a symlink into its public sibling, sharing the
+        # public plashet.yml whose brew_event a same-release public-only retry can advance past this
+        # flavor's last evaluation. Prefer the flavor's own preserved event floor so it never
+        # regresses and an embargoed-tag change in the retry's skipped window is still detected.
+        if repo.plashet.symlink_when_unembargoed:
+            floor = await self._fetch_embargoed_event_floor(plashet_config, slug)
+            if floor is not None:
+                self.logger.debug(
+                    f'  Using preserved embargoed event floor {floor} (plashet.yml was {plashet_event_id})'
+                )
+                plashet_event_id = floor
         tags_changed = []
 
-        # Collect tag names
+        # Collect tag names. For an embargoed flavor, ALSO check the -embargoed tags: a change that
+        # landed only on those would otherwise be missed, leaving the embargoed rebuild silently skipped.
         tag_names = [brew_tag.name for brew_tag in repo.plashet.source.from_tags]
+        if repo.plashet.include_embargoed and repo.plashet.source.embargoed_tags:
+            tag_names = tag_names + list(repo.plashet.source.embargoed_tags)
         if not tag_names:
             self.logger.debug('  No tags to check')
         else:
@@ -242,6 +257,20 @@ class ScanPlashetRpmsPipeline:
         else:
             self.logger.info('  → No changes detected')
 
+    def _plashet_url_prefix(self, plashet_config: PlashetConfig, slug: str) -> str:
+        """Build the ``{base_url}/{base_dir}`` prefix for a flavor's published artifacts."""
+        # Use base_url if provided, otherwise fall back to the default ocp-artifacts base URL.
+        if plashet_config.base_url:
+            base_url = plashet_config.base_url.rstrip('/')
+        else:
+            base_url = 'https://ocp-artifacts.engineering.redhat.com/pub/RHOCP/plashets'
+
+        # Substitute $-style variables in base_dir
+        base_dir = string.Template(plashet_config.base_dir).substitute(
+            {'runtime_assembly': self.assembly, 'slug': slug}
+        )
+        return f'{base_url}/{base_dir}'
+
     async def _fetch_plashet_yml(self, plashet_config: PlashetConfig, slug: str, timeout: int = 30) -> Optional[dict]:
         """
         Construct plashet.yml URL and fetch it.
@@ -252,28 +281,7 @@ class ScanPlashetRpmsPipeline:
             slug: Repo slug for template substitution
             timeout: Timeout in seconds (default: 30)
         """
-        # Construct URL to plashet.yml
-        # Use base_url if provided, otherwise extract from download_url
-        if plashet_config.base_url:
-            base_url = plashet_config.base_url.rstrip('/')
-        else:
-            # Fall back to extracting from download_url
-            # Default base URL for ocp-artifacts
-            base_url = 'https://ocp-artifacts.engineering.redhat.com/pub/RHOCP/plashets'
-
-        # Variables for template substitution (only $-style variables)
-        vars_dict = {
-            'runtime_assembly': self.assembly,
-            'slug': slug,
-        }
-
-        # Substitute variables in base_dir
-        base_dir_template = string.Template(plashet_config.base_dir)
-        base_dir = base_dir_template.substitute(vars_dict)
-
-        # Construct the full URL
-        symlink_name = plashet_config.symlink_name
-        url = f'{base_url}/{base_dir}/{symlink_name}/plashet.yml'
+        url = f'{self._plashet_url_prefix(plashet_config, slug)}/{plashet_config.symlink_name}/plashet.yml'
 
         self.logger.debug(f'  Fetching plashet.yml from: {url}')
 
@@ -288,6 +296,30 @@ class ScanPlashetRpmsPipeline:
             content = response.text
             data = yaml.safe_load(content)
             return data
+
+    async def _fetch_embargoed_event_floor(
+        self, plashet_config: PlashetConfig, slug: str, timeout: int = 10
+    ) -> Optional[int]:
+        """
+        Fetch the embargoed flavor's preserved event floor marker.
+
+        Returns the brew event id, or None if the marker is missing/unreadable (caller then falls
+        back to the plashet.yml event).
+        """
+        url = f'{self._plashet_url_prefix(plashet_config, slug)}/{EMBARGOED_EVENT_FLOOR_FILENAME}'
+        self.logger.debug(f'  Fetching embargoed event floor from: {url}')
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                response = await client.get(url)
+                if response.status_code == 404:
+                    return None
+                response.raise_for_status()
+                data = yaml.safe_load(response.text) or {}
+        except httpx.HTTPError as e:
+            self.logger.warning(f'  Error fetching embargoed event floor, falling back to plashet.yml: {e}')
+            return None
+        event_id = data.get('brew_event', {}).get('id')
+        return event_id if isinstance(event_id, int) else None
 
     async def _trigger_plashet_build(self):
         """

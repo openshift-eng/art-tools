@@ -10,20 +10,31 @@
 # are removed by unlinking the link only (never the public target they point
 # to); expired revision DIRECTORIES are removed recursively.
 #
-# Usage: cleanup_plashets.sh BASE_DIR [KEEP] [--dry-run]
-#   BASE_DIR  - the plashet base directory to clean
-#   KEEP      - number of most recent revision dirs to keep (default: 3)
-#   --dry-run - list what would be removed without deleting
+# Usage: cleanup_plashets.sh BASE_DIR [KEEP] [--dry-run] [--protect=PATH ...]
+#   BASE_DIR     - the plashet base directory to clean
+#   KEEP         - number of most recent revision dirs to keep (default: 3)
+#   --dry-run    - list what would be removed without deleting
+#   --protect=P  - never delete revision P (repeatable). Used to protect a public revision that a
+#                  cross-base_dir embargoed symlink targets, even when the link is not visible to the
+#                  sibling scan below (e.g. published out-of-band).
 
 set -euo pipefail
 
-base_dir="${1:?Usage: cleanup_plashets.sh BASE_DIR [KEEP] [--dry-run]}"
+base_dir="${1:?Usage: cleanup_plashets.sh BASE_DIR [KEEP] [--dry-run] [--protect=PATH ...]}"
 keep="${2:-3}"
 dry_run=false
 
+# Explicit protect list (keyed by realpath) passed by the orchestrator.
+declare -A explicit_protect
 for arg in "${@:3}"; do
     case "$arg" in
         --dry-run) dry_run=true ;;
+        --protect=*)
+            p="${arg#--protect=}"
+            [[ -z "$p" ]] && continue
+            rp=$(realpath -- "$p" 2>/dev/null || echo "$p")
+            explicit_protect["$rp"]=1
+            ;;
     esac
 done
 
@@ -115,6 +126,15 @@ echo "$to_remove" | while read -r d; do
 
     if [[ -n "${protected_rel[$d]:-}" ]]; then
         echo "Skipping $d (target of a live embargoed latest symlink)"
+        continue
+    fi
+
+    # Honor the orchestrator's explicit protect list: compare the candidate's realpath (a real
+    # revision dir resolves to itself) against the protected realpaths. Protects a public revision
+    # that a cross-base_dir embargoed symlink targets even when that link is invisible to the scan.
+    cand_real=$(realpath -- "${base_dir}/$d" 2>/dev/null || echo "${base_dir}/$d")
+    if [[ -n "${explicit_protect[$cand_real]:-}" ]]; then
+        echo "Skipping $d (explicitly protected cross-base_dir symlink target)"
         continue
     fi
 

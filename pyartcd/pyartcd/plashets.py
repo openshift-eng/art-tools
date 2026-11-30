@@ -335,9 +335,14 @@ async def build_plashets(
     # Build plashet repos one by one.
 
     plashets_built = {}  # hold the information of all built plashet repos
-    # Track per-repo build info (local dirs) so an embargoed repo can locate its
+    # Track per-repo build info (local dirs + remote base dir) so an embargoed repo can locate its
     # already-built public sibling for the symlink optimization.
     built_info = {}
+    # Defer cleanup until AFTER every flavor is published (see below). Collect each repo's remote
+    # base dir, and for a PUBLIC base dir the explicit revisions its embargoed siblings symlink to,
+    # so a public cleanup never reaps a live cross-base_dir embargoed link target.
+    cleanup_remote_dirs = []  # list[Path], one per repo (order preserved)
+    protect_by_remote = {}  # str(remote_base_dir of a public repo) -> set[str] (remote revision paths)
     timestamp = datetime.strptime(revision, '%Y%m%d%H%M%S')
     signing_advisory = group_config.get('signing_advisory', '0')
     arches = plashet_config.arches or group_config['arches']
@@ -410,6 +415,12 @@ async def build_plashets(
                         config.embargoed_sibling,
                         repo.name,
                     )
+                    # Remember the PUBLIC sibling revision this embargoed flavor links to so the
+                    # sibling's (deferred) cleanup never prunes a revision that is a live cross-
+                    # base_dir embargoed symlink target. Map the local revision to its remote path.
+                    sibling_rel = os.path.relpath(sibling_info['localPlashetPath'], sibling_info['localBaseDir'])
+                    protected_remote = str(Path(sibling_info['remoteBaseDir']) / sibling_rel)
+                    protect_by_remote.setdefault(sibling_info['remoteBaseDir'], set()).add(protected_remote)
 
         if symlink_target_path is not None:
             # No embargoed content: create the embargoed flavor as a RELATIVE symlink to the
@@ -449,18 +460,43 @@ async def build_plashets(
             )
             logger.info('Symlink for %s created: %s', repo.name, symlink_path)
 
+        # Preserve the embargoed flavor's own last-evaluated brew event. When the flavor is a symlink
+        # to its public sibling it shares the public plashet.yml, whose brew_event a same-release
+        # public-only retry can advance past this flavor's last evaluation. The scanner reads this
+        # marker (not the shared plashet.yml) so the event floor cannot regress.
+        if config.symlink_when_unembargoed:
+            event_id = read_plashet_brew_event(local_path)
+            if event_id:
+                floor_path = write_embargoed_event_floor(local_base_dir, event_id)
+                logger.info("Recorded embargoed event floor for %s: event %s (%s)", repo.name, event_id, floor_path)
+            else:
+                logger.warning(
+                    "Could not determine brew_event for the embargoed event floor of %s; "
+                    "the scanner will fall back to the plashet.yml event",
+                    repo.name,
+                )
+
         remote_base_dir = Path("/mnt/data/pub/RHOCP/plashets", base_dir_name)
         logger.info('Copying %s to remote host...', remote_base_dir)
 
+        # Skip per-repo cleanup here: it is deferred until all flavors are published so a public
+        # cleanup cannot run before its embargoed sibling links exist (and can be told which of its
+        # revisions those cross-base_dir links target).
         await asyncio.gather(
             *[
                 copy_to_remote(
-                    plashet_remote['host'], local_base_dir, remote_base_dir, dry_run=dry_run, copy_links=copy_links
+                    plashet_remote['host'],
+                    local_base_dir,
+                    remote_base_dir,
+                    dry_run=dry_run,
+                    copy_links=copy_links,
+                    skip_cleanup=True,
                 )
                 for plashet_remote in PLASHET_REMOTES
             ]
         )
 
+        cleanup_remote_dirs.append(remote_base_dir)
         plashets_built[repo.name] = {
             'plashetDirName': revision,
             'localPlashetPath': str(local_path),
@@ -468,7 +504,26 @@ async def build_plashets(
         built_info[repo.name] = {
             'localBaseDir': str(local_base_dir),
             'localPlashetPath': str(local_path),
+            'remoteBaseDir': str(remote_base_dir),
         }
+
+    # All flavors published. Now clean up old revisions once per remote base dir, protecting each
+    # public base dir's revisions that are live cross-base_dir embargoed symlink targets.
+    keep = 3
+    for remote_base_dir in cleanup_remote_dirs:
+        protect_paths = sorted(protect_by_remote.get(str(remote_base_dir), set()))
+        await asyncio.gather(
+            *[
+                run_cleanup_script(
+                    plashet_remote['host'],
+                    remote_base_dir,
+                    keep=keep,
+                    protect_paths=protect_paths,
+                    dry_run=dry_run,
+                )
+                for plashet_remote in PLASHET_REMOTES
+            ]
+        )
 
     return plashets_built
 
@@ -605,6 +660,36 @@ def _load_public_plashet_yml(public_plashet_path: os.PathLike) -> dict | None:
     except (OSError, yaml.YAMLError) as e:
         logger.warning("Failed to read %s: %s", plashet_yml, e)
         return None
+
+
+# Sidecar marker holding the embargoed flavor's own last-evaluated brew event. It lives at the
+# embargoed flavor's base_dir root (NOT inside the symlinked revision dir), so a same-release
+# public-only retry -- which only rewrites the public base_dir -- cannot advance it.
+EMBARGOED_EVENT_FLOOR_FILENAME = 'embargoed_event_floor.yml'
+
+
+def read_plashet_brew_event(plashet_path: os.PathLike) -> int | None:
+    """
+    Read ``assemble.brew_event.id`` from a plashet's plashet.yml (following a symlinked revision dir
+    resolves to the public sibling's plashet.yml). Returns ``None`` when unavailable.
+    """
+    data = _load_public_plashet_yml(plashet_path)
+    if data is None:
+        return None
+    event_id = data.get('assemble', {}).get('brew_event', {}).get('id')
+    return event_id if isinstance(event_id, int) else None
+
+
+def write_embargoed_event_floor(base_dir: os.PathLike, brew_event_id: int) -> str:
+    """
+    Persist the embargoed flavor's own last-evaluated brew event as a small marker at ``base_dir``
+    root so it survives the embargoed -> public symlink. Returns the written path.
+    """
+    path = Path(base_dir, EMBARGOED_EVENT_FLOOR_FILENAME)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as f:
+        yaml.safe_dump({'brew_event': {'id': int(brew_event_id)}}, f)
+    return str(path)
 
 
 def read_detected_as_embargoed(public_plashet_path: os.PathLike) -> list | None:
@@ -749,9 +834,14 @@ async def copy_to_remote(
     remote_base_dir: os.PathLike,
     dry_run: bool = False,
     copy_links: bool = False,
+    skip_cleanup: bool = False,
 ):
     """
     Copies plashet out to remote host (ocp-artifacts)
+
+    :param skip_cleanup: when True, do not run the retention cleanup here. build_plashets defers
+        cleanup until after all flavors are published so a public cleanup cannot run before its
+        embargoed sibling links exist.
     """
 
     # Make sure the remote base dir exist
@@ -806,6 +896,9 @@ async def copy_to_remote(
         logger.info("Executing %s", ' '.join(cmd))
         await exectools.cmd_assert_async(cmd, env=os.environ.copy())
 
+    if skip_cleanup:
+        return
+
     # Clean up old revision directories on the remote, keeping the 3 most recent.
     keep = 3
     await run_cleanup_script(plashet_remote_host, remote_base_dir, keep=keep, dry_run=dry_run)
@@ -819,15 +912,21 @@ async def run_cleanup_script(
     remote_base_dir: os.PathLike,
     keep: int = 3,
     dry_run: bool = False,
+    protect_paths: Sequence[str] = (),
 ):
     """
     Run cleanup_plashets.sh on a remote host via SSH, piping the script via stdin
     to avoid shell quoting issues.
+
+    :param protect_paths: absolute remote revision paths that must never be pruned (e.g. a public
+        revision that a cross-base_dir embargoed symlink targets). Passed as ``--protect=`` args.
     """
     script = CLEANUP_SCRIPT.read_text()
     args = [str(remote_base_dir), str(keep)]
     if dry_run:
         args.append("--dry-run")
+    for path in protect_paths:
+        args.append(f"--protect={path}")
 
     cmd = ["ssh", plashet_remote_host, "--", "bash", "-s", "--"] + args
     logger.info(

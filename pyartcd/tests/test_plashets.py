@@ -8,13 +8,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import yaml
 from pyartcd.plashets import (
     CLEANUP_SCRIPT,
+    EMBARGOED_EVENT_FLOOR_FILENAME,
     build_plashet_from_tags,
     build_plashets,
     copy_to_remote,
     create_plashet_symlink,
     public_sibling_symlink_safe,
     read_detected_as_embargoed,
+    read_plashet_brew_event,
     run_cleanup_script,
+    write_embargoed_event_floor,
 )
 
 BASE = '/mnt/data/pub/RHOCP/plashets/4.20/stream/el9'
@@ -220,6 +223,48 @@ class TestReadDetectedAsEmbargoed(unittest.TestCase):
             self.assertEqual(read_detected_as_embargoed(d), ['foo-1-1.el9'])
 
 
+class TestEmbargoedEventFloor(unittest.TestCase):
+    def test_write_then_read_roundtrip(self):
+        # Finding #1(b): the embargoed flavor persists its own last-evaluated brew event in a marker
+        # at its base_dir root so a public-only retry (which only rewrites the public base dir)
+        # cannot advance it. The marker records the event read back from the (symlinked) plashet.yml.
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d, 'el9-embargoed')
+            base.mkdir(parents=True)
+            # A revision dir with a plashet.yml carrying the brew event.
+            rev = base / '2025-11' / 'rev'
+            rev.mkdir(parents=True)
+            with open(rev / 'plashet.yml', 'w') as f:
+                yaml.dump({'assemble': {'brew_event': {'id': 12345}}}, f)
+
+            event_id = read_plashet_brew_event(rev)
+            self.assertEqual(event_id, 12345)
+
+            marker = write_embargoed_event_floor(base, event_id)
+            self.assertEqual(Path(marker), base / EMBARGOED_EVENT_FLOOR_FILENAME)
+            with open(marker) as f:
+                data = yaml.safe_load(f)
+            self.assertEqual(data['brew_event']['id'], 12345)
+
+    def test_read_brew_event_missing_returns_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(read_plashet_brew_event(d))
+
+    def test_marker_survives_public_symlink_resolution(self):
+        # The marker lives at the embargoed base_dir root, NOT inside the symlinked revision dir, so
+        # reading through the embargoed->public symlink never reaches it: a public-only retry that
+        # rewrites only the public base dir leaves the marker untouched.
+        with tempfile.TemporaryDirectory() as d:
+            public_rev = Path(d, 'el9', '2025-11', 'rev')
+            public_rev.mkdir(parents=True)
+            emb_base = Path(d, 'el9-embargoed')
+            emb_base.mkdir(parents=True)
+            write_embargoed_event_floor(emb_base, 999)
+            # The marker is a real file under the embargoed base, independent of the public tree.
+            self.assertTrue((emb_base / EMBARGOED_EVENT_FLOOR_FILENAME).is_file())
+            self.assertFalse((public_rev / EMBARGOED_EVENT_FLOOR_FILENAME).exists())
+
+
 class TestCreatePlashetSymlink(unittest.TestCase):
     def test_creates_relative_symlink(self):
         with tempfile.TemporaryDirectory() as d:
@@ -289,6 +334,7 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
             ),
             patch('pyartcd.plashets.copy_to_remote', new_callable=AsyncMock),
             patch('pyartcd.plashets.PLASHET_REMOTES', new=[{'host': 'remote-host'}]),
+            patch('pyartcd.plashets.run_cleanup_script', new_callable=AsyncMock),
         )
 
     async def test_symlink_created_when_no_embargo(self):
@@ -301,6 +347,7 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
             patches[4] as plashet_symlink,
             patches[5],
             patches[6],
+            patches[7],
             patch('pyartcd.plashets.public_sibling_symlink_safe', new=MagicMock(return_value=True)),
         ):
             result = await build_plashets(group='openshift-4.19', release='202511010101.p?', assembly='stream')
@@ -322,6 +369,7 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
             patches[4] as plashet_symlink,
             patches[5],
             patches[6],
+            patches[7],
             patch('pyartcd.plashets.public_sibling_symlink_safe', new=MagicMock(return_value=False)),
         ):
             result = await build_plashets(group='openshift-4.19', release='202511010101.p?', assembly='stream')
@@ -342,6 +390,7 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
             patches[4] as plashet_symlink,
             patches[5],
             patches[6],
+            patches[7],
             patch('pyartcd.plashets.public_sibling_symlink_safe', new=MagicMock(return_value=None)),
         ):
             result = await build_plashets(group='openshift-4.19', release='202511010101.p?', assembly='stream')
@@ -362,6 +411,7 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
             patches[4] as plashet_symlink,
             patches[5],
             patches[6],
+            patches[7],
             # Guard: this must not even be consulted when the sibling was not built.
             patch('pyartcd.plashets.public_sibling_symlink_safe', new=MagicMock(return_value=True)) as safe_check,
         ):
@@ -378,6 +428,39 @@ class TestBuildPlashetsSymlinkBranch(unittest.IsolatedAsyncioTestCase):
         safe_check.assert_not_called()
         self.assertIn('rhel-9-server-ose-rpms-embargoed', result)
         self.assertNotIn('rhel-9-server-ose-rpms', result)
+
+    async def test_cleanup_deferred_until_after_all_flavors_and_protects_sibling_target(self):
+        # Finding #2: per-repo cleanup must be deferred until all flavors are published, and the
+        # PUBLIC base dir's cleanup must be told which of its revisions a cross-base_dir embargoed
+        # symlink targets so it never reaps a live link target.
+        patches = self._patches()
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            patches[3],
+            patches[4],
+            patches[5] as copy_remote,
+            patches[6],
+            patches[7] as cleanup,
+            patch('pyartcd.plashets.public_sibling_symlink_safe', new=MagicMock(return_value=True)),
+        ):
+            await build_plashets(group='openshift-4.19', release='202511010101.p?', assembly='stream')
+
+        # copy_to_remote skips its own cleanup (deferred) for every flavor.
+        self.assertTrue(copy_remote.await_args_list)
+        for call in copy_remote.await_args_list:
+            self.assertTrue(call.kwargs.get('skip_cleanup'))
+
+        # Cleanup runs once per remote base dir, AFTER the publish loop (one host, two flavors).
+        self.assertEqual(cleanup.await_count, 2)
+        by_dir = {str(c.args[1]): c.kwargs for c in cleanup.await_args_list}
+        pub_key = next(k for k in by_dir if k.endswith('/el9'))
+        emb_key = next(k for k in by_dir if k.endswith('/el9-embargoed'))
+        # The public base dir receives an explicit protect list (its revision the embargoed flavor
+        # links to); the embargoed base dir has nothing to protect for a sibling.
+        self.assertTrue(by_dir[pub_key]['protect_paths'])
+        self.assertFalse(by_dir[emb_key]['protect_paths'])
 
 
 class TestPublicSiblingSymlinkSafe(unittest.TestCase):
@@ -654,6 +737,40 @@ class TestCleanupScriptEmbargoProtection(unittest.TestCase):
             self.assertTrue(pub['202505010000'].is_dir())
             # The retained embargoed symlink still resolves to its (protected) public target.
             self.assertEqual(os.path.realpath(emb_link_02), os.path.realpath(pub['202502010000']))
+
+    def test_explicit_protect_list_prevents_pruning_cross_base_dir_target(self):
+        # Finding #2: a public revision that a cross-base_dir embargoed symlink targets must survive
+        # cleanup even when the link is NOT visible to the sibling scan (e.g. published out-of-band).
+        # The orchestrator passes the revision via an explicit --protect= argument.
+        with tempfile.TemporaryDirectory() as d:
+            el9 = Path(d, 'el9')
+            revs = {}
+            for ym, rev in [
+                ('2025-01', '202501010000'),
+                ('2025-02', '202502010000'),
+                ('2025-03', '202503010000'),
+                ('2025-04', '202504010000'),
+            ]:
+                p = el9 / ym / rev
+                p.mkdir(parents=True)
+                revs[rev] = p
+            (el9 / 'latest').symlink_to(os.path.join('2025-04', '202504010000'), target_is_directory=True)
+
+            # No embargoed sibling dir exists on disk; only the explicit protect arg saves the oldest.
+            protected = str(revs['202501010000'])
+            proc = subprocess.run(
+                ['bash', str(CLEANUP_SCRIPT), str(el9), '2', f'--protect={protected}'],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Oldest is outside keep=2 but explicitly protected -> kept.
+            self.assertTrue(revs['202501010000'].is_dir(), proc.stdout + proc.stderr)
+            # Next-oldest is outside keep=2 and unprotected -> removed.
+            self.assertFalse(revs['202502010000'].exists(), proc.stdout + proc.stderr)
+            # The two most recent revisions are always kept.
+            self.assertTrue(revs['202503010000'].is_dir())
+            self.assertTrue(revs['202504010000'].is_dir())
 
     def test_protects_revision_referenced_by_non_latest_sibling_symlink(self):
         # Finding (B): the embargoed flavor publishes per-revision directory symlinks, and its
