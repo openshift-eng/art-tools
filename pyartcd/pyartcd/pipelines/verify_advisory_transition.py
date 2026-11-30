@@ -40,6 +40,7 @@ class VerifyAdvisoryTransitionPipeline:
         ]
 
     async def run(self) -> bool:
+        """Return True after final verification; False for skipped or dry runs."""
         # load_group_config resolves assembly inheritance through the standard tools.
         config = await util.load_group_config(
             group=self.group, assembly=self.assembly, doozer_data_path=constants.OCP_BUILD_DATA_URL
@@ -137,10 +138,10 @@ async def verify_advisory_transition_cli(runtime: Runtime, version: str, assembl
     change-state --dry-run without updating the MR.
     """
     try:
-        passed = await VerifyAdvisoryTransitionPipeline(runtime, version, assembly).run()
+        completed = await VerifyAdvisoryTransitionPipeline(runtime, version, assembly).run()
     except Exception:
         if report_to_slack:
             await notify_verify_result(runtime, version, assembly, passed=False)
         raise
-    if report_to_slack and passed:
+    if report_to_slack and completed:
         await notify_verify_result(runtime, version, assembly, passed=True)
