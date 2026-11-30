@@ -374,6 +374,10 @@ class UpdateGolangPipeline:
             for var_value in [vars_content.get(var_name)]
             if var_value
         }
+        if "GO_RPM_BUILDROOT" in vars_content:
+            allowed_major_minors["GO_RPM_BUILDROOT"] = extract_major_minor(
+                vars_content["GO_RPM_BUILDROOT"], "group.yml GO_RPM_BUILDROOT"
+            )
         return branch, allowed_major_minors
 
     def validate_go_version_matches_group_vars(self, go_version: str):
@@ -384,7 +388,10 @@ class UpdateGolangPipeline:
 
         branch, allowed_major_minors = self._get_allowed_go_major_minors()
         build_major_minor = extract_major_minor(go_version, "golang build version")
-        if build_major_minor not in allowed_major_minors.values():
+        builder_versions = {
+            name: version for name, version in allowed_major_minors.items() if name != "GO_RPM_BUILDROOT"
+        }
+        if build_major_minor not in builder_versions.values():
             if self.major_bump:
                 _LOGGER.info(
                     "--major-bump is set: permitting golang build major.minor (%s) that does not match "
@@ -394,7 +401,7 @@ class UpdateGolangPipeline:
                 )
             else:
                 allowed_versions = ", ".join(
-                    f"{var_name} ({major_minor})" for var_name, major_minor in allowed_major_minors.items()
+                    f"{var_name} ({major_minor})" for var_name, major_minor in builder_versions.items()
                 )
                 raise ValueError(
                     f"The provided golang build major.minor ({build_major_minor}) must match "
@@ -402,22 +409,32 @@ class UpdateGolangPipeline:
                 )
         return branch, allowed_major_minors, build_major_minor
 
-    def validate_tag_builds_go_latest(self, branch: str, allowed_major_minors: dict[str, str], build_major_minor: str):
-        latest_major_minor = allowed_major_minors["GO_LATEST"]
-        if build_major_minor != latest_major_minor:
-            if self.major_bump:
+    def _should_process_rpm_builds(
+        self, branch: str, allowed_major_minors: dict[str, str], build_major_minor: str
+    ) -> bool:
+        version_var = "GO_RPM_BUILDROOT" if "GO_RPM_BUILDROOT" in allowed_major_minors else "GO_LATEST"
+        rpm_major_minor = allowed_major_minors[version_var]
+        if build_major_minor == rpm_major_minor:
+            return True
+
+        # Preserve the legacy major bump workflow for branches without an explicit RPM version.
+        if self.major_bump and version_var == "GO_LATEST":
+            if self.tag_builds:
                 _LOGGER.info(
                     "--major-bump is set: permitting --tag-builds with golang build major.minor (%s) "
                     "that does not match %s group.yml GO_LATEST (%s)",
                     build_major_minor,
                     branch,
-                    latest_major_minor,
+                    rpm_major_minor,
                 )
-            else:
-                raise ValueError(
-                    f"When --tag-builds is set, the provided golang build major.minor ({build_major_minor}) must match "
-                    f"{branch} group.yml GO_LATEST major.minor ({latest_major_minor})."
-                )
+            return True
+
+        if self.tag_builds:
+            raise ValueError(
+                f"When --tag-builds is set, the provided golang build major.minor ({build_major_minor}) must match "
+                f"{branch} group.yml {version_var} major.minor ({rpm_major_minor})."
+            )
+        return False
 
     async def run(self):
         try:
@@ -430,9 +447,7 @@ class UpdateGolangPipeline:
         _LOGGER.info(f'Golang version detected: {go_version}')
         _LOGGER.info(f'NVRs by rhel version: {el_nvr_map}')
         branch, allowed_major_minors, build_major_minor = self.validate_go_version_matches_group_vars(go_version)
-        if self.tag_builds:
-            self.validate_tag_builds_go_latest(branch, allowed_major_minors, build_major_minor)
-        process_rpm_builds = self.major_bump or build_major_minor == allowed_major_minors["GO_LATEST"]
+        process_rpm_builds = self._should_process_rpm_builds(branch, allowed_major_minors, build_major_minor)
 
         self._slack_client.bind_channel(self.ocp_version)
         running_in_jenkins = os.environ.get('BUILD_ID', False)
@@ -479,8 +494,7 @@ class UpdateGolangPipeline:
                 var_name for var_name, major_minor in allowed_major_minors.items() if major_minor == build_major_minor
             )
             _LOGGER.info(
-                "Skipping RPM tagging, buildroot availability checks, and plashet builds for non-GO_LATEST "
-                "golang %s (%s). Existing builder images will be reused.",
+                "Skipping shared RPM buildroot processing for golang %s (%s). Existing builder images will be reused.",
                 build_major_minor,
                 ", ".join(matching_vars),
             )
@@ -508,9 +522,10 @@ class UpdateGolangPipeline:
                 if konflux_missing:
                     missing.append(f'Konflux: {sorted(konflux_missing)}')
                 raise ValueError(
-                    "Cannot build missing non-GO_LATEST golang builder image(s) without "
+                    "Cannot build missing golang builder image(s) outside the shared RPM buildroot version without "
                     f"--external-golang-rpms ({', '.join(missing)}). "
-                    "Build them from the owning GO_LATEST release first, or enable external Golang RPMs."
+                    "Build them from a release that uses this Go version in its shared RPM buildroots, "
+                    "or enable external Golang RPMs."
                 )
 
             if not self.external_golang_rpms:
