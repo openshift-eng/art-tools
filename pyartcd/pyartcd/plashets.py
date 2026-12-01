@@ -19,6 +19,7 @@ from pyartcd import constants, util
 from pyartcd.constants import PLASHET_REMOTES
 
 working_dir = "plashet-working"
+GOLANG_PLASHET_PREFIX = "golang"
 
 logger = logging.getLogger('pyartcd')
 
@@ -48,6 +49,35 @@ ironic_previous_packages_for_4_15_plus = [
     "python-ironic-lib",
     "python-sushy",
 ]
+
+
+def golang_plashet_prefix(go_major_minor: str | None = None) -> str:
+    """Return the slug prefix of a golang group plashet.
+
+    Plashets built from the rhaos-X.Y-rhel-N-override tag keep the shared golang-elN slug. Plashets that force a
+    golang build in by NVR get a go-scoped golang-<go major.minor>-elN slug, so they never replace the shared one.
+
+    :param go_major_minor: golang major.minor of the forced build, e.g. 1.25; None for the shared slug
+    """
+    return f"{GOLANG_PLASHET_PREFIX}-{go_major_minor}" if go_major_minor else GOLANG_PLASHET_PREFIX
+
+
+def golang_override_major_minor(override_nvrs: Sequence[str]) -> str:
+    """Return the golang major.minor shared by the golang builds in override_nvrs.
+
+    :param override_nvrs: NVRs forced into a golang group plashet
+    """
+    go_major_minors = {
+        ".".join(parsed["version"].split(".")[:2])
+        for parsed in (parse_nvr(nvr) for nvr in override_nvrs)
+        if parsed["name"] == "golang"
+    }
+    if len(go_major_minors) != 1:
+        raise ValueError(
+            "Override NVRs for a golang plashet must include golang builds of exactly one major.minor, "
+            f"found {sorted(go_major_minors)} in {list(override_nvrs)}"
+        )
+    return go_major_minors.pop()
 
 
 def plashet_config_for_major_minor(major, minor):
@@ -266,6 +296,8 @@ async def build_plashets(
     if is_golang_group and version:
         major, minor = version.split('.')
         extra_vars = [f"MAJOR={major}", f"MINOR={minor}"]
+    if override_nvrs and not is_golang_group:
+        raise ValueError(f"Override NVRs are only supported for the golang group, not {group}")
 
     # Load group config
     group_config = await util.load_group_config(
@@ -282,6 +314,9 @@ async def build_plashets(
         logger.warning("Assembly name reset to 'stream' because assemblies are not enabled in ocp-build-data.")
 
     # Get plashet repo configs
+    if override_nvrs and "all_repos" in group_config:
+        raise ValueError("Override NVRs are only supported for golang groups with old-style plashet configs")
+
     if "all_repos" in group_config:
         # This is new-style repo config.
         # i.e. Plashet configs are defined in separate files in ocp-build-data
@@ -318,6 +353,29 @@ async def build_plashets(
         old_style_config = {
             repo: old_style_config[repo] for repo in plashet_config_for_major_minor(major, minor) if repo in group_repos
         }
+        if override_nvrs:
+            prefix = golang_plashet_prefix(golang_override_major_minor(override_nvrs))
+            logger.info(
+                "Publishing golang plashets with forced NVRs %s under the %s slug prefix", override_nvrs, prefix
+            )
+            override_el_versions = {
+                isolate_el_version_in_release(parsed['release']) for parsed in (parse_nvr(nvr) for nvr in override_nvrs)
+            }
+            override_el_versions.discard(None)
+            filtered_config = {}
+            for repo, config in old_style_config.items():
+                repo_el = isolate_el_version_in_brew_tag(config["tag"])
+                if override_el_versions and repo_el is not None and repo_el not in override_el_versions:
+                    logger.info(
+                        "Skipping repo '%s' (el%s): override NVRs %s only cover el%s",
+                        repo,
+                        repo_el,
+                        override_nvrs,
+                        sorted(override_el_versions),
+                    )
+                    continue
+                filtered_config[repo] = {**config, "slug": config["slug"].replace(GOLANG_PLASHET_PREFIX, prefix, 1)}
+            old_style_config = filtered_config
         plashet_repos = convert_plashet_config_to_new_style(old_style_config)
         plashet_config = PlashetConfig(
             base_dir=f"{major}.{minor}/$runtime_assembly/$slug",
