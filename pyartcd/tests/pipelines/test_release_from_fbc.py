@@ -27,6 +27,16 @@ from pyartcd.pipelines.release_from_fbc import (
 
 from pyartcd import constants
 
+_SHIPMENT_TAGS_BY_KIND = {
+    'image': [
+        'v{{ assembly }}',
+        'v{{ assembly }}-{{ incrementer }}',
+        '{{ assembly }}',
+        '{{ assembly }}-{{ incrementer }}',
+    ],
+    'extras': ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+}
+
 
 def _make_snapshot(app="oadp-1-4"):
     return Snapshot(
@@ -388,7 +398,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertIsNone(config.shipment.data.releaseNotes)
         self.assertEqual(
             config.shipment.data.mapping.defaults.tags,
-            ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+            _SHIPMENT_TAGS_BY_KIND['image'],
         )
 
     @patch('pyartcd.pipelines.release_from_fbc.load_group_config', new_callable=AsyncMock)
@@ -403,14 +413,18 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             doozer_data_gitref=os.getenv('DOOZER_DATA_GITREF') or '',
         )
         snapshot = _make_snapshot(app='quay-3-18')
-        for kind in ('image', 'extras'):
+        release_tags_by_kind = {
+            'image': ['v3.18.3', 'v3.18.3-{{ incrementer }}', '3.18.3', '3.18.3-{{ incrementer }}'],
+            'extras': ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+        }
+        for kind, expected_tags in _SHIPMENT_TAGS_BY_KIND.items():
             for release_notes in (None, ReleaseNotes(type='RHSA')):
                 with self.subTest(kind=kind, release_notes=release_notes):
                     config = pipeline.create_shipment_config(kind, snapshot, release_notes)
                     dumped = config.model_dump(exclude_unset=True, exclude_none=True)
                     self.assertEqual(
                         dumped['shipment']['data']['mapping']['defaults']['tags'],
-                        ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                        expected_tags,
                     )
                     shipment = ShipmentConfig.model_validate(dumped).shipment
                     self.assertEqual(shipment.data.releaseNotes, release_notes)
@@ -418,7 +432,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                         release = CreateReleaseCli.get_release_config(shipment, env, 'release', 'snapshot')
                         self.assertEqual(
                             release.data['mapping']['defaults']['tags'],
-                            ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+                            release_tags_by_kind[kind],
                         )
                         if release_notes is None:
                             self.assertNotIn('releaseNotes', release.data)
@@ -490,7 +504,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         pipeline = self._make_pipeline(group='quay-3.18', assembly='3.18.3')
         snapshot = _make_snapshot(app='quay-3-18')
         for version in ('3.18.3', None):
-            for kind in ('image', 'extras'):
+            for kind, expected_tags in _SHIPMENT_TAGS_BY_KIND.items():
                 with self.subTest(version=version, kind=kind):
                     load_config.return_value = {'product': 'quay', 'version': version}
                     pipeline.product = asyncio.run(pipeline._load_product_from_group_config())
@@ -498,7 +512,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                         config = pipeline.create_shipment_config(kind, snapshot, release_notes)
                         self.assertEqual(
                             config.shipment.data.mapping.defaults.tags,
-                            ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                            expected_tags,
                         )
                         self.assertEqual(config.shipment.data.releaseNotes, release_notes)
 

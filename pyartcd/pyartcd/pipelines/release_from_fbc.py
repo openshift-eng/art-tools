@@ -1089,9 +1089,10 @@ class ReleaseFromFbcPipeline:
         if kind != 'fbc':
             mapping = None
             if not self.ocp_optional:
-                mapping = Mapping(
-                    defaults=MappingDefaults(tags=['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'])
-                )
+                tags = ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}']
+                if kind == 'image':
+                    tags.extend(['{{ assembly }}', '{{ assembly }}-{{ incrementer }}'])
+                mapping = Mapping(defaults=MappingDefaults(tags=tags))
             if release_notes or mapping:
                 data = Data(releaseNotes=release_notes, mapping=mapping)
 

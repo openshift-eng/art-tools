@@ -9,6 +9,13 @@ from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.lp_shipment import ShipmentMRActiveStageError
 from pyartcd.pipelines.prepare_release_lp import PrepareReleaseLPPipeline
 
+_IMAGE_SHIPMENT_TAGS = [
+    'v{{ assembly }}',
+    'v{{ assembly }}-{{ incrementer }}',
+    '{{ assembly }}',
+    '{{ assembly }}-{{ incrementer }}',
+]
+
 
 class TestPrepareReleaseLPPipeline(unittest.TestCase):
     def _make_pipeline(self, **overrides):
@@ -58,7 +65,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                 dumped = config.model_dump(exclude_unset=True, exclude_none=True)
                 self.assertEqual(
                     dumped['shipment']['data']['mapping']['defaults']['tags'],
-                    ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                    _IMAGE_SHIPMENT_TAGS,
                 )
                 shipment = ShipmentConfig.model_validate(dumped).shipment
                 self.assertEqual(shipment.data.releaseNotes, release_notes)
@@ -66,7 +73,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                     release = CreateReleaseCli.get_release_config(shipment, env, 'release', 'snapshot')
                     self.assertEqual(
                         release.data['mapping']['defaults']['tags'],
-                        ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+                        ['v3.18.3', 'v3.18.3-{{ incrementer }}', '3.18.3', '3.18.3-{{ incrementer }}'],
                     )
                     if release_notes is None:
                         self.assertNotIn('releaseNotes', release.data)
@@ -83,7 +90,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                     config = pipeline._create_shipment_config('image', snapshot, release_notes)
                     self.assertEqual(
                         config.shipment.data.mapping.defaults.tags,
-                        ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                        _IMAGE_SHIPMENT_TAGS,
                     )
                     self.assertEqual(config.shipment.data.releaseNotes, release_notes)
 

@@ -391,12 +391,15 @@ shipment:
         tags:
           - "v{{ assembly }}"
           - "v{{ assembly }}-{{ incrementer }}"
+          - "{{ assembly }}"
+          - "{{ assembly }}-{{ incrementer }}"
 ```
 
 Elliott replaces `{{ assembly }}` with `shipment.metadata.assembly` when creating
 the Konflux Release. Konflux expands `{{ incrementer }}` during release. This
-example publishes `v3.18.3` and `v3.18.3-<incrementer>` in both stage and production,
-even when the selected image's version label is `3.18.0`.
+example publishes `v3.18.3`, `v3.18.3-<incrementer>`, `3.18.3`, and
+`3.18.3-<incrementer>` in both stage and production, even when the selected
+image's version label is `3.18.0`.
 Image labels and digests are unchanged.
 
 Konflux combines and deduplicates these tags with tags defined in the ReleasePlan
@@ -406,11 +409,11 @@ Destination repositories remain configured in the RPA. See Konflux's
 [data merging implementation](https://github.com/konflux-ci/release-service-utils/blob/main/src/tasks/managed/collect_data/collect_data.py).
 
 The mapping is optional: shipments without it retain their existing behavior.
-`prepare-release-lp` and `release-from-fbc` automatically include the two tag
-templates shown above in layered-product image/advisory shipments regardless of
-the group version. This includes `release-from-fbc` extras shipments. FBC and OCP
-optional shipments do not receive these tags. Non-OpenShift shipments can carry
-these tags without release notes. `prepare-release-konflux` and
+`prepare-release-lp` and `release-from-fbc` automatically include the four tag
+templates shown above in layered-product image shipments regardless of the group
+version. Extras shipments from `release-from-fbc` use the two `v`-prefixed tags.
+FBC and OCP optional shipments do not receive these tags. Non-OpenShift shipments
+can carry these tags without release notes. `prepare-release-konflux` and
 `elliott shipment init` do not populate this mapping automatically.
 
 When a shipment uses `{{ assembly }}`, release validation rejects tag templates
