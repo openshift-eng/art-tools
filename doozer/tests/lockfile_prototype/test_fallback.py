@@ -6,11 +6,103 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from dockerfile_parse import DockerfileParser
 from doozerlib.lockfile_prototype.fallback import (
     _collect_stage_vars,
     _resolve_bash_expansion,
     extract_generated_file_content,
+    find_versionlocked_stages,
 )
+
+
+class TestFindVersionlockedStages(unittest.TestCase):
+    def test_add_to_known_workdir_preserves_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "extensions").mkdir()
+            (root / "extensions" / "build.sh").write_text(
+                "dnf --disablerepo=* versionlock add '*'\n"
+                "dnf install --downloadonly krb5-workstation\n"
+                "dnf versionlock clear\n"
+            )
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS os\n"
+                "WORKDIR /os\n"
+                "ADD . .\n"
+                "RUN sed -e 's/--repo=foo/--nogpgcheck/' extensions/build.sh | bash\n"
+            )
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], {0})
+
+    def test_add_to_workdir_inherited_through_multiple_stages_preserves_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS a\n"
+                "WORKDIR /os\n"
+                "FROM a AS b\n"
+                "FROM b\n"
+                "ADD . .\n"
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            locked, unchanged = find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)
+            self.assertEqual(locked, {2})
+            self.assertEqual(unchanged, {1: 0})
+
+    def test_add_with_unknown_workdir_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "extensions").mkdir()
+            (root / "extensions" / "build.sh").write_text(
+                "dnf --disablerepo=* versionlock add '*'\ndnf install --downloadonly krb5-workstation\n"
+            )
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text("FROM example.com/base\nADD . .\nRUN extensions/build.sh\n")
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
+
+    def test_add_to_parent_of_workdir_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "extensions").mkdir()
+            (root / "extensions" / "build.sh").write_text(
+                "dnf --disablerepo=* versionlock add '*'\ndnf install --downloadonly krb5-workstation\n"
+            )
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text("FROM example.com/base\nWORKDIR /os\nADD . ..\nRUN extensions/build.sh\n")
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
+
+    def test_add_json_with_flags_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base\n"
+                "WORKDIR /os\n"
+                'ADD --chown=0:0 ["replacement/", "/usr/share/rpm/"]\n'
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
+
+    def test_add_to_double_slash_workdir_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS a\n"
+                "WORKDIR //usr/share/rpm\n"
+                "FROM a AS b\n"
+                "FROM b\n"
+                "ADD . .\n"
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
 
 
 class TestResolveBashExpansion(unittest.TestCase):
