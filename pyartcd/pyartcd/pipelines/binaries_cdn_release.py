@@ -1,16 +1,23 @@
+import asyncio
 import json
 import logging
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional
 
 import click
 from artcommonlib import exectools
 from artcommonlib.arch_util import brew_arch_for_go_arch
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_visibility import is_nvr_embargoed
+from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
+from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord
+from artcommonlib.konflux.konflux_db import KonfluxDb
+from artcommonlib.release_util import isolate_assembly_in_release
+from artcommonlib.rpm_utils import parse_nvr
 from gitlab.exceptions import GitlabGetError
 from semver import VersionInfo
 
@@ -28,6 +35,7 @@ KRD_RPA_DIR = "config/kflux-ocp-p01.7ayg.p1/product/ReleasePlanAdmission/ocp-art
 KRD_CGW_DIR = "data/external/developer-portal"
 FROM_LINE_RE = re.compile(r"^FROM\s+--platform=linux/(\S+)\s+\S+@(sha256:[0-9a-f]{64})\s+AS\s+([a-z]+)_(\S+)\s*$")
 PRODUCT_VERSION_RE = re.compile(r'^[ \t]*productVersionName:[ \t]*"([^"]*)"[ \t]*$', re.MULTILINE)
+ARG_DEFAULT_RE = re.compile(r"^[ \t]*ARG[ \t]+([A-Za-z_][A-Za-z0-9_]*)=(\S*)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -112,6 +120,24 @@ def parse_binary_dockerfile_parents(dockerfile_text: str, payload_parents: Dict[
             raise ValueError(f"Stage {prefix}_{stage_arch} is built for linux/{platform_arch}: {line}")
         parents.setdefault(brew_arch_for_go_arch(platform_arch), {})[payload_parents[prefix]] = digest
     return parents
+
+
+def parse_binary_dockerfile_arg_defaults(dockerfile_text: str, names: Iterable[str]) -> Dict[str, str]:
+    """
+    Return {ARG name: default value} of a rebased binaries Dockerfile's "ARG NAME=value" lines.
+
+    :param dockerfile_text: Content of the rebased Dockerfile.
+    :param names: ARG names to extract; other ARG lines are ignored.
+    """
+    wanted = set(names)
+    values: Dict[str, str] = {}
+    for name, value in ARG_DEFAULT_RE.findall(dockerfile_text):
+        if name not in wanted:
+            continue
+        if name in values and values[name] != value:
+            raise ValueError(f"{name} has inconsistent ARG defaults in the Dockerfile: {values[name]!r} vs {value!r}")
+        values[name] = value
+    return values
 
 
 class BinariesCdnReleasePipeline:
@@ -274,6 +300,67 @@ class BinariesCdnReleasePipeline:
                 f"expected: {expected_parents}\nactual: {actual}"
             )
 
+    def verify_release_values(self, dockerfile_text: str, release_values: List[str]):
+        """
+        Fail unless the Dockerfile's ARG defaults carry exactly the release values collected for this release.
+
+        :param dockerfile_text: Content of the rebased binaries Dockerfile.
+        :param release_values: KEY=VALUE release values collected for this release_name, see collect_release_values.
+        """
+        expected = dict(value.split("=", 1) for value in release_values)
+        actual = parse_binary_dockerfile_arg_defaults(dockerfile_text, expected)
+        missing = sorted(set(expected) - set(actual))
+        if missing:
+            raise RuntimeError(f"binaries/{self.binary} Dockerfile has no ARG default for: {', '.join(missing)}")
+        mismatched = {key: (expected[key], actual[key]) for key in expected if actual[key] != expected[key]}
+        if mismatched:
+            raise RuntimeError(
+                f"binaries/{self.binary} Dockerfile ARG defaults do not match the release values: {mismatched}"
+            )
+
+    async def _fetch_rebased_dockerfile(self, rebase_repo_url: str, rebase_commitish: str) -> str:
+        """
+        Fetch the Dockerfile committed by the rebase at rebase_commitish, for an existing --nvr build.
+
+        :param rebase_repo_url: HTTPS GitHub URL the rebase pushed to (KonfluxBuildRecord.rebase_repo_url).
+        :param rebase_commitish: Commit the rebase pushed (KonfluxBuildRecord.rebase_commitish).
+        """
+        match = re.match(r"https://github\.com/([^/]+)/([^/.]+?)(?:\.git)?/?$", rebase_repo_url)
+        if not match:
+            raise RuntimeError(f"Cannot verify NVR: unexpected rebase repo URL {rebase_repo_url!r}")
+        owner, repo = match.groups()
+        client = await asyncio.to_thread(get_github_client_for_org, owner)
+        repo_obj = await asyncio.to_thread(client.get_repo, f"{owner}/{repo}")
+        content_file = await asyncio.to_thread(repo_obj.get_contents, "Dockerfile", ref=rebase_commitish)
+        return content_file.decoded_content.decode("utf-8")
+
+    async def verify_nvr(self, nvr: str, release_values: List[str], expected_parents: Dict[str, Dict[str, str]]):
+        """
+        Verify a supplied --nvr exactly as a fresh build is verified before it is released: its parents must
+        match the release payloads and its injected release values must equal the values collected for this
+        release_name. Also reject an NVR built for a different assembly. Fails closed (raises) when the NVR,
+        its build record, or its rebased Dockerfile cannot be found.
+
+        :param nvr: Existing binaries/ build NVR to release instead of building a new one.
+        :param release_values: KEY=VALUE release values collected for this release_name, see collect_release_values.
+        :param expected_parents: {brew_arch: {payload_tag: digest}} from the release payloads.
+        """
+        embedded_assembly = isolate_assembly_in_release(parse_nvr(nvr)["release"])
+        if embedded_assembly != self.assembly:
+            raise RuntimeError(
+                f"NVR {nvr} was built for assembly {embedded_assembly!r}, expected assembly {self.assembly!r}"
+            )
+        db = KonfluxDb()
+        db.bind(KonfluxBuildRecord)
+        record = await db.get_build_record_by_nvr(nvr, strict=False, exclude_large_columns=True)
+        if record is None or not record.rebase_repo_url or not record.rebase_commitish:
+            raise RuntimeError(
+                f"Cannot verify NVR {nvr}: no Konflux build record with a rebase repo and commit was found"
+            )
+        dockerfile_text = await self._fetch_rebased_dockerfile(record.rebase_repo_url, record.rebase_commitish)
+        self.verify_parents(dockerfile_text, expected_parents)
+        self.verify_release_values(dockerfile_text, release_values)
+
     def _gitlab(self) -> GitLabClient:
         return GitLabClient(KRD_URL, os.environ["GITLAB_TOKEN"], self.dry_run)
 
@@ -311,6 +398,18 @@ class BinariesCdnReleasePipeline:
         LOGGER.info("CGW version %s and RPAs %s are on %s main", self.cgw_version, self.rpa_names, KRD_PROJECT)
 
     async def run(self):
+        group = self.group + (f"@{self.data_gitref}" if self.data_gitref else "")
+        releases_config = await util.load_releases_config(group, data_path=self.data_path)
+        assembly_type = util.get_assembly_type(releases_config, self.assembly)
+        if assembly_type == AssemblyTypes.CUSTOM:
+            LOGGER.warning(
+                "Assembly %s is a custom assembly; custom assemblies are not released to the CDN "
+                "(they would overwrite the GA files of CGW version %s)",
+                self.assembly,
+                self.cgw_version,
+            )
+            return
+
         if not await self.binary_configured():
             LOGGER.warning("%s has no binaries/%s.yml; nothing to do", self.group, self.binary)
             return
@@ -334,8 +433,12 @@ class BinariesCdnReleasePipeline:
         if not nvr:
             entry = await self.build_binary(release_values)
             if not self.dry_run:
-                self.verify_parents(Path(entry["dockerfile"]).read_text(), expected_parents)
+                dockerfile_text = Path(entry["dockerfile"]).read_text()
+                self.verify_parents(dockerfile_text, expected_parents)
+                self.verify_release_values(dockerfile_text, release_values)
             nvr = entry.get("nvrs", "").split(",")[0]
+        else:
+            await self.verify_nvr(nvr, release_values, expected_parents)
         LOGGER.info("binaries/%s NVR: %s", self.binary, nvr)
         if self.build_only:
             LOGGER.info("--build-only: not releasing %s", nvr)
