@@ -26,6 +26,12 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         self.runtime.dry_run = True
         self.runtime.working_dir = MagicMock()
         self.runtime.working_dir.__truediv__ = lambda self, x: MagicMock()
+        title_patch = patch('pyartcd.pipelines.okd_scan.util.update_run_title')
+        description_patch = patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value=None)
+        title_patch.start()
+        description_patch.start()
+        self.addCleanup(title_patch.stop)
+        self.addCleanup(description_patch.stop)
 
     @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
@@ -273,6 +279,58 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         arches_in_cmd = [arg for arg in pipeline.doozer_base_command if arg.startswith('--arches=')]
         self.assertEqual(len(arches_in_cmd), 1)
         self.assertEqual(arches_in_cmd[0], f'--arches={",".join(OKD_ARCHES)}')
+
+    @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async', new_callable=AsyncMock)
+    async def test_explicit_ci_kubeconfig_is_passed_to_doozer(self, gather):
+        gather.return_value = (0, 'images: []', '')
+        pipeline = OkdScanPipeline(
+            self.runtime,
+            '4.21',
+            'https://github.com/openshift-eng/ocp-build-data',
+            'stream',
+            '',
+            '',
+            ci_kubeconfig='/tmp/ci-kubeconfig',
+        )
+
+        await pipeline._scan_sources()
+
+        self.assertIn('--ci-kubeconfig=/tmp/ci-kubeconfig', gather.call_args.args[0])
+
+    @patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=True)
+    @patch('pyartcd.pipelines.okd_scan.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value='Changed 1 OKD images')
+    @patch('pyartcd.pipelines.okd_scan.util.update_run_title')
+    @patch('pyartcd.pipelines.okd_scan.jenkins.start_okd')
+    def test_tekton_reports_changes_and_keeps_downstream_jenkins_build(
+        self,
+        start_okd,
+        update_title,
+        _update_description,
+        annotate,
+        _is_tekton,
+    ):
+        self.runtime.dry_run = False
+        pipeline = OkdScanPipeline(
+            self.runtime,
+            '4.21',
+            'https://github.com/openshift-eng/ocp-build-data',
+            'stream',
+            '',
+            '',
+            ci_kubeconfig='/tmp/ci-kubeconfig',
+        )
+        pipeline.report = {'images': [{'name': 'changed-image', 'changed': True}]}
+
+        pipeline._handle_source_changes()
+
+        update_title.assert_called_once_with('[OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        annotate.assert_called_once_with({'art.openshift.io/scan-summary': 'Changed 1 OKD images'})
+        start_okd.assert_called_once_with(
+            build_version='4.21',
+            assembly='stream',
+            image_list=['changed-image'],
+        )
 
 
 if __name__ == '__main__':
