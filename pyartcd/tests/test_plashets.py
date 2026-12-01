@@ -833,14 +833,25 @@ def _golang_group_config():
     }
 
 
+def _ocp_golang_group_config(go_latest="1.24", go_rpm_buildroot=None):
+    """openshift-4.22 group config: GO_RPM_BUILDROOT (when set) wins over GO_LATEST as the RPM buildroot."""
+    vars_ = {"MAJOR": "4", "MINOR": "22", "GO_LATEST": go_latest}
+    if go_rpm_buildroot:
+        vars_["GO_RPM_BUILDROOT"] = go_rpm_buildroot
+    return {"vars": vars_}
+
+
 class TestGolangOverridePlashets(unittest.IsolatedAsyncioTestCase):
-    async def _build(self, group="golang", group_config=None, **kwargs):
+    async def _build(self, group="golang", group_config=None, ocp_group_config=None, **kwargs):
+        golang_cfg = group_config or _golang_group_config()
+        ocp_cfg = ocp_group_config or _ocp_golang_group_config()
+
+        async def _load_group_config(group=None, **_kw):
+            return ocp_cfg if group and group.startswith("openshift-") else golang_cfg
+
+        self.load_group_config = AsyncMock(side_effect=_load_group_config)
         with (
-            patch(
-                'pyartcd.plashets.util.load_group_config',
-                new_callable=AsyncMock,
-                return_value=group_config or _golang_group_config(),
-            ),
+            patch('pyartcd.plashets.util.load_group_config', new=self.load_group_config),
             patch('pyartcd.plashets.util.get_signing_mode', new_callable=AsyncMock, return_value='signed'),
             patch(
                 'pyartcd.plashets.build_plashet_from_tags',
@@ -856,6 +867,7 @@ class TestGolangOverridePlashets(unittest.IsolatedAsyncioTestCase):
         return build_from_tags, copy_remote
 
     async def test_override_nvrs_publish_under_go_scoped_slug(self):
+        """The override's major.minor (1.25) doesn't match the OCP version's RPM buildroot (GO_LATEST 1.24)."""
         build_from_tags, copy_remote = await self._build(
             repos=['rhel-9-golang-rpms'], override_nvrs=['golang-1.25.14-4.el9_6']
         )
@@ -867,6 +879,60 @@ class TestGolangOverridePlashets(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-1.25-el9')
         )
+
+    async def test_override_nvrs_matching_go_latest_keeps_shared_slug(self):
+        """The override's major.minor equals the OCP version's GO_LATEST (no GO_RPM_BUILDROOT set)."""
+        build_from_tags, copy_remote = await self._build(
+            repos=['rhel-9-golang-rpms'],
+            override_nvrs=['golang-1.25.14-4.el9_6'],
+            ocp_group_config=_ocp_golang_group_config(go_latest="1.25"),
+        )
+
+        kwargs = build_from_tags.await_args.kwargs
+        self.assertEqual(kwargs['base_dir'], Path('plashet-working', '4.22/stream/golang-el9'))
+        self.assertEqual(kwargs['override_nvrs'], ['golang-1.25.14-4.el9_6'])
+        self.assertEqual(copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-el9'))
+
+    async def test_override_nvrs_go_rpm_buildroot_wins_over_go_latest(self):
+        """GO_RPM_BUILDROOT (1.25) overrides GO_LATEST (1.24) as the version's actual RPM buildroot."""
+        build_from_tags, copy_remote = await self._build(
+            repos=['rhel-9-golang-rpms'],
+            override_nvrs=['golang-1.25.14-4.el9_6'],
+            ocp_group_config=_ocp_golang_group_config(go_latest="1.24", go_rpm_buildroot="1.25"),
+        )
+
+        kwargs = build_from_tags.await_args.kwargs
+        self.assertEqual(kwargs['base_dir'], Path('plashet-working', '4.22/stream/golang-el9'))
+        self.assertEqual(kwargs['override_nvrs'], ['golang-1.25.14-4.el9_6'])
+        self.assertEqual(copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-el9'))
+
+    async def test_override_nvrs_non_buildroot_major_minor_always_go_scoped(self):
+        """No flag can force a non-buildroot golang major.minor into the shared slug: GO_RPM_BUILDROOT
+        (1.26) differs from the override's major.minor (1.25), so it stays go-scoped."""
+        build_from_tags, copy_remote = await self._build(
+            repos=['rhel-9-golang-rpms'],
+            override_nvrs=['golang-1.25.14-4.el9_6'],
+            ocp_group_config=_ocp_golang_group_config(go_latest="1.24", go_rpm_buildroot="1.26"),
+        )
+
+        kwargs = build_from_tags.await_args.kwargs
+        self.assertEqual(kwargs['base_dir'], Path('plashet-working', '4.22/stream/golang-1.25-el9'))
+        self.assertEqual(
+            copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-1.25-el9')
+        )
+
+    async def test_buildroot_lookup_reads_upstream_not_golang_gitref(self):
+        await self._build(
+            repos=['rhel-9-golang-rpms'],
+            override_nvrs=['golang-1.24.13-17.el9_6'],
+            data_path='https://github.com/someone/ocp-build-data',
+            data_gitref='my-golang-branch',
+        )
+
+        ocp_calls = [c for c in self.load_group_config.await_args_list if c.kwargs['group'] == 'openshift-4.22']
+        self.assertEqual(len(ocp_calls), 1)
+        self.assertEqual(ocp_calls[0].kwargs['doozer_data_path'], 'https://github.com/openshift-eng/ocp-build-data')
+        self.assertEqual(ocp_calls[0].kwargs['doozer_data_gitref'], '')
 
     async def test_without_override_nvrs_keeps_shared_slug(self):
         build_from_tags, copy_remote = await self._build(repos=['rhel-9-golang-rpms'])
@@ -904,6 +970,21 @@ class TestGolangOverridePlashets(unittest.IsolatedAsyncioTestCase):
     async def test_override_nvrs_require_a_golang_build(self):
         with self.assertRaisesRegex(ValueError, "exactly one major.minor"):
             await self._build(repos=['rhel-9-golang-rpms'], override_nvrs=['goversioninfo-1.4.0-1.el9'])
+
+    async def test_override_nvrs_without_matching_el_repo_raises(self):
+        with self.assertRaisesRegex(ValueError, "have no matching repo"):
+            await self._build(repos=['rhel-8-golang-rpms'], override_nvrs=['golang-1.25.14-4.el9_6'])
+
+    async def test_override_nvrs_partially_uncovered_by_repos_raises(self):
+        with self.assertRaisesRegex(ValueError, "have no matching repo"):
+            await self._build(
+                repos=['rhel-9-golang-rpms'],
+                override_nvrs=['golang-1.25.14-4.el8_10', 'golang-1.25.14-4.el9_6'],
+            )
+
+    async def test_override_nvrs_reject_non_numeric_major_minor(self):
+        with self.assertRaisesRegex(ValueError, "Invalid golang major.minor"):
+            await self._build(repos=['rhel-9-golang-rpms'], override_nvrs=['golang-1.a-1.el9'])
 
     async def test_override_nvrs_rejected_for_non_golang_group(self):
         with self.assertRaisesRegex(ValueError, "only supported for the golang group"):

@@ -130,6 +130,22 @@ class TestExtractAndValidateGolangNvrs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unsupported RHEL version detected"):
             extract_and_validate_golang_nvrs("4.16", ["golang-1.20.12-2.el7_9"])
 
+    def test_trailing_garbage_after_el_suffix_rejected(self):
+        """A trailing space (or other garbage) after the el suffix must not be silently accepted."""
+        with self.assertRaisesRegex(ValueError, "Invalid golang NVR"):
+            extract_and_validate_golang_nvrs("4.16", ["golang-1.25.14-4.el9 "])
+
+    def test_path_qualified_nvr_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Invalid golang NVR"):
+            extract_and_validate_golang_nvrs("4.21", ["some/dir/golang-1.25.14-4.el9_6"])
+
+    def test_el8_module_release_accepted(self):
+        go_version, el_nvr_map = extract_and_validate_golang_nvrs(
+            "4.20", ["golang-1.24.6-1.module+el8.10.0+23407+428597c7"]
+        )
+        self.assertEqual(go_version, "1.24.6")
+        self.assertEqual(el_nvr_map, {8: "golang-1.24.6-1.module+el8.10.0+23407+428597c7"})
+
 
 class TestGetLatestNvrInTag(unittest.TestCase):
     """Test the get_latest_nvr_in_tag function"""
@@ -1940,10 +1956,6 @@ class TestMonobranchDispatch(IsolatedAsyncioTestCase):
         self.assertEqual(args, ['--var', 'MAJOR=4', '--var', 'MINOR=18', '--var', 'GOLANG_PLASHET_PREFIX=golang'])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # Live ocp-build-data values of 2026-12-01 (origin/openshift-X.Y:group.yml, active phases only).
 ACTIVE_GOLANG_VARS = {
     "4.19": {"GO_LATEST": "1.23", "GO_EXTRA": "1.24"},
@@ -2141,6 +2153,31 @@ class TestResolveTargets(unittest.TestCase):
 
         self.assertEqual(pipeline.plashet_prefix, "golang")
 
+    def test_test_assembly_does_not_need_signing_tags(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], assembly="test")
+        _mock_targets(pipeline, signing_tag_versions=set())
+        pipeline._resolve_targets("1.25", [9])
+
+        pipeline._require_signing_tags()
+
+    def test_signing_tags_only_checked_for_requested_el_versions(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6"])
+        _mock_targets(pipeline)
+        pipeline._resolve_targets("1.25", [8, 9])
+        pipeline.koji_session.getTag.side_effect = lambda tag: {"name": tag} if "-rhel-8-" in tag else None
+
+        pipeline._require_signing_tags({8})
+        with self.assertRaisesRegex(ValueError, "signing tags for el\\[8, 9\\]"):
+            pipeline._require_signing_tags()
+
+    def test_external_rpms_do_not_need_signing_tags(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], external_golang_rpms=True)
+        _mock_targets(pipeline, signing_tag_versions=set())
+
+        pipeline._resolve_targets("1.25", [9])
+
+        self.assertEqual(pipeline.plashet_version, "4.22")
+
 
 @patch("pyartcd.pipelines.update_golang.KonfluxDb")
 class TestGolangBranchValidation(unittest.TestCase):
@@ -2331,6 +2368,27 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.20", "4.21", "4.22"])
         pipeline._slack_client.bind_channel.assert_called_once_with("#art-release")
 
+    async def test_run_validates_builder_metadata_only_for_missing_el_versions(
+        self, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        """Missing images/*.yml for an el version that already has an existing builder must not abort the run."""
+        nvrs = {8: "golang-1.25.14-4.el8_10", 9: "golang-1.25.14-4.el9_6"}
+        pipeline = _new_pipeline(list(nvrs.values()), tag_builds=True)
+        _mock_targets(pipeline)
+        pipeline.process_build = AsyncMock(return_value=True)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.verify_golang_builder_repo = Mock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        existing_builder_9 = {9: self._builder("1.25.14", 9)}
+        pipeline.get_existing_builders_konflux = AsyncMock(
+            side_effect=[existing_builder_9, {**existing_builder_9, 8: self._builder("1.25.14", 8)}]
+        )
+
+        await pipeline.run()
+
+        pipeline._validate_golang_branch.assert_has_calls([call("1.25.14", ()), call("1.25.14", {8})])
+        pipeline._rebase_and_build_konflux.assert_awaited_once_with(8, "1.25.14", nvrs[8])
+
     async def test_run_go_extra_verifies_data_before_building_plashets(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"])
         _mock_targets(pipeline)
@@ -2360,6 +2418,64 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         pipeline.koji_session.tagBuild.assert_not_called()
         pipeline.get_existing_builders_konflux.assert_awaited_once_with({8: "golang-1.25.11-1.el8_10"}, "1.25.11")
         self.assertEqual(move_bugs.await_count, 3)
+
+    async def test_run_no_signing_tags_reuses_all_existing_builders(self, mock_konflux_db, move_bugs, mock_kinit):
+        """No signing tags anywhere is fine when every builder already exists: no plashet ever gets built."""
+        nvrs = {8: "golang-1.25.11-1.el8_10", 9: "golang-1.25.11-1.el9_6"}
+        pipeline = _new_pipeline(list(nvrs.values()))
+        _mock_targets(pipeline, signing_tag_versions=set())
+        pipeline.process_build = AsyncMock()
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline._build_go_scoped_plashets = AsyncMock()
+        builders = {el_v: self._builder("1.25.11", el_v) for el_v in nvrs}
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value=builders)
+
+        await pipeline.run()
+
+        pipeline.process_build.assert_not_awaited()
+        pipeline._build_golang_plashets.assert_not_awaited()
+        pipeline._build_go_scoped_plashets.assert_not_awaited()
+        pipeline.koji_session.tagBuild.assert_not_called()
+
+    async def test_run_go_extra_no_signing_tags_builder_missing_raises(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"])
+        _mock_targets(pipeline, signing_tag_versions=set())
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline._build_go_scoped_plashets = AsyncMock()
+        pipeline.verify_golang_builder_repo = Mock()
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value={})
+
+        with self.assertRaisesRegex(ValueError, "signing tags"):
+            await pipeline.run()
+
+        pipeline._build_golang_plashets.assert_not_awaited()
+        pipeline._build_go_scoped_plashets.assert_not_awaited()
+
+    async def test_run_verifies_and_builds_go_scoped_plashets_only_for_missing_el(
+        self, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        """EL9's builder already exists: it must never be re-verified, and the go-scoped plashet
+        forced in by the missing-builder path must only cover the actually-missing EL8."""
+        nvrs = {8: "golang-1.25.11-1.el8_10", 9: "golang-1.25.11-1.el9_6"}
+        pipeline = _new_pipeline(list(nvrs.values()))
+        _mock_targets(pipeline)
+        pipeline._build_go_scoped_plashets = AsyncMock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+
+        def _verify(el_v, go_version):
+            if el_v == 9:
+                raise AssertionError("verify_golang_builder_repo must not be called for el9")
+
+        pipeline.verify_golang_builder_repo = Mock(side_effect=_verify)
+        builder9 = self._builder("1.25.11", 9)
+        builder8 = self._builder("1.25.11", 8)
+        pipeline.get_existing_builders_konflux = AsyncMock(side_effect=[{9: builder9}, {8: builder8, 9: builder9}])
+
+        await pipeline.run()
+
+        pipeline.verify_golang_builder_repo.assert_called_once_with(8, "1.25.11")
+        pipeline._build_go_scoped_plashets.assert_awaited_once_with("1.25.11", {8: nvrs[8]})
+        pipeline._rebase_and_build_konflux.assert_awaited_once_with(8, "1.25.11", nvrs[8])
 
     async def test_run_go_extra_external_rpms_skip_plashets(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"], external_golang_rpms=True)
@@ -2392,7 +2508,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
 
         tags = sorted(c.args[0] for c in pipeline.koji_session.tagBuild.call_args_list)
         self.assertEqual(tags, ["rhaos-4.20-rhel-9-override", "rhaos-4.21-rhel-9-golang", "rhaos-4.21-rhel-9-override"])
-        pipeline._build_golang_plashets.assert_awaited_once_with("1.24.13", {9: nvr}.keys())
+        pipeline._build_golang_plashets.assert_awaited_once_with("1.24.13", {9: nvr}.keys(), override_nvrs={9: nvr})
         self.assertEqual(pipeline.plashet_version, "4.21")
         self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.19", "4.20", "4.21"])
 
@@ -2441,15 +2557,34 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         pipeline = _new_pipeline(["golang-1.26.5-1.el8"], assembly="test")
         _mock_targets(pipeline)
         pipeline.process_build = AsyncMock(return_value=True)
-        pipeline._build_golang_plashets = AsyncMock()
+        pipeline._build_go_scoped_plashets = AsyncMock()
         builder = Mock(nvr="openshift-golang-builder-container-v1.26.5-202608071200.p0.assembly.test.el8")
         pipeline.get_existing_builders_konflux = AsyncMock(return_value={8: builder})
 
         await pipeline.run()
 
-        pipeline._build_golang_plashets.assert_awaited_once()
+        # A test assembly must never tag RPMs into a production buildroot override tag, even
+        # when it happens to match an active RPM buildroot's golang major.minor.
+        pipeline.process_build.assert_not_awaited()
+        pipeline._build_go_scoped_plashets.assert_awaited_once()
         pipeline.koji_session.tagBuild.assert_not_called()
         move_bugs.assert_not_awaited()
+
+    async def test_run_test_assembly_never_tags_production_buildroot(self, mock_konflux_db, move_bugs, mock_kinit):
+        """Regression test for a test-assembly run that would otherwise write to a production
+        -override buildroot tag when tag_builds is set and the NVR isn't yet the buildroot's latest."""
+        nvr = "golang-1.26.5-1.el8"
+        pipeline = _new_pipeline([nvr], tag_builds=True, assembly="test")
+        _mock_targets(pipeline)
+        pipeline.is_rpm_signed = Mock(return_value=True)
+        pipeline._build_golang_plashets = AsyncMock()
+        builder = Mock(nvr="openshift-golang-builder-container-v1.26.5-202608071200.p0.assembly.test.el8")
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value={8: builder})
+
+        with patch("pyartcd.pipelines.update_golang.is_latest", return_value=False):
+            await pipeline.run()
+
+        pipeline.koji_session.tagBuild.assert_not_called()
 
     async def test_run_new_go_major_builds_builder_without_tagging(self, mock_konflux_db, move_bugs, mock_kinit):
         nvr = "golang-1.27.0-1.el9"
@@ -2480,6 +2615,24 @@ class TestUpdateGolangCli(unittest.TestCase):
             self.assertTrue(params[name].hidden, name)
             self.assertFalse(params[name].required, name)
         self.assertEqual(params["build_system"].default, "konflux")
+
+    def test_scratch_requires_brew(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            with patch("pyartcd.pipelines.update_golang.UpdateGolangPipeline") as pipeline_class:
+                result = CliRunner().invoke(
+                    update_golang,
+                    ["--scratch", "--art-jira", "ART-23699", "golang-1.25.14-4.el9_6"],
+                    obj=Mock(spec=Runtime, dry_run=True),
+                )
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("--scratch only applies to Brew image builds", result.output)
+        pipeline_class.assert_not_called()
 
     def test_deprecated_flags_are_ignored(self):
         loop = asyncio.new_event_loop()
@@ -2514,3 +2667,7 @@ class TestUpdateGolangCli(unittest.TestCase):
         self.assertEqual(kwargs["go_nvrs"], ("golang-1.25.14-4.el9_6",))
         for flag in ("--ocp-version", "--skip-pr", "--bump-go-latest"):
             self.assertTrue(any(f"{flag} is deprecated and ignored" in line for line in logs.output), flag)
+
+
+if __name__ == "__main__":
+    unittest.main()
