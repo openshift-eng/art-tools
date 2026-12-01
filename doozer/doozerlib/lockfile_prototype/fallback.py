@@ -91,14 +91,20 @@ def find_versionlocked_stages(source_dir: Path, entries: list[dict]) -> tuple[se
                 source, _, destination = value.strip().partition(" ")
                 if source.endswith(".sh") and destination.strip():
                     copied[destination.strip()] = source
-            target_text = value.rstrip().split()[-1]
-            if value.lstrip().startswith("[") or "$" in target_text:
+            arguments = re.sub(r"^(?:--\S+\s+)*", "", value.lstrip())
+            if not arguments or arguments.startswith("["):
+                rpmdb_copies.add(stage)
+                continue
+            target_text = arguments.rstrip().split()[-1]
+            if "$" in target_text:
                 rpmdb_copies.add(stage)
                 continue
             target = Path(target_text)
             if not target.is_absolute() and workdir is not None:
                 target = workdir / target
             target = Path(normpath(str(target)))
+            if target.is_absolute():
+                target = Path("/" + str(target).lstrip("/"))
             if not target.is_absolute() or any(
                 database.is_relative_to(target) or target.is_relative_to(database) for database in _RPMDB_PATHS
             ):

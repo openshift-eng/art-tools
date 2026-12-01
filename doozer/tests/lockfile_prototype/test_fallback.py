@@ -76,6 +76,34 @@ class TestFindVersionlockedStages(unittest.TestCase):
 
             self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
 
+    def test_add_json_with_flags_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base\n"
+                "WORKDIR /os\n"
+                'ADD --chown=0:0 ["replacement/", "/usr/share/rpm/"]\n'
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
+
+    def test_add_to_double_slash_workdir_may_replace_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS a\n"
+                "WORKDIR //usr/share/rpm\n"
+                "FROM a AS b\n"
+                "FROM b\n"
+                "ADD . .\n"
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], set())
+
 
 class TestResolveBashExpansion(unittest.TestCase):
     def test_plain_var(self):
