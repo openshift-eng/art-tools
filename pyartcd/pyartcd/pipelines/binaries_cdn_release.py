@@ -18,6 +18,7 @@ from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.release_util import isolate_assembly_in_release
 from artcommonlib.rpm_utils import parse_nvr
+from artcommonlib.util import fetch_slsa_attestation
 from gitlab.exceptions import GitlabGetError
 from semver import VersionInfo
 
@@ -138,6 +139,63 @@ def parse_binary_dockerfile_arg_defaults(dockerfile_text: str, names: Iterable[s
             raise ValueError(f"{name} has inconsistent ARG defaults in the Dockerfile: {values[name]!r} vs {value!r}")
         values[name] = value
     return values
+
+
+def release_build_arg_overrides(attestation: Dict, keys: Iterable[str]) -> List[str]:
+    """
+    Return the effective build-arg entries of a SLSA v0.2 PipelineRun attestation that set one of keys.
+
+    Checks the pipeline-level "build-args" param and every build-images task's "BUILD_ARGS" param (one per
+    matrix arch, and present on a custom --plr-template task too). Also treats a non-empty pipeline- or
+    task-level build-args-file param as an override, since its contents are not in the attestation. Fails
+    closed (raises ValueError) when predicateType is not v0.2, buildConfig.tasks is missing, or no task's
+    invocation.parameters carries a BUILD_ARGS/BUILD_ARGS_FILE(S) key, because then the effective build args
+    cannot be determined at all.
+
+    :param attestation: Parsed SLSA attestation payload, see artcommonlib.util.fetch_slsa_attestation.
+    :param keys: Release value keys (for example RELEASE_VERSION, DIGEST_X86_64) that must not be overridden.
+    """
+    if attestation.get("predicateType") != "https://slsa.dev/provenance/v0.2":
+        raise ValueError(f"Unsupported attestation predicateType: {attestation.get('predicateType')!r}")
+    predicate = attestation.get("predicate", {})
+    tasks = predicate.get("buildConfig", {}).get("tasks")
+    if tasks is None:
+        raise ValueError("Attestation has no predicate.buildConfig.tasks")
+
+    wanted = set(keys)
+    overrides: List[str] = []
+    saw_build_args = False
+
+    def check(entries: Iterable[str]):
+        for entry in entries:
+            if not entry:
+                continue
+            key = entry.split("=", 1)[0]
+            if key in wanted:
+                overrides.append(entry)
+
+    pipeline_params = predicate.get("invocation", {}).get("parameters", {})
+    if "build-args" in pipeline_params:
+        saw_build_args = True
+        check(pipeline_params.get("build-args") or [])
+    if pipeline_params.get("build-args-file"):
+        overrides.append(f"build-args-file={pipeline_params['build-args-file']}")
+
+    for task in tasks:
+        params = task.get("invocation", {}).get("parameters", {})
+        if "BUILD_ARGS" in params:
+            saw_build_args = True
+            check(params.get("BUILD_ARGS") or [])
+        for file_key in ("BUILD_ARGS_FILE", "BUILD_ARGS_FILES"):
+            if file_key in params:
+                saw_build_args = True
+                for value in params[file_key] if isinstance(params[file_key], list) else [params[file_key]]:
+                    if value:
+                        overrides.append(f"{file_key}={value}")
+
+    if not saw_build_args:
+        raise ValueError("Attestation has no build-args/BUILD_ARGS parameters; cannot determine effective build args")
+    return overrides
 
 
 class BinariesCdnReleasePipeline:
@@ -338,8 +396,10 @@ class BinariesCdnReleasePipeline:
         """
         Verify a supplied --nvr exactly as a fresh build is verified before it is released: its parents must
         match the release payloads and its injected release values must equal the values collected for this
-        release_name. Also reject an NVR built for a different assembly. Fails closed (raises) when the NVR,
-        its build record, or its rebased Dockerfile cannot be found.
+        release_name. Also reject an NVR built for a different assembly, or whose actual build-time arguments
+        override any release value (a build-arg override wins over the committed Dockerfile ARG default, so the
+        Dockerfile alone cannot be trusted). Fails closed (raises) when the NVR, its build record, its rebased
+        Dockerfile, or its build arguments cannot be found or determined.
 
         :param nvr: Existing binaries/ build NVR to release instead of building a new one.
         :param release_values: KEY=VALUE release values collected for this release_name, see collect_release_values.
@@ -356,6 +416,18 @@ class BinariesCdnReleasePipeline:
         if record is None or not record.rebase_repo_url or not record.rebase_commitish:
             raise RuntimeError(
                 f"Cannot verify NVR {nvr}: no Konflux build record with a rebase repo and commit was found"
+            )
+        attestation = await fetch_slsa_attestation(record.image_pullspec, nvr, self.registry_config)
+        if not attestation:
+            raise RuntimeError(f"Cannot verify NVR {nvr}: no SLSA provenance found for {record.image_pullspec}")
+        release_keys = [value.split("=", 1)[0] for value in release_values]
+        try:
+            overrides = release_build_arg_overrides(attestation, release_keys)
+        except ValueError as err:
+            raise RuntimeError(f"Cannot verify NVR {nvr}: {err}") from err
+        if overrides:
+            raise RuntimeError(
+                f"NVR {nvr} was built with release values overridden as build args: {', '.join(overrides)}"
             )
         dockerfile_text = await self._fetch_rebased_dockerfile(record.rebase_repo_url, record.rebase_commitish)
         self.verify_parents(dockerfile_text, expected_parents)
