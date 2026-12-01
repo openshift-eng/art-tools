@@ -155,10 +155,12 @@ async def verify_cdn_push_cli(
         result = await pipeline.run()
     except Exception:
         if report_to_slack:
-            await notify_verify_result(runtime, version, assembly, passed=False)
+            await notify_verify_result(runtime, version, assembly, passed=False, job_name="verify-cdn-push")
         raise
     if report_to_slack:
-        await notify_verify_result(runtime, version, assembly, passed=result.get("passed", False))
+        await notify_verify_result(
+            runtime, version, assembly, passed=result.get("passed", False), job_name="verify-cdn-push"
+        )
     click.echo(json.dumps(result, indent=2))
     if not result.get("passed"):
         raise SystemExit(1)
