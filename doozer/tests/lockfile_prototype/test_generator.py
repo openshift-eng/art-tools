@@ -1387,7 +1387,7 @@ class TestCrossArchReconciliation(unittest.IsolatedAsyncioTestCase):
             )
             (extensions_dir / "extensions").mkdir(parents=True)
             (extensions_dir / "Dockerfile").write_text(
-                f"FROM {promised}\nRUN sed -e 's/--repo=foo//' extensions/build.sh | bash\n"
+                f"FROM {promised}\nWORKDIR /os\nADD . .\nRUN sed -e 's/--repo=foo//' extensions/build.sh | bash\n"
             )
             (extensions_dir / "extensions/build.sh").write_text(
                 "dnf --disablerepo=* versionlock add '*'\nfor subcommand in install reinstall; do\n"

@@ -11,6 +11,7 @@ commands that generate the target file.
 import re
 import shlex
 from pathlib import Path
+from posixpath import normpath
 
 from dockerfile_parse import DockerfileParser
 
@@ -57,6 +58,8 @@ def find_versionlocked_stages(source_dir: Path, entries: list[dict]) -> tuple[se
     commands: dict[int, list[str]] = {}
     changed_stages: set[int] = set()
     rpmdb_copies: set[int] = set()
+    workdir: Path | None = None
+    stage_workdirs: dict[int, Path | None] = {}
     for entry in entries:
         instruction = entry["instruction"]
         value = entry["value"].replace("\\\n", " ")
@@ -67,20 +70,38 @@ def find_versionlocked_stages(source_dir: Path, entries: list[dict]) -> tuple[se
             image, *alias = [token.lower() for token in value.split() if not token.startswith("--")]
             if image in aliases:
                 references[stage] = aliases[image]
+                workdir = stage_workdirs.get(aliases[image])
+            else:
+                workdir = None
             aliases[str(stage)] = stage
             if len(alias) == 2 and alias[0] == "as":
                 aliases[alias[1]] = stage
-        elif instruction == "COPY" and stage >= 0:
-            source, _, destination = value.strip().partition(" ")
-            if source.endswith(".sh") and destination.strip():
-                copied[destination.strip()] = source
-            target = Path(value.rstrip().split()[-1])
+        elif instruction == "WORKDIR" and stage >= 0:
+            target = Path(value.strip())
+            if "$" in value:
+                workdir = None
+            elif target.is_absolute():
+                workdir = Path(normpath(str(target)))
+            elif workdir is not None:
+                workdir = Path(normpath(str(workdir / target)))
+            stage_workdirs[stage] = workdir
+        elif instruction in {"COPY", "ADD"} and stage >= 0:
+            if instruction == "COPY":
+                source, _, destination = value.strip().partition(" ")
+                if source.endswith(".sh") and destination.strip():
+                    copied[destination.strip()] = source
+            target_text = value.rstrip().split()[-1]
+            if value.lstrip().startswith("[") or "$" in target_text:
+                rpmdb_copies.add(stage)
+                continue
+            target = Path(target_text)
+            if not target.is_absolute() and workdir is not None:
+                target = workdir / target
+            target = Path(normpath(str(target)))
             if not target.is_absolute() or any(
                 database.is_relative_to(target) or target.is_relative_to(database) for database in _RPMDB_PATHS
             ):
                 rpmdb_copies.add(stage)
-        elif instruction == "ADD" and stage >= 0:
-            rpmdb_copies.add(stage)
         elif instruction == "RUN" and stage >= 0:
             changed_stages.add(stage)
             commands[stage].append(value)
