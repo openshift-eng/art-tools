@@ -59,13 +59,15 @@ scan resolves `auto` before triggering bundle and FBC builds.
 CSV timestamping still uses the operator's `art.yaml` substitutions. With
 `version: auto`, `{FULL_VER}` expands to `MAJOR.MINOR.0-<build timestamp>`.
 
-`prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}` and
-`v{{ assembly }}-{{ incrementer }}` to layered-product image/advisory
-shipments regardless of the group version. This also applies to extras shipments
-from `release-from-fbc`. Elliott resolves the shipment assembly when constructing
-stage and production Releases, and Konflux expands the incrementer. These tags
-are combined with RPA tags, so a `3.18.3` assembly can publish `v3.18.3` and
-`v3.18.3-<incrementer>` even when the image version is `3.18.0`. Release validation
+`prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}`,
+`v{{ assembly }}-{{ incrementer }}`, `{{ assembly }}`, and
+`{{ assembly }}-{{ incrementer }}` to layered-product image shipments regardless
+of the group version. Extras shipments from `release-from-fbc` use the two
+`v`-prefixed tags. Elliott resolves the shipment assembly when constructing stage
+and production Releases, and Konflux expands the incrementer. These tags are
+combined with RPA tags, so a `3.18.3` assembly can publish `v3.18.3`,
+`v3.18.3-<incrementer>`, `3.18.3`, and `3.18.3-<incrementer>` even when the
+image version is `3.18.0`. Release validation
 rejects `{{ labels.version }}` tags in shipment defaults and either environment's
 ReleasePlan or RPA when assembly-based tags are used. Non-OpenShift shipments can
 carry tags without release notes. FBC and OCP optional shipments do not receive

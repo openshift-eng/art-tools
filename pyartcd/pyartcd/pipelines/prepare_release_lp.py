@@ -674,7 +674,16 @@ class PrepareReleaseLPPipeline:
 
         data = None
         if kind == 'image':
-            mapping = Mapping(defaults=MappingDefaults(tags=['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}']))
+            mapping = Mapping(
+                defaults=MappingDefaults(
+                    tags=[
+                        'v{{ assembly }}',
+                        'v{{ assembly }}-{{ incrementer }}',
+                        '{{ assembly }}',
+                        '{{ assembly }}-{{ incrementer }}',
+                    ]
+                )
+            )
             data = Data(releaseNotes=release_notes, mapping=mapping)
 
         shipment = Shipment(metadata=metadata, environments=environments, snapshot=snapshot, data=data)
