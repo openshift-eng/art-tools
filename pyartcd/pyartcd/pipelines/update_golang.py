@@ -112,6 +112,8 @@ def parse_golang_nvrs(go_nvrs: List[str], supported_els: set[int]):
     el_nvr_map = dict()  # {8: 'golang-1.16.7-1.el8', 9: 'golang-1.16.7-1.el9'}
     go_version = None
     for nvr in go_nvrs:
+        if not re.fullmatch(r'[A-Za-z0-9_.+~-]+', nvr):
+            raise ValueError(f'Invalid golang NVR {nvr!r}')
         parsed_nvr = parse_nvr(nvr)
         name = parsed_nvr['name']
         if name != 'golang':
@@ -125,6 +127,8 @@ def parse_golang_nvrs(go_nvrs: List[str], supported_els: set[int]):
         el_version = isolate_el_version_in_release(parsed_nvr['release'])
         if el_version is None:
             raise ValueError(f'Cannot detect an el version in NVR {nvr}')
+        if not re.fullmatch(r'[A-Za-z0-9_.+]+', parsed_nvr['release']):
+            raise ValueError(f'Invalid golang NVR {nvr!r}: unexpected characters in release {parsed_nvr["release"]!r}')
         if el_version not in supported_els:
             raise ValueError(
                 f'Unsupported RHEL version detected for nvr {nvr}, supported versions are: {supported_els}'
@@ -324,6 +328,7 @@ class UpdateGolangPipeline:
         self.plashet_version: str | None = None
         self.plashet_prefix = GOLANG_PLASHET_PREFIX
         self._rpm_buildroot_major_minor: str | None = None
+        self._el_versions_for_targets: set[int] = set()
         if assembly not in GOLANG_ASSEMBLIES:
             raise ValueError(f"Unsupported golang assembly {assembly!r}; expected one of {GOLANG_ASSEMBLIES}")
         if assembly == "test" and build_system in ("brew", "both"):
@@ -406,17 +411,23 @@ class UpdateGolangPipeline:
         self.rpm_versions = rpm_buildroot_versions(build_major_minor, active_vars)
         self._rpm_buildroot_major_minor = build_major_minor if self.rpm_versions else None
         candidates = self.rpm_versions or sorted(self.roles or active_vars, key=ocp_version_key)
-        eligible = [
-            ocp_version
-            for ocp_version in candidates
-            if el_versions <= supported_el_versions(ocp_version) and self._signing_tags_exist(ocp_version, el_versions)
-        ]
-        if not eligible:
+        # Signing tags are only required once we actually build a plashet, not just to pick a
+        # candidate OCP version for display or to look up an existing builder image. Prefer a
+        # candidate whose signing tags already exist, but don't fail here if none do -- that's
+        # enforced lazily by _require_signing_tags, right before a plashet build is attempted.
+        el_supported = [ocp_version for ocp_version in candidates if el_versions <= supported_el_versions(ocp_version)]
+        if not el_supported:
             raise ValueError(
                 f"No active OCP version can host golang {build_major_minor} plashets for el{sorted(el_versions)}: "
-                f"candidates {candidates} lack RHEL support or rhaos-<version>-rhel-<el>-golang signing tags"
+                f"candidates {candidates} lack RHEL support"
             )
-        self.plashet_version = max(eligible, key=ocp_version_key)
+        signing_eligible = [
+            ocp_version
+            for ocp_version in el_supported
+            if self.external_golang_rpms or self._signing_tags_exist(ocp_version, el_versions)
+        ]
+        self._el_versions_for_targets = el_versions
+        self.plashet_version = max(signing_eligible or el_supported, key=ocp_version_key)
         if self.rpm_versions or self.external_golang_rpms:
             self.plashet_prefix = GOLANG_PLASHET_PREFIX
         else:
@@ -428,6 +439,24 @@ class UpdateGolangPipeline:
             self.plashet_version,
             self.plashet_prefix,
         )
+
+    def _require_signing_tags(self, el_versions=None) -> None:
+        """Enforce that self.plashet_version has signing tags for the RHEL versions that will be signed.
+
+        Called only right before a plashet build is actually attempted; the lookup of an
+        existing builder image never needs golang RPMs to be signable, and non-stream assemblies
+        never request signing.
+
+        :param el_versions: RHEL major versions that need signing, defaults to all resolved targets
+        """
+        if self.external_golang_rpms or not self.is_production_assembly:
+            return
+        el_versions = set(self._el_versions_for_targets if el_versions is None else el_versions)
+        if not self._signing_tags_exist(self.plashet_version, el_versions):
+            raise ValueError(
+                f"OCP version {self.plashet_version} lacks rhaos-{self.plashet_version}-rhel-<el>-golang "
+                f"signing tags for el{sorted(el_versions)}; cannot build golang plashets"
+            )
 
     def _roles_summary(self) -> str:
         roles = ", ".join(
@@ -471,7 +500,9 @@ class UpdateGolangPipeline:
         _LOGGER.info(f'NVRs by rhel version: {el_nvr_map}')
         self._resolve_targets(build_major_minor, el_nvr_map.keys())
         process_builder_images = self._builds_builder_images()
-        self._validate_golang_branch(go_version, el_nvr_map.keys() if process_builder_images else ())
+        # Only checks that assemblies are enabled here; per-el builder image metadata is
+        # validated later, once we know which el versions actually need a builder rebuild.
+        self._validate_golang_branch(go_version, ())
 
         self._slack_client.bind_channel("#art-release")
         running_in_jenkins = os.environ.get('BUILD_ID', False)
@@ -499,7 +530,17 @@ class UpdateGolangPipeline:
             await self._slack_client.say_in_thread(
                 ":warning: Using golang RPMs from external repos. Skipping tagging and availability checks."
             )
+        elif self.rpm_versions and not self.is_production_assembly:
+            message = (
+                f"--assembly {self.assembly} is not the stream assembly: skipping buildroot tagging for the RPM "
+                f"buildroots of {', '.join(self.rpm_versions)}. Building plashets with the NVRs forced in instead."
+            )
+            _LOGGER.info(message)
+            await self._slack_client.say_in_thread(message)
+            self._require_signing_tags()
+            await self._build_go_scoped_plashets(go_version, el_nvr_map)
         elif self.rpm_versions:
+            self._require_signing_tags()
             await self._sign_golang_rpms(el_nvr_map)
             cannot_proceed = not all(
                 await asyncio.gather(
@@ -523,8 +564,10 @@ class UpdateGolangPipeline:
             _LOGGER.info(message)
             await self._slack_client.say_in_thread(message)
 
-            # Build plashets for golang RPMs before building images
-            await self._build_golang_plashets(go_version, el_nvr_map.keys())
+            # Build plashets for golang RPMs before building images, forcing the exact NVRs that
+            # process_build just validated rather than re-reading the override tag, which could have
+            # changed concurrently while process_build was polling for availability.
+            await self._build_golang_plashets(go_version, el_nvr_map.keys(), override_nvrs=el_nvr_map)
         else:
             message = (
                 f"No active OCP version uses golang {build_major_minor} as its RPM buildroot; "
@@ -554,12 +597,17 @@ class UpdateGolangPipeline:
             else set()
         )
 
+        if process_builder_images and (brew_missing or konflux_missing):
+            self._validate_golang_branch(go_version, brew_missing | konflux_missing)
+
         if brew_missing or konflux_missing:
+            missing_els = brew_missing | konflux_missing
             if not self.external_golang_rpms:
-                for el_v in el_nvr_map.keys():
+                for el_v in missing_els:
                     self.verify_golang_builder_repo(el_v, go_version)
                 if not self.rpm_versions:
-                    await self._build_go_scoped_plashets(go_version, el_nvr_map)
+                    self._require_signing_tags(missing_els)
+                    await self._build_go_scoped_plashets(go_version, {el_v: el_nvr_map[el_v] for el_v in missing_els})
 
             # Rebase and build missing images
             build_targets = []  # list of (label, coroutine)
@@ -794,7 +842,7 @@ class UpdateGolangPipeline:
             await self.ensure_plashet_packages_signed(el_v)
 
     async def _build_go_scoped_plashets(self, go_version: str, el_nvr_map: dict[int, str]) -> None:
-        """Build golang plashets with the given NVRs forced in, under the go-scoped slug, without tagging them.
+        """Build golang plashets with the given NVRs forced in, without tagging them.
 
         :param go_version: golang version, e.g. 1.25.14
         :param el_nvr_map: {rhel major version: golang NVR}
@@ -809,19 +857,26 @@ class UpdateGolangPipeline:
                     "signed RPMs and signing is only requested for the stream assembly."
                 )
         message = (
-            f"No RPM buildroot uses golang {go_version}: building {self.plashet_prefix} plashets for OCP "
+            f"Building {self.plashet_prefix} plashets for golang {go_version} on OCP "
             f"{self.plashet_version} with {[nvr for _, nvr in sorted(el_nvr_map.items())]} forced in. Nothing is tagged."
         )
         _LOGGER.info(message)
         await self._slack_client.say_in_thread(message)
         await self._build_golang_plashets(go_version, el_nvr_map.keys(), override_nvrs=el_nvr_map)
 
-    async def _build_golang_plashets(self, go_version, el_versions, override_nvrs: dict[int, str] | None = None):
+    async def _build_golang_plashets(
+        self,
+        go_version,
+        el_versions,
+        override_nvrs: dict[int, str] | None = None,
+    ):
         """Build the golang RPM plashets the golang builder images install from.
 
         :param go_version: golang version, e.g. 1.25.14
         :param el_versions: RHEL major versions to build plashets for
-        :param override_nvrs: golang NVR per RHEL version to force into the plashet instead of the brew tag content
+        :param override_nvrs: golang NVR per RHEL version to force into the plashet instead of the brew tag content.
+            plashets.py decides for itself, from openshift-{MAJOR}.{MINOR} group config, whether this is the
+            active RPM buildroot (shared "golang" slug) or not (go-scoped slug).
         """
         go_v = ".".join(go_version.split(".")[:2])
         _LOGGER.info("Building golang plashets for go %s, RHEL versions: %s", go_v, list(el_versions))
@@ -1297,6 +1352,8 @@ async def update_golang(
             _LOGGER.warning(
                 "%s is deprecated and ignored: update-golang reads its targets from ocp-build-data group.yml", flag
             )
+    if scratch and build_system != 'brew':
+        raise click.BadParameter('--scratch only applies to Brew image builds; pass --build-system=brew')
     if not runtime.dry_run and not confirm:
         _LOGGER.info('--confirm is not set, running in dry-run mode')
         runtime.dry_run = True

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import shutil
 import string
 from datetime import datetime
@@ -77,7 +78,37 @@ def golang_override_major_minor(override_nvrs: Sequence[str]) -> str:
             "Override NVRs for a golang plashet must include golang builds of exactly one major.minor, "
             f"found {sorted(go_major_minors)} in {list(override_nvrs)}"
         )
-    return go_major_minors.pop()
+    go_major_minor = go_major_minors.pop()
+    if not re.fullmatch(r'\d+\.\d+', go_major_minor):
+        raise ValueError(
+            f"Invalid golang major.minor {go_major_minor!r} parsed from override NVRs {list(override_nvrs)}"
+        )
+    return go_major_minor
+
+
+async def golang_rpm_buildroot_major_minor(ocp_major: str, ocp_minor: str, assembly: str) -> str:
+    """Return the golang major.minor that is the RPM buildroot for openshift-{ocp_major}.{ocp_minor}.
+
+    GO_RPM_BUILDROOT wins over GO_LATEST when both are set, same as rpm_buildroot_versions() in
+    update_golang.py, which also reads upstream ocp-build-data. The golang group's data path/gitref
+    point at the golang branch, so they are not used here.
+
+    :param ocp_major: OCP major version, e.g. '4'
+    :param ocp_minor: OCP minor version, e.g. '22'
+    :param assembly: assembly name
+    """
+    ocp_group = f"openshift-{ocp_major}.{ocp_minor}"
+    ocp_group_config = await util.load_group_config(
+        group=ocp_group,
+        assembly=assembly,
+        doozer_data_path=constants.OCP_BUILD_DATA_URL,
+        doozer_data_gitref='',
+    )
+    ocp_vars = ocp_group_config.get("vars") or {}
+    buildroot = ocp_vars.get("GO_RPM_BUILDROOT") or ocp_vars.get("GO_LATEST")
+    if not buildroot:
+        raise ValueError(f"GO_LATEST is not set in {ocp_group} group config vars")
+    return ".".join(str(buildroot).split(".")[:2])
 
 
 def plashet_config_for_major_minor(major, minor):
@@ -269,7 +300,11 @@ async def build_plashets(
     :param dry_run: do not actually run the command, just log it
     :param copy_links: transform symlink into referent file/dir
     :param override_nvrs: (optional) package NVRs to force-include in the plashet regardless of brew tag
-        membership or assembly pinning (requires the NVR to already exist in Brew)
+        membership or assembly pinning (requires the NVR to already exist in Brew). For the golang
+        group, the plashet keeps the shared "golang" slug only when these NVRs' golang major.minor is
+        the active RPM buildroot of the OCP version resolved from this call's MAJOR/MINOR vars (per
+        openshift-{MAJOR}.{MINOR} group config GO_RPM_BUILDROOT, falling back to GO_LATEST); otherwise
+        it gets a go-scoped slug so it can never replace the shared buildroot plashet.
 
     Returns a list describing the plashets that have been built. The dict will look like this:
     {
@@ -354,7 +389,15 @@ async def build_plashets(
             repo: old_style_config[repo] for repo in plashet_config_for_major_minor(major, minor) if repo in group_repos
         }
         if override_nvrs:
-            prefix = golang_plashet_prefix(golang_override_major_minor(override_nvrs))
+            override_major_minor = golang_override_major_minor(override_nvrs)
+            buildroot_major_minor = await golang_rpm_buildroot_major_minor(
+                ocp_major=major, ocp_minor=minor, assembly=assembly
+            )
+            prefix = (
+                GOLANG_PLASHET_PREFIX
+                if override_major_minor == buildroot_major_minor
+                else golang_plashet_prefix(override_major_minor)
+            )
             logger.info(
                 "Publishing golang plashets with forced NVRs %s under the %s slug prefix", override_nvrs, prefix
             )
@@ -375,6 +418,18 @@ async def build_plashets(
                     )
                     continue
                 filtered_config[repo] = {**config, "slug": config["slug"].replace(GOLANG_PLASHET_PREFIX, prefix, 1)}
+            covered_el_versions = {isolate_el_version_in_brew_tag(config["tag"]) for config in filtered_config.values()}
+            covered_el_versions.discard(None)
+            uncovered_nvrs = []
+            for nvr in override_nvrs:
+                nvr_el = isolate_el_version_in_release(parse_nvr(nvr)['release'])
+                if nvr_el is not None and nvr_el not in covered_el_versions:
+                    uncovered_nvrs.append(nvr)
+            if uncovered_nvrs:
+                raise ValueError(
+                    f"Override NVR(s) {uncovered_nvrs} have no matching repo among {sorted(old_style_config)} "
+                    f"(available el versions: {sorted(covered_el_versions)}); they would be silently dropped"
+                )
             old_style_config = filtered_config
         plashet_repos = convert_plashet_config_to_new_style(old_style_config)
         plashet_config = PlashetConfig(

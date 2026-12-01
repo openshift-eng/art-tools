@@ -198,7 +198,12 @@ def update_advisory_builds(config, errata_session, advisory_id, nvres, nvr_produ
             raise IOError(f'Unable to add nvrs to advisory {advisory_id}: {to_add}')
 
 
-def _assemble_repo(config: SimpleNamespace, nvres: List[str], koji_api: koji.ClientSession = None):
+def _assemble_repo(
+    config: SimpleNamespace,
+    nvres: List[str],
+    koji_api: koji.ClientSession = None,
+    required_nvres: set = frozenset(),
+):
     """
     This method is intended to be wrapped by assemble_repo.
     Assembles one or more architecture specific repos in the
@@ -210,6 +215,9 @@ def _assemble_repo(config: SimpleNamespace, nvres: List[str], koji_api: koji.Cli
         in signed mode, the expected RPMs for each build are queried from Koji
         and compared against the contents of the signed directory to ensure
         completeness.
+    :param required_nvres: nvres (e.g. from --replace) that must contribute RPMs to the
+        assembled repo; an nvre in this set with no content on disk raises IOError instead
+        of being silently skipped.
     :return: n/a
     An exception will be thrown if no RPMs can be found matching an nvr.
     """
@@ -276,6 +284,11 @@ def _assemble_repo(config: SimpleNamespace, nvres: List[str], koji_api: koji.Cli
                 signed = signing_mode == 'signed'
                 base_path = get_brewroot_base_path(config, nvre)
                 if base_path is None:
+                    if nvre in required_nvres:
+                        raise IOError(
+                            f'Required --replace NVR {nvre} has no content under the mounted brewroot; '
+                            'cannot assemble plashet'
+                        )
                     continue
 
                 # Include noarch in each arch specific repo.
@@ -323,6 +336,11 @@ def _assemble_repo(config: SimpleNamespace, nvres: List[str], koji_api: koji.Cli
 
                 if not matched_count:
                     path = base_path or "unknown path"
+                    if nvre in required_nvres:
+                        raise IOError(
+                            f'Required --replace NVR {nvre} contributed no {arch_name} rpms from {path}; '
+                            'cannot assemble plashet'
+                        )
                     logger.warning(
                         f"Unable to find any {arch_name} rpms for {nvre} in {path}; "
                         "this may be ok if the package doesn't support the arch and "
@@ -333,7 +351,7 @@ def _assemble_repo(config: SimpleNamespace, nvres: List[str], koji_api: koji.Cli
         logger.info(f'Successfully created repo at {dest_arch_path}')
 
 
-def assemble_repo(config, nvres, event_info=None, extra_data: Dict = None):
+def assemble_repo(config, nvres, event_info=None, extra_data: Dict = None, required_nvres: set = frozenset()):
     """
     Assembles one or more architecture specific repos in the
     dest_dir with the specified nvrs. It is expected by the time this method
@@ -343,6 +361,8 @@ def assemble_repo(config, nvres, event_info=None, extra_data: Dict = None):
     :param event_info: The brew event information to encode into the plashet.yml
     :param extra_data: a dictionary of data that will be added to the plashet.yml file
         if the repo is successfully assembled.
+    :param required_nvres: nvres that must contribute RPMs to the assembled repo; see
+        _assemble_repo.
     :return: n/a
     An exception will be thrown if no RPMs can be found matching an nvr.
     """
@@ -353,7 +373,7 @@ def assemble_repo(config, nvres, event_info=None, extra_data: Dict = None):
     with open(os.path.join(config.dest_dir, 'plashet.yml'), mode='w+', encoding='utf-8') as y:
         success = False
         try:
-            _assemble_repo(config, nvres, koji_api=koji_proxy)
+            _assemble_repo(config, nvres, koji_api=koji_proxy, required_nvres=required_nvres)
             success = True
         finally:
             packages = list()
@@ -858,6 +878,12 @@ def from_tags(
         package_name = replace_build['package_name']
         replace_el_version = isolate_el_version_in_release(replace_build['release'])
         logger.info('Will force-include --replace NVR %s for package %s (el%s)', nvr, package_name, replace_el_version)
+        existing = replace_builds_by_el.get(replace_el_version, {}).get(package_name)
+        if existing and existing['id'] != replace_build['id']:
+            raise DoozerFatalError(
+                f'Conflicting --replace NVRs for package {package_name} (el{replace_el_version}): '
+                f'{existing["nvr"]} and {replace_build["nvr"]} were both specified'
+            )
         replace_builds_by_el.setdefault(replace_el_version, {})[package_name] = replace_build
 
     # Extract target OpenShift version from the group to scope OpenShift version semantics
@@ -879,6 +905,7 @@ def from_tags(
     historical_nvres = set()
     nvr_product_version = {}
     applied_replace_build_ids: set = set()  # IDs of --replace builds that matched at least one tag
+    required_replace_nvres: set = set()  # nvres of --replace builds that must actually be assembled
     for tag, product_version in brew_tag:
         released_build_ids = set()
         released_package_nvre_obj = {}  # maps released package names to the most recently released package nvr object (e.g { 'name': ...,  }
@@ -985,7 +1012,7 @@ def from_tags(
             pinned_nvres[component] = to_nvre(replace_build)
             component_builds[component] = replace_build
         signable_components |= applicable_replace_builds.keys()
-        applied_replace_build_ids |= {build["id"] for build in applicable_replace_builds.values()}
+        applicable_replace_build_ids = {build["id"] for build in applicable_replace_builds.values()}
 
         for build in component_builds.values():
             package_name = build['package_name']
@@ -1051,6 +1078,9 @@ def from_tags(
 
             logger.info(f'{tag} contains package: {nvre}')
             desired_nvres.add(nvre)
+            if build["id"] in applicable_replace_build_ids:
+                applied_replace_build_ids.add(build["id"])
+                required_replace_nvres.add(nvre)
             if package_name in signable_components:
                 nvr_product_version[strip_epoch(nvre)] = product_version
 
@@ -1183,7 +1213,7 @@ def from_tags(
     all_nvres = set()
     all_nvres.update(desired_nvres)
     all_nvres.update(historical_nvres)
-    assemble_repo(config, all_nvres, event_info, extra_data=extra_data)
+    assemble_repo(config, all_nvres, event_info, extra_data=extra_data, required_nvres=required_replace_nvres)
 
 
 @config_plashet.command(
