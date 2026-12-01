@@ -118,6 +118,24 @@ class TestMergeLayeredCatalogs(unittest.TestCase):
         self.assertIn(self.baseline[1], result)
         self.assertIn(self.baseline[2], result)
 
+    def test_preserves_rolling_default_with_minor_specific_update(self):
+        """A rolling package default does not add the patch to an unsupplied channel."""
+        rolling = channel('stable-v1', [{'name': 'quay.v3.17.0'}])
+        self.baseline[0]['defaultChannel'] = 'stable-v1'
+        self.first.catalog[0]['defaultChannel'] = 'stable-v1'
+        self.baseline.append(rolling)
+        self.first.catalog.append(copy.deepcopy(rolling))
+        result = merge_layered_catalogs(self.baseline, [self.first])
+        self.assertEqual(next(b for b in result if b['schema'] == 'olm.package')['defaultChannel'], 'stable-v1')
+        self.assertIn(rolling, result)
+
+    def test_missing_rolling_default_fails(self):
+        """Do not substitute a minor-specific default for a missing rolling channel."""
+        self.baseline[0]['defaultChannel'] = 'stable-v1'
+        self.first.catalog[0]['defaultChannel'] = 'stable-v1'
+        with self.assertRaisesRegex(ValueError, 'Ambiguous default channel'):
+            merge_layered_catalogs(self.baseline, [self.first])
+
     def test_multiple_operators_preserve_independent_history_and_defaults(self):
         other = source(
             '3.18',

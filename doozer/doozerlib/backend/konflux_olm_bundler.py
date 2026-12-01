@@ -1198,16 +1198,15 @@ class KonfluxOlmBundleRebaser:
         channel_names: Sequence[str] | None = None,
         package_default_channel: str | None = None,
     ):
+        """Advertise every package channel independently of its installation default."""
         override_channel = channel_name
-        override_default = channel_name
+        override_default = str(package_default_channel) if package_default_channel else channel_name
         stable_channel = self._group_config.get('operator_stable_channel_name', 'stable')
 
         # When package.yaml lists multiple channels, advertise all of them.
         if channel_names and len(channel_names) > 1:
             names = list(channel_names)
             override_channel = ','.join(names)
-            if package_default_channel and str(package_default_channel) in names:
-                override_default = str(package_default_channel)
             # see: issues.redhat.com/browse/ART-3107
             if self._group_config.operator_channel_stable in ['default', 'extra']:
                 if stable_channel not in names:
