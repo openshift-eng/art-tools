@@ -68,6 +68,8 @@ class TestBundleChannelDefaults(unittest.TestCase):
             ('logging', ['stable-6.3', 'stable-6.4'], 'stable-6.3', 'stable-6.4'),
             ('quay', ['stable-3.18', 'stable-3.19'], 'stable-3.18', 'stable-3.19'),
             ('mta', ['stable-v8.2', 'stable-v8.3'], 'stable-v8.2', 'stable-v8.3'),
+            ('pinned_zero_rolling_first', ['stable-v1', 'stable-v1.0'], 'stable-v1.0', 'stable-v1.0'),
+            ('pinned_zero_minor_first', ['stable-v1.0', 'stable-v1'], 'stable-v1.0', 'stable-v1.0'),
             ('kueue', ['stable-v1.4', 'stable-v1.5'], 'stable-v1.4', 'stable-v1.5'),
             ('coo', ['fast', 'stable'], 'stable', 'stable'),
             ('legacy_major_family', ['release-5', 'release-6'], 'release-5', 'release-6'),

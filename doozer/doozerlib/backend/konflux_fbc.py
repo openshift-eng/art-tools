@@ -944,6 +944,10 @@ class KonfluxFbcRebaser:
         best_version: Optional[VersionInfo] = None
 
         for name in channel_names:
+            # A rolling major channel is a different policy, including when
+            # its normalized version ties a pinned .0 channel.
+            if re.fullmatch(r'stable-v\d+', name):
+                continue
             ch_match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(name)
             if not ch_match or ch_match.group(1) != prefix:
                 continue

@@ -141,6 +141,8 @@ def merge_layered_catalogs(baseline: list[dict], inputs: list[LayeredFbcInput]) 
 
     for package in sorted(packages):
         channels = [key[2] for key in merged if key[:2] == ('olm.channel', package)]
+        if len(defaults[package]) > 1 and any(re.fullmatch(r'stable-v\d+', default) for default in defaults[package]):
+            raise ValueError(f'Ambiguous incoming default channel for {package}: {sorted(defaults[package])}')
         candidates = {KonfluxFbcRebaser._resolve_default_channel(channels, default) for default in defaults[package]}
         baseline_default = baseline_defaults.get(package)
         incoming_default = next(iter(candidates)) if len(candidates) == 1 else None

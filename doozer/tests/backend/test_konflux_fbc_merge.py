@@ -170,8 +170,22 @@ class TestMergeLayeredCatalogs(unittest.TestCase):
         )
         self.first.catalog[0]['defaultChannel'] = 'stable-v1'
         self.second.catalog[0]['defaultChannel'] = 'stable-v1.1'
-        with self.assertRaisesRegex(ValueError, 'Ambiguous default'):
+        with self.assertRaisesRegex(ValueError, 'Ambiguous incoming default'):
             merge_layered_catalogs(self.baseline, [self.first, self.second])
+
+    def test_rolling_and_zero_minor_conflict_in_either_channel_order(self):
+        """Equal normalized versions must not hide distinct incoming update policies."""
+        for names in (('stable-v1', 'stable-v1.0'), ('stable-v1.0', 'stable-v1')):
+            with self.subTest(names=names):
+                baseline = copy.deepcopy(self.baseline)
+                baseline[0]['defaultChannel'] = 'stable-v1.0'
+                baseline.extend(channel(name, [{'name': 'quay.v3.17.0'}]) for name in names)
+                first, second = copy.deepcopy((self.first, self.second))
+                first.catalog[0]['defaultChannel'] = 'stable-v1'
+                second.catalog[0]['defaultChannel'] = 'stable-v1.0'
+                for inputs in ([first, second], [second, first]):
+                    with self.assertRaisesRegex(ValueError, 'Ambiguous incoming default'):
+                        merge_layered_catalogs(baseline, inputs)
 
     def test_rolling_migration_does_not_override_unrelated_baseline(self):
         """Cross-major and unrelated baseline policies still require an explicit decision."""
