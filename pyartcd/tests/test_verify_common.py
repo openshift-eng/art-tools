@@ -81,17 +81,20 @@ class TestVerifySlack(unittest.TestCase):
             args.append("--report-to-slack")
         return CliRunner().invoke(command, args, obj=self.runtime)
 
-    def assert_message(self, status, job_name="verify-release"):
+    def assert_message(self, status, job_name="verify-release", *, run_link=None):
         self.post.assert_awaited_once()
         payload = self.post.call_args.kwargs
         emoji = {"PASS": ":white_check_mark:", "FAIL": ":x:"}[status]
         self.assertEqual(
             payload["text"],
-            f"{emoji} *{job_name}: {status}*\nAssembly: `4.22.9`\n<{JENKINS_URL}|Jenkins build #42>",
+            f"{emoji} *{job_name}: {status}*\nAssembly: `4.22.9`",
         )
         self.assertEqual(payload["channel"], "#art-release-4-22")
         self.assertEqual(payload["username"], "art-release-bot")
-        self.assertEqual(payload["attachments"], [])
+        self.assertEqual(
+            payload["attachments"],
+            [{"title": run_link or f"Job: {job_name} <{JENKINS_URL}/consoleFull|42>", "color": "#439FE0"}],
+        )
         self.assertIsNone(payload["thread_ts"])
         self.assertFalse(payload["unfurl_links"])
         self.assertFalse(payload["unfurl_media"])
@@ -106,12 +109,46 @@ class TestVerifySlack(unittest.TestCase):
     def test_missing_build_id_uses_clean_link_label(self):
         with patch.dict("os.environ", {"BUILD_ID": ""}):
             self.notify()
-        self.post.assert_awaited_once()
-        self.assertEqual(
-            self.post.call_args.kwargs["text"],
-            f":white_check_mark: *verify-release: PASS*\nAssembly: `4.22.9`\n<{JENKINS_URL}|Jenkins build>",
+        self.assert_message("PASS", run_link=f"Job: verify-release <{JENKINS_URL}/consoleFull|View build>")
+
+    def test_cluster_runs_link_from_all_workers(self):
+        cluster_runs = (
+            ("https://artc.example.com/#/run/art-tenant/verify-release-abc?tab=logs", ""),
+            (
+                "https://console.example.com/k8s/ns/art-tenant/tekton.dev~v1~PipelineRun/verify-release-abc",
+                "verify-release-abc",
+            ),
         )
-        self.assertEqual(self.post.call_args.kwargs["attachments"], [])
+        for build_url, build_id in cluster_runs:
+            for module, command, pipeline, success, failed in COMMANDS:
+                error = TimeoutError("verification timed out")
+                outcomes = [(success, None, "PASS", 0), (None, error, "FAIL", 1)]
+                if failed is not None:
+                    outcomes.append((failed, None, "FAIL", 1))
+                for outcome, exception, status, exit_code in outcomes:
+                    with self.subTest(url=build_url, command=command.name, status=status, exception=exception):
+                        self.post.reset_mock()
+                        with (
+                            patch.dict("os.environ", {"BUILD_URL": build_url, "BUILD_ID": build_id}),
+                            patch(f"{module}.{pipeline}") as worker,
+                        ):
+                            worker.return_value.run = AsyncMock(return_value=outcome, side_effect=exception)
+                            result = self.invoke(command)
+                        self.assertEqual(result.exit_code, exit_code, result.output)
+                        if exception:
+                            self.assertIs(result.exception, exception)
+                        self.assert_message(status, command.name, run_link=f"Run: <{build_url}|View run>")
+
+    def test_job_path_in_query_or_fragment_is_not_a_jenkins_build(self):
+        for build_url in (
+            "https://artc.example.com/#/run/art-tenant/verify-release-abc?redirect=/job/old",
+            "https://artc.example.com/?redirect=/job/old#/run/art-tenant/verify-release-abc",
+        ):
+            with self.subTest(url=build_url):
+                self.post.reset_mock()
+                with patch.dict("os.environ", {"BUILD_URL": build_url}):
+                    self.notify()
+                self.assert_message("PASS", run_link=f"Run: <{build_url}|View run>")
 
     def test_dry_run_does_not_initialize_slack(self):
         self.runtime.dry_run = True
