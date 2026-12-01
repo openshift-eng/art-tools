@@ -2,8 +2,11 @@
 Unit tests for GitLabClient.
 """
 
+import json
 import unittest
 from unittest.mock import MagicMock, patch
+
+from requests import Response
 
 
 class TestGitLabClient(unittest.TestCase):
@@ -74,7 +77,9 @@ class TestGitLabClient(unittest.TestCase):
         with mock_patch.dict(os.environ, {"GITLAB_TOKEN": "env-token"}):
             client = GitLabClient.from_url("https://gitlab.cee.redhat.com/group/project/-/merge_requests/1")
 
-        mock_gitlab_class.assert_called_once_with("https://gitlab.cee.redhat.com", private_token="env-token")
+        mock_gitlab_class.assert_called_once_with(
+            "https://gitlab.cee.redhat.com", private_token="env-token", timeout=None
+        )
         self.assertIsInstance(client, GitLabClient)
 
     @patch("artcommonlib.gitlab.gitlab.Gitlab")
@@ -86,8 +91,51 @@ class TestGitLabClient(unittest.TestCase):
 
         client = GitLabClient.from_url("https://gitlab.example.com/project", gitlab_token="explicit-token")
 
-        mock_gitlab_class.assert_called_once_with("https://gitlab.example.com", private_token="explicit-token")
+        mock_gitlab_class.assert_called_once_with(
+            "https://gitlab.example.com", private_token="explicit-token", timeout=None
+        )
         self.assertIsInstance(client, GitLabClient)
+
+    @patch("requests.Session.request")
+    def test_default_and_explicit_timeout_cover_authentication_and_comment_requests(self, request):
+        from artcommonlib.gitlab import GitLabClient
+
+        for timeout in (None, 60):
+            with self.subTest(timeout=timeout):
+                request.reset_mock()
+                payloads = iter(
+                    [
+                        {"id": 1, "username": "test-bot"},
+                        {"id": 2, "path_with_namespace": "group/project"},
+                        {"id": 3, "iid": 17},
+                        {"id": 4, "body": "https://jenkins.example.com/job/verify/42"},
+                    ]
+                )
+
+                def respond(**kwargs):
+                    response = Response()
+                    response.status_code = 200
+                    response.headers["Content-Type"] = "application/json"
+                    response.url = kwargs["url"]
+                    response._content = json.dumps(next(payloads)).encode()
+                    return response
+
+                request.side_effect = respond
+                options = {} if timeout is None else {"timeout": timeout}
+                client = GitLabClient.from_url(
+                    "https://gitlab.example.com/group/project/-/merge_requests/17", gitlab_token="fake-token", **options
+                )
+                note = client.add_mr_comment(
+                    "https://gitlab.example.com/group/project/-/merge_requests/17",
+                    "https://jenkins.example.com/job/verify/42",
+                )
+
+                self.assertEqual(note.id, 4)
+                self.assertEqual(request.call_count, 4)
+                self.assertTrue(request.call_args_list[0].kwargs["url"].endswith("/user"))
+                self.assertTrue(request.call_args_list[-1].kwargs["url"].endswith("/notes"))
+                for call in request.call_args_list:
+                    self.assertEqual(call.kwargs["timeout"], timeout)
 
 
 class TestParseMrUrl(unittest.TestCase):
