@@ -50,13 +50,15 @@ COMMANDS = (
 
 
 class TestVerifyMrReporting(unittest.TestCase):
+    build_url = BUILD_URL
+
     def setUp(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.addCleanup(asyncio.set_event_loop, None)
         self.addCleanup(self.loop.close)
         self.runtime = Runtime({}, Path.cwd(), dry_run=False)
-        self.enterContext(patch.dict("os.environ", {"BUILD_URL": BUILD_URL + "/"}))
+        self.enterContext(patch.dict("os.environ", {"BUILD_URL": self.build_url + "/"}))
         self.config = self.enterContext(
             patch(
                 f"{MODULE}.util.load_group_config",
@@ -81,17 +83,17 @@ class TestVerifyMrReporting(unittest.TestCase):
         self.report()
         self.config.assert_awaited_once_with(group="openshift-4.22", assembly="4.22.9")
         self.gitlab.assert_called_once_with(MR_URL, timeout=60)
-        self.comment.assert_called_once_with(MR_URL, f"verify-release Jenkins job: {BUILD_URL}")
+        self.comment.assert_called_once_with(MR_URL, f"verify-release job: {self.build_url}")
         self.slack.assert_not_called()
 
     def test_each_retry_creates_a_new_comment(self):
         self.report()
-        with patch.dict("os.environ", {"BUILD_URL": BUILD_URL.replace("/42", "/43")}):
+        with patch.dict("os.environ", {"BUILD_URL": self.build_url.replace("42", "43")}):
             self.report()
         self.assertEqual(self.comment.call_count, 2)
         self.assertEqual(
             [call.args[1] for call in self.comment.call_args_list],
-            [f"verify-release Jenkins job: {url}" for url in (BUILD_URL, BUILD_URL.replace("/42", "/43"))],
+            [f"verify-release job: {url}" for url in (self.build_url, self.build_url.replace("42", "43"))],
         )
 
     def test_dry_run_does_not_load_config_or_initialize_gitlab(self):
@@ -120,7 +122,7 @@ class TestVerifyMrReporting(unittest.TestCase):
                     self.report()
                 boundary.side_effect = None
 
-    def test_reporting_defaults_off_for_all_workers_even_with_jenkins_env(self):
+    def test_reporting_defaults_off_for_all_workers_even_with_run_env(self):
         for module, command, pipeline, success, _ in COMMANDS:
             with self.subTest(command=command.name):
                 with patch(f"{module}.{pipeline}") as worker:
@@ -143,14 +145,14 @@ class TestVerifyMrReporting(unittest.TestCase):
                         if command is verify_advisory_transition_cli:
                             self.comment.assert_not_called()
                         else:
-                            self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
+                            self.comment.assert_called_once_with(MR_URL, f"{command.name} job: {self.build_url}")
                         return outcome
 
                     with patch(f"{module}.{pipeline}") as worker:
                         worker.return_value.run = AsyncMock(side_effect=run)
                         result = self.invoke(command)
                     self.assertEqual(result.exit_code, exit_code, result.output)
-                    self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
+                    self.comment.assert_called_once_with(MR_URL, f"{command.name} job: {self.build_url}")
         self.slack.assert_not_called()
 
     def test_worker_initialization_failures_preserve_error_and_link(self):
@@ -163,13 +165,13 @@ class TestVerifyMrReporting(unittest.TestCase):
                     if command is verify_advisory_transition_cli:
                         self.comment.assert_not_called()
                     else:
-                        self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
+                        self.comment.assert_called_once_with(MR_URL, f"{command.name} job: {self.build_url}")
                     raise error
 
                 with patch(f"{module}.{pipeline}", side_effect=initialize):
                     result = self.invoke(command)
                 self.assertIs(result.exception, error)
-                self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
+                self.comment.assert_called_once_with(MR_URL, f"{command.name} job: {self.build_url}")
 
     def test_reporting_errors_preserve_success_failure_and_original_exception(self):
         for module, command, pipeline, success, failed in COMMANDS:
@@ -186,7 +188,7 @@ class TestVerifyMrReporting(unittest.TestCase):
                     self.assertEqual(result.exit_code, exit_code, result.output)
                     if exception:
                         self.assertIs(result.exception, exception)
-                    self.comment.assert_called_once_with(MR_URL, f"{command.name} Jenkins job: {BUILD_URL}")
+                    self.comment.assert_called_once_with(MR_URL, f"{command.name} job: {self.build_url}")
 
     def test_auth_and_comment_timeouts_preserve_worker_results(self):
         for boundary in (self.gitlab, self.comment):
@@ -227,7 +229,7 @@ class TestVerifyMrReporting(unittest.TestCase):
             worker.return_value.run = AsyncMock(return_value={"passed": True, "already_passed": True})
             invocation = self.invoke(verify_stage_testing_cli)
         self.assertEqual(invocation.exit_code, 0, invocation.output)
-        self.comment.assert_called_once_with(MR_URL, f"verify-stage-testing Jenkins job: {BUILD_URL}")
+        self.comment.assert_called_once_with(MR_URL, f"verify-stage-testing job: {self.build_url}")
         self.slack.assert_not_called()
 
     def test_skipped_advisory_jobs_do_not_comment(self):
@@ -281,7 +283,15 @@ class TestVerifyMrReporting(unittest.TestCase):
                     command.side_effect = run_command
                     result = self.invoke(verify_advisory_transition_cli)
                     self.assertEqual(result.exit_code, 0 if final_check_passes else 1, result.output)
-                    self.comment.assert_called_once_with(MR_URL, f"verify-advisory-transition Jenkins job: {BUILD_URL}")
+                    self.comment.assert_called_once_with(MR_URL, f"verify-advisory-transition job: {self.build_url}")
                     final_checks = [call for call in command.call_args_list if call.args[0][-1] == "--mark"]
                     self.assertEqual(len(final_checks), 1)
         self.slack.assert_not_called()
+
+
+class TestVerifyMrReportingArtcUi(TestVerifyMrReporting):
+    build_url = "https://artc.example.com/#/run/art-tenant/verify-release-42?tab=logs"
+
+
+class TestVerifyMrReportingArtcConsole(TestVerifyMrReporting):
+    build_url = "https://console.example.com/k8s/ns/art-tenant/tekton.dev~v1~PipelineRun/verify-release-42"

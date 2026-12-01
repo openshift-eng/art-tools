@@ -181,9 +181,7 @@ class StageTestingPipeline:
 @click.option(
     "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
 )
-@click.option(
-    "--report-to-mr", is_flag=True, default=False, help="Post this Jenkins build link to the shipment MR at startup."
-)
+@click.option("--report-to-mr", is_flag=True, default=False, help="Post this run link to the shipment MR at startup.")
 @pass_runtime
 @click_coroutine
 async def verify_stage_testing_cli(

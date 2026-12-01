@@ -125,7 +125,7 @@ class VerifyAdvisoryTransitionPipeline:
     "--report-to-mr",
     is_flag=True,
     default=False,
-    help="Post this Jenkins build link to the shipment MR after success or an error.",
+    help="Post this run link to the shipment MR after success or an error.",
 )
 @pass_runtime
 @click_coroutine
