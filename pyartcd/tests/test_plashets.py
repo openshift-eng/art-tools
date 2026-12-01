@@ -821,3 +821,122 @@ class TestCleanupScriptEmbargoProtection(unittest.TestCase):
             # The two most recent revisions are always kept.
             self.assertTrue(revs['202503010000'].is_dir())
             self.assertTrue(revs['202504010000'].is_dir())
+
+
+def _golang_group_config():
+    return {
+        "assemblies": {"enabled": True},
+        "arches": ["x86_64"],
+        "vars": {"MAJOR": "4", "MINOR": "22"},
+        "signing_advisory": "0",
+        "repos": {"rhel-8-golang-rpms": {}, "rhel-9-golang-rpms": {}, "rhel-9-6-baseos-rpms": {}},
+    }
+
+
+class TestGolangOverridePlashets(unittest.IsolatedAsyncioTestCase):
+    async def _build(self, group="golang", group_config=None, **kwargs):
+        with (
+            patch(
+                'pyartcd.plashets.util.load_group_config',
+                new_callable=AsyncMock,
+                return_value=group_config or _golang_group_config(),
+            ),
+            patch('pyartcd.plashets.util.get_signing_mode', new_callable=AsyncMock, return_value='signed'),
+            patch(
+                'pyartcd.plashets.build_plashet_from_tags',
+                new_callable=AsyncMock,
+                side_effect=lambda **kw: f"/working/{kw['base_dir']}/{kw['name']}",
+            ) as build_from_tags,
+            patch('pyartcd.plashets.create_latest_symlink', new=MagicMock(return_value='/working/latest')),
+            patch('pyartcd.plashets.copy_to_remote', new_callable=AsyncMock) as copy_remote,
+            patch('pyartcd.plashets.PLASHET_REMOTES', new=[{'host': 'remote-host'}]),
+            patch('pyartcd.plashets.run_cleanup_script', new_callable=AsyncMock),
+        ):
+            await build_plashets(group=group, release='202612010000.p?', assembly='stream', version='4.22', **kwargs)
+        return build_from_tags, copy_remote
+
+    async def test_override_nvrs_publish_under_go_scoped_slug(self):
+        build_from_tags, copy_remote = await self._build(
+            repos=['rhel-9-golang-rpms'], override_nvrs=['golang-1.25.14-4.el9_6']
+        )
+
+        kwargs = build_from_tags.await_args.kwargs
+        self.assertEqual(kwargs['base_dir'], Path('plashet-working', '4.22/stream/golang-1.25-el9'))
+        self.assertEqual(kwargs['override_nvrs'], ['golang-1.25.14-4.el9_6'])
+        self.assertEqual(kwargs['tag_pvs'], (('rhaos-4.22-rhel-9-override', 'OSE-4.22-RHEL-9'),))
+        self.assertEqual(
+            copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-1.25-el9')
+        )
+
+    async def test_without_override_nvrs_keeps_shared_slug(self):
+        build_from_tags, copy_remote = await self._build(repos=['rhel-9-golang-rpms'])
+
+        kwargs = build_from_tags.await_args.kwargs
+        self.assertEqual(kwargs['base_dir'], Path('plashet-working', '4.22/stream/golang-el9'))
+        self.assertIsNone(kwargs['override_nvrs'])
+        self.assertEqual(copy_remote.await_args.args[2], Path('/mnt/data/pub/RHOCP/plashets/4.22/stream/golang-el9'))
+
+    async def test_override_nvrs_only_reach_their_rhel_version(self):
+        build_from_tags, _ = await self._build(
+            repos=['rhel-8-golang-rpms', 'rhel-9-golang-rpms'],
+            override_nvrs=['golang-1.25.14-4.el8_10', 'golang-1.25.14-4.el9_6'],
+        )
+
+        calls = {call.kwargs['base_dir'].name: call.kwargs['override_nvrs'] for call in build_from_tags.await_args_list}
+        self.assertEqual(
+            calls,
+            {'golang-1.25-el8': ['golang-1.25.14-4.el8_10'], 'golang-1.25-el9': ['golang-1.25.14-4.el9_6']},
+        )
+
+    async def test_override_nvrs_without_repos_filter_skips_non_matching_el(self):
+        build_from_tags, _ = await self._build(override_nvrs=['golang-1.25.14-4.el9_6'])
+
+        calls = {call.kwargs['base_dir'].name for call in build_from_tags.await_args_list}
+        self.assertEqual(calls, {'golang-1.25-el9'})
+
+    async def test_override_nvrs_reject_mixed_go_versions(self):
+        with self.assertRaisesRegex(ValueError, "exactly one major.minor"):
+            await self._build(
+                repos=['rhel-8-golang-rpms', 'rhel-9-golang-rpms'],
+                override_nvrs=['golang-1.25.14-4.el8_10', 'golang-1.26.10-1.el9_8'],
+            )
+
+    async def test_override_nvrs_require_a_golang_build(self):
+        with self.assertRaisesRegex(ValueError, "exactly one major.minor"):
+            await self._build(repos=['rhel-9-golang-rpms'], override_nvrs=['goversioninfo-1.4.0-1.el9'])
+
+    async def test_override_nvrs_rejected_for_non_golang_group(self):
+        with self.assertRaisesRegex(ValueError, "only supported for the golang group"):
+            await self._build(group='openshift-4.22', override_nvrs=['golang-1.25.14-4.el9_6'])
+
+    async def test_override_nvrs_rejected_for_new_style_repo_config(self):
+        with self.assertRaisesRegex(ValueError, "old-style plashet configs"):
+            await self._build(group_config=_group_config(), override_nvrs=['golang-1.25.14-4.el9_6'])
+
+
+class TestBuildPlashetFromTagsReplace(unittest.IsolatedAsyncioTestCase):
+    async def test_override_nvrs_become_replace_args(self):
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch('pyartcd.plashets.exectools.cmd_assert_async', new_callable=AsyncMock) as cmd_assert,
+        ):
+            await build_plashet_from_tags(
+                group_param='golang',
+                assembly='stream',
+                base_dir=tmpdir,
+                name='2026-12/202612010000',
+                arches=['x86_64'],
+                include_embargoed=False,
+                signing_mode='signed',
+                signing_advisory=0,
+                tag_pvs=(('rhaos-4.22-rhel-9-override', 'OSE-4.22-RHEL-9'),),
+                embargoed_tags=[],
+                include_previous_packages=[],
+                version='4.22',
+                override_nvrs=['golang-1.25.14-4.el9_6'],
+            )
+
+        cmd = cmd_assert.await_args.args[0]
+        from_tags = cmd.index('from-tags')
+        self.assertEqual(cmd[cmd.index('--replace') :][:2], ['--replace', 'golang-1.25.14-4.el9_6'])
+        self.assertGreater(cmd.index('--replace'), from_tags)
