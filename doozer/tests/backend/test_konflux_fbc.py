@@ -685,6 +685,12 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
             {"schema": "olm.package", "name": "test-package", "defaultChannel": "test-default-channel"},
             {
                 "schema": "olm.channel",
+                "name": "test-default-channel",
+                "package": "test-package",
+                "entries": [{"name": "test-bundle-name.1.0.0"}],
+            },
+            {
+                "schema": "olm.channel",
                 "name": "test-channel",
                 "package": "test-package",
                 "entries": [
@@ -757,6 +763,10 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
         result_catalog_blobs = list(yaml.load_all(result_catalog_file))
         result_catalog_blobs = self.rebaser._catagorize_catalog_blobs(result_catalog_blobs)
         self.assertEqual(result_catalog_blobs.keys(), {"test-package"})
+        self.assertEqual(
+            result_catalog_blobs['test-package']['olm.channel']['test-default-channel']['entries'],
+            [{'name': 'test-bundle-name.1.0.0'}],
+        )
         # Skips-only LP channel: accumulate skips onto new head, do NOT invent replaces
         self.assertEqual(
             result_catalog_blobs["test-package"]["olm.channel"]["test-channel"]["entries"],

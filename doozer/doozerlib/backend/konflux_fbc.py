@@ -1586,6 +1586,10 @@ class KonfluxFbcRebaser:
                 resolved_default = self._resolve_default_channel(all_channel_names, default_channel_name)
             if resolved_default not in package_channels:
                 raise ValueError(f"Default channel {resolved_default!r} not found in catalog for package {olm_package}")
+            if not package_channels[resolved_default].get('entries'):
+                raise ValueError(
+                    f"Default channel {resolved_default!r} has no bundles in catalog for package {olm_package}"
+                )
             if package_blob.get("defaultChannel") != resolved_default:
                 logger.info("Setting default channel to %s", resolved_default)
                 package_blob["defaultChannel"] = resolved_default

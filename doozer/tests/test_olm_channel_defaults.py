@@ -97,7 +97,24 @@ class TestEsoFbcDefaults(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             await self._check_rebase(Path(directory), '4.18', '1.1.1', 'stable-v1.1', missing_default=True)
 
-    async def _check_rebase(self, root, target, head, advertised, missing_default=False):
+    async def test_bootstrap_rejects_empty_unadvertised_default(self):
+        """A first rebase must not write the empty rolling channel created by bootstrap."""
+        with tempfile.TemporaryDirectory() as directory:
+            await self._check_rebase(Path(directory), '4.18', '1.1.1', 'stable-v1.1', bootstrap=True)
+
+    async def test_bootstrap_populates_both_advertised_channels(self):
+        """Bootstrap succeeds when the bundle advertises and populates its default."""
+        with tempfile.TemporaryDirectory() as directory:
+            await self._check_rebase(Path(directory), '4.18', '1.1.1', 'stable-v1.1,stable-v1', bootstrap=True)
+
+    async def test_existing_empty_default_fails_before_writing(self):
+        """An existing empty default is no more valid than an empty bootstrapped one."""
+        with tempfile.TemporaryDirectory() as directory:
+            await self._check_rebase(Path(directory), '4.18', '1.1.1', 'stable-v1.1', empty_default=True)
+
+    async def _check_rebase(
+        self, root, target, head, advertised, missing_default=False, bootstrap=False, empty_default=False
+    ):
         """Rebase a local ESO catalog with only external image and build operations mocked.
 
         :param root: Temporary FBC source directory
@@ -105,6 +122,8 @@ class TestEsoFbcDefaults(unittest.IsolatedAsyncioTestCase):
         :param head: Published rolling-channel head version
         :param advertised: Comma-separated bundle channel membership
         :param missing_default: Verify a missing rolling default fails without writing
+        :param bootstrap: Start without a catalog file
+        :param empty_default: Start with an empty rolling default channel
         """
         package = 'openshift-external-secrets-operator'
         old, new = f'{package}.v1.1.1', f'{package}.v1.1.2'
@@ -117,7 +136,14 @@ class TestEsoFbcDefaults(unittest.IsolatedAsyncioTestCase):
             {'schema': 'olm.bundle', 'package': package, 'name': old, 'image': 'registry.example/old@sha256:abc'},
         ]
         if not missing_default:
-            catalog.append({'schema': 'olm.channel', 'package': package, 'name': 'stable-v1', 'entries': entries})
+            catalog.append(
+                {
+                    'schema': 'olm.channel',
+                    'package': package,
+                    'name': 'stable-v1',
+                    'entries': [] if empty_default else entries,
+                }
+            )
         if head != '1.1.1':
             catalog.append(
                 {
@@ -128,10 +154,11 @@ class TestEsoFbcDefaults(unittest.IsolatedAsyncioTestCase):
                 }
             )
         path = root / 'catalog' / package / 'catalog.yaml'
-        path.parent.mkdir(parents=True)
-        with path.open('w') as f:
-            opm.yaml.dump_all(catalog, f)
-        original = path.read_text()
+        if not bootstrap:
+            path.parent.mkdir(parents=True)
+            with path.open('w') as f:
+                opm.yaml.dump_all(catalog, f)
+        original = path.read_text() if path.exists() else None
         rebaser = KonfluxFbcRebaser(
             base_dir=root,
             group='external-secrets-1.1',
@@ -179,12 +206,12 @@ class TestEsoFbcDefaults(unittest.IsolatedAsyncioTestCase):
             patch('doozerlib.opm.generate_dockerfile', new_callable=AsyncMock),
             patch('doozerlib.backend.konflux_fbc.DockerfileParser'),
         ):
-            if missing_default:
-                with self.assertRaisesRegex(ValueError, 'Default channel.*stable-v1.*not found'):
+            if missing_default or empty_default or (bootstrap and 'stable-v1' not in advertised.split(',')):
+                with self.assertRaisesRegex(ValueError, 'Default channel.*stable-v1.*(not found|has no bundles)'):
                     await rebaser._rebase_dir(
                         metadata, SimpleNamespace(local_dir=root), build, '1.1.2', '1', logging.getLogger(__name__)
                     )
-                self.assertEqual(path.read_text(), original)
+                self.assertEqual(path.read_text() if path.exists() else None, original)
                 return
             await rebaser._rebase_dir(
                 metadata, SimpleNamespace(local_dir=root), build, '1.1.2', '1', logging.getLogger(__name__)

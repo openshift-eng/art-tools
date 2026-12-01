@@ -29,12 +29,16 @@ The layered-product FBC rebaser then applies the catalog's default policy:
   `stable-v8.2` retain the same protection. Other major-only families such as
   `release-5` retain their existing version-selection behavior.
 
-The selected default must exist in the resulting catalog. A missing default
-raises an error before the updated catalog is written; it does not create an
-empty channel or implicitly add the bundle to the default channel. The unified
-FBC merger uses the same resolver and retains its missing/ambiguous-default
-checks. OpenShift groups retain their direct default selection rather than
-the layered-product highest-version policy.
+The selected default must exist and contain bundles in the resulting catalog.
+A missing or empty default raises an error before the updated catalog is
+written; it does not create an empty channel or implicitly add the bundle to
+the default channel. The unified FBC merger uses the same resolver.
+Unanimous incoming rolling defaults may
+restore a baseline pinned to a minor in the same major (for example,
+`stable-v1.1` to `stable-v1`). Conflicting incoming defaults, unrelated baseline
+policies, and missing or empty selected defaults still fail. OpenShift groups
+retain their direct default selection rather than the layered-product
+highest-version policy.
 
 For example, ESO 1.1.2 advertising both `stable-v1` and `stable-v1.1` is added
 to both. The minor-specific channel advances normally; the rolling channel

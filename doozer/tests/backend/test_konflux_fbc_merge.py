@@ -136,6 +136,67 @@ class TestMergeLayeredCatalogs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Ambiguous default channel'):
             merge_layered_catalogs(self.baseline, [self.first])
 
+    def test_restores_rolling_default_from_minor_pinned_baseline(self):
+        """Unanimous incoming rolling defaults can repair the old minor-pinning behavior."""
+        for previous in ('stable-v1.1', 'stable-v1.3'):
+            with self.subTest(previous=previous):
+                baseline = copy.deepcopy(self.baseline)
+                baseline[0]['defaultChannel'] = previous
+                baseline.extend(
+                    [
+                        channel(previous, [{'name': 'quay.v3.17.0'}]),
+                        channel('stable-v1', [{'name': 'quay.v3.17.0'}]),
+                    ]
+                )
+                first, second = copy.deepcopy((self.first, self.second))
+                first.catalog[0]['defaultChannel'] = 'stable-v1'
+                second.catalog[0]['defaultChannel'] = 'stable-v1'
+                for inputs in ([first], [first, second], [second, first]):
+                    result = merge_layered_catalogs(baseline, inputs)
+                    self.assertEqual(
+                        next(b for b in result if b['schema'] == 'olm.package')['defaultChannel'], 'stable-v1'
+                    )
+                    self.assertIn(baseline[-1], result)
+                self.assertEqual(baseline[0]['defaultChannel'], previous)
+
+    def test_conflicting_incoming_defaults_still_fail_during_migration(self):
+        """A repair must not hide disagreement between incoming release defaults."""
+        self.baseline[0]['defaultChannel'] = 'stable-v1.1'
+        self.baseline.extend(
+            [
+                channel('stable-v1.1', [{'name': 'quay.v3.17.0'}]),
+                channel('stable-v1', [{'name': 'quay.v3.17.0'}]),
+            ]
+        )
+        self.first.catalog[0]['defaultChannel'] = 'stable-v1'
+        self.second.catalog[0]['defaultChannel'] = 'stable-v1.1'
+        with self.assertRaisesRegex(ValueError, 'Ambiguous default'):
+            merge_layered_catalogs(self.baseline, [self.first, self.second])
+
+    def test_rolling_migration_does_not_override_unrelated_baseline(self):
+        """Cross-major and unrelated baseline policies still require an explicit decision."""
+        for previous in ('stable-v2.1', 'candidate'):
+            with self.subTest(previous=previous):
+                baseline = copy.deepcopy(self.baseline)
+                baseline[0]['defaultChannel'] = previous
+                baseline.extend(
+                    [
+                        channel(previous, [{'name': 'quay.v3.17.0'}]),
+                        channel('stable-v1', [{'name': 'quay.v3.17.0'}]),
+                    ]
+                )
+                self.first.catalog[0]['defaultChannel'] = 'stable-v1'
+                with self.assertRaisesRegex(ValueError, 'Ambiguous default'):
+                    merge_layered_catalogs(baseline, [self.first])
+
+    def test_empty_rolling_default_fails(self):
+        """A default channel must have entries even if it exists in production."""
+        self.baseline[0]['defaultChannel'] = 'stable-v1'
+        self.baseline.append(channel('stable-v1', []))
+        self.first.catalog[0]['defaultChannel'] = 'stable-v1'
+        with self.assertRaisesRegex(ValueError, 'Default channel.*has no bundles'):
+            merge_layered_catalogs(self.baseline, [self.first])
+
     def test_multiple_operators_preserve_independent_history_and_defaults(self):
         other = source(
             '3.18',
