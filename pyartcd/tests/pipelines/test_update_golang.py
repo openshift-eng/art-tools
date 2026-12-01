@@ -572,7 +572,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
 
     @patch("pyartcd.pipelines.update_golang.get_github_client_for_org")
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    def test_validate_tag_builds_go_latest_accepts_matching_major_minor(self, mock_konflux_db, mock_get_github_client):
+    def test_rpm_buildroot_defaults_to_go_latest(self, mock_konflux_db, mock_get_github_client):
         """Test tag-build validation accepts a build version matching group.yml GO_LATEST major.minor"""
         mock_runtime = Mock(
             dry_run=False,
@@ -597,10 +597,73 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
         )
 
         branch, allowed_major_minors, build_major_minor = pipeline.validate_go_version_matches_group_vars("1.22.9")
-        pipeline.validate_tag_builds_go_latest(branch, allowed_major_minors, build_major_minor)
+        self.assertTrue(pipeline._should_process_rpm_builds(branch, allowed_major_minors, build_major_minor))
 
         requested_paths = [call.args[0] for call in upstream_repo.get_contents.call_args_list]
         self.assertEqual(sorted(requested_paths), ["group.yml", "group.yml", "streams.yml"])
+
+    @patch("pyartcd.pipelines.update_golang.get_github_client_for_org")
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    def test_validate_go_version_accepts_explicit_rpm_buildroot_only(self, mock_konflux_db, mock_get_github_client):
+        """A Go version used only by GO_RPM_BUILDROOT is an accepted input"""
+        mock_runtime = Mock(dry_run=False, working_dir=Path("/tmp/working"))
+        mock_runtime.new_slack_client.return_value = Mock()
+        upstream_repo = Mock()
+        upstream_repo.get_contents.return_value = Mock(
+            decoded_content=b"assemblies:\n  enabled: true\nvars:\n  GO_LATEST: 1.24\n  GO_RPM_BUILDROOT: 1.26\n"
+        )
+        mock_get_github_client.return_value.get_repo.return_value = upstream_repo
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.26.5-1.el9"],
+            art_jira="ART-1234",
+            tag_builds=True,
+        )
+
+        branch, allowed_major_minors, build_major_minor = pipeline.validate_go_version_matches_group_vars("1.26.5")
+
+        self.assertEqual(build_major_minor, "1.26")
+        self.assertEqual(allowed_major_minors["GO_RPM_BUILDROOT"], "1.26")
+        self.assertTrue(pipeline._should_process_rpm_builds(branch, allowed_major_minors, build_major_minor))
+
+    @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
+    async def test_run_rpm_only_buildroot_skips_builder_images(self, mock_konflux_db, move_bugs, mock_kinit):
+        """A buildroot-only Go version tags RPMs without building images or updating streams"""
+        go_version = "1.26.5"
+        pipeline = UpdateGolangPipeline(
+            runtime=self._make_test_runtime(),
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=[f"golang-{go_version}-1.el9"],
+            art_jira="ART-25957",
+            tag_builds=True,
+            build_system="konflux",
+            skip_pr=True,
+        )
+        versions = {"GO_LATEST": "1.24", "GO_RPM_BUILDROOT": "1.26"}
+        group = {"vars": versions.copy()}
+        streams = {"rhel-9-golang": {"aliases": ["rhel-9-golang-{GO_LATEST}"], "image": "builder:v1.24"}}
+        pipeline._get_upstream_ocp_build_data_repo = Mock(return_value=Mock())
+        pipeline._load_yaml_from_repo = Mock(side_effect=[{"assemblies": {"enabled": True}}, group, streams])
+        pipeline.process_build = AsyncMock(return_value=True)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock()
+        pipeline.update_golang_streams = AsyncMock()
+
+        await pipeline.run()
+
+        pipeline.process_build.assert_awaited_once_with(9, f"golang-{go_version}-1.el9")
+        pipeline._build_golang_plashets.assert_awaited_once()
+        pipeline.get_existing_builders_konflux.assert_not_awaited()
+        pipeline.update_golang_streams.assert_not_awaited()
+        self.assertEqual(group["vars"], versions)
 
     @patch("pyartcd.pipelines.update_golang.get_github_client_for_org")
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
@@ -896,7 +959,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
     def test_validate_go_version_matches_group_vars_permits_mismatch_with_major_bump(
         self, mock_konflux_db, mock_get_github_client
     ):
-        """Test version validation permits mismatched major.minor when --major-bump is set"""
+        """Test version validation permits mismatched major.minor when --bump-go-latest is set"""
         mock_runtime = Mock(
             dry_run=False,
             working_dir=Path("/tmp/working"),
@@ -917,7 +980,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.23.1-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            major_bump=True,
+            bump_go_latest=True,
         )
 
         branch, allowed_major_minors, build_major_minor = pipeline.validate_go_version_matches_group_vars("1.23.1")
@@ -926,10 +989,8 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
 
     @patch("pyartcd.pipelines.update_golang.get_github_client_for_org")
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    def test_validate_tag_builds_go_latest_permits_mismatch_with_major_bump(
-        self, mock_konflux_db, mock_get_github_client
-    ):
-        """Test tag-build validation permits mismatched GO_LATEST when --major-bump is set"""
+    def test_legacy_rpm_buildroot_permits_mismatch_with_major_bump(self, mock_konflux_db, mock_get_github_client):
+        """Test tag-build validation permits mismatched GO_LATEST when --bump-go-latest is set"""
         mock_runtime = Mock(
             dry_run=False,
             working_dir=Path("/tmp/working"),
@@ -948,14 +1009,14 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.23.9-1.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            major_bump=True,
+            bump_go_latest=True,
         )
 
-        pipeline.validate_tag_builds_go_latest("openshift-4.16", {"GO_LATEST": "1.22"}, "1.23")
+        self.assertTrue(pipeline._should_process_rpm_builds("openshift-4.16", {"GO_LATEST": "1.22"}, "1.23"))
 
     @patch("pyartcd.pipelines.update_golang.get_github_client_for_org")
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    def test_validate_tag_builds_go_latest_rejects_go_extra_match(self, mock_konflux_db, mock_get_github_client):
+    def test_legacy_rpm_buildroot_rejects_go_extra_match(self, mock_konflux_db, mock_get_github_client):
         """Test tag-build validation still requires GO_LATEST even when GO_EXTRA matches"""
         mock_runtime = Mock(
             dry_run=False,
@@ -978,7 +1039,78 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
         )
 
         with self.assertRaisesRegex(ValueError, r"--tag-builds.*\(1\.23\).*\(1\.22\)"):
-            pipeline.validate_tag_builds_go_latest("openshift-4.16", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"}, "1.23")
+            pipeline._should_process_rpm_builds("openshift-4.16", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"}, "1.23")
+
+    @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
+    async def test_run_421_separates_rpm_buildroot_from_container_builder(self, mock_konflux_db, move_bugs, mock_kinit):
+        for go_version, tag_builds, bump_go_latest, builder_exists, error in (
+            ("1.24.13", True, False, True, r"--tag-builds.*1\.24.*GO_RPM_BUILDROOT.*1\.25"),
+            ("1.24.13", True, True, True, r"--tag-builds.*1\.24.*GO_RPM_BUILDROOT.*1\.25"),
+            ("1.24.13", False, True, True, None),
+            ("1.24.13", False, False, False, r"--external-golang-rpms"),
+            ("1.25.14", True, False, True, None),
+        ):
+            with self.subTest(
+                go=go_version, tag=tag_builds, bump_go_latest=bump_go_latest, builder_exists=builder_exists
+            ):
+                go_nvr = f"golang-{go_version}-2.el9"
+                pipeline = UpdateGolangPipeline(
+                    runtime=self._make_test_runtime(),
+                    ocp_version="4.21",
+                    cves=None,
+                    force_update_tracker=False,
+                    go_nvrs=[go_nvr],
+                    art_jira="ART-25957",
+                    tag_builds=tag_builds,
+                    bump_go_latest=bump_go_latest,
+                    build_system="konflux",
+                    skip_pr=True,
+                )
+                versions = {"GO_LATEST": "1.24", "GO_EXTRA": "1.25", "GO_RPM_BUILDROOT": "1.25"}
+                group = {"vars": versions.copy()}
+                default_builder = "registry.example.com/golang-builder:v1.24.12-el9"
+                extra_builder = "registry.example.com/golang-builder:v1.25.13-el9"
+                streams = {
+                    "rhel-9-golang": {"aliases": ["rhel-9-golang-{GO_LATEST}"], "image": default_builder},
+                    "rhel-9-golang-1.25": {"image": extra_builder},
+                }
+                pipeline._get_upstream_ocp_build_data_repo = Mock(return_value=Mock())
+                pipeline._load_yaml_from_repo = Mock(side_effect=[{"assemblies": {"enabled": True}}, group, streams])
+                pipeline.process_build = AsyncMock(return_value=True)
+                pipeline._build_golang_plashets = AsyncMock()
+                pipeline._rebase_and_build_konflux = AsyncMock()
+                record = Mock(nvr=f"openshift-golang-builder-container-v{go_version}-202611241834.p2.gfa5e690.el9")
+                pipeline.get_existing_builders_konflux = AsyncMock(return_value={9: record} if builder_exists else {})
+
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        await pipeline.run()
+                else:
+                    await pipeline.run()
+
+                if go_version == "1.25.14":
+                    pipeline.process_build.assert_awaited_once_with(9, go_nvr)
+                    pipeline._build_golang_plashets.assert_awaited_once()
+                else:
+                    pipeline.process_build.assert_not_awaited()
+                    pipeline._build_golang_plashets.assert_not_awaited()
+                pipeline._rebase_and_build_konflux.assert_not_awaited()
+
+                if error and tag_builds:
+                    pipeline.get_existing_builders_konflux.assert_not_awaited()
+                else:
+                    pipeline.get_existing_builders_konflux.assert_awaited_once_with({9: go_nvr}, go_version)
+                self.assertEqual(group["vars"], versions)
+                new_builder = f"registry.redhat.io/openshift/golang-builder:{record.nvr}"
+                self.assertEqual(
+                    streams["rhel-9-golang"]["image"], default_builder if error or tag_builds else new_builder
+                )
+                self.assertEqual(
+                    streams["rhel-9-golang-1.25"]["image"], new_builder if not error and tag_builds else extra_builder
+                )
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     def test_brew_login_when_logged_out(self, mock_konflux_db):
@@ -1175,7 +1307,6 @@ repos:
         pipeline.validate_go_version_matches_group_vars = Mock(
             return_value=("openshift-4.16", {"GO_LATEST": "1.25"}, "1.25")
         )
-        pipeline.validate_tag_builds_go_latest = Mock()
         pipeline.process_build = AsyncMock(return_value=True)
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.get_existing_builders_brew = Mock(
@@ -1355,7 +1486,7 @@ repos:
         pipeline.verify_golang_builder_repo = Mock()
         pipeline._rebase_and_build_konflux = AsyncMock()
 
-        with self.assertRaisesRegex(ValueError, "Cannot build missing non-GO_LATEST"):
+        with self.assertRaisesRegex(ValueError, "Cannot build missing golang builder image"):
             await pipeline.run()
 
         pipeline.process_build.assert_not_awaited()
@@ -3090,7 +3221,7 @@ class TestUpdateGolangStreamsFloatingTags(IsolatedAsyncioTestCase):
         pipeline._branch_content = branch_content
         pipeline.data_path = None
         pipeline.skip_pr = True
-        pipeline.major_bump = True
+        pipeline.bump_go_latest = True
 
         # New floating pullspecs for go 1.23 (full pullspecs, as _get_builder_pullspec emits them)
         new_float23_el9 = 'registry.redhat.io/openshift/golang-builder:golang-builder-v1.23-rhel9'

@@ -8,7 +8,7 @@ from artcommonlib import exectools
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
-from pyartcd.verify_common import notify_verify_result
+from pyartcd.verify_common import notify_verify_result, report_verify_job_link
 
 LOGGER = logging.getLogger(__name__)
 
@@ -121,6 +121,7 @@ class VerifyCdnPushPipeline:
 @click.option(
     "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
 )
+@click.option("--report-to-mr", is_flag=True, default=False, help="Post this run link to the shipment MR at startup.")
 @pass_runtime
 @click_coroutine
 async def verify_cdn_push_cli(
@@ -130,6 +131,7 @@ async def verify_cdn_push_cli(
     poll_interval: int,
     timeout: int,
     report_to_slack: bool,
+    report_to_mr: bool,
 ):
     """Push advisories to CDN staging and poll until all pushes complete.
 
@@ -140,6 +142,8 @@ async def verify_cdn_push_cli(
     Handles blocking/dependency advisories automatically — advisories that
     depend on others being pushed first are retried on each poll iteration.
     """
+    if report_to_mr:
+        await report_verify_job_link(runtime, version, assembly, job_name="verify-cdn-push")
     try:
         pipeline = VerifyCdnPushPipeline(
             runtime=runtime,
