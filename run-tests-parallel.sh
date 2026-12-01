@@ -31,7 +31,7 @@ for pkg in "${packages[@]}"; do
     if [ -n "${ARTIFACT_DIR:-}" ]; then
         pytest_args+=("--junitxml=$ARTIFACT_DIR/junit-$pkg.xml")
     fi
-    uv run pytest --verbose --color=no "${pytest_args[@]}" "$pkg/tests/" > "$tmpdir/$pkg.out" 2>&1 &
+    uv run pytest --verbose --color=no ${pytest_args[@]+"${pytest_args[@]}"} "$pkg/tests/" > "$tmpdir/$pkg.out" 2>&1 &
     pids+=($!)
 done
 

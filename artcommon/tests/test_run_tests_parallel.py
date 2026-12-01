@@ -59,11 +59,11 @@ print('1 passed in 0.01s')
     assert {path.name for path in invocations.iterdir()} == set(PACKAGES)
     for package in PACKAGES:
         args = json.loads((invocations / package).read_text())
-        assert args[:3] == ['run', 'pytest', '--verbose']
-        assert f'{package}/tests/' in args
+        expected_args = ['run', 'pytest', '--verbose', '--color=no']
         if collect_artifacts:
+            expected_args.append(f'--junitxml={artifacts}/junit-{package}.xml')
             assert (artifacts / f'junit-{package}.xml').is_file()
-        else:
-            assert not any(arg.startswith('--junitxml') for arg in args)
+        expected_args.append(f'{package}/tests/')
+        assert args == expected_args
     if failed_package:
         assert f'FAILED: stand-in failure for {failed_package}' in result.stdout
