@@ -13,7 +13,9 @@ from pyartcd.pipelines.binaries_cdn_release import (
     BinariesCdnReleasePipeline,
     binaries_cdn_enabled,
     cgw_version_name,
+    parse_binary_dockerfile_arg_defaults,
     parse_binary_dockerfile_parents,
+    release_build_arg_overrides,
     rpa_product_version_names,
 )
 
@@ -36,8 +38,32 @@ REBASED_DOCKERFILE = (
         for prefix, tag in PREFIX_TAG.items()
         for arch, goarch in ARCHES.items()
     )
-    + "\nFROM art_amd64 AS packer\nRUN bash /work/package.sh\nFROM registry.redhat.io/rhel9-8-els/rhel-minimal:latest\n"
+    + "\nARG RELEASE_VERSION=4.22.18\n"
+    + "FROM art_amd64 AS packer\nRUN bash /work/package.sh\nFROM registry.redhat.io/rhel9-8-els/rhel-minimal:latest\n"
 )
+
+
+def _attestation(build_args=None, build_args_file="", pipeline_build_args=None, pipeline_build_args_file=""):
+    task = {"name": "build-images", "invocation": {"parameters": {}}}
+    if build_args is not None:
+        task["invocation"]["parameters"]["BUILD_ARGS"] = build_args
+    if build_args_file:
+        task["invocation"]["parameters"]["BUILD_ARGS_FILES"] = [build_args_file]
+    pipeline_params = {}
+    if pipeline_build_args is not None:
+        pipeline_params["build-args"] = pipeline_build_args
+    if pipeline_build_args_file:
+        pipeline_params["build-args-file"] = pipeline_build_args_file
+    return {
+        "predicateType": "https://slsa.dev/provenance/v0.2",
+        "predicate": {
+            "invocation": {"parameters": pipeline_params},
+            "buildConfig": {"tasks": [task]},
+        },
+    }
+
+
+CLEAN_ATTESTATION = _attestation(build_args=[], pipeline_build_args=[])
 
 RPA_TEMPLATE = """---
 kind: ReleasePlanAdmission
@@ -108,6 +134,83 @@ class TestHelpers(TestCase):
             pipeline.verify_parents(REBASED_DOCKERFILE, EXPECTED_PARENTS)
             with self.assertRaises(RuntimeError):
                 pipeline.verify_parents(REBASED_DOCKERFILE, wrong)
+
+    def test_parse_binary_dockerfile_arg_defaults_reads_consistent_values(self):
+        text = "ARG RELEASE_VERSION=4.22.18\nFROM a AS b\nARG RELEASE_VERSION=4.22.18\nARG DIGEST_MULTI=sha256:m\n"
+        self.assertEqual(
+            parse_binary_dockerfile_arg_defaults(text, ["RELEASE_VERSION", "DIGEST_MULTI"]),
+            {"RELEASE_VERSION": "4.22.18", "DIGEST_MULTI": "sha256:m"},
+        )
+        self.assertEqual(parse_binary_dockerfile_arg_defaults(text, ["DIGEST_X86_64"]), {})
+
+    def test_parse_binary_dockerfile_arg_defaults_rejects_inconsistent_values(self):
+        text = "ARG RELEASE_VERSION=4.22.18\nARG RELEASE_VERSION=4.22.17\n"
+        with self.assertRaises(ValueError):
+            parse_binary_dockerfile_arg_defaults(text, ["RELEASE_VERSION"])
+
+    def test_verify_release_values_passes_when_arg_defaults_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _pipeline(tmp).verify_release_values(
+                "ARG RELEASE_VERSION=4.22.18\nARG DIGEST_MULTI=sha256:m\n",
+                ["RELEASE_VERSION=4.22.18", "DIGEST_MULTI=sha256:m"],
+            )
+
+    def test_verify_release_values_fails_on_missing_arg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                _pipeline(tmp).verify_release_values("FROM a AS b\n", ["RELEASE_VERSION=4.22.18"])
+
+    def test_verify_release_values_fails_on_mismatched_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RuntimeError):
+                _pipeline(tmp).verify_release_values("ARG RELEASE_VERSION=4.22.17\n", ["RELEASE_VERSION=4.22.18"])
+
+    def test_release_build_arg_overrides_passes_when_build_args_are_empty(self):
+        self.assertEqual(release_build_arg_overrides(CLEAN_ATTESTATION, ["RELEASE_VERSION"]), [])
+
+    def test_release_build_arg_overrides_rejects_task_level_override(self):
+        attestation = _attestation(build_args=["RELEASE_VERSION=4.22.17"], pipeline_build_args=[])
+        self.assertEqual(release_build_arg_overrides(attestation, ["RELEASE_VERSION"]), ["RELEASE_VERSION=4.22.17"])
+
+    def test_release_build_arg_overrides_rejects_pipeline_level_override(self):
+        attestation = _attestation(build_args=[], pipeline_build_args=["DIGEST_X86_64=sha256:" + "1" * 64])
+        overrides = release_build_arg_overrides(attestation, ["DIGEST_X86_64"])
+        self.assertEqual(overrides, ["DIGEST_X86_64=sha256:" + "1" * 64])
+
+    def test_release_build_arg_overrides_ignores_unrelated_keys(self):
+        attestation = _attestation(build_args=["SOME_OTHER_ARG=1"], pipeline_build_args=[])
+        self.assertEqual(release_build_arg_overrides(attestation, ["RELEASE_VERSION"]), [])
+
+    def test_release_build_arg_overrides_rejects_nonempty_build_args_file(self):
+        attestation = _attestation(build_args=[], build_args_file="s3://x/args.env", pipeline_build_args=[])
+        overrides = release_build_arg_overrides(attestation, ["RELEASE_VERSION"])
+        self.assertEqual(overrides, ["BUILD_ARGS_FILES=s3://x/args.env"])
+
+    def test_release_build_arg_overrides_ignores_empty_build_args_file_default(self):
+        attestation = _attestation(build_args=[], pipeline_build_args=[], pipeline_build_args_file="")
+        self.assertEqual(release_build_arg_overrides(attestation, ["RELEASE_VERSION"]), [])
+
+    def test_release_build_arg_overrides_rejects_non_v02_predicate(self):
+        attestation = _attestation(build_args=[])
+        attestation["predicateType"] = "https://slsa.dev/provenance/v1"
+        with self.assertRaises(ValueError):
+            release_build_arg_overrides(attestation, ["RELEASE_VERSION"])
+
+    def test_release_build_arg_overrides_rejects_missing_tasks(self):
+        attestation = {"predicateType": "https://slsa.dev/provenance/v0.2", "predicate": {}}
+        with self.assertRaises(ValueError):
+            release_build_arg_overrides(attestation, ["RELEASE_VERSION"])
+
+    def test_release_build_arg_overrides_rejects_when_build_args_cannot_be_found(self):
+        attestation = {
+            "predicateType": "https://slsa.dev/provenance/v0.2",
+            "predicate": {
+                "invocation": {"parameters": {}},
+                "buildConfig": {"tasks": [{"invocation": {"parameters": {}}}]},
+            },
+        }
+        with self.assertRaises(ValueError):
+            release_build_arg_overrides(attestation, ["RELEASE_VERSION"])
 
     def test_binaries_profiles(self):
         self.assertEqual(sorted(BINARIES), sorted(constants.CDN_BINARIES))
@@ -372,6 +475,159 @@ class TestVerifyCgwOnboarding(TestCase):
         self._assert_read_only()
 
 
+class TestVerifyNvr(IsolatedAsyncioTestCase):
+    NVR = "openshift-install-binaries-container-v4.22.0-1.p2.assembly.4.22.18.el9"
+
+    def _record(self, **overrides):
+        record = MagicMock()
+        record.rebase_repo_url = overrides.get("rebase_repo_url", "https://github.com/openshift-priv/installer")
+        record.rebase_commitish = overrides.get("rebase_commitish", "abc123")
+        record.image_pullspec = overrides.get("image_pullspec", "quay.io/art-images@sha256:" + "0" * 64)
+        return record
+
+    async def test_rejects_nvr_built_for_a_different_assembly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            with self.assertRaises(RuntimeError) as ctx:
+                await pipeline.verify_nvr(
+                    "openshift-install-binaries-container-v4.22.0-1.p2.assembly.4.22.17.el9",
+                    ["RELEASE_VERSION=4.22.18"],
+                    EXPECTED_PARENTS,
+                )
+            self.assertIn("4.22.17", str(ctx.exception))
+            self.assertIn("4.22.18", str(ctx.exception))
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_fails_closed_when_build_record_is_missing(self, konflux_db):
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            with self.assertRaises(RuntimeError) as ctx:
+                await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+            self.assertIn("Cannot verify NVR", str(ctx.exception))
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_fails_closed_when_build_record_has_no_rebase_commit(self, konflux_db):
+        record = self._record(rebase_commitish="")
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            with self.assertRaises(RuntimeError) as ctx:
+                await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+            self.assertIn("Cannot verify NVR", str(ctx.exception))
+
+    @patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=CLEAN_ATTESTATION)
+    @patch.object(icr, "KonfluxDb")
+    async def test_verifies_parents_and_release_values_from_the_rebased_dockerfile(self, konflux_db, _attest):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            pipeline._fetch_rebased_dockerfile = AsyncMock(return_value=REBASED_DOCKERFILE)
+            await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+            pipeline._fetch_rebased_dockerfile.assert_awaited_once_with(record.rebase_repo_url, record.rebase_commitish)
+
+    @patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=CLEAN_ATTESTATION)
+    @patch.object(icr, "KonfluxDb")
+    async def test_mismatched_release_values_fail_even_when_parents_match(self, konflux_db, _attest):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            pipeline._fetch_rebased_dockerfile = AsyncMock(return_value=REBASED_DOCKERFILE)
+            with self.assertRaises(RuntimeError):
+                await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.17"], EXPECTED_PARENTS)
+
+    @patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=CLEAN_ATTESTATION)
+    @patch.object(icr, "KonfluxDb")
+    async def test_mismatched_parents_fail_even_when_release_values_match(self, konflux_db, _attest):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        wrong = {arch: dict(tags) for arch, tags in EXPECTED_PARENTS.items()}
+        wrong["x86_64"]["installer"] = "sha256:" + "1" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            pipeline._fetch_rebased_dockerfile = AsyncMock(return_value=REBASED_DOCKERFILE)
+            with self.assertRaises(RuntimeError):
+                await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], wrong)
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_fails_closed_when_no_attestation_found(self, konflux_db):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        with patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipeline = _pipeline(tmp)
+                with self.assertRaises(RuntimeError) as ctx:
+                    await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+                self.assertIn("Cannot verify NVR", str(ctx.exception))
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_rejects_nvr_whose_build_args_override_a_release_value(self, konflux_db):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        overridden = _attestation(build_args=["DIGEST_X86_64=sha256:" + "9" * 64], pipeline_build_args=[])
+        with patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=overridden):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipeline = _pipeline(tmp)
+                pipeline._fetch_rebased_dockerfile = AsyncMock(return_value=REBASED_DOCKERFILE)
+                with self.assertRaises(RuntimeError) as ctx:
+                    await pipeline.verify_nvr(
+                        self.NVR, ["RELEASE_VERSION=4.22.18", "DIGEST_X86_64=sha256:" + "0" * 64], EXPECTED_PARENTS
+                    )
+                self.assertIn("DIGEST_X86_64", str(ctx.exception))
+                pipeline._fetch_rebased_dockerfile.assert_not_awaited()
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_rejects_nvr_whose_build_args_file_is_set(self, konflux_db):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        overridden = _attestation(build_args=[], build_args_file="s3://bucket/args.env", pipeline_build_args=[])
+        with patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=overridden):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipeline = _pipeline(tmp)
+                with self.assertRaises(RuntimeError):
+                    await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+
+    @patch.object(icr, "KonfluxDb")
+    async def test_rejects_nvr_whose_build_args_cannot_be_determined(self, konflux_db):
+        record = self._record()
+        konflux_db.return_value.get_build_record_by_nvr = AsyncMock(return_value=record)
+        no_build_args = {
+            "predicateType": "https://slsa.dev/provenance/v0.2",
+            "predicate": {
+                "invocation": {"parameters": {}},
+                "buildConfig": {"tasks": [{"invocation": {"parameters": {}}}]},
+            },
+        }
+        with patch.object(icr, "fetch_slsa_attestation", new_callable=AsyncMock, return_value=no_build_args):
+            with tempfile.TemporaryDirectory() as tmp:
+                pipeline = _pipeline(tmp)
+                with self.assertRaises(RuntimeError) as ctx:
+                    await pipeline.verify_nvr(self.NVR, ["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS)
+                self.assertIn("Cannot verify NVR", str(ctx.exception))
+
+    async def test_fetch_rebased_dockerfile_rejects_non_github_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            with self.assertRaises(RuntimeError):
+                await pipeline._fetch_rebased_dockerfile("https://gitlab.cee.redhat.com/x/y", "abc123")
+
+    @patch.object(icr, "get_github_client_for_org")
+    async def test_fetch_rebased_dockerfile_reads_dockerfile_at_commit(self, get_client):
+        content_file = MagicMock()
+        content_file.decoded_content = REBASED_DOCKERFILE.encode()
+        repo_obj = MagicMock()
+        repo_obj.get_contents.return_value = content_file
+        get_client.return_value.get_repo.return_value = repo_obj
+        with tempfile.TemporaryDirectory() as tmp:
+            pipeline = _pipeline(tmp)
+            text = await pipeline._fetch_rebased_dockerfile("https://github.com/openshift-priv/installer", "abc123")
+        self.assertEqual(text, REBASED_DOCKERFILE)
+        get_client.assert_called_once_with("openshift-priv")
+        repo_obj.get_contents.assert_called_once_with("Dockerfile", ref="abc123")
+
+
 class TestRun(IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -384,6 +640,12 @@ class TestRun(IsolatedAsyncioTestCase):
             "multi_arch": {"enabled": False},
             "binaries": {"cdn": {"enabled": True}},
         }
+        self.load_releases_config = self.enterContext(
+            patch.object(icr.util, "load_releases_config", new_callable=AsyncMock)
+        )
+        self.load_releases_config.return_value = {"releases": {"4.22.18": {}}}
+        self.get_assembly_type = self.enterContext(patch.object(icr.util, "get_assembly_type"))
+        self.get_assembly_type.return_value = icr.AssemblyTypes.STANDARD
 
     async def test_noop_when_binary_not_configured(self):
         pipeline = _pipeline(self.tmp.name)
@@ -467,6 +729,19 @@ class TestRun(IsolatedAsyncioTestCase):
         pipeline.verify_cgw_onboarding.assert_not_called()
         self.binary.assert_not_called()
 
+    async def test_release_value_mismatch_stops_before_release(self):
+        pipeline = _pipeline(self.tmp.name)
+        df = Path(self.tmp.name, "Dockerfile")
+        df.write_text(REBASED_DOCKERFILE)
+        pipeline.binary_configured = AsyncMock(return_value=True)
+        pipeline.collect_release_values = AsyncMock(return_value=(["RELEASE_VERSION=4.22.17"], EXPECTED_PARENTS))
+        pipeline.build_binary = AsyncMock(return_value={"nvrs": "x-1-1.el9", "dockerfile": str(df)})
+        pipeline.verify_cgw_onboarding = MagicMock()
+        with self.assertRaises(RuntimeError):
+            await pipeline.run()
+        pipeline.verify_cgw_onboarding.assert_not_called()
+        self.binary.assert_not_called()
+
     async def test_given_nvr_skips_build_and_dev_preview_uses_dev_preview_plans(self):
         pipeline = _pipeline(
             self.tmp.name,
@@ -478,9 +753,13 @@ class TestRun(IsolatedAsyncioTestCase):
         pipeline.binary_configured = AsyncMock(return_value=True)
         pipeline.collect_release_values = AsyncMock(return_value=(["RELEASE_VERSION=5.0.0-ec.6"], {}))
         pipeline.build_binary = AsyncMock()
+        pipeline.verify_nvr = AsyncMock()
         pipeline.verify_cgw_onboarding = MagicMock()
         await pipeline.run()
         pipeline.build_binary.assert_not_awaited()
+        pipeline.verify_nvr.assert_awaited_once_with(
+            "openshift-install-binaries-container-v5.0.0-1.p2.assembly.ec.6.el9", ["RELEASE_VERSION=5.0.0-ec.6"], {}
+        )
         pipeline.verify_cgw_onboarding.assert_called_once_with()
         kwargs = self.binary.call_args.kwargs
         self.assertEqual(kwargs["release_plan_key"], "openshift-5-0-binaries-dev-preview")
@@ -492,6 +771,7 @@ class TestRun(IsolatedAsyncioTestCase):
         )
         pipeline.binary_configured = AsyncMock(return_value=True)
         pipeline.collect_release_values = AsyncMock(return_value=([], {}))
+        pipeline.verify_nvr = AsyncMock()
         pipeline.verify_cgw_onboarding = MagicMock()
         await pipeline.run()
         pipeline.verify_cgw_onboarding.assert_not_called()
@@ -503,9 +783,23 @@ class TestRun(IsolatedAsyncioTestCase):
         )
         pipeline.binary_configured = AsyncMock(return_value=True)
         pipeline.collect_release_values = AsyncMock(return_value=([], {}))
+        pipeline.verify_nvr = AsyncMock()
         pipeline.verify_cgw_onboarding = MagicMock(side_effect=RuntimeError("openshift-4.22 is not onboarded"))
         with self.assertRaises(RuntimeError):
             await pipeline.run()
+        self.binary.assert_not_called()
+
+    async def test_nvr_not_verified_stops_before_onboarding(self):
+        pipeline = _pipeline(
+            self.tmp.name, nvr="openshift-install-binaries-container-v4.22.0-1.p2.assembly.4.22.18.el9"
+        )
+        pipeline.binary_configured = AsyncMock(return_value=True)
+        pipeline.collect_release_values = AsyncMock(return_value=(["RELEASE_VERSION=4.22.18"], EXPECTED_PARENTS))
+        pipeline.verify_nvr = AsyncMock(side_effect=RuntimeError("parents do not match"))
+        pipeline.verify_cgw_onboarding = MagicMock()
+        with self.assertRaises(RuntimeError):
+            await pipeline.run()
+        pipeline.verify_cgw_onboarding.assert_not_called()
         self.binary.assert_not_called()
 
     async def test_dry_run_without_nvr_checks_onboarding_then_stops(self):
@@ -519,6 +813,31 @@ class TestRun(IsolatedAsyncioTestCase):
         pipeline.verify_cgw_onboarding.assert_called_once_with()
         self.binary.assert_not_called()
 
+    async def test_skips_custom_assembly_before_any_build(self):
+        self.get_assembly_type.return_value = icr.AssemblyTypes.CUSTOM
+        pipeline = _pipeline(self.tmp.name)
+        pipeline.binary_configured = AsyncMock()
+        pipeline.build_binary = AsyncMock()
+        await pipeline.run()
+        pipeline.binary_configured.assert_not_awaited()
+        pipeline.build_binary.assert_not_awaited()
+        self.binary.assert_not_called()
+
+    async def test_fails_when_releases_config_cannot_be_loaded(self):
+        self.load_releases_config.return_value = None
+        pipeline = _pipeline(self.tmp.name)
+        pipeline.binary_configured = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "cannot tell whether"):
+            await pipeline.run()
+        self.get_assembly_type.assert_not_called()
+        pipeline.binary_configured.assert_not_awaited()
+
+    async def test_assembly_type_lookup_uses_data_gitref(self):
+        pipeline = _pipeline(self.tmp.name, data_gitref="my-branch")
+        pipeline.binary_configured = AsyncMock(return_value=False)
+        await pipeline.run()
+        self.load_releases_config.assert_awaited_once_with("openshift-4.22@my-branch", data_path=pipeline.data_path)
+
     async def test_dry_run_with_nvr_checks_onboarding_and_runs_shipment_dry(self):
         pipeline = _pipeline(
             self.tmp.name,
@@ -527,8 +846,10 @@ class TestRun(IsolatedAsyncioTestCase):
         )
         pipeline.binary_configured = AsyncMock(return_value=True)
         pipeline.collect_release_values = AsyncMock(return_value=([], {}))
+        pipeline.verify_nvr = AsyncMock()
         pipeline.verify_cgw_onboarding = MagicMock()
         await pipeline.run()
+        pipeline.verify_nvr.assert_awaited_once()
         pipeline.verify_cgw_onboarding.assert_called_once_with()
         self.assertTrue(self.binary.call_args.kwargs["runtime"].dry_run)
         self.binary.return_value.run.assert_awaited_once()
