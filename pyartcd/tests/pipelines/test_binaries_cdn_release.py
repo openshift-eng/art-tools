@@ -692,6 +692,15 @@ class TestRun(IsolatedAsyncioTestCase):
         pipeline.build_binary.assert_not_awaited()
         self.binary.assert_not_called()
 
+    async def test_fails_when_releases_config_cannot_be_loaded(self):
+        self.load_releases_config.return_value = None
+        pipeline = _pipeline(self.tmp.name)
+        pipeline.binary_configured = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, "cannot tell whether"):
+            await pipeline.run()
+        self.get_assembly_type.assert_not_called()
+        pipeline.binary_configured.assert_not_awaited()
+
     async def test_assembly_type_lookup_uses_data_gitref(self):
         pipeline = _pipeline(self.tmp.name, data_gitref="my-branch")
         pipeline.binary_configured = AsyncMock(return_value=False)

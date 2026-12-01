@@ -400,6 +400,10 @@ class BinariesCdnReleasePipeline:
     async def run(self):
         group = self.group + (f"@{self.data_gitref}" if self.data_gitref else "")
         releases_config = await util.load_releases_config(group, data_path=self.data_path)
+        if releases_config is None:
+            raise RuntimeError(
+                f"Failed to load releases.yml for {group}; cannot tell whether {self.assembly} is custom"
+            )
         assembly_type = util.get_assembly_type(releases_config, self.assembly)
         if assembly_type == AssemblyTypes.CUSTOM:
             LOGGER.warning(
