@@ -472,7 +472,7 @@ class BuildMicroShiftBootcPipeline:
         async def _rebuild_needed():
             ocp_artifacts_url = next(r["url"] for r in constants.PLASHET_REMOTES if r["host"] == "ocp-artifacts")
             # check if we need to build plashet, skip if not
-            # Example https://ocp-artifacts.hosts.prod.psi.rdu2.redhat.com/pub/RHOCP/plashets/4.18/microshift/microshift-el9/latest/plashet.yml
+            # Example https://ocp-artifacts.engineering.redhat.com/pub/RHOCP/plashets/5.0/5.0.3/microshift-el9/latest/plashet.yml
             assert plashet_config.type == "plashet" and plashet_config.plashet is not None
             slug = plashet_config.plashet.slug or microshift_plashet_name
             plashet_path = f"{major}.{minor}/{self.assembly}/{slug}"

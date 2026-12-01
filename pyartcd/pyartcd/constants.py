@@ -1,6 +1,8 @@
+from artcommonlib.constants import DEFAULT_PLASHET_BASE_URL
+
 PLASHET_REMOTES = [
     {
-        'url': 'https://ocp-artifacts-art--runtime-int.apps.prod-stable-spoke1-dc-iad2.itup.redhat.com/pub/RHOCP/plashets',
+        'url': DEFAULT_PLASHET_BASE_URL,
         'host': 'ocp-artifacts',
     },
 ]
