@@ -563,10 +563,22 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             patch("artcommonlib.konflux.konflux_db.KonfluxDb", return_value=mock_konflux_db),
             patch.object(gpcli.payload_generator, "find_rhcos_payload_rpm_inconsistencies", return_value=[]),
             patch("doozerlib.cli.release_gen_payload.KonfluxBuildRecordInspector") as mock_bri_class,
+            patch("doozerlib.cli.release_gen_payload.find_embargoed_rpms") as find_embargoed,
         ):
             mock_new_bri = mock_bri_class.return_value
+            mock_new_bri.get_build_obj.return_value = matching_record
             mock_new_bri.get_nvr.return_value = matching_record.nvr
             mock_new_bri.get_image_inspector.return_value = new_image_inspector
+
+            find_embargoed.side_effect = [{"kernel-devel-5.14.0-427.50.1.el9_4"}, set()]
+            with self.assertRaises(rgp_cli.EmbargoedRpmError):
+                await gpcli._try_resolve_dtk_mismatch(
+                    [dtk_issue], rhcos_build, assembly_inspector, cross_payload_requirements
+                )
+
+            self.assertIs(gpcli.payload_entries_for_arch["x86_64"]["driver-toolkit"], old_pub_entry)
+            self.assertIs(gpcli.private_payload_entries_for_arch["x86_64"]["driver-toolkit"], old_priv_entry)
+            self.assertIs(payload_bri["driver-toolkit"], old_bri)
 
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
@@ -1300,6 +1312,35 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             e4a, (dict(ppc64le=dict(tag1=test_payload_entry)), dict(ppc64le=dict(tag1=test_payload_entry)))
         )
         self.assertEqual(gpcli.assembly_issues, ["issues", "embargo_issues"])
+
+    @patch("doozerlib.cli.release_gen_payload.find_embargoed_rpms")
+    @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_payload_entries")
+    async def test_rejects_public_payload_when_an_image_has_embargoed_rpms(self, find_entries, find_embargoed):
+        runtime = MagicMock(build_system='konflux', assembly_type=AssemblyTypes.STREAM)
+        runtime.group_config.konflux.arches = ['aarch64']
+        gpcli = rgp_cli.GenPayloadCli(exclude_arch=[], runtime=runtime)
+        public_build = Mock(
+            nvr='public-image-1.0-1.p2.el9',
+            installed_rpms=['package-1.0-1.p3.el9'],
+            installed_packages=['package-1.0-1.p3.el9'],
+            arches=['aarch64'],
+        )
+        inspector = Mock()
+        inspector.is_under_embargo.return_value = False
+        inspector.get_build_obj.return_value = public_build
+        entry = rgp_cli.PayloadEntry(
+            image_meta=Mock(distgit_key='image'),
+            build_record_inspector=inspector,
+            dest_pullspec='dummy',
+            issues=[],
+        )
+        find_entries.return_value = ({'image': entry}, [])
+        find_embargoed.return_value = {'package-1.0-1.p3.el9.aarch64'}
+
+        with self.assertRaisesRegex(rgp_cli.EmbargoedRpmError, 'package-1.0-1.p3'):
+            await gpcli.generate_payload_entries(Mock(AssemblyInspector))
+
+        self.assertIn('package-1.0-1.p3.el9.aarch64', find_embargoed.call_args.kwargs['rpm_nvras'])
 
     @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_payload_entries")
     async def test_generate_payload_entries_rhcos(self, pg_findpe_mock):
