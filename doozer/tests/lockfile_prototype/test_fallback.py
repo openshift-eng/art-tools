@@ -35,6 +35,23 @@ class TestFindVersionlockedStages(unittest.TestCase):
 
             self.assertEqual(find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)[0], {0})
 
+    def test_add_to_workdir_inherited_through_multiple_stages_preserves_rpmdb(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS a\n"
+                "WORKDIR /os\n"
+                "FROM a AS b\n"
+                "FROM b\n"
+                "ADD . .\n"
+                "RUN dnf versionlock add '*' && dnf install krb5-workstation\n"
+            )
+
+            locked, unchanged = find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)
+            self.assertEqual(locked, {2})
+            self.assertEqual(unchanged, {1: 0})
+
     def test_add_with_unknown_workdir_may_replace_rpmdb(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

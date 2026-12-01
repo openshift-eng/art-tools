@@ -73,6 +73,7 @@ def find_versionlocked_stages(source_dir: Path, entries: list[dict]) -> tuple[se
                 workdir = stage_workdirs.get(aliases[image])
             else:
                 workdir = None
+            stage_workdirs[stage] = workdir
             aliases[str(stage)] = stage
             if len(alias) == 2 and alias[0] == "as":
                 aliases[alias[1]] = stage
