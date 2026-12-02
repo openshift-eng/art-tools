@@ -297,7 +297,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn('--ci-kubeconfig=/tmp/ci-kubeconfig', gather.call_args.args[0])
 
-    @patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=True)
     @patch('pyartcd.pipelines.okd_scan.tekton.annotate_current_pipelinerun')
     @patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value='Changed 1 OKD images')
     @patch('pyartcd.pipelines.okd_scan.util.update_run_title')
@@ -308,7 +307,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         update_title,
         _update_description,
         annotate,
-        _is_tekton,
     ):
         self.runtime.dry_run = False
         pipeline = OkdScanPipeline(
@@ -324,7 +322,8 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
 
         pipeline._handle_source_changes()
 
-        update_title.assert_called_once_with('[OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        update_title.assert_called_once_with(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        _update_description.assert_called_once_with('Changed 1 OKD images<br/>')
         annotate.assert_called_once_with({'art.openshift.io/scan-summary': 'Changed 1 OKD images'})
         start_okd.assert_called_once_with(
             build_version='4.21',

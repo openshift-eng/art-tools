@@ -68,8 +68,6 @@ class OkdScanPipeline:
         self.data_gitref = data_gitref
         self.image_list = image_list
         self.ci_kubeconfig = ci_kubeconfig
-        self._scan_statuses = []
-        self._summary_messages = []
 
         self.logger = logging.getLogger(__name__)
         self._doozer_working = self.runtime.working_dir / "doozer_working"
@@ -91,18 +89,6 @@ class OkdScanPipeline:
             '--variant=okd',
             f'--arches={",".join(OKD_ARCHES)}',
         ]
-
-    def _update_title(self, title: str):
-        if tekton.is_tekton_context():
-            self._scan_statuses.append(title.strip())
-            title = ' '.join(self._scan_statuses)
-        util.update_run_title(title, annotation_key='art.openshift.io/scan-status')
-
-    def _update_description(self, description: str):
-        message = util.update_run_description(description)
-        if message is not None:
-            self._summary_messages.append(message)
-            tekton.annotate_current_pipelinerun({'art.openshift.io/scan-summary': '; '.join(self._summary_messages)})
 
     async def run(self):
         """
@@ -185,8 +171,10 @@ class OkdScanPipeline:
             self.logger.info('No OKD image changes detected')
             return
 
-        self._update_title(' [OKD SOURCE CHANGES]')
-        self._update_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        util.update_run_title(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        summary = util.update_run_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        if summary is not None:
+            tekton.annotate_current_pipelinerun({'art.openshift.io/scan-summary': summary})
 
         if self.runtime.dry_run:
             self.logger.info(
