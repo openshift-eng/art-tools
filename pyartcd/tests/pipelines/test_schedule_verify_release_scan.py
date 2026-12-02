@@ -49,7 +49,7 @@ class TestScheduleVerifyReleaseScan(unittest.IsolatedAsyncioTestCase):
             per_page=100,
         )
         mock_jenkins.start_verify_release.assert_called_once_with(
-            version="4.22", assembly="4.22.9", report_to_slack=True, block_until_building=False
+            version="4.22", assembly="4.22.9", report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.jenkins")
@@ -97,7 +97,7 @@ class TestScheduleVerifyReleaseScan(unittest.IsolatedAsyncioTestCase):
         await scan_and_trigger(self.runtime)
 
         mock_jenkins.start_verify_release.assert_called_once_with(
-            version="5.0", assembly="rc.6", report_to_slack=True, block_until_building=False
+            version="5.0", assembly="rc.6", report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.jenkins")
@@ -152,7 +152,7 @@ class TestScheduleVerifyReleaseScan(unittest.IsolatedAsyncioTestCase):
         mr.labels.remove("verify-release-fail")
         await scan_and_trigger(self.runtime)
         jenkins.start_verify_release.assert_called_once_with(
-            version="4.22", assembly="4.22.9", report_to_slack=True, block_until_building=False
+            version="4.22", assembly="4.22.9", report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
 

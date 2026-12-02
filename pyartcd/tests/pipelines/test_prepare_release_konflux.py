@@ -60,7 +60,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
 
     @patch("pyartcd.jenkins.start_build")
     @patch.dict(os.environ, {"BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550/"})
-    def test_trigger_verify_cdn_push_enables_slack_and_records_parent(self, start_build):
+    def test_trigger_verify_cdn_push_enables_reporting_and_records_parent(self, start_build):
         for dry_run in (False, True):
             with self.subTest(dry_run=dry_run):
                 start_build.reset_mock()
@@ -84,6 +84,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                             "BUILD_VERSION": "4.18",
                             "ASSEMBLY": self.assembly,
                             "REPORT_TO_SLACK": True,
+                            "REPORT_TO_MR": True,
                             "UPSTREAM_BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550",
                         },
                         block_until_building=False,

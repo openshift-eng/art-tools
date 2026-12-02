@@ -368,13 +368,16 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
             with self.subTest(parent_url=parent_url), mock.patch.dict(os.environ, {'BUILD_URL': parent_url}):
                 self.job.invoke.reset_mock()
 
-                jenkins.start_verify_cdn_push('4.20', '4.20.42', report_to_slack=True, block_until_building=False)
+                jenkins.start_verify_cdn_push(
+                    '4.20', '4.20.42', report_to_slack=True, report_to_mr=True, block_until_building=False
+                )
 
                 self.job.invoke.assert_called_once_with(
                     build_params={
                         'BUILD_VERSION': '4.20',
                         'ASSEMBLY': '4.20.42',
                         'REPORT_TO_SLACK': True,
+                        'REPORT_TO_MR': True,
                         'UPSTREAM_BUILD_URL': parent_url,
                     }
                 )
@@ -512,7 +515,7 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
 class TestStartVerification(unittest.TestCase):
     @mock.patch("pyartcd.jenkins.get_build_url", return_value=None)
     @mock.patch("pyartcd.jenkins.start_build")
-    def test_slack_parameter_is_forwarded_to_verification_jobs(self, start_build, _get_build_url):
+    def test_reporting_parameters_are_forwarded_independently(self, start_build, _get_build_url):
         helpers = (
             (jenkins.start_verify_stage_testing, Jobs.VERIFY_STAGE_TESTING),
             (jenkins.start_verify_release, Jobs.VERIFY_RELEASE),
@@ -520,7 +523,13 @@ class TestStartVerification(unittest.TestCase):
             (jenkins.start_verify_cdn_push, Jobs.VERIFY_CDN_PUSH),
         )
         for helper, job in helpers:
-            for options in ({}, {"report_to_slack": False}, {"report_to_slack": True}):
+            for options in (
+                {},
+                {"report_to_slack": False, "report_to_mr": False},
+                {"report_to_slack": True},
+                {"report_to_mr": True},
+                {"report_to_slack": True, "report_to_mr": True},
+            ):
                 with self.subTest(job=job, options=options):
                     start_build.reset_mock()
                     helper("4.22", "4.22.9", block_until_building=False, **options)
@@ -530,6 +539,7 @@ class TestStartVerification(unittest.TestCase):
                             "BUILD_VERSION": "4.22",
                             "ASSEMBLY": "4.22.9",
                             "REPORT_TO_SLACK": options.get("report_to_slack", False),
+                            "REPORT_TO_MR": options.get("report_to_mr", False),
                         },
                         block_until_building=False,
                     )
