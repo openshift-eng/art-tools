@@ -91,6 +91,7 @@ class TestKonfluxFbcImporter(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_opm.validate.assert_called_once_with(self.base_dir.joinpath(metadata.distgit_key, "catalog"))
@@ -533,6 +534,7 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_rebase_dir.assert_called_once_with(metadata, build_repo, bundle_build, version, expected_release, ANY)
@@ -583,6 +585,7 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_rebase_dir.assert_called_once_with(metadata, build_repo, bundle_build, version, expected_release, ANY)
@@ -4345,6 +4348,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.18-assembly-test-assembly-fbc-test-operator",
             local_dir=self.base_dir / "test-operator",
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_awaited_once_with(upcycle=True, strict=True)
 
@@ -4615,6 +4619,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(strict=True)
         MockDockerfileParser.assert_called_once_with(

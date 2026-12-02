@@ -26,6 +26,7 @@ class BuildRepo:
         password: Optional[str] = None,
         logger: Optional[logging.Logger] = None,
         pull_url: Optional[str] = None,
+        verify_remote: bool = False,
     ) -> None:
         """Initialize a BuildRepo object.
         :param url: The URL of the build source repository (for pushing).
@@ -35,11 +36,13 @@ class BuildRepo:
         :param password: The password to use for accessing the build source repository (optional).
         :param logger: A logger object to use for logging messages
         :param pull_url: The URL of the repository to pull from. If None, uses url for both pull and push.
+        :param verify_remote: Require origin to use the configured URL for fetch and push.
         """
         self.url = art_util.ensure_github_https_url(url)
         self.pull_url = art_util.ensure_github_https_url(pull_url or url)
         self.branch = branch
         self.local_dir = Path(local_dir)
+        self._verify_remote = verify_remote
         self._username = username
         self._password = password
         self._commit_hash: Optional[str] = None
@@ -108,6 +111,16 @@ class BuildRepo:
         """Check if the local directory already exists."""
         return self.local_dir.joinpath(".git").exists()
 
+    async def _verify_origin(self):
+        if not self._verify_remote:
+            return
+        for options in ([], ["--push"]):
+            rc, urls, _ = await exectools.cmd_gather_async(
+                ["git", "-C", str(self.local_dir), "remote", "get-url", "--all", *options, "origin"], check=False
+            )
+            if rc or urls.splitlines() != [self.url]:
+                raise ValueError(f"Unexpected Git origin in {self.local_dir}; expected {self.url} for fetch and push")
+
     @start_as_current_span_async(TRACER, "build_repo.ensure_source")
     async def ensure_source(self, upcycle: bool = False, strict: bool = False):
         """Ensure that the build source repository is cloned into the local directory.
@@ -122,6 +135,7 @@ class BuildRepo:
                 self._logger.info("Upcycling existing build source repository at %s", local_dir)
                 await exectools.to_thread(shutil.rmtree, local_dir)
             else:
+                await self._verify_origin()
                 # Check if the existing repo is on the expected branch
                 if self.branch is not None:
                     _, current_branch, _ = await git_helper.gather_git_async(
@@ -164,6 +178,7 @@ class BuildRepo:
         )
         await self.init()
         await self.set_remote_url(self.url)  # Set origin for push
+        await self._verify_origin()
         if self.pull_url != self.url:
             await self.set_pull_remote(self.pull_url)  # Set pull remote for fetch
         self._commit_hash = None
@@ -298,6 +313,7 @@ class BuildRepo:
         """Push changes in the local directory to the build source repository.
         :param force: If True, use --force for rebase operations.
         """
+        await self._verify_origin()
         local_dir = str(self.local_dir)
         push_cmd = ["-C", local_dir, "push", "origin", "HEAD"]
         if force:
@@ -316,10 +332,13 @@ class BuildRepo:
 
     @staticmethod
     @start_as_current_span_async(TRACER, "build_repo.from_local_dir")
-    async def from_local_dir(local_dir: Union[str, Path], logger: Optional[logging.Logger] = None):
+    async def from_local_dir(
+        local_dir: Union[str, Path], logger: Optional[logging.Logger] = None, *, expected_url: str | None = None
+    ):
         """Create a BuildRepo object from an existing local directory.
         :param local_dir: The local directory containing the build source repository.
         :param logger: A logger object to use for logging messages
+        :param expected_url: If provided, require this origin for fetch and push.
         :return: A BuildRepo object
         :raises FileNotFoundError: If the local directory is not a git repository
         """
@@ -341,6 +360,14 @@ class BuildRepo:
         if rc == 0:
             pull_url = pull_remote_url.strip()
 
-        repo = BuildRepo(url, branch, local_dir, logger=logger, pull_url=pull_url)
-        repo._commit_hash = await BuildRepo._get_commit_hash(local_dir, github_url=url)
+        repo = BuildRepo(
+            expected_url or url,
+            branch,
+            local_dir,
+            logger=logger,
+            pull_url=pull_url if expected_url is None else None,
+            verify_remote=expected_url is not None,
+        )
+        await repo._verify_origin()
+        repo._commit_hash = await BuildRepo._get_commit_hash(local_dir, github_url=repo.url)
         return repo
