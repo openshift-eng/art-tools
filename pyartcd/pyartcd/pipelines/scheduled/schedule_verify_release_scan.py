@@ -57,7 +57,13 @@ async def scan_and_trigger(runtime: Runtime):
         LOGGER.info("MR !%s — queueing verify-release for %s/%s", mr.iid, version, assembly)
         try:
             # The scheduled scan does not wait for the verification job to start.
-            jenkins.start_verify_release(version=version, assembly=assembly, block_until_building=False)
+            jenkins.start_verify_release(
+                version=version,
+                assembly=assembly,
+                report_to_slack=True,
+                report_to_mr=True,
+                block_until_building=False,
+            )
         except Exception:
             LOGGER.exception("MR !%s — failed to trigger verify-release for %s", mr.iid, assembly)
 

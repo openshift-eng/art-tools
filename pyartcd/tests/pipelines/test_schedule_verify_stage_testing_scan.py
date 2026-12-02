@@ -64,7 +64,7 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
             "quay.io/openshift-release-dev/ocp-release:4.22.9-x86_64", registry_config=None
         )
         mock_jenkins.start_verify_stage_testing.assert_called_once_with(
-            version="4.22", assembly="4.22.9", block_until_building=False
+            version="4.22", assembly="4.22.9", report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch(
@@ -191,7 +191,7 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
             "quay.io/openshift-release-dev/ocp-release:5.0.0-rc.6-x86_64", registry_config=None
         )
         mock_jenkins.start_verify_stage_testing.assert_called_once_with(
-            version="5.0", assembly="rc.6", block_until_building=False
+            version="5.0", assembly="rc.6", report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.get_image_info", new_callable=AsyncMock)
