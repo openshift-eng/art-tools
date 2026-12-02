@@ -23,13 +23,12 @@ Example usage:
 """
 
 import logging
-import os
 
 import click
 import yaml
 from artcommonlib import exectools
 
-from pyartcd import constants, jenkins, locks, util
+from pyartcd import constants, jenkins, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
 from pyartcd.pipelines.okd import OKD_ARCHES
@@ -42,7 +41,13 @@ class OkdScanPipeline:
     """
 
     def __init__(
-        self, runtime: Runtime, version: str, data_path: str, assembly: str, data_gitref: str, image_list: str
+        self,
+        runtime: Runtime,
+        version: str,
+        data_path: str,
+        assembly: str,
+        data_gitref: str,
+        image_list: str,
     ):
         """
         Initialize the OKD scan pipeline.
@@ -139,14 +144,15 @@ class OkdScanPipeline:
                 '--yaml',
             ]
         )
-
         if self.runtime.dry_run:
             cmd.append('--dry-run')
 
         _, out, _ = await exectools.cmd_gather_async(cmd, stderr=None)
         self.logger.info('scan-sources output for OKD openshift-%s:\n%s', self.version, out)
 
-        self.report = yaml.safe_load(out)
+        self.report = yaml.safe_load(out) or {}
+        if not isinstance(self.report, dict):
+            raise ValueError('scan-sources output did not contain a YAML mapping')
 
     def _handle_source_changes(self):
         """
@@ -160,9 +166,10 @@ class OkdScanPipeline:
             self.logger.info('No OKD image changes detected')
             return
 
-        # Update Jenkins title and description
-        jenkins.update_title(' [OKD SOURCE CHANGES]')
-        jenkins.update_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        util.update_run_title(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        summary = util.update_run_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        if summary is not None:
+            tekton.annotate_current_pipelinerun({'art.openshift.io/scan-summary': summary})
 
         if self.runtime.dry_run:
             self.logger.info(
@@ -198,11 +205,8 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
     """
     Scan OKD image sources for changes and trigger builds when needed.
     """
-    # KUBECONFIG env var must be defined in order to scan sources
-    if not os.getenv('KUBECONFIG'):
-        raise RuntimeError('Environment variable KUBECONFIG must be defined')
-
-    jenkins.init_jenkins()
+    if not runtime.dry_run or not tekton.is_tekton_context():
+        jenkins.init_jenkins()
 
     pipeline = OkdScanPipeline(
         runtime=runtime,
@@ -219,7 +223,7 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
     else:
         lock = Lock.SCAN_OKD
         lock_name = lock.value.format(version=version)
-        lock_identifier = jenkins.get_build_path_or_random()
+        lock_identifier = locks.get_run_lock_owner()
 
         # Scheduled builds are already being skipped if the lock is already acquired.
         # For manual builds, we need to check if the build and scan locks are already acquired,
@@ -245,4 +249,4 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
         )
 
     if pipeline.skipped:
-        jenkins.update_title(' [SKIPPED][LOCKED]')
+        util.update_run_title(' [SKIPPED][LOCKED]', annotation_key='art.openshift.io/scan-status')
