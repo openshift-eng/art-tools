@@ -4,7 +4,6 @@
 Unit tests for okd_scan pipeline.
 """
 
-import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -33,7 +32,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(title_patch.stop)
         self.addCleanup(description_patch.stop)
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -59,7 +57,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         # Should not trigger any builds
         mock_jenkins.start_okd.assert_not_called()
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -97,7 +94,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['test-image-1', 'test-image-2']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -130,7 +126,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['test-image-1']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=False)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -154,7 +149,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         mock_cmd_gather.assert_not_called()
         mock_jenkins.start_okd.assert_not_called()
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -195,7 +189,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['image-1', 'image-2', 'image-3']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -228,7 +221,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         cmd = cmd_calls[0][0][0]  # First positional argument of first call
         self.assertIn('--variant=okd', cmd)
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -281,7 +273,7 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(arches_in_cmd[0], f'--arches={",".join(OKD_ARCHES)}')
 
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async', new_callable=AsyncMock)
-    async def test_explicit_ci_kubeconfig_is_passed_to_doozer(self, gather):
+    async def test_okd_scan_does_not_pass_ci_kubeconfig_to_doozer(self, gather):
         gather.return_value = (0, 'images: []', '')
         pipeline = OkdScanPipeline(
             self.runtime,
@@ -290,12 +282,11 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             'stream',
             '',
             '',
-            ci_kubeconfig='/tmp/ci-kubeconfig',
         )
 
         await pipeline._scan_sources()
 
-        self.assertIn('--ci-kubeconfig=/tmp/ci-kubeconfig', gather.call_args.args[0])
+        self.assertFalse(any(arg.startswith('--ci-kubeconfig=') for arg in gather.call_args.args[0]))
 
     @patch('pyartcd.pipelines.okd_scan.tekton.annotate_current_pipelinerun')
     @patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value='Changed 1 OKD images')
@@ -316,7 +307,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             'stream',
             '',
             '',
-            ci_kubeconfig='/tmp/ci-kubeconfig',
         )
         pipeline.report = {'images': [{'name': 'changed-image', 'changed': True}]}
 

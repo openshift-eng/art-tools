@@ -48,7 +48,6 @@ class OkdScanPipeline:
         assembly: str,
         data_gitref: str,
         image_list: str,
-        ci_kubeconfig: str | None = None,
     ):
         """
         Initialize the OKD scan pipeline.
@@ -67,7 +66,6 @@ class OkdScanPipeline:
         self.assembly = assembly
         self.data_gitref = data_gitref
         self.image_list = image_list
-        self.ci_kubeconfig = ci_kubeconfig
 
         self.logger = logging.getLogger(__name__)
         self._doozer_working = self.runtime.working_dir / "doozer_working"
@@ -146,9 +144,6 @@ class OkdScanPipeline:
                 '--yaml',
             ]
         )
-        if self.ci_kubeconfig:
-            cmd.append(f'--ci-kubeconfig={self.ci_kubeconfig}')
-
         if self.runtime.dry_run:
             cmd.append('--dry-run')
 
@@ -204,18 +199,12 @@ class OkdScanPipeline:
 @click.option(
     '--image-list', required=False, default='', help='Comma/space-separated list of images to scan, empty to scan all'
 )
-@click.option('--ci-kubeconfig', envvar='KUBECONFIG', help='CI cluster credentials (defaults to KUBECONFIG)')
 @pass_runtime
 @click_coroutine
-async def okd_scan(
-    runtime: Runtime, version: str, assembly: str, data_path: str, data_gitref: str, image_list: str, ci_kubeconfig: str
-):
+async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str, data_gitref: str, image_list: str):
     """
     Scan OKD image sources for changes and trigger builds when needed.
     """
-    if not ci_kubeconfig:
-        raise RuntimeError('--ci-kubeconfig or environment variable KUBECONFIG must be defined')
-
     if not runtime.dry_run or not tekton.is_tekton_context():
         jenkins.init_jenkins()
 
@@ -226,7 +215,6 @@ async def okd_scan(
         data_path=data_path,
         data_gitref=data_gitref,
         image_list=image_list,
-        ci_kubeconfig=ci_kubeconfig,
     )
 
     if runtime.dry_run:
