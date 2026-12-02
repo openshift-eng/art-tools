@@ -12,13 +12,14 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.variants import BuildVariant
 from doozerlib.backend.build_repo import BuildRepo
-from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
+from doozerlib.backend.konflux_client import ECVerificationResult, ImageBuildParams, KonfluxClient
 from doozerlib.backend.konflux_fbc import (
     BASE_IMAGE_RHEL8_PULLSPEC_FORMAT,
     BASE_IMAGE_RHEL9_PULLSPEC_FORMAT,
     LIFECYCLE_SCHEMA,
     AssemblyBundleCsvInfo,
     KonfluxFbcBuilder,
+    KonfluxFbcBuildError,
     KonfluxFbcFragmentMerger,
     KonfluxFbcImporter,
     KonfluxFbcRebaser,
@@ -4637,6 +4638,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
                     KonfluxBuildOutcome.SUCCESS,
                     all_arches,
                     logger=ANY,
+                    ec_pipeline_url='',
                 ),
             ]
         )
@@ -4746,6 +4748,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
                     KonfluxBuildOutcome.SUCCESS,
                     all_arches,
                     logger=ANY,
+                    ec_pipeline_url='',
                 ),
             ]
         )
@@ -4954,6 +4957,195 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(result, (pplr, "https://example.com/pipelinerun/test-pipeline-run-name"))
+
+
+class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = AsyncMock(spec=KonfluxClient)
+        self.enterContext(
+            patch('doozerlib.backend.konflux_fbc.KonfluxClient.from_kubeconfig', return_value=self.client)
+        )
+        self.db = MagicMock(record_cls=KonfluxFbcBuildRecord)
+        self.record_logger = MagicMock()
+        self.builder = KonfluxFbcBuilder(
+            base_dir=Path('/tmp/fbc-conforma'),
+            group='acm-2.17',
+            assembly='stream',
+            product='rhacm2',
+            db=self.db,
+            fbc_repo='https://example.com/fbc.git',
+            konflux_namespace='art-acm-tenant',
+            record_logger=self.record_logger,
+        )
+        self.metadata = MagicMock(spec=ImageMetadata)
+        self.metadata.distgit_key = 'test-operator'
+        self.metadata.build_status = False
+        self.metadata.runtime = MagicMock(group='acm-2.17', assembly='stream', variant=BuildVariant.ACM)
+        self.metadata.get_konflux_build_attempts.return_value = 3
+        self.metadata.get_arches.return_value = ['x86_64']
+        self.repo = MagicMock(
+            spec=BuildRepo,
+            https_url='https://example.com/fbc.git',
+            commit_hash='a' * 40,
+            local_dir=Path('/tmp/fbc-conforma/test-operator'),
+        )
+        self.enterContext(patch('pathlib.Path.exists', return_value=True))
+        self.enterContext(
+            patch('doozerlib.backend.konflux_fbc.BuildRepo.from_local_dir', new=AsyncMock(return_value=self.repo))
+        )
+        dockerfile = self.enterContext(patch('doozerlib.backend.konflux_fbc.DockerfileParser')).return_value
+        dockerfile.envs = {
+            '__doozer_version': '2.17',
+            '__doozer_release': '1',
+            '__doozer_bundle_nvrs': 'test-bundle-2.17-1',
+        }
+        dockerfile.labels = {
+            'com.redhat.art.name': 'test-operator-fbc',
+            'com.redhat.art.nvr': 'test-operator-fbc-2.17-1',
+        }
+        self.data = {
+            'metadata': {
+                'name': 'test-fbc-build',
+                'namespace': 'art-acm-tenant',
+                'labels': {
+                    'appstudio.openshift.io/application': 'fbc-acm-2-17',
+                    'appstudio.openshift.io/component': 'fbc-acm-2-17-test-operator',
+                },
+            },
+            'status': {
+                'conditions': [{'type': 'Succeeded', 'status': 'True'}],
+                'startTime': '2026-12-02T12:00:00Z',
+                'completionTime': '2026-12-02T12:10:00Z',
+                'results': [
+                    {'name': 'IMAGE_URL', 'value': 'registry.example.com:5000/fbc:2.17-1'},
+                    {'name': 'IMAGE_DIGEST', 'value': 'sha256:abc123'},
+                ],
+            },
+        }
+        self.plr = PipelineRunInfo(self.data, {})
+        self.builder._start_build = AsyncMock(return_value=(self.plr, 'https://example.com/build'))
+        self.client.wait_for_pipelinerun.return_value = self.plr
+        self.client.verify_enterprise_contract.return_value = ECVerificationResult('https://example.com/ec', False)
+        self.report = MagicMock()
+        for method in ('set_status', 'configure_checks', 'observe', 'failed', 'finish_checks'):
+            setattr(self.report, method, AsyncMock())
+        reporter = self.enterContext(patch('doozerlib.backend.konflux_fbc.get_reporter')).return_value
+        reporter.component.return_value = self.report
+
+    async def test_build_verifies_with_configured_fbc_policy_for_test_and_stream(self):
+        async def verify_after_build(**kwargs):
+            self.assertEqual(self.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.PENDING)
+            self.assertFalse(self.metadata.build_status)
+            return ECVerificationResult('https://example.com/ec', False)
+
+        self.client.verify_enterprise_contract.side_effect = verify_after_build
+        for assembly in ('test', 'stream'):
+            for product, group, namespace, suffix in (
+                ('ocp', 'openshift-4.22', 'ocp-art-tenant', 'fbc-ocp-art-stage'),
+                ('rhacm2', 'acm-2.17', 'art-acm-tenant', 'fbc-art-acm-stage'),
+                ('oadp', 'oadp-1.5', 'art-oadp-tenant', 'fbc-art-oadp-stage'),
+                ('mta', 'mta-8.3', 'art-mta-tenant', 'fbc-stage'),
+            ):
+                with self.subTest(assembly=assembly, product=product):
+                    self.builder.assembly = assembly
+                    self.builder.product = product
+                    self.builder.group = group
+                    self.builder.konflux_namespace = namespace
+                    self.metadata.build_status = False
+                    self.client.verify_enterprise_contract.reset_mock()
+                    self.db.add_build.reset_mock()
+                    await self.builder.build(self.metadata)
+
+                    application_name = f'fbc-{group}'.replace('.', '-')
+                    component_name = f'{application_name}-test-operator'
+                    if component_name.startswith('fbc-openshift-'):
+                        component_name = component_name.replace('fbc-openshift-', 'fbc-ose-', 1)
+                    self.client.verify_enterprise_contract.assert_awaited_once_with(
+                        namespace=namespace,
+                        application_name=application_name,
+                        component_name=component_name,
+                        image_pullspec='registry.example.com:5000/fbc@sha256:abc123',
+                        source_url=self.repo.https_url,
+                        commit_sha=self.repo.commit_hash,
+                        ec_policy=f'rhtap-releng-tenant/{suffix}',
+                        logger=ANY,
+                        on_check_update=self.report.check_callback.return_value,
+                    )
+                    records = [args.args[0] for args in self.db.add_build.call_args_list]
+                    self.assertEqual(
+                        [record.outcome for record in records],
+                        [
+                            KonfluxBuildOutcome.PENDING,
+                            KonfluxBuildOutcome.SUCCESS,
+                        ],
+                    )
+                    self.assertEqual(records[-1].ec_pipeline_url, 'https://example.com/ec')
+                    self.assertEqual(records[-1].image_pullspec, 'registry.example.com:5000/fbc@sha256:abc123')
+                    self.assertEqual(records[-1].image_tag, '2.17-1')
+                    self.assertEqual(self.record_logger.add_record.call_args.kwargs['status'], 0)
+        self.report.check_callback.assert_called_with('conforma')
+        self.report.configure_checks.assert_awaited_with(
+            [
+                {'kind': 'conforma', 'name': 'Conforma', 'blocking': True},
+            ]
+        )
+
+    async def test_conforma_failure_preserves_image_and_does_not_rebuild(self):
+        for url in ('https://example.com/ec', ''):
+            with self.subTest(url=url):
+                self.client.verify_enterprise_contract.reset_mock()
+                self.client.verify_enterprise_contract.return_value = ECVerificationResult(url, True)
+                self.builder._start_build.reset_mock()
+                with self.assertRaisesRegex(KonfluxFbcBuildError, 'its_error'):
+                    await self.builder.build(self.metadata)
+
+                self.builder._start_build.assert_awaited_once()
+                self.client.verify_enterprise_contract.assert_awaited_once()
+                record = self.db.add_build.call_args.args[0]
+                self.assertEqual(record.outcome, KonfluxBuildOutcome.ITS_ERROR)
+                self.assertEqual(record.ec_pipeline_url, url)
+                self.assertEqual(record.image_pullspec, 'registry.example.com:5000/fbc@sha256:abc123')
+                self.assertFalse(self.metadata.build_status)
+                log = self.record_logger.add_record.call_args.kwargs
+                self.assertEqual(log['status'], -1)
+                self.assertEqual(log['outcome'], 'its_error')
+                self.assertEqual(log['ec_pipeline_url'], url)
+
+    async def test_no_fbc_policy_skips_verification(self):
+        for product in ('oc-mirror', 'unknown-product'):
+            with self.subTest(product=product):
+                self.builder.product = product
+                await self.builder.build(self.metadata)
+                self.client.verify_enterprise_contract.assert_not_awaited()
+                self.report.configure_checks.assert_awaited_with([])
+                self.assertEqual(self.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.SUCCESS)
+
+    async def test_failed_build_skips_conforma_and_retries_build(self):
+        self.data['status']['conditions'][0]['status'] = 'False'
+        with self.assertRaises(KonfluxFbcBuildError):
+            await self.builder.build(self.metadata)
+        self.assertEqual(self.builder._start_build.await_count, 3)
+        self.client.verify_enterprise_contract.assert_not_awaited()
+        self.assertEqual(self.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.BUILD_ERROR)
+
+    async def test_dry_run_does_not_verify_or_write_to_bigquery(self):
+        self.builder.dry_run = True
+        self.data['status']['results'] = []
+        await self.builder.build(self.metadata)
+        self.client.verify_enterprise_contract.assert_not_awaited()
+        self.db.add_build.assert_not_called()
+
+    async def test_missing_image_results_does_not_report_success(self):
+        for name in ('IMAGE_URL', 'IMAGE_DIGEST'):
+            with self.subTest(missing=name):
+                original = self.data['status']['results']
+                self.data['status']['results'] = [r for r in original if r['name'] != name]
+                with self.assertRaisesRegex(ValueError, 'no image URL or digest for Conforma'):
+                    await self.builder.build(self.metadata)
+                self.client.verify_enterprise_contract.assert_not_awaited()
+                self.assertFalse(self.metadata.build_status)
+                self.assertEqual(self.record_logger.add_record.call_args.kwargs['status'], -1)
+                self.data['status']['results'] = original
 
 
 class TestKonfluxFbcFragmentMerger(unittest.IsolatedAsyncioTestCase):
