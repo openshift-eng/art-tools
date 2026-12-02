@@ -359,6 +359,29 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
         )
         self.build.block_until_complete.assert_not_called()
 
+    def test_cdn_push_preserves_tekton_parent_url_without_jenkins_build_id(self):
+        parent_urls = (
+            'https://artc.example.com/#/run/art-tenant/prepare-release-konflux-abc?tab=logs',
+            self.PARENT_URL,
+        )
+        for parent_url in parent_urls:
+            with self.subTest(parent_url=parent_url), mock.patch.dict(os.environ, {'BUILD_URL': parent_url}):
+                self.job.invoke.reset_mock()
+
+                jenkins.start_verify_cdn_push('4.20', '4.20.42', report_to_slack=True, block_until_building=False)
+
+                self.job.invoke.assert_called_once_with(
+                    build_params={
+                        'BUILD_VERSION': '4.20',
+                        'ASSEMBLY': '4.20.42',
+                        'REPORT_TO_SLACK': True,
+                        'UPSTREAM_BUILD_URL': parent_url,
+                    }
+                )
+                self.queue_item.poll.assert_not_called()
+                self.build_class.assert_not_called()
+                self.set_description.assert_not_called()
+
     def test_wait_until_building_without_console_url(self):
         del os.environ['BUILD_URL']
 
@@ -486,12 +509,27 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
         )
 
 
-class TestStartVerifyAdvisoryTransition(unittest.TestCase):
+class TestStartVerification(unittest.TestCase):
+    @mock.patch("pyartcd.jenkins.get_build_url", return_value=None)
     @mock.patch("pyartcd.jenkins.start_build")
-    def test_start_verify_advisory_transition(self, start_build):
-        jenkins.start_verify_advisory_transition("4.22", "4.22.9", block_until_building=False)
-        start_build.assert_called_once_with(
-            job=Jobs.VERIFY_ADVISORY_TRANSITION,
-            params={"BUILD_VERSION": "4.22", "ASSEMBLY": "4.22.9"},
-            block_until_building=False,
+    def test_slack_parameter_is_forwarded_to_verification_jobs(self, start_build, _get_build_url):
+        helpers = (
+            (jenkins.start_verify_stage_testing, Jobs.VERIFY_STAGE_TESTING),
+            (jenkins.start_verify_release, Jobs.VERIFY_RELEASE),
+            (jenkins.start_verify_advisory_transition, Jobs.VERIFY_ADVISORY_TRANSITION),
+            (jenkins.start_verify_cdn_push, Jobs.VERIFY_CDN_PUSH),
         )
+        for helper, job in helpers:
+            for options in ({}, {"report_to_slack": False}, {"report_to_slack": True}):
+                with self.subTest(job=job, options=options):
+                    start_build.reset_mock()
+                    helper("4.22", "4.22.9", block_until_building=False, **options)
+                    start_build.assert_called_once_with(
+                        job=job,
+                        params={
+                            "BUILD_VERSION": "4.22",
+                            "ASSEMBLY": "4.22.9",
+                            "REPORT_TO_SLACK": options.get("report_to_slack", False),
+                        },
+                        block_until_building=False,
+                    )

@@ -1534,6 +1534,7 @@ class PrepareReleaseKonfluxPipeline:
             jenkins.start_verify_cdn_push(
                 version=version,
                 assembly=self.assembly,
+                report_to_slack=True,
                 block_until_building=False,
             )
             self.logger.info("Triggered verify-cdn-push job for %s/%s", version, self.assembly)

@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, Mock, PropertyMock, call, patch
@@ -32,7 +33,7 @@ from pyartcd.pipelines.prepare_release_konflux import PrepareReleaseKonfluxPipel
 from pyartcd.runtime import Runtime
 from pyartcd.slack import SlackClient
 
-from pyartcd import constants
+from pyartcd import constants, jenkins
 
 
 class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
@@ -56,6 +57,37 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assembly = "test-assembly"
         self.gitlab_token = "gl_token"
         self.job_url = "http://jenkins/job/test-job/1"
+
+    @patch("pyartcd.jenkins.start_build")
+    @patch.dict(os.environ, {"BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550/"})
+    def test_trigger_verify_cdn_push_enables_slack_and_records_parent(self, start_build):
+        for dry_run in (False, True):
+            with self.subTest(dry_run=dry_run):
+                start_build.reset_mock()
+                self.runtime.dry_run = dry_run
+                pipeline = PrepareReleaseKonfluxPipeline(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=self.assembly,
+                )
+                pipeline.release_name = "4.18.1"
+
+                pipeline.trigger_verify_cdn_push()
+
+                if dry_run:
+                    start_build.assert_not_called()
+                else:
+                    start_build.assert_called_once_with(
+                        job=jenkins.Jobs.VERIFY_CDN_PUSH,
+                        params={
+                            "BUILD_VERSION": "4.18",
+                            "ASSEMBLY": self.assembly,
+                            "REPORT_TO_SLACK": True,
+                            "UPSTREAM_BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550",
+                        },
+                        block_until_building=False,
+                    )
 
     def test_init(self):
         pipeline = PrepareReleaseKonfluxPipeline(
