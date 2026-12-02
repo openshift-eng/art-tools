@@ -3,7 +3,7 @@
 import os
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import yaml
 from pyartcd.pipelines.ocp4_scan_konflux import Ocp4ScanPipeline
@@ -27,6 +27,89 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             image_list='',
             skip_rpms=False,
         )
+
+    @patch('pyartcd.jenkins.start_ocp4_konflux')
+    @patch('pyartcd.jenkins.is_ocp4_public_rebuild_queued', return_value=False)
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.redis.call', new_callable=AsyncMock)
+    async def test_public_rebuild_uses_separate_queue_and_retry_window(self, reserve, queued, enqueue):
+        pipeline = self._make_pipeline()
+        pipeline.report = {
+            'public_rebuild': {'images': ['installer', 'machine-os-images'], 'retry_interval_seconds': 6 * 3600}
+        }
+        await pipeline.handle_public_rebuilds()
+        queued.assert_not_called()
+        reserve.assert_not_awaited()
+        enqueue.assert_not_called()
+
+        self.runtime.dry_run = False
+        queued.return_value = True
+        await pipeline.handle_public_rebuilds()
+        reserve.assert_not_awaited()
+        enqueue.assert_not_called()
+
+        queued.return_value = False
+        reserve.side_effect = [True, None]
+        await pipeline.handle_public_rebuilds()
+        await pipeline.handle_public_rebuilds()
+        reserve.assert_awaited_with('set', 'public-rebuild:openshift-4.21:stream', ANY, nx=True, ex=6 * 3600)
+        enqueue.assert_called_once_with(
+            build_version='4.21',
+            assembly='stream',
+            image_list=['installer', 'machine-os-images'],
+            public_rebuild=True,
+            block_until_building=False,
+            on_enqueue_attempt=ANY,
+        )
+
+    @patch('pyartcd.jenkins.start_ocp4_konflux')
+    @patch('pyartcd.jenkins.is_ocp4_public_rebuild_queued', return_value=False)
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.redis.call', new_callable=AsyncMock, return_value=True)
+    async def test_public_rebuild_releases_only_its_own_reservation_before_enqueue(self, redis_call, queued, enqueue):
+        self.runtime.dry_run = False
+        pipeline = self._make_pipeline()
+        pipeline.report = {'public_rebuild': {'images': ['installer'], 'retry_interval_seconds': 3600}}
+
+        for attempted in (False, True):
+            with self.subTest(attempted=attempted):
+                redis_call.reset_mock()
+
+                def fail_enqueue(**kwargs):
+                    if attempted:
+                        kwargs['on_enqueue_attempt']()
+                    raise RuntimeError('Jenkins unavailable')
+
+                enqueue.side_effect = fail_enqueue
+                with self.assertRaisesRegex(RuntimeError, 'Jenkins unavailable'):
+                    await pipeline.handle_public_rebuilds()
+
+                _, key, reservation = redis_call.await_args_list[0].args
+                if attempted:
+                    redis_call.assert_awaited_once()
+                else:
+                    redis_call.assert_awaited_with('eval', ANY, 1, key, reservation)
+
+    @patch('pyartcd.jenkins.update_description')
+    async def test_public_dispatch_failure_preserves_rhcos_and_issue_reporting(self, update_description):
+        pipeline = self._make_pipeline()
+        pipeline.get_changes = AsyncMock()
+        pipeline.get_rhcos_inconsistencies = AsyncMock()
+        pipeline.handle_bridge_bug_mirroring = AsyncMock()
+        pipeline.handle_source_changes = Mock()
+        pipeline.handle_public_rebuilds = AsyncMock(side_effect=RuntimeError('Jenkins unavailable'))
+        pipeline.handle_rhcos_changes = AsyncMock()
+        pipeline._handle_scan_issues = AsyncMock()
+
+        with (
+            self.assertLogs(pipeline.logger, level='ERROR') as logs,
+            self.assertRaisesRegex(RuntimeError, 'Jenkins unavailable'),
+        ):
+            await pipeline.run()
+
+        self.assertIn('Failed to dispatch public rebuilds for 4.21', logs.output[0])
+        self.assertEqual(pipeline.issues, [{'name': 'openshift-4.21', 'issue': 'Failed to dispatch public rebuilds'}])
+        pipeline.handle_rhcos_changes.assert_awaited_once()
+        pipeline._handle_scan_issues.assert_awaited_once()
+        update_description.assert_called_once_with('Scan failures: openshift-4.21<br/>')
 
     @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
