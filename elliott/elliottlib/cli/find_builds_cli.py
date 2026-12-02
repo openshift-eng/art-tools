@@ -609,7 +609,7 @@ async def _fetch_builds_by_kind_rpm(
             for rpm in runtime.rpm_metas()
             if rpm.distgit_key not in excluded
         ]
-        all_targets = sorted({target for _, targets in rpm_targets for target in targets})
+        all_targets = {target for _, targets in rpm_targets for target in targets}
         # Resolve current target routing even when the assembly pins build selection to an older Brew event.
         with brew_session.multicall(strict=True) as m:
             target_tasks = {target: m.getBuildTarget(target, event=None) for target in all_targets}
