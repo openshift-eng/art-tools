@@ -924,9 +924,9 @@ class KonfluxFbcRebaser:
 
         For versioned channels (e.g. stable-6.3, release-v1.8), finds all channels in the catalog
         that share the same prefix and returns the one with the highest semver version.
-        Non-versioned channels (e.g. stable, candidate) and stable-v<major> rolling
+        Non-versioned channels (e.g. stable, candidate) and stable-[v]<major> rolling
         channels are returned unchanged. The latter select an update policy, not a
-        lower version of stable-v<major>.<minor>. Other versioned families retain
+        lower version of stable-[v]<major>.<minor>. Other versioned families retain
         their existing highest-version policy, including major-only release-N names.
         The caller must validate that the result exists in the resulting catalog.
 
@@ -936,7 +936,7 @@ class KonfluxFbcRebaser:
                  or the unchanged default for rolling channels.
         """
         match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(default_channel_name)
-        if not match or re.fullmatch(r'stable-v\d+', default_channel_name):
+        if not match or re.fullmatch(r'stable-v?\d+', default_channel_name):
             return default_channel_name
 
         prefix = match.group(1)
@@ -946,7 +946,7 @@ class KonfluxFbcRebaser:
         for name in channel_names:
             # A rolling major channel is a different policy, including when
             # its normalized version ties a pinned .0 channel.
-            if re.fullmatch(r'stable-v\d+', name):
+            if re.fullmatch(r'stable-v?\d+', name):
                 continue
             ch_match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(name)
             if not ch_match or ch_match.group(1) != prefix:

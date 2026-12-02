@@ -19,9 +19,13 @@ either group override.
 
 The layered-product FBC rebaser then applies the catalog's default policy:
 
-- Rolling `stable-v<major>` defaults, such as ESO's `stable-v1`, stay exact even
-  when `stable-v1.1`, `stable-v1.2`, or `stable-v1.3` exist. A later rebase can
+- Rolling `stable-v<major>` and `stable-<major>` defaults, such as ESO's
+  `stable-v1`, stay exact even when `stable-v1.1`, `stable-v1.2`, or `stable-v1.3`
+  exist. A later rebase can
   therefore restore the rolling default after an earlier incorrect selection.
+  The `v` is optional; `stable-1` receives the same treatment as `stable-v1`.
+  Full matching keeps minor-specific names such as Logging's `stable-6.3`
+  outside this exception.
 - Non-versioned defaults such as COO's `stable` are also preserved exactly.
 - Other versioned defaults retain the highest-version rule for their existing
   channel family. For example, publishing Logging 6.3.z must not reset the
