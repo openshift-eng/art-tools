@@ -18,6 +18,7 @@ import truststore
 from artcommonlib import exectools, git_helper
 from artcommonlib import util as artlib_util
 from artcommonlib.assembly import AssemblyTypes, assembly_config_struct, assembly_type
+from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY
 from artcommonlib.konflux.konflux_build_record import (
     Engine,
@@ -2022,6 +2023,10 @@ class KonfluxFbcBuilder:
         }
 
         try:
+            ec_policy = resolve_stage_policy(self.product, build_type='fbc')
+            await report.configure_checks(
+                [{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else []
+            )
             # Clone or load the FBC repository
             repo_dir = self.base_dir.joinpath(metadata.distgit_key)
             build_repo = None
@@ -2102,6 +2107,38 @@ class KonfluxFbcBuilder:
                 pipelinerun_dict = pipelinerun_info.to_dict()
                 succeeded_condition = pipelinerun_info.find_condition('Succeeded')
                 outcome = KonfluxBuildOutcome.extract_from_pipelinerun_succeeded_condition(succeeded_condition)
+                ec_pipeline_url = ''
+
+                if outcome is KonfluxBuildOutcome.SUCCESS and ec_policy:
+                    if self.dry_run:
+                        logger.info("Dry run: Would have verified FBC with Conforma policy %s", ec_policy)
+                    else:
+                        results = pipelinerun_dict.get('status', {}).get('results', [])
+                        image_url = next((r['value'] for r in results if r['name'] == 'IMAGE_URL'), None)
+                        image_digest = next((r['value'] for r in results if r['name'] == 'IMAGE_DIGEST'), None)
+                        if not (image_url and image_digest):
+                            raise ValueError(
+                                f"FBC PipelineRun {pipelinerun_name} has no image URL or digest for Conforma"
+                            )
+
+                        ec_result = await self._konflux_client.verify_enterprise_contract(
+                            namespace=self.konflux_namespace,
+                            application_name=self.get_application_name(self.group),
+                            component_name=self.get_component_name(self.group, metadata.distgit_key),
+                            image_pullspec=f"{image_url.rsplit(':', 1)[0]}@{image_digest}",
+                            source_url=build_repo.https_url,
+                            commit_sha=build_repo.commit_hash,
+                            ec_policy=ec_policy,
+                            logger=logger,
+                            on_check_update=report.check_callback('conforma'),
+                        )
+                        ec_pipeline_url = ec_result.ec_pipeline_url
+                        record["ec_pipeline_url"] = ec_pipeline_url
+                        if ec_result.ec_failed:
+                            outcome = KonfluxBuildOutcome.ITS_ERROR
+                            record["outcome"] = str(outcome)
+                elif outcome is KonfluxBuildOutcome.SUCCESS:
+                    logger.info("Skipping FBC Conforma verification: no FBC policy configured for %s", self.product)
 
                 if self.dry_run:
                     logger.info("Dry run: Would have inserted build record in Konflux DB")
@@ -2113,12 +2150,17 @@ class KonfluxFbcBuilder:
                         outcome,
                         arches,
                         logger=logger,
+                        ec_pipeline_url=ec_pipeline_url,
                     )
 
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
                     error = KonfluxFbcBuildError(
-                        f"Konflux image build for {metadata.distgit_key} failed", pipelinerun_name, pipelinerun_dict
+                        f"Konflux FBC build for {metadata.distgit_key} failed with {outcome}",
+                        pipelinerun_name,
+                        pipelinerun_dict,
                     )
+                    if outcome is KonfluxBuildOutcome.ITS_ERROR:
+                        break
                 else:
                     error = None
                     metadata.build_status = True
@@ -2133,6 +2175,7 @@ class KonfluxFbcBuilder:
             await report.failed(str(exc))
             raise
         finally:
+            await report.finish_checks()
             if self._record_logger:
                 self._record_logger.add_record("build_fbc_konflux", **record)
         return pipelinerun_name, pipelinerun_dict
@@ -2284,6 +2327,7 @@ class KonfluxFbcBuilder:
         outcome: KonfluxBuildOutcome,
         arches: Sequence[str],
         logger: Optional[logging.Logger] = None,
+        ec_pipeline_url: str = '',
     ):
         logger = logger or self._logger.getChild(f"[{metadata.distgit_key}]")
         db = self._db
@@ -2338,10 +2382,11 @@ class KonfluxFbcBuilder:
                 'arches': arches,
                 'build_component': build_component,
                 'build_variant': metadata.runtime.variant,
+                'ec_pipeline_url': ec_pipeline_url,
             }
 
             match outcome:
-                case KonfluxBuildOutcome.SUCCESS:
+                case KonfluxBuildOutcome.SUCCESS | KonfluxBuildOutcome.ITS_ERROR:
                     # results:
                     # - name: IMAGE_URL
                     #   value: quay.io/openshift-release-dev/ocp-v4.0-art-dev-test:ose-network-metrics-daemon-rhel9-v4.18.0-20241001.151532
@@ -2364,12 +2409,12 @@ class KonfluxFbcBuilder:
 
                     build_record_params.update(
                         {
-                            'image_pullspec': f"{image_pullspec.split(':')[0]}@{image_digest}",
+                            'image_pullspec': f"{image_pullspec.rsplit(':', 1)[0]}@{image_digest}",
                             'start_time': datetime.strptime(start_time, '%Y-%m-%dT%H:%M:%SZ').replace(
                                 tzinfo=timezone.utc
                             ),
                             'end_time': datetime.strptime(end_time, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc),
-                            'image_tag': image_pullspec.split(':')[-1],
+                            'image_tag': image_pullspec.rsplit(':', 1)[-1],
                         }
                     )
             status = pipelinerun_dict.get('status', {})
