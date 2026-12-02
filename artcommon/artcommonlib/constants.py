@@ -32,6 +32,7 @@ ACTIVE_OCP_VERSIONS = [
     "4.23",
     "5.0",
     "5.1",
+    "5.2",
 ]
 
 # Last standard (non-bridge) minor for each OCP major release, used when crossing
