@@ -115,6 +115,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 "count:ec-failure:konflux:oadp-1.4:oadp-operator",
                 "count:release-failure:konflux:oadp-1.4:oadp-operator",
                 "count:post-build-failure:konflux:oadp-1.4:oadp-operator",
+                "count:plr-cancellation:konflux:oadp-1.4:oadp-operator",
+                "count:plr-cancellation:konflux:oadp-1.4:oadp-velero",
             },
         )
         mock_increment.assert_awaited_once_with(
@@ -128,7 +130,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
     @patch("pyartcd.pipelines.build_layered_products.increment_fail_counter", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.build_layered_products.reset_fail_counter", new_callable=AsyncMock)
     async def test_update_build_fail_counters_categorizes_failure_types(self, mock_reset, mock_increment):
-        """Layered-product counters use separate build, ITS, and release categories."""
+        """Layered-product counters keep PLR cancellations separate from failures."""
         record_log_path = Path(self.runtime.doozer_working, "record.log")
         record_log_path.write_text(
             "\n".join(
@@ -137,6 +139,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                     "image_build_konflux|name=build-failure|status=-1|outcome=build_error|build_pipeline_url=http://build/1",
                     "image_build_konflux|name=its-failure|status=-1|outcome=its_error|ec_pipeline_url=http://its/1",
                     "image_build_konflux|name=release-failure|status=-1|outcome=release_error|release_pipeline=http://release/1",
+                    "image_build_konflux|name=cancelled|status=-1|outcome=cancelled|build_pipeline_url=http://build/cancelled",
                 ]
             )
             + "\n"
@@ -144,7 +147,19 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
 
         await self.pipeline.update_build_fail_counters(BuildVariant.OADP)
 
-        self.assertEqual(len(mock_reset.await_args_list), 4)
+        self.assertEqual(
+            {call.args[0] for call in mock_reset.await_args_list},
+            {
+                "count:build-failure:konflux:oadp-1.4:successful",
+                "count:ec-failure:konflux:oadp-1.4:successful",
+                "count:release-failure:konflux:oadp-1.4:successful",
+                "count:post-build-failure:konflux:oadp-1.4:successful",
+                "count:plr-cancellation:konflux:oadp-1.4:successful",
+                "count:plr-cancellation:konflux:oadp-1.4:build-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:its-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:release-failure",
+            },
+        )
         increment_calls = {call.args[0]: call for call in mock_increment.await_args_list}
         self.assertEqual(
             set(increment_calls),
@@ -152,6 +167,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 "count:build-failure:konflux:oadp-1.4:build-failure",
                 "count:ec-failure:konflux:oadp-1.4:its-failure",
                 "count:release-failure:konflux:oadp-1.4:release-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:cancelled",
             },
         )
         self.assertEqual(
@@ -160,6 +176,10 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertEqual(
             increment_calls["count:release-failure:konflux:oadp-1.4:release-failure"].kwargs["pipeline_url"],
             "http://release/1",
+        )
+        self.assertEqual(
+            increment_calls["count:plr-cancellation:konflux:oadp-1.4:cancelled"].kwargs["pipeline_url"],
+            "http://build/cancelled",
         )
 
     @patch("pyartcd.pipelines.build_layered_products.increment_fail_counter", new_callable=AsyncMock)
@@ -988,6 +1008,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 'count:ec-failure:konflux:oadp-1.4:ok',
                 'count:release-failure:konflux:oadp-1.4:ok',
                 'count:post-build-failure:konflux:oadp-1.4:ok',
+                'count:plr-cancellation:konflux:oadp-1.4:ok',
+                'count:plr-cancellation:konflux:oadp-1.4:build-fail',
             ],
         )
         mock_increment.assert_awaited_once_with(

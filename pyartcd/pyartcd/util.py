@@ -1193,8 +1193,8 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
     """
     Categorize failed images by their Konflux outcome.
 
-    ITS, release, and post-build outcomes use their dedicated categories. Unknown and build
-    outcomes fall back to the build-failure category.
+    Canceled PLRs, ITS, release, and post-build outcomes use their dedicated categories.
+    Unknown and build outcomes fall back to the build-failure category.
 
     Arg(s):
         failed_images (list[str]): Names of images with failed build records.
@@ -1206,6 +1206,7 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
     its_failures = []
     release_failures = []
     post_build_failures = []
+    cancelled_builds = []
 
     for image in failed_images:
         outcome = failed_entries.get(image, {}).get("outcome", "")
@@ -1215,6 +1216,8 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
             release_failures.append(image)
         elif outcome == str(KonfluxBuildOutcome.POST_BUILD_ERROR):
             post_build_failures.append(image)
+        elif outcome == str(KonfluxBuildOutcome.CANCELLED):
+            cancelled_builds.append(image)
         else:
             build_failures.append(image)
 
@@ -1223,6 +1226,7 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
         its=its_failures,
         release=release_failures,
         post_build=post_build_failures,
+        cancelled=cancelled_builds,
     )
 
 
@@ -1246,6 +1250,7 @@ async def increment_failed_image_counters(
         ("ec-failure", context.failure_categories.its, "ec_pipeline_url"),
         ("release-failure", context.failure_categories.release, "release_pipeline"),
         ("post-build-failure", context.failure_categories.post_build, "post_build_pipeline"),
+        ("plr-cancellation", context.failure_categories.cancelled, "build_pipeline_url"),
     )
     increment_tasks = [
         context.increment_counter(
@@ -1265,8 +1270,10 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
     """
     Update Redis build-failure counters after a Konflux build run.
 
-    Successfully built images reset all build, ITS, release, and post-build counters.
-    Direct failures increment their categorized counter, while parent-dependent
+    Successfully built images reset all build, ITS, release, post-build, and PLR cancellation counters.
+    A non-canceled failure clears the PLR cancellation counter before incrementing its failure counter.
+    A canceled PLR increments only its cancellation counter and leaves prior failures intact.
+    Direct unsuccessful builds update their categorized counter, while parent-dependent
     failures are logged and excluded. Infrastructure failures are excluded only
     when no image had an attempted build.
 
@@ -1277,10 +1284,23 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
         return
 
     counter_types = (
-        ("build-failure",)
+        ("build-failure", "plr-cancellation")
         if context.build_only
-        else ("build-failure", "ec-failure", "release-failure", "post-build-failure")
+        else ("build-failure", "ec-failure", "release-failure", "post-build-failure", "plr-cancellation")
     )
+    counter_failed_images = get_failed_images_for_counter_updates(context.failed_images, context.failed_entries)
+    failure_categories = categorize_failed_images(counter_failed_images, context.failed_entries)
+    cancelled_images = set(failure_categories.cancelled)
+    if context.build_only:
+        failure_categories = FailedImageCategories(
+            build=[image for image in counter_failed_images if image not in cancelled_images],
+            its=[],
+            release=[],
+            cancelled=failure_categories.cancelled,
+        )
+
+    # Successful builds clear all counters; a genuine failure clears only prior cancellations.
+    cancellation_resets = [image for image in counter_failed_images if image not in cancelled_images]
     # Attempt the reset phase, but keep going so a reset Redis failure does not skip increments.
     reset_results = await asyncio.gather(
         *[
@@ -1288,10 +1308,13 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
             for image in context.built_images
             for counter_type in counter_types
         ],
+        *[
+            context.reset_counter(f"count:plr-cancellation:konflux:{context.group}:{image}")
+            for image in cancellation_resets
+        ],
         return_exceptions=True,
     )
 
-    counter_failed_images = get_failed_images_for_counter_updates(context.failed_images, context.failed_entries)
     for image in context.failed_images:
         if "parent images failed to build" in context.failed_entries.get(image, {}).get("message", ""):
             logger.info(f"Excluding {image} from counter updates (parent build failure, not a real build issue)")
@@ -1300,14 +1323,6 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
     if context.failed_images and not counter_failed_images:
         logger.warning(get_no_attempted_builds_warning(context.group, len(context.failed_images), context.jenkins_url))
     else:
-        if context.build_only:
-            failure_categories = FailedImageCategories(
-                build=counter_failed_images,
-                its=[],
-                release=[],
-            )
-        else:
-            failure_categories = categorize_failed_images(counter_failed_images, context.failed_entries)
         increment_results = await increment_failed_image_counters(
             context=FailedImageCounterContext(
                 group=context.group,
