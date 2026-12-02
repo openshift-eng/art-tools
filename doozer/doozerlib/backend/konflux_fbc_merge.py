@@ -79,10 +79,11 @@ def merge_layered_catalogs(baseline: list[dict], inputs: list[LayeredFbcInput]) 
     merged = _catalog_index(baseline, packages)
     owners = {}
     defaults = {package: set() for package in packages}
+    baseline_defaults = {}
     for package in packages:
         existing = merged.get(('olm.package', package, package))
         if existing:
-            defaults[package].add(existing['defaultChannel'])
+            baseline_defaults[package] = existing['defaultChannel']
 
     for source in sorted(inputs, key=lambda source: source.record.nvr):
         package = source.package
@@ -140,10 +141,27 @@ def merge_layered_catalogs(baseline: list[dict], inputs: list[LayeredFbcInput]) 
 
     for package in sorted(packages):
         channels = [key[2] for key in merged if key[:2] == ('olm.channel', package)]
+        if len(defaults[package]) > 1 and any(re.fullmatch(r'stable-v?\d+', default) for default in defaults[package]):
+            raise ValueError(f'Ambiguous incoming default channel for {package}: {sorted(defaults[package])}')
         candidates = {KonfluxFbcRebaser._resolve_default_channel(channels, default) for default in defaults[package]}
+        baseline_default = baseline_defaults.get(package)
+        incoming_default = next(iter(candidates)) if len(candidates) == 1 else None
+        # Permit only a unanimous incoming rolling default to repair a baseline
+        # pinned to a minor in that same major. Other disagreements stay errors.
+        restoring_rolling = (
+            incoming_default is not None
+            and re.fullmatch(r'stable-v?\d+', incoming_default)
+            and baseline_default in channels
+            and re.fullmatch(re.escape(incoming_default) + r'\.\d+(?:\.\d+)*', baseline_default)
+        )
+        if baseline_default and not restoring_rolling:
+            candidates.add(KonfluxFbcRebaser._resolve_default_channel(channels, baseline_default))
         if len(candidates) != 1 or not candidates.issubset(channels):
             raise ValueError(f'Ambiguous default channel for {package}: {sorted(candidates)}')
-        merged[('olm.package', package, package)]['defaultChannel'] = candidates.pop()
+        selected_default = candidates.pop()
+        if not merged[('olm.channel', package, selected_default)].get('entries'):
+            raise ValueError(f'Default channel {package}/{selected_default} has no bundles')
+        merged[('olm.package', package, package)]['defaultChannel'] = selected_default
     return [merged[key] for key in sorted(merged)]
 
 

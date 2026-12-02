@@ -921,19 +921,23 @@ class KonfluxFbcRebaser:
 
     @staticmethod
     def _resolve_default_channel(channel_names: Collection[str], default_channel_name: str) -> str:
-        """Resolve the default channel to the highest versioned channel sharing the same prefix.
+        """Preserve rolling defaults and prevent minor-specific defaults moving backward.
 
         For versioned channels (e.g. stable-6.3, release-v1.8), finds all channels in the catalog
         that share the same prefix and returns the one with the highest semver version.
-        For non-versioned channels (e.g. stable, candidate), returns the input unchanged.
+        Non-versioned channels (e.g. stable, candidate) and stable-[v]<major> rolling
+        channels are returned unchanged. The latter select an update policy, not a
+        lower version of stable-[v]<major>.<minor>. Other versioned families retain
+        their existing highest-version policy, including major-only release-N names.
+        The caller must validate that the result exists in the resulting catalog.
 
         :param channel_names: All channel names present in the catalog for the package.
         :param default_channel_name: The default channel name from the bundle label.
         :return: The channel name with the highest version among same-prefix channels,
-                 or default_channel_name if it is non-versioned.
+                 or the unchanged default for rolling channels.
         """
         match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(default_channel_name)
-        if not match:
+        if not match or re.fullmatch(r'stable-v?\d+', default_channel_name):
             return default_channel_name
 
         prefix = match.group(1)
@@ -941,6 +945,10 @@ class KonfluxFbcRebaser:
         best_version: Optional[VersionInfo] = None
 
         for name in channel_names:
+            # A rolling major channel is a different policy, including when
+            # its normalized version ties a pinned .0 channel.
+            if re.fullmatch(r'stable-v?\d+', name):
+                continue
             ch_match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(name)
             if not ch_match or ch_match.group(1) != prefix:
                 continue
@@ -1576,10 +1584,17 @@ class KonfluxFbcRebaser:
         # Set default channel
         if default_channel_name:
             package_blob = categorized_catalog_blobs[olm_package]["olm.package"][olm_package]
+            package_channels = categorized_catalog_blobs[olm_package].get("olm.channel", {})
             resolved_default = default_channel_name
             if not self.group.startswith('openshift-'):
-                all_channel_names = list(categorized_catalog_blobs[olm_package].get("olm.channel", {}).keys())
+                all_channel_names = list(package_channels)
                 resolved_default = self._resolve_default_channel(all_channel_names, default_channel_name)
+            if resolved_default not in package_channels:
+                raise ValueError(f"Default channel {resolved_default!r} not found in catalog for package {olm_package}")
+            if not package_channels[resolved_default].get('entries'):
+                raise ValueError(
+                    f"Default channel {resolved_default!r} has no bundles in catalog for package {olm_package}"
+                )
             if package_blob.get("defaultChannel") != resolved_default:
                 logger.info("Setting default channel to %s", resolved_default)
                 package_blob["defaultChannel"] = resolved_default

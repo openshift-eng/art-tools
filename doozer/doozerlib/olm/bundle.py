@@ -643,19 +643,18 @@ class OLMBundle(object):
 
     @property
     def operator_framework_tags(self):
+        """Advertise every package channel independently of its installation default."""
         override_channel = self.channel
-        override_default = self.channel
         stable_channel = self.runtime.group_config.get('operator_stable_channel_name', 'stable')
         # Tests / callers may set channel without going through package.yaml resolution.
         channel_names = getattr(self, 'channel_names', None)
         package_default_channel = getattr(self, 'package_default_channel', None)
+        override_default = str(package_default_channel) if package_default_channel else self.channel
 
         # When package.yaml lists multiple channels, advertise all of them.
         if channel_names and len(channel_names) > 1:
             names = list(channel_names)
             override_channel = ','.join(names)
-            if package_default_channel and str(package_default_channel) in names:
-                override_default = str(package_default_channel)
             # see: issues.redhat.com/browse/ART-3107
             if self.runtime.group_config.operator_channel_stable in ['default', 'extra']:
                 if stable_channel not in names:
