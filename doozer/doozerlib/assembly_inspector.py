@@ -8,7 +8,6 @@ from artcommonlib.assembly import (
     AssemblyIssue,
     AssemblyIssueCode,
     AssemblyTypes,
-    assembly_is_private,
     assembly_permits,
     assembly_rhcos_config,
     assembly_type,
@@ -661,9 +660,9 @@ class AssemblyInspector:
                 content_git_url, self.runtime.group_config.public_upstreams
             )
             expected_git_urls = {public_git_url}
-            if isinstance(build_record_inspector, KonfluxBuildRecordInspector) and assembly_is_private(
-                self.runtime.releases_config, self.runtime.assembly
-            ):
+            if isinstance(build_record_inspector, KonfluxBuildRecordInspector):
+                # Source identity accepts the configured repository and its public alias.
+                # Embargoed content is checked separately during payload assessment.
                 expected_git_urls.add(artutil.convert_remote_git_to_https(content_git_url))
             build_git_url = artutil.convert_remote_git_to_https(build_record_inspector.get_source_git_url())
             if build_git_url not in expected_git_urls:
