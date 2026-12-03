@@ -602,7 +602,59 @@ class PromotePipeline:
             if assembly_type not in [AssemblyTypes.PREVIEW, AssemblyTypes.CANDIDATE, AssemblyTypes.CUSTOM]:
                 self.handle_qe_notification(release_jira, release_name, impetus_advisories)
 
+            # Prepare release metadata for Cincinnati PRs and completion output.
+            data = {
+                "group": self.group,
+                "assembly": self.assembly,
+                "type": assembly_type.value,
+                "name": release_name,
+                "content": {},
+                "justifications": justifications,
+            }
+            if image_advisory > 0:
+                data["advisory"] = image_advisory
+            if errata_url:
+                data["live_url"] = errata_url
+            for arch, release_info in release_infos.items():
+                data["content"][arch] = {
+                    "pullspec": release_info["image"],
+                    "digest": release_info["digest"],
+                    "metadata": {
+                        k: release_info["metadata"][k]
+                        for k in release_info["metadata"].keys() & {'version', 'previous'}
+                    },
+                }
+                # if this payload is a manifest list, iterate through each manifest
+                manifests = release_info.get("manifests", [])
+                if manifests:
+                    manifests_ent = data["content"][arch]["manifests"] = {}
+                    for manifest in manifests:
+                        if manifest["platform"]["os"] != "linux":
+                            logger.warning(
+                                "Unsupported OS %s in manifest list %s",
+                                manifest["platform"]["os"],
+                                release_info["image"],
+                            )
+                            continue
+                        manifest_arch = brew_arch_for_go_arch(manifest["platform"]["architecture"])
+                        manifests_ent[manifest_arch] = {
+                            "digest": manifest["digest"],
+                        }
+
+                from_release = (
+                    release_info.get("references", {})
+                    .get("metadata", {})
+                    .get("annotations", {})
+                    .get("release.openshift.io/from-release")
+                )
+                if from_release:
+                    data["content"][arch]["from_release"] = from_release
+                rhcos_version = release_info.get("displayVersions", {}).get("machine-os", {}).get("Version", "")
+                if rhcos_version:
+                    data["content"][arch]["rhcos_version"] = rhcos_version
+
             if not tag_stable:
+                self._logger.info("Skipping PR creation for custom assembly")
                 self._logger.warning(
                     "Release %s will not appear on release controllers. Pullspecs: %s", release_name, pullspecs_repr
                 )
@@ -658,6 +710,12 @@ class PromotePipeline:
 
                 message = f"Release `{release_name}` has been accepted by the release controllers."
                 await self._slack_client.say_in_thread(message)
+
+                # Open the candidate channel PR as soon as all payloads are accepted.
+                if self.skip_cincinnati_prs or self.runtime.dry_run:
+                    self._logger.info("Skipping Cincinnati PRs creation since skip param is set")
+                else:
+                    await self.create_cincinnati_prs(assembly_type, data)
 
                 # Send image list
                 if not image_advisory:
@@ -721,61 +779,6 @@ class PromotePipeline:
             message = f"Promoting release {release_name} failed"
             await self._slack_client.say_in_thread(message)
             raise
-
-        # Print release infos to console
-        data = {
-            "group": self.group,
-            "assembly": self.assembly,
-            "type": assembly_type.value,
-            "name": release_name,
-            "content": {},
-            "justifications": justifications,
-        }
-        if image_advisory > 0:
-            data["advisory"] = image_advisory
-        if errata_url:
-            data["live_url"] = errata_url
-        for arch, release_info in release_infos.items():
-            data["content"][arch] = {
-                "pullspec": release_info["image"],
-                "digest": release_info["digest"],
-                "metadata": {
-                    k: release_info["metadata"][k] for k in release_info["metadata"].keys() & {'version', 'previous'}
-                },
-            }
-            # if this payload is a manifest list, iterate through each manifest
-            manifests = release_info.get("manifests", [])
-            if manifests:
-                manifests_ent = data["content"][arch]["manifests"] = {}
-                for manifest in manifests:
-                    if manifest["platform"]["os"] != "linux":
-                        logger.warning(
-                            "Unsupported OS %s in manifest list %s", manifest["platform"]["os"], release_info["image"]
-                        )
-                        continue
-                    manifest_arch = brew_arch_for_go_arch(manifest["platform"]["architecture"])
-                    manifests_ent[manifest_arch] = {
-                        "digest": manifest["digest"],
-                    }
-
-            from_release = (
-                release_info.get("references", {})
-                .get("metadata", {})
-                .get("annotations", {})
-                .get("release.openshift.io/from-release")
-            )
-            if from_release:
-                data["content"][arch]["from_release"] = from_release
-            rhcos_version = release_info.get("displayVersions", {}).get("machine-os", {}).get("Version", "")
-            if rhcos_version:
-                data["content"][arch]["rhcos_version"] = rhcos_version
-
-        if assembly_type == AssemblyTypes.CUSTOM:
-            self._logger.info("Skipping PR creation for custom assembly")
-        elif self.skip_cincinnati_prs or self.runtime.dry_run:
-            self._logger.info("Skipping Cincinnati PRs creation since skip param is set")
-        else:
-            await self.create_cincinnati_prs(assembly_type, data)
 
         try:
             # send promote complete email
