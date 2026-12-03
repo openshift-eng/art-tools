@@ -1355,11 +1355,17 @@ class TestCrossArchReconciliation(unittest.IsolatedAsyncioTestCase):
         """
         arches = ["aarch64", "s390x"]
         base = "registry.example.com/coreos/base@sha256:test"
-        promised = "registry.example.com/art-images:node-promised"
+        promised = (
+            "registry.redhat.io/openshift/art-images-base:"
+            "rhcos-node-image-container-v5.1.0-202612031149.p2.g879cae9.assembly.stream.el10"
+        )
         inventory = {"aarch64": {"libatomic": {"1.0-1"}}, "s390x": {}}
         initial = self._make_lockfile({arch: [("libatomic", "2.0-1", "https://repo/new.rpm")] for arch in arches})
         pinned = self._make_lockfile({arch: [("libatomic", "1.0-1", "https://repo/old.rpm")] for arch in arches})
-        metadata = [MagicMock(distgit_key=name, qualified_key=name, config={}) for name in ("node", "extensions")]
+        metadata = [
+            MagicMock(distgit_key=name, qualified_key=name, config={})
+            for name in ("rhcos-node-image-rhel10", "rhcos-node-extensions-rhel10")
+        ]
         for image_meta in metadata:
             image_meta.get_arches.return_value = arches
             image_meta.get_enabled_repos.return_value = {"repo"}
@@ -1399,7 +1405,7 @@ class TestCrossArchReconciliation(unittest.IsolatedAsyncioTestCase):
             ):
                 cache = await generate_lockfile(metadata[0], node_dir, {"repo": repo}, root, root, [base, "build"])
                 await generate_lockfile(
-                    metadata[1], extensions_dir, {"repo": repo}, root, root, [promised], [metadata[0]], cache
+                    metadata[1], extensions_dir, {"repo": repo}, root, root, [promised], {0: metadata[0]}, cache
                 )
                 cache.cleanup()
             self.assertEqual(metadata[0].lockfile_inherited_rpms, inventory)

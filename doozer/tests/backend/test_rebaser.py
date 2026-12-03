@@ -2491,10 +2491,73 @@ class TestFromPlatformPreservation(IsolatedAsyncioTestCase):
         metadata.distgit_key = "some-operator"
         metadata.config = {"from": {"builder": [{"stream": "golang"}], "stream": "rhel9"}}
 
-        parents, _ = await rebaser._resolve_parents(metadata, dfp)
+        parents, _, _ = await rebaser._resolve_parents(metadata, dfp)
 
         self.assertEqual(parents, ["registry.example.com/golang:1.25", "registry.example.com/rhel9"])
         rebaser._pin_parent_to_platform.assert_not_awaited()
+
+    async def test_resolve_parents_maps_members_without_matching_pullspec_names(self):
+        dfp = self._dfp(
+            "FROM old-node AS os\n"
+            "FROM os AS reused\n"
+            "FROM old-stream AS tools\n"
+            "FROM old-image AS external\n"
+            "FROM old-node AS final\n"
+        )
+        runtime = MagicMock()
+        rebaser = KonfluxRebaser(runtime, self.base_dir, MagicMock(), "unsigned")
+        pullspec = (
+            "registry.redhat.io/openshift/art-images-base:"
+            "rhcos-node-image-container-v5.1.0-202612031149.p2.g879cae9.assembly.stream.el10"
+        )
+        member = MagicMock(distgit_key="rhcos-node-image-rhel10")
+        metadata = MagicMock()
+        metadata.config = {
+            "from": {
+                "builder": [
+                    {"member": "rhcos-node-image-rhel10"},
+                    {"stream": "rhel10"},
+                    {"image": "registry.example.com/external:latest"},
+                ],
+                "member": "rhcos-node-image-rhel10",
+            }
+        }
+        metadata.get_parent_members.return_value = {member.distgit_key: member}
+        rebaser._resolve_member_parent = AsyncMock(return_value=(pullspec, False))
+        rebaser._resolve_stream_parent = AsyncMock(return_value="registry.example.com/rhel10:latest")
+
+        parents, private_fix, members = await rebaser._resolve_parents(metadata, dfp)
+
+        self.assertEqual(
+            parents,
+            [pullspec, "os", "registry.example.com/rhel10:latest", "registry.example.com/external:latest", pullspec],
+        )
+        self.assertFalse(private_fix)
+        self.assertEqual(members, {0: member, 4: member})
+
+        metadata.get_parent_members.return_value = {member.distgit_key: None}
+        _, _, members = await rebaser._resolve_parents(metadata, dfp)
+        self.assertEqual(members, {})
+
+    async def test_lockfile_parent_mapping_preserves_stage_numbers_for_okd(self):
+        runtime = MagicMock()
+        runtime.get_major_minor_fields.return_value = (5, 1)
+        rebaser = KonfluxRebaser(runtime, self.base_dir, MagicMock(), "unsigned", variant=BuildVariant.OKD)
+        stream_parent = MagicMock()
+        stream_parent.config.content.source.okd_alignment.resolve_as.stream = "scos"
+        member_parent = MagicMock()
+        member_parent.config.content.source.okd_alignment.resolve_as.stream = None
+        metadata = MagicMock()
+
+        with patch("doozerlib.lockfile_prototype.rebaser_hooks.generate_lockfile", new_callable=AsyncMock) as generate:
+            await rebaser._write_rpms_lock_file_prototype(
+                metadata,
+                self.base_dir,
+                ["registry.example.com/scos", "earlier-stage", "registry.example.com/member"],
+                {0: stream_parent, 2: member_parent},
+            )
+
+        self.assertEqual(generate.await_args.kwargs["parent_members_by_stage"], {2: member_parent})
 
     async def test_resolve_parents_opt_in_rejects_variable_platform(self):
         dfp = self._dfp("FROM --platform=$BUILDPLATFORM golang AS builder\nFROM base\n")
@@ -2568,7 +2631,7 @@ class TestFromPlatformPreservation(IsolatedAsyncioTestCase):
             "konflux": {"allow_cross_platform_images": True},
         }
 
-        parents, private_fix = await rebaser._resolve_parents(metadata, dfp)
+        parents, private_fix, _ = await rebaser._resolve_parents(metadata, dfp)
 
         self.assertFalse(private_fix)
         self.assertEqual(
