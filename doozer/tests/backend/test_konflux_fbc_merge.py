@@ -312,10 +312,65 @@ class TestMergeLayeredCatalogs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stale channel'):
             merge_layered_catalogs(self.baseline, [self.first])
 
-    def test_conflicting_bundle_fails(self):
-        self.first.catalog[2]['image'] = 'registry.example/changed@sha256:def'
+    @parameterized.expand([('historical_csv', 2), ('selected_csv', 3)])
+    def test_preserves_published_bundle_with_matching_csv_and_digest(self, name, catalog_index):
+        incoming = self.first.catalog[catalog_index]
+        if catalog_index == 3:
+            self.baseline.extend([copy.deepcopy(incoming), channel('candidate', [{'name': incoming['name']}])])
+        published = next(
+            blob for blob in self.baseline if blob['schema'] == 'olm.bundle' and blob['name'] == incoming['name']
+        )
+        published['properties'] = [
+            {'type': 'olm.csv.metadata', 'value': {'annotations': {'createdAt': '2021-04-23T10:04:00+00:00'}}}
+        ]
+        incoming['properties'] = [
+            {'type': 'olm.csv.metadata', 'value': {'annotations': {'createdAt': '2021-04-23 10:04:00+00:00'}}}
+        ]
+        original_baseline = copy.deepcopy(self.baseline)
+        original_catalog = copy.deepcopy(self.first.catalog)
+
+        result = merge_layered_catalogs(self.baseline, [self.first])
+
+        matches = [blob for blob in result if blob['schema'] == 'olm.bundle' and blob['name'] == incoming['name']]
+        self.assertEqual(matches, [published])
+        self.assertIn(self.first.catalog[1], result)
+        self.assertIn(
+            self.first.catalog[3]['name'], {blob['name'] for blob in result if blob['schema'] == 'olm.bundle'}
+        )
+        self.assertEqual(self.baseline, original_baseline)
+        self.assertEqual(self.first.catalog, original_catalog)
+
+    def test_preserves_published_bundle_when_repository_changes_but_digest_matches(self):
+        self.first.catalog[2]['image'] = f'quay.io/mirror/quay-bundle@{BUNDLE_DIGEST}'
+
+        result = merge_layered_catalogs(self.baseline, [self.first])
+
+        self.assertIn(self.baseline[2], result)
+        self.assertNotIn(self.first.catalog[2], result)
+
+    @parameterized.expand(
+        [
+            ('different_digest', f'registry.example/quay@{BUNDLE_DIGEST}', 'registry.example/quay@sha256:' + 'a' * 64),
+            ('unpinned_source', f'registry.example/quay@{BUNDLE_DIGEST}', 'registry.example/quay:latest'),
+            ('unpinned_production', 'registry.example/quay:latest', f'registry.example/quay@{BUNDLE_DIGEST}'),
+            ('both_unpinned', 'registry.example/quay:published', 'registry.example/quay:incoming'),
+            ('invalid_digests', 'registry.example/quay@sha256:abc', 'registry.example/quay@sha256:def'),
+        ]
+    )
+    def test_conflicting_bundle_fails(self, name, published_image, incoming_image):
+        self.baseline[2]['image'] = published_image
+        self.first.catalog[2]['image'] = incoming_image
         with self.assertRaisesRegex(ValueError, 'conflicting bundle'):
             merge_layered_catalogs(self.baseline, [self.first])
+
+    def test_conflicting_unpublished_bundle_metadata_still_fails(self):
+        shared = copy.deepcopy(self.first.catalog[3])
+        shared['properties'] = [{'type': 'olm.csv.metadata', 'value': {'annotations': {'description': 'changed'}}}]
+        self.second.catalog.extend([shared])
+        self.second.catalog[3]['entries'].append({'name': shared['name']})
+
+        with self.assertRaisesRegex(ValueError, 'conflicting bundle quay/quay.v3.17.1'):
+            merge_layered_catalogs(self.baseline, [self.first, self.second])
 
     def test_missing_bundle_fails(self):
         self.first.catalog.pop()
