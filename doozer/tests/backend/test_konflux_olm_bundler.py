@@ -1932,6 +1932,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
         bundle_build_repo.commit_hash = "test-commit-hash"
         bundle_build_repo.branch = None
         bundle_build_repo.https_url = "https://example.com/repo.git"
+        self.konflux_client.get_component.return_value = None
         additional_tags = ["tag1", "tag2"]
 
         mock_dockerfile = MagicMock()
@@ -1986,6 +1987,59 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
             ),
         )
         self.assertEqual(url, "https://example.com/pipelinerun")
+
+    async def test_start_build_reuses_component_for_revision_only_changes(self):
+        metadata = MagicMock()
+        metadata.distgit_key = "test-distgit-key"
+        metadata.runtime.group = "test-group"
+        metadata.get_konflux_bundle_component_name.return_value = "test-bundle"
+        repo = MagicMock()
+        repo.https_url = "https://example.com/repo.git"
+        existing = MagicMock()
+        self.konflux_client.get_component.return_value = existing
+        self.konflux_client.start_pipeline_run_for_image_build.return_value = MagicMock()
+        self.konflux_client.resource_url = MagicMock(return_value="https://example.com/pipelinerun")
+
+        for old_branch, new_branch, mismatch in (
+            ("stream", "1.5.6", {}),
+            ("1.5.6", "stream", {}),
+            ("stream", "1.5.6", {"application": "different-app"}),
+            ("stream", "1.5.6", {"componentName": "different-component"}),
+            ("stream", "1.5.6", {"containerImage": "different-repo"}),
+            ("stream", "1.5.6", {"source": {"git": {"url": "https://example.com/different.git"}}}),
+        ):
+            with self.subTest(old_branch=old_branch, new_branch=new_branch, mismatch=mismatch):
+                self.konflux_client.reset_mock()
+                repo.branch = new_branch
+                repo.commit_hash = f"commit-for-{new_branch}"
+                existing.to_dict.return_value = {
+                    "spec": {
+                        "application": "test-group",
+                        "componentName": "test-bundle",
+                        "containerImage": self.image_repo,
+                        "source": {"git": {"url": repo.https_url, "revision": old_branch}},
+                        **mismatch,
+                    }
+                }
+
+                await self.builder._start_build(
+                    metadata, repo, f"{self.image_repo}:bundle", self.konflux_namespace, self.skip_checks
+                )
+
+                if mismatch:
+                    self.konflux_client.ensure_component.assert_awaited_once_with(
+                        name="test-bundle",
+                        application="test-group",
+                        component_name="test-bundle",
+                        image_repo=self.image_repo,
+                        source_url=repo.https_url,
+                        revision=new_branch,
+                    )
+                else:
+                    self.konflux_client.ensure_component.assert_not_awaited()
+                submission = self.konflux_client.start_pipeline_run_for_image_build.await_args.kwargs
+                self.assertEqual(submission["commit_sha"], repo.commit_hash)
+                self.assertEqual(submission["target_branch"], new_branch)
 
     async def test_start_build_no_commit_hash(self):
         metadata = MagicMock()
