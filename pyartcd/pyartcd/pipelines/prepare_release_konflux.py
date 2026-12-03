@@ -565,7 +565,10 @@ class PrepareReleaseKonfluxPipeline:
                 )
                 continue
 
-            # push to CDN stage
+            if self.dry_run:
+                self.logger.info("[DRY-RUN] Would push %s advisory %s to CDN stage", impetus, advisory_num)
+                continue
+
             try:
                 push_cdn_stage(advisory_num)
             except Exception as ex:
