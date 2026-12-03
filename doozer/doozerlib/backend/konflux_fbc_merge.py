@@ -77,6 +77,7 @@ def merge_layered_catalogs(baseline: list[dict], inputs: list[LayeredFbcInput]) 
     if not packages:
         raise ValueError('A unified FBC requires at least one operator package')
     merged = _catalog_index(baseline, packages)
+    production_bundle_keys = {key for key in merged if key[0] == 'olm.bundle'}
     owners = {}
     defaults = {package: set() for package in packages}
     baseline_defaults = {}
@@ -135,6 +136,11 @@ def merge_layered_catalogs(baseline: list[dict], inputs: list[LayeredFbcInput]) 
             key = ('olm.bundle', package, name)
             if key not in catalog:
                 raise ValueError(f'{source.record.nvr}: missing bundle {package}/{name}')
+            if key in production_bundle_keys:
+                published_digest = _pullspec_digest(merged[key].get('image', ''))
+                if published_digest and published_digest == _pullspec_digest(catalog[key].get('image', '')):
+                    # Preserve the published metadata for the same immutable bundle.
+                    continue
             if key in merged and merged[key] != catalog[key]:
                 raise ValueError(f'{source.record.nvr}: conflicting bundle {package}/{name}')
             merged[key] = catalog[key]
