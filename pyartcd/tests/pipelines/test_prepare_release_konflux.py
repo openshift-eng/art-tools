@@ -549,6 +549,21 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         )
         mock_push_cdn_stage.assert_called_with(12345)
 
+    @patch("pyartcd.pipelines.prepare_release_konflux.push_cdn_stage")
+    async def test_finalize_et_advisories_skips_cdn_push_in_dry_run(self, mock_push_cdn_stage):
+        self.runtime.dry_run = True
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+        )
+        pipeline.run_cmd_with_retry = AsyncMock()
+
+        await pipeline.finalize_et_advisories({"rpm": 12345})
+
+        mock_push_cdn_stage.assert_not_called()
+
     async def test_validate_shipment_config_invalid_env(self):
         pipeline = PrepareReleaseKonfluxPipeline(
             slack_client=self.mock_slack_client,
