@@ -21,6 +21,7 @@ def assembly_fbc_records(
     *,
     ignore_patch_version: bool = False,
     skip_nvr_version_check: bool = False,
+    require_operand_pins: bool = True,
 ) -> dict:
     """Index a complete, validated build result by OCP target and operator.
 
@@ -31,6 +32,7 @@ def assembly_fbc_records(
         operand_nvrs: Effective assembly image pins.
         ignore_patch_version: Group policy allowing different patches on the same release train.
         skip_nvr_version_check: Whether the group uses automatic build versions.
+        require_operand_pins: Require image pins for explicit unified input preparation.
 
     Returns:
         FBC records grouped by OCP target and operator.
@@ -38,7 +40,7 @@ def assembly_fbc_records(
     Raises:
         ValueError: If build results are incomplete, inconsistent, or violate the version policy.
     """
-    if not nvrs or len(nvrs) != len(pullspecs) or not operand_nvrs:
+    if not nvrs or len(nvrs) != len(pullspecs) or (require_operand_pins and not operand_nvrs):
         raise ValueError('Recording FBCs requires complete NVRs, pullspecs, and operand pins')
     if not skip_nvr_version_check:
         validate_layered_product_fbc_nvrs(assembly, nvrs, ignore_patch_version=ignore_patch_version)
@@ -92,6 +94,8 @@ def recorded_assembly_fbcs(
             f'Assembly {assembly} has no recorded FBCs for OCP {target}; run prepare-release-lp --unified-fbc'
         )
     pins = sorted(set(assembly_image_pins(Model(releases), assembly).values()))
+    if not pins:
+        raise ValueError(f'Assembly {assembly} has no effective image pins; prepare images before unified consumption')
     nvrs, pullspecs = [], []
     for operator, record in entries.items():
         if not isinstance(record, dict) or record.get('operand_nvrs') != pins:

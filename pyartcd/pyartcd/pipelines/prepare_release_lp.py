@@ -4,6 +4,7 @@ import logging
 import os
 import shutil
 import tempfile
+from copy import deepcopy
 from datetime import datetime, timezone
 from functools import cached_property
 from io import StringIO
@@ -49,11 +50,13 @@ from pyartcd import constants, locks
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.fbc_build import build_fbc_catalogs
 from pyartcd.fbc_util import (
+    extract_ocp_version_from_nvr,
     validate_fbc_related_images,
     validate_layered_product_fbc_nvrs,
     validate_layered_product_group_assembly,
 )
 from pyartcd.git import GitRepository
+from pyartcd.lp_assembly import persist_direct_assembly
 from pyartcd.lp_fbc import assembly_fbc_records, update_assembly_fbcs
 from pyartcd.lp_shipment import (
     FbcRefreshRecord,
@@ -66,10 +69,22 @@ from pyartcd.lp_shipment import (
     reconcile_shipment_mr,
     resolve_layered_product_release_notes,
     resolve_shipment_release_plans,
+    set_shipment_mr_draft,
     update_shipment_mr_url,
     validate_fbc_refresh_provenance,
     validate_shipment_mr_for_operation,
     verify_shipment_mr_url,
+)
+from pyartcd.release_fbc import (
+    FbcMergeContext,
+    fbc_merge_targets,
+    merge_fbc_catalogs,
+    resolve_fbc_merge_context,
+    resolve_fbc_release_plans,
+    source_fbc_records,
+    unified_fbc_application,
+    validate_fbc_merge_context,
+    validated_fbc_record,
 )
 from pyartcd.runtime import Runtime
 from pyartcd.util import load_group_config
@@ -169,6 +184,10 @@ class PrepareReleaseLPPipeline:
         self._auto_build_version = False
         self._releases_config: Optional[Dict] = None
         self._fbc_refresh_records: list[FbcRefreshRecord] = []
+        self._fbc_merge_context: FbcMergeContext | None = None
+        self._configuration_context: FbcMergeContext | None = None
+        self._unified_release_plans: tuple[str, str] | None = None
+        self._combined_assembly_definition: dict | None = None
 
         shipment_data_pull_url = (
             shipment_data_repo_url
@@ -227,8 +246,12 @@ class PrepareReleaseLPPipeline:
 
     async def _load_product_from_group_config(self) -> str:
         """Load the product and FBC version policy from the effective assembly group config."""
-        group_config = await load_group_config(
-            group=self.group, assembly=self.assembly, doozer_data_path=self.build_data_repo_url
+        group_config = (
+            self._configuration_context.config
+            if self._configuration_context
+            else await load_group_config(
+                group=self.group, assembly=self.assembly, doozer_data_path=self.build_data_repo_url
+            )
         )
         self._auto_build_version = group_config.get('version') == 'auto'
         if group_config.get('product'):
@@ -270,10 +293,21 @@ class PrepareReleaseLPPipeline:
         """
         self._logger.info("Reading assembly '%s' from releases.yml...", self.assembly)
 
+        if not self.unified_fbc:
+            self._configuration_context = await resolve_fbc_merge_context(
+                self.runtime, self.group, self.assembly, self.build_data_repo_url
+            )
+            if self._configuration_context.gitref:
+                for command in (self._doozer_base_command, self._elliott_base_command):
+                    command[1] = f'--group={self.group}@{self._configuration_context.gitref}'
+
         build_data_path = self._working_dir / "ocp-build-data-read"
         build_data = GitRepository(build_data_path, dry_run=self.dry_run)
         await build_data.setup(self.build_data_repo_url)
-        await build_data.fetch_switch_branch(self.group)
+        if self._configuration_context and self._configuration_context.gitref:
+            await build_data.fetch_switch_branch(self.group, upstream_ref=self._configuration_context.gitref)
+        else:
+            await build_data.fetch_switch_branch(self.group)
 
         releases_yaml_path = build_data_path / "releases.yml"
         if not releases_yaml_path.exists():
@@ -329,7 +363,7 @@ class PrepareReleaseLPPipeline:
             '--json=-',
         ]
 
-        if self.dry_run:
+        if self.dry_run and self.unified_fbc:
             self._logger.info("[DRY-RUN] Would run: %s", ' '.join(cmd))
             return {"metadata": [], "olm_builds_not_found": []}
 
@@ -484,6 +518,10 @@ class PrepareReleaseLPPipeline:
         if doozer config:read-group fails (e.g. LP groups that doozer
         doesn't fully support yet).
         """
+        if self._fbc_merge_context is not None:
+            return self._fbc_merge_context.config.get('OCP_TARGET_VERSIONS', [])
+        if self._configuration_context is not None:
+            return self._configuration_context.config.get('OCP_TARGET_VERSIONS', [])
         try:
             group_config = await load_group_config(
                 group=self.group,
@@ -548,6 +586,11 @@ class PrepareReleaseLPPipeline:
             operator_nvrs_by_target=requests,
             build_priority=str(KONFLUX_RELEASE_BUILD_PRIORITY),
             data_path=self.build_data_repo_url,
+            **(
+                {'data_gitref': (self._fbc_merge_context or self._configuration_context).gitref}
+                if self._fbc_merge_context or self._configuration_context
+                else {}
+            ),
             force=self.refresh_fbcs,
             # This preserves prepare-release-lp's existing behavior. Doozer's
             # rebase-and-build command resets to production by default.
@@ -661,7 +704,9 @@ class PrepareReleaseLPPipeline:
 
         stage_rpa = "n/a"
         prod_rpa = "n/a"
-        if self.create_mr:
+        if self._unified_release_plans and metadata.application == unified_fbc_application(self.product):
+            stage_rpa, prod_rpa = self._unified_release_plans
+        elif self.create_mr:
             stage_rpa, prod_rpa = resolve_shipment_release_plans(
                 self.shipment_data_repo,
                 snapshot.spec.application if snapshot else "default-app",
@@ -921,15 +966,26 @@ class PrepareReleaseLPPipeline:
         push_url = self.runtime.config["build_config"]["ocp_build_data_repo_push_url"]
         build_data = GitRepository(self._working_dir / "ocp-build-data-push", dry_run=self.dry_run)
         await build_data.setup(push_url)
-        updated = await update_shipment_mr_url(
-            build_data,
-            self.group,
-            self.assembly,
-            shipment_mr_url,
-            self._configured_shipment_mr_url,
-            create_as_stream=False,
-            repo_url=push_url,
-        )
+        if self._combined_assembly_definition is not None:
+            updated = await persist_direct_assembly(
+                build_data,
+                self.group,
+                self.assembly,
+                self._combined_assembly_definition,
+                self._releases_config,
+                shipment_mr_url,
+                repo_url=push_url,
+            )
+        else:
+            updated = await update_shipment_mr_url(
+                build_data,
+                self.group,
+                self.assembly,
+                shipment_mr_url,
+                self._configured_shipment_mr_url,
+                create_as_stream=False,
+                repo_url=push_url,
+            )
         if updated:
             self._logger.info("Updated releases.yml with shipment MR URL: %s", shipment_mr_url)
         else:
@@ -946,6 +1002,41 @@ class PrepareReleaseLPPipeline:
         await build_data.setup(push_url)
         await verify_shipment_mr_url(build_data, self.group, self.assembly, self._configured_shipment_mr_url)
 
+    async def _preflight_combined_fbcs(self, operator_nvrs: List[str]) -> None:
+        """Resolve the single-assembly combination contract before source FBC builds."""
+        if self.unified_fbc or len(operator_nvrs) < 2 or len({parse_nvr(nvr)['name'] for nvr in operator_nvrs}) < 2:
+            return
+        self._unified_release_plans = await resolve_fbc_release_plans(
+            self.runtime, self.shipment_data_repo, self.shipment_data_repo_pull_url, self.create_mr, self.product
+        )
+        self._fbc_merge_context = self._configuration_context or await resolve_fbc_merge_context(
+            self.runtime, self.group, self.assembly, self.build_data_repo_url
+        )
+        targets = self._fbc_merge_context.config.get('OCP_TARGET_VERSIONS', [])
+        if not targets:
+            raise ValueError('Combining operator FBCs requires assembly OCP_TARGET_VERSIONS')
+        validate_fbc_merge_context(self._fbc_merge_context, self.group, self.product, targets)
+
+    def _prepare_catalog_assembly(self, snapshots: dict, sources: list, operand_nvrs: List[str]) -> None:
+        """Update only final catalog references and source provenance on the existing assembly."""
+        definition = deepcopy(self._releases_config['releases'][self.assembly]['assembly'])
+        catalogs = {}
+        for nvr, snapshot in snapshots.items():
+            target = extract_ocp_version_from_nvr(nvr)
+            if not target or len(snapshot.spec.components) != 1:
+                raise ValueError(f'Cannot record complete FBC provenance for {nvr}')
+            catalogs.setdefault(target, []).append(snapshot.spec.components[0].containerImage)
+        definition.setdefault('basis', {})['fbc_pullspecs'] = {
+            target: specs[0] if len(specs) == 1 else specs for target, specs in sorted(catalogs.items())
+        }
+        group = definition.setdefault('group', {})
+        group.setdefault('shipment', {})
+        group['fbc_builds'] = source_fbc_records(
+            self.assembly, sources, operand_nvrs, auto_version=self._auto_build_version
+        )
+        self._combined_assembly_definition = definition
+        yaml.dump({'releases': {self.assembly: {'assembly': definition}}}, self._working_dir / 'assembly.yml')
+
     async def run(self) -> None:
         """Build release artifacts and create or reconcile their shipment MR."""
         self._logger.info(
@@ -959,13 +1050,16 @@ class PrepareReleaseLPPipeline:
         self._check_env_vars()
         self._setup_working_dir()
 
+        if not self.unified_fbc:
+            assembly_config = await self._load_assembly()
         self.product = await self._load_product_from_group_config()
         self._logger.info("Product: %s", self.product)
 
         if self.create_mr:
             await self._setup_shipment_repo()
 
-        assembly_config = await self._load_assembly()
+        if self.unified_fbc:
+            assembly_config = await self._load_assembly()
         existing_mr = None
         force_previous_mr = None
         if self.create_mr and self._configured_shipment_mr_url:
@@ -1016,6 +1110,7 @@ class PrepareReleaseLPPipeline:
                 assembly_operator_nvrs,
             )
 
+        await self._preflight_combined_fbcs(assembly_operator_nvrs)
         fbc_nvrs, fbc_pullspecs = await self._trigger_fbc_build(assembly_operator_nvrs)
         self._logger.info("FBC builds: %d NVRs", len(fbc_nvrs))
         if fbc_pullspecs and len(fbc_nvrs) != len(fbc_pullspecs):
@@ -1035,6 +1130,29 @@ class PrepareReleaseLPPipeline:
 
         if self.unified_fbc:
             await self._record_assembly_fbcs(fbc_nvrs, fbc_pullspecs, operand_nvrs)
+
+        combined_snapshots = {}
+        merge_targets = {}
+        if self._fbc_merge_context is not None:
+            if self.dry_run:
+                self._logger.info(
+                    '[DRY-RUN] Would combine operator FBCs per OCP target after source builds; '
+                    'final assembly and shipment files require built catalog digests'
+                )
+                return
+            merge_targets = fbc_merge_targets(fbc_nvrs, fbc_pullspecs)
+            validate_fbc_merge_context(self._fbc_merge_context, self.group, self.product, merge_targets)
+            for nvr, pullspec in zip(fbc_nvrs, fbc_pullspecs):
+                await validated_fbc_record(nvr, pullspec, self.group, os.getenv('QUAY_AUTH_FILE'))
+            combined_snapshots = await merge_fbc_catalogs(
+                self.runtime,
+                self.group,
+                self.assembly,
+                self.product,
+                merge_targets,
+                self.build_data_repo_url,
+                self._fbc_merge_context.gitref,
+            )
 
         release_notes = resolve_layered_product_release_notes(self.assembly, self._generate_release_notes())
 
@@ -1062,7 +1180,11 @@ class PrepareReleaseLPPipeline:
                 )
 
         fbc_counter = 1
+        final_fbc_snapshots = dict(combined_snapshots)
+        combined_source_nvrs = {nvr for sources in merge_targets.values() for nvr, _ in sources}
         for fbc_nvr in [] if self.unified_fbc else fbc_nvrs:
+            if fbc_nvr in combined_source_nvrs:
+                continue
             fbc_snapshots = await self._create_snapshot([fbc_nvr])
             for snapshot in fbc_snapshots:
                 shipments_by_kind[f'fbc{fbc_counter:02d}'] = self._create_shipment_config(
@@ -1070,6 +1192,19 @@ class PrepareReleaseLPPipeline:
                     snapshot,
                 )
                 fbc_counter += 1
+                final_fbc_snapshots[fbc_nvr] = snapshot
+        for snapshot in combined_snapshots.values():
+            shipments_by_kind[f'fbc{fbc_counter:02d}'] = self._create_shipment_config('fbc', snapshot)
+            fbc_counter += 1
+
+        if (
+            final_fbc_snapshots
+            and fbc_pullspecs
+            and not self.unified_fbc
+            and not self.dry_run
+            and all(extract_ocp_version_from_nvr(nvr) for nvr in fbc_nvrs)
+        ):
+            self._prepare_catalog_assembly(final_fbc_snapshots, list(zip(fbc_nvrs, fbc_pullspecs)), operand_nvrs)
 
         if shipments_by_kind:
             if self.create_mr:
@@ -1094,6 +1229,8 @@ class PrepareReleaseLPPipeline:
                         allow_active_stage=False,
                     )
                     await self._verify_assembly_shipment_url()
+                    if self._combined_assembly_definition is not None:
+                        set_shipment_mr_draft(existing_mr, self.dry_run)
                     # Check CI again immediately before reconciling the shipment files.
                     await validate_shipment_mr_for_operation(
                         self._gitlab,
@@ -1153,7 +1290,7 @@ class PrepareReleaseLPPipeline:
                     mr_url = await self._create_shipment_mr(shipments_by_kind)
                 if mr_url:
                     self._logger.info("Shipment MR: %s", mr_url)
-                    if not existing_mr:
+                    if not existing_mr or self._combined_assembly_definition is not None:
                         await self._update_assembly_with_shipment_url(mr_url)
                         if force_previous_mr:
                             add_superseded_mr_comment(
@@ -1173,7 +1310,7 @@ class PrepareReleaseLPPipeline:
                             run_url=self.job_url,
                             dry_run=self.dry_run,
                         )
-                    if not existing_mr:
+                    if not existing_mr or self._combined_assembly_definition is not None:
                         await self._set_shipment_mr_ready()
             else:
                 timestamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')

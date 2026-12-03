@@ -15,6 +15,7 @@ from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxFbcBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.product_catalog import find_product_config
+from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import (
     extract_ocp_version_from_fbc_nvr,
     oc_image_info_for_arch_async,
@@ -26,6 +27,7 @@ from pyartcd import constants, locks
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
 from pyartcd.lp_fbc import recorded_assembly_fbcs
+from pyartcd.release_fbc import combined_fbc_sources, pin_fbc_pullspec
 from pyartcd.runtime import Runtime
 from pyartcd.util import load_group_config
 
@@ -57,6 +59,8 @@ class MergeLayeredFbcPipeline:
         output_file: str | None = None,
         max_concurrent_targets: int = 1,
         create_mr: bool = False,
+        data_gitref: str | None = None,
+        source_assembly: str | None = None,
     ):
         if max_concurrent_targets < 1:
             raise ValueError('max_concurrent_targets must be at least 1')
@@ -75,7 +79,12 @@ class MergeLayeredFbcPipeline:
         self.builds = fbc_builds
         self.assemblies = assemblies
         self.assembly_inputs = {}
+        self.source_contexts = {}
         self.data_path = data_path
+        self.data_gitref = data_gitref
+        self.source_assembly = source_assembly
+        if source_assembly and (assemblies or fbc_branch or skip_rebase):
+            raise ValueError('Single-assembly combination cannot use multi-assembly or existing-source modes')
         self.output_file = Path(output_file or runtime.working_dir / 'unified-fbc.json').absolute()
         self.options = {
             '--fbc-repo': fbc_repo,
@@ -138,7 +147,7 @@ class MergeLayeredFbcPipeline:
                 doozer_data_path=self.data_path,
                 doozer_data_gitref=revision,
             )
-            if config.get('product') != self.product:
+            if (config.get('product') or group.split('-')[0]) != self.product:
                 raise ValueError(f'{group} does not belong to product {self.product}')
             targets = config.get('OCP_TARGET_VERSIONS')
             if (
@@ -254,6 +263,7 @@ class MergeLayeredFbcPipeline:
         db = KonfluxDb()
         db.bind(KonfluxFbcBuildRecord)
         groups = set()
+        expanded_builds = []
         for build in self.builds:
             nvr = build
             if '/' in build:
@@ -268,11 +278,37 @@ class MergeLayeredFbcPipeline:
             if not record or extract_ocp_version_from_fbc_nvr(record.nvr) != self.target:
                 raise ValueError(f'{build} is not a successful FBC for OCP {self.target}')
             validate_git_group_name(record.group)
+            if parse_nvr(record.nvr)['name'].endswith('-fbc-unified'):
+                if self.assembly_inputs:
+                    raise ValueError('Assembly FBC records must retain original per-operator catalogs')
+                if not record.image_pullspec:
+                    raise ValueError(f'{record.nvr} has no recorded combined catalog image')
+                pullspec = await pin_fbc_pullspec(
+                    build if '/' in build else record.image_pullspec, self.options['--registry-auth']
+                )
+                product, sources = await combined_fbc_sources(
+                    record.nvr, pullspec, record.group, self.options['--registry-auth'], product=self.product
+                )
+                self.product = product
+                for source in sources:
+                    validate_git_group_name(source['group'])
+                    revision = source.get('group_revision')
+                    if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision):
+                        raise ValueError(f'{record.nvr} has no pinned source group revision for {source["nvr"]}')
+                    context = {'assembly': source['assembly'], 'revision': revision}
+                    previous = self.source_contexts.setdefault(source['group'], context)
+                    if previous != context:
+                        raise ValueError(f'Conflicting combined-catalog contexts for {source["group"]}')
+                    groups.add(source['group'])
+                    expanded_builds.append(source['pullspec'])
+                continue
             if self.assembly_inputs:
                 source = self.assembly_inputs.get(record.nvr)
                 if not source or source['group'] != record.group or f"{source['operator']}-fbc" != record.name:
                     raise ValueError(f'{build} does not match its recorded assembly FBC identity')
             groups.add(record.group)
+            expanded_builds.append(build)
+        self.builds = tuple(expanded_builds)
         return sorted(groups)
 
     async def _resolve_branch_group(self) -> list[str]:
@@ -319,11 +355,22 @@ class MergeLayeredFbcPipeline:
         if not self.target and not self.options['--fbc-branch']:
             raise ValueError('--ocp-target-version is required for explicit FBC build inputs')
         groups = await self._resolve_groups()
+        if self.data_gitref and len(groups) > 1 and any(group not in self.source_contexts for group in groups):
+            raise ValueError('Multi-group explicit inputs require per-group source contexts instead of data_gitref')
+        if self.source_assembly and len(groups) != 1:
+            raise ValueError('Single-assembly FBC combination requires exactly one source group')
         product = self.product
         for group in groups:
-            config = await load_group_config(group, 'stream', None, self.data_path)
-            source_product = config.get('product')
-            if not source_product or source_product == 'ocp':
+            context = self.source_contexts.get(group, {})
+            config = await load_group_config(
+                group,
+                self.source_assembly or context.get('assembly', 'stream'),
+                None,
+                self.data_path,
+                context.get('revision', self.data_gitref),
+            )
+            source_product = config.get('product') or group.split('-')[0]
+            if not source_product or source_product == 'ocp' or group.startswith('openshift-'):
                 raise ValueError(f'{group} is not a layered-product group')
             if product and source_product != product:
                 raise ValueError(f'{group} belongs to {source_product}, expected product {product}')
@@ -351,13 +398,17 @@ class MergeLayeredFbcPipeline:
                 source['group_revision'] for source in self.assembly_inputs.values() if source['group'] == self.group
             )
             group_ref += '@' + revision
+        elif self.group in self.source_contexts:
+            group_ref += '@' + self.source_contexts[self.group]['revision']
+        elif self.data_gitref:
+            group_ref += '@' + self.data_gitref
         cmd = [
             'doozer',
             '--build-system=konflux',
             f'--working-dir={self.runtime.doozer_working}',
             f'--data-path={self.data_path}',
             f'--group={group_ref}',
-            '--assembly=stream',
+            f'--assembly={self.source_assembly or self.source_contexts.get(self.group, {}).get("assembly", "stream")}',
             'beta:fbc:merge-layered',
             f'--major-minor={self.target}',
             f'--output-file={self.output_file}',
@@ -366,6 +417,10 @@ class MergeLayeredFbcPipeline:
             inputs_file = Path(self.runtime.working_dir) / 'unified-fbc-assembly-inputs.json'
             inputs_file.write_text(json.dumps(self.assembly_inputs, indent=2) + '\n')
             cmd.extend(['--assembly-inputs-file', str(inputs_file)])
+        if self.source_contexts:
+            contexts_file = Path(self.runtime.working_dir) / 'fbc-source-contexts.json'
+            contexts_file.write_text(json.dumps(self.source_contexts, indent=2) + '\n')
+            cmd.extend(['--source-contexts-file', str(contexts_file)])
         for build in self.builds:
             cmd.extend(['--fbc-build', build])
         for option, value in self.options.items():
@@ -398,7 +453,7 @@ class MergeLayeredFbcPipeline:
     '--fbc-build',
     'fbc_builds',
     multiple=True,
-    help='FBC NVR or pullspec; repeat for each source version. Optional when --fbc-branch is set.',
+    help='Operator or combined FBC NVR/pullspec; combined catalogs expand to their original operator inputs.',
 )
 @click.option(
     '--assembly',

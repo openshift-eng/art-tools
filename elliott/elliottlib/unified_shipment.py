@@ -146,10 +146,9 @@ def validate_current_inputs(shipment, provenance: dict) -> None:
             releases = load(contributor.group, revision)
             group = safe_load(repo.get_contents('group.yml', ref=revision).decoded_content)
             effective = assembly_group_config(Model(releases), contributor.assembly, Model(group))
-            if (
-                effective.product != shipment.metadata.product
-                or catalog_target(shipment) not in effective.OCP_TARGET_VERSIONS
-            ):
+            if (effective.product or contributor.group.split('-')[0]) != shipment.metadata.product or catalog_target(
+                shipment
+            ) not in effective.OCP_TARGET_VERSIONS:
                 raise ValueError(f'{contributor.group} product or supported target coverage changed; reconcile inputs')
 
 

@@ -71,6 +71,18 @@ from pyartcd.lp_shipment import (
     validate_shipment_mr_for_operation,
     verify_shipment_mr_url,
 )
+from pyartcd.release_fbc import (
+    FbcMergeContext,
+    fbc_merge_targets,
+    merge_fbc_catalogs,
+    original_fbc_inputs,
+    resolve_fbc_merge_context,
+    resolve_fbc_release_plans,
+    source_fbc_records,
+    unified_fbc_application,
+    validate_fbc_merge_context,
+    validated_fbc_record,
+)
 from pyartcd.runtime import Runtime
 from pyartcd.util import load_group_config
 
@@ -236,6 +248,11 @@ class ReleaseFromFbcPipeline:
         self._fbc_operator_by_pullspec: dict[str, str] = {}
         self._fbc_related_nvrs_by_pullspec: dict[str, list[str]] = {}
         self._fbc_refresh_records: list[FbcRefreshRecord] = []
+        self._fbc_merge_targets: dict[str, list[tuple[str, str]]] = {}
+        self._source_fbc_inputs: list[tuple[str, str]] = []
+        self._unified_release_plans: tuple[str, str] | None = None
+        self._fbc_merge_context: FbcMergeContext | None = None
+        self._configuration_context: FbcMergeContext | None = None
 
         # OCP version per advisory kind (e.g. 'fbc01' -> '4.19') for LP FBC shipment file naming
         self._fbc_ocp_versions: Dict[str, str] = {}
@@ -309,7 +326,7 @@ class ReleaseFromFbcPipeline:
             The configured MR URL, or ``None`` when the assembly or pointer is
             absent.
         """
-        data_path, data_gitref = self._build_data_source()
+        data_path, data_gitref = self._selected_build_data_source()
         parsed = urlparse(data_path)
         if parsed.scheme == 'file' or (not parsed.scheme and ':' not in parsed.path):
             content = (Path(parsed.path) / 'releases.yml').read_bytes()
@@ -351,12 +368,15 @@ class ReleaseFromFbcPipeline:
             repo_url=push_url,
         )
 
-    async def _prepare_assembly(self, image_nvrs: List[str], fbc_snapshots: dict) -> List[str]:
+    async def _prepare_assembly(
+        self, image_nvrs: List[str], fbc_snapshots: dict, *, write_output: bool = True
+    ) -> List[str]:
         """Generate local assembly YAML from the same validated inputs as the shipment.
 
         Args:
             image_nvrs: Product images and bundles selected for the image shipment.
             fbc_snapshots: Final FBC NVRs mapped to their immutable snapshots.
+            write_output: Write assembly.yml only after every merged catalog succeeds.
 
         Returns:
             Effective pinned images plus selected bundles and external extras.
@@ -406,14 +426,23 @@ class ReleaseFromFbcPipeline:
                 ignore_patch_version=self._ignore_patch_version,
                 skip_nvr_version_check=self._auto_build_version,
             )
+        elif self._source_fbc_inputs or nvrs:
+            self._assembly_definition['group']['fbc_builds'] = source_fbc_records(
+                self.assembly,
+                self._source_fbc_inputs or list(zip(nvrs, pullspecs)),
+                effective_pins,
+                ignore_patch_version=self._ignore_patch_version,
+                auto_version=self._auto_build_version,
+            )
         else:
             # Records from a previous unified run no longer describe this preparation.
             self._assembly_definition['group'].pop('fbc_builds', None)
-        output = self.working_dir / 'assembly.yml'
-        yaml.dump({'releases': {self.assembly: {'assembly': self._assembly_definition}}}, output)
-        self.logger.info('Generated assembly YAML: %s', output)
-        if self.test_mode or self.dry_run:
-            self.logger.info('Generated assembly YAML (not published to ocp-build-data):\n%s', output.read_text())
+        if write_output:
+            output = self.working_dir / 'assembly.yml'
+            yaml.dump({'releases': {self.assembly: {'assembly': self._assembly_definition}}}, output)
+            self.logger.info('Generated assembly YAML: %s', output)
+            if self.test_mode or self.dry_run:
+                self.logger.info('Generated assembly YAML (not published to ocp-build-data):\n%s', output.read_text())
         return list(
             dict.fromkeys(
                 [
@@ -639,14 +668,29 @@ class ReleaseFromFbcPipeline:
             )
         return data_path, data_gitref
 
+    def _selected_build_data_source(self) -> tuple[str, str]:
+        """Use the selected configuration revision for all subsequent release reads."""
+        data_path, data_gitref = self._build_data_source()
+        if self._configuration_context is not None:
+            data_gitref = self._configuration_context.gitref or ''
+        return data_path, data_gitref
+
     async def _load_product_from_group_config(self) -> str:
         """Load the product and FBC version policy from the effective assembly group config."""
         data_path, data_gitref = self._build_data_source()
-        group_config = await load_group_config(
-            group=self.group,
-            assembly=self.assembly,
-            doozer_data_path=data_path,
-            doozer_data_gitref=data_gitref,
+        if not self.ocp_optional and not self.unified_fbc:
+            self._configuration_context = await resolve_fbc_merge_context(
+                self.runtime, self.group, self.assembly, data_path, data_gitref or None
+            )
+        group_config = (
+            self._configuration_context.config
+            if self._configuration_context
+            else await load_group_config(
+                group=self.group,
+                assembly=self.assembly,
+                doozer_data_path=data_path,
+                doozer_data_gitref=data_gitref,
+            )
         )
         self._auto_build_version = not self.ocp_optional and group_config.get('version') == 'auto'
         if group_config.get('product'):
@@ -667,6 +711,13 @@ class ReleaseFromFbcPipeline:
         FBC and assembly patch versions to match exactly. When true, catalog
         extraction uses the FBC's recorded bundle on the same major/minor train.
         """
+        if self._configuration_context is not None:
+            value = self._configuration_context.config.get('ignore_patch_version', False)
+            if not isinstance(value, bool):
+                raise ValueError(
+                    f'group.yml ignore_patch_version must be a boolean for group {self.group}; got {value!r}'
+                )
+            return value
         cmd = [
             'doozer',
             f'--group={self.group}',
@@ -1045,7 +1096,9 @@ class ReleaseFromFbcPipeline:
         stage_rpa = "n/a"
         prod_rpa = "n/a"
 
-        if self.create_mr and not self.ocp_optional:
+        if self._unified_release_plans and metadata.application == unified_fbc_application(self.product):
+            stage_rpa, prod_rpa = self._unified_release_plans
+        elif self.create_mr and not self.ocp_optional:
             stage_rpa, prod_rpa = resolve_shipment_release_plans(
                 self.shipment_data_repo,
                 snapshot.spec.application if snapshot else "default-app",
@@ -1394,7 +1447,7 @@ class ReleaseFromFbcPipeline:
         """
         if self._component_doozer_keys is not None:
             return self._component_doozer_keys
-        data_path, data_gitref = self._build_data_source()
+        data_path, data_gitref = self._selected_build_data_source()
         group = f'{self.group}@{data_gitref}' if data_gitref else self.group
         cmd = [
             'doozer',
@@ -1452,7 +1505,9 @@ class ReleaseFromFbcPipeline:
                 to the same operator NVR and target, or if refreshed catalogs
                 cannot be associated one-to-one with their sources.
         """
-        data_path, data_gitref = self._build_data_source()
+        data_path, data_gitref = self._selected_build_data_source()
+        if self._fbc_merge_context is not None:
+            data_gitref = self._fbc_merge_context.gitref
         component_keys = await self._load_component_doozer_keys()
         operator_nvrs_by_target: dict[str, list[str]] = {}
         source_fbcs_by_target: dict[str, list[tuple[str, str]]] = {}
@@ -1563,6 +1618,45 @@ class ReleaseFromFbcPipeline:
         self._fbc_refresh_records = refresh_records
         return replacement_pullspecs
 
+    async def _preflight_fbc_merges(self, nvrs: List[str]) -> None:
+        """Check all selected operator inputs and unified RP mappings before any build."""
+        if self.ocp_optional or self.unified_fbc:
+            return
+        self._fbc_merge_targets = fbc_merge_targets(nvrs, self.fbc_pullspecs)
+        if not self._fbc_merge_targets:
+            self._source_fbc_inputs = []
+            self._unified_release_plans = None
+            return
+
+        self._unified_release_plans = await resolve_fbc_release_plans(
+            self.runtime, self.shipment_data_repo, self.shipment_data_repo_pull_url, self.create_mr, self.product
+        )
+        data_path, data_gitref = self._build_data_source()
+        if self._fbc_merge_context is None:
+            self._fbc_merge_context = self._configuration_context or await resolve_fbc_merge_context(
+                self.runtime, self.group, self.assembly, data_path, data_gitref or None
+            )
+        validate_fbc_merge_context(self._fbc_merge_context, self.group, self.product, self._fbc_merge_targets)
+        registry_auth = os.getenv('QUAY_AUTH_FILE')
+        for nvr, pullspec in zip(nvrs, self.fbc_pullspecs):
+            await validated_fbc_record(nvr, pullspec, self.group, registry_auth)
+        self._source_fbc_inputs = list(zip(nvrs, self.fbc_pullspecs))
+
+    async def _merge_fbc_snapshots(self, snapshots: dict) -> dict:
+        """Replace operator snapshots with one built catalog per combined target."""
+        data_path, _ = self._build_data_source()
+        outputs = await merge_fbc_catalogs(
+            self.runtime,
+            self.group,
+            self.assembly,
+            self.product,
+            self._fbc_merge_targets,
+            data_path,
+            self._fbc_merge_context.gitref,
+        )
+        combined_nvrs = {nvr for sources in self._fbc_merge_targets.values() for nvr, _ in sources}
+        return {**{nvr: snapshot for nvr, snapshot in snapshots.items() if nvr not in combined_nvrs}, **outputs}
+
     async def run(self) -> None:
         """
         Execute the FBC release workflow.
@@ -1665,6 +1759,12 @@ class ReleaseFromFbcPipeline:
                     continue
                 fbc_nvrs.append(nvr)
 
+            if not self.ocp_optional:
+                fbc_nvrs, self.fbc_pullspecs = await original_fbc_inputs(
+                    fbc_nvrs, self.fbc_pullspecs, self.group, self.product, os.getenv('QUAY_AUTH_FILE')
+                )
+                _validate_fbc_digest_pullspecs(self.fbc_pullspecs)
+
             if self._auto_build_version:
                 self.logger.info("Using recorded FBC bundles for %s because version is auto", self.assembly)
             elif not self.ocp_optional:
@@ -1680,6 +1780,8 @@ class ReleaseFromFbcPipeline:
 
             # Validate that all FBC builds have the same related images.
             related_nvrs = await self.validate_fbc_related_images(self.fbc_pullspecs)
+
+            await self._preflight_fbc_merges(fbc_nvrs)
 
             if self.refresh_fbcs:
                 source_fbc_nvrs = list(fbc_nvrs)
@@ -1707,6 +1809,7 @@ class ReleaseFromFbcPipeline:
                             ignore_patch_version=self._ignore_patch_version,
                         )
                     related_nvrs = await self.validate_fbc_related_images(self.fbc_pullspecs)
+                    await self._preflight_fbc_merges(fbc_nvrs)
 
         # Combine related images with FBC NVRs
         all_nvrs = related_nvrs[:] + fbc_nvrs
@@ -1774,13 +1877,27 @@ class ReleaseFromFbcPipeline:
             fbc_snapshots[fbc_nvr] = await self.create_snapshot([fbc_nvr])
 
         if not self.ocp_optional:
-            effective_images = await self._prepare_assembly(categorized_nvrs.get(image_key, []), fbc_snapshots)
+            if self._fbc_merge_targets:
+                effective_images = await self._prepare_assembly(
+                    categorized_nvrs.get(image_key, []), fbc_snapshots, write_output=False
+                )
+            else:
+                effective_images = await self._prepare_assembly(categorized_nvrs.get(image_key, []), fbc_snapshots)
             original_images = categorized_nvrs.get(image_key, [])
             categorized_nvrs[image_key] = effective_images
             if any(is_nvr_embargoed(nvr) for nvr in set(effective_images) - set(original_images)):
                 raise RuntimeError('Refusing to create a release referencing embargoed inherited assembly images')
             if set(effective_images) != set(original_images):
                 image_snapshot = await self.create_snapshot(effective_images) if effective_images else None
+
+        if self._fbc_merge_targets:
+            fbc_snapshots = await self._merge_fbc_snapshots(fbc_snapshots)
+            if self.dry_run:
+                self.logger.info(
+                    '[DRY-RUN] Unified catalogs validated. Final assembly and shipment files require built digests.'
+                )
+                return
+            await self._prepare_assembly(categorized_nvrs.get(image_key, []), fbc_snapshots)
 
         # Generate release notes from JIRA bugs if provided
         release_notes = None

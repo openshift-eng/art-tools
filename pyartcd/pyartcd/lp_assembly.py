@@ -154,7 +154,8 @@ async def persist_direct_assembly(
     entry = current.setdefault('releases', {}).setdefault(assembly, {})
     desired = deepcopy(entry.get('assembly', {}))
     for key in ('type', 'basis', 'members'):
-        desired[key] = deepcopy(definition[key])
+        if key in definition:
+            desired[key] = deepcopy(definition[key])
     desired_group = desired.setdefault('group', {})
     desired_group['shipment'] = deepcopy(definition['group']['shipment'])
     desired_group['shipment']['mr'] = mr_url

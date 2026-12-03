@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -33,14 +34,18 @@ def test_prepare_release_records_unified_fbcs_with_group_version_policy(
         pullspec = 'quay.io/test/fbc:latest'
     pipeline._check_env_vars = MagicMock()
     pipeline._setup_working_dir = MagicMock()
-    pipeline._load_assembly = AsyncMock(return_value={})
+    definition = {'assembly': {'type': 'standard'}}
+    pipeline._releases_config = {'releases': {'3.18.5': definition}}
+    pipeline._load_assembly = AsyncMock(return_value=definition)
     pipeline._extract_operand_nvrs = MagicMock(return_value=pins)
     pipeline._trigger_bundle_build = AsyncMock(return_value=(bundles, pins))
     pipeline._trigger_fbc_build = AsyncMock(return_value=([fbc], [pullspec]))
     pipeline._validate_fbc_pins = AsyncMock()
     pipeline._generate_release_notes = MagicMock(return_value=None)
     pipeline._load_release_notes_template = MagicMock(return_value=None)
-    pipeline._create_snapshot = AsyncMock(return_value=[MagicMock()])
+    pipeline._create_snapshot = AsyncMock(
+        return_value=[SimpleNamespace(spec=SimpleNamespace(components=[SimpleNamespace(containerImage=pullspec)]))]
+    )
     pipeline._create_shipment_config = MagicMock(return_value=MagicMock())
     pipeline._write_shipment_file = AsyncMock()
 
@@ -67,7 +72,9 @@ def test_prepare_release_records_unified_fbcs_with_group_version_policy(
     assert pipeline._create_snapshot.call_args_list[0].args[0] == pins + bundles
     if unified:
         records = {'4.22': {'quay-operator': {'nvr': fbc, 'pullspec': pullspec, 'operand_nvrs': pins}}}
-        update_records.assert_awaited_once_with(repo, 'quay-3.18', '3.18.5', records, None, repo_url=push_url)
+        update_records.assert_awaited_once_with(
+            repo, 'quay-3.18', '3.18.5', records, pipeline._releases_config, repo_url=push_url
+        )
         assert pipeline._create_snapshot.await_count == 1
         assert all(c.args[0] == 'image' for c in pipeline._create_shipment_config.call_args_list)
     else:

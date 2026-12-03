@@ -49,8 +49,14 @@ def test_assembly_rejects_invalid_basis_fbc_pullspecs(pullspecs):
     assert releases_schema.validate('releases.yml', config)
 
 
-@pytest.mark.parametrize('field,value', [('nvr', ''), ('pullspec', 'quay.io/test/fbc:latest'), ('operand_nvrs', [])])
+@pytest.mark.parametrize('field,value', [('nvr', ''), ('pullspec', 'quay.io/test/fbc:latest'), ('operand_nvrs', [''])])
 def test_assembly_fbc_records_reject_incomplete_inputs(field, value):
     config = deepcopy(assembly())
     config['releases']['3.18.5']['assembly']['group']['fbc_builds']['4.22']['quay-operator'][field] = value
     assert releases_schema.validate(None, config)
+
+
+def test_fbc_only_provenance_can_record_empty_operand_pins():
+    config = assembly()
+    config['releases']['3.18.5']['assembly']['group']['fbc_builds']['4.22']['quay-operator']['operand_nvrs'] = []
+    assert not releases_schema.validate(None, config)

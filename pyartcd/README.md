@@ -38,12 +38,75 @@ Use `--unified-fbc` to record validated immutable FBC builds in
 `group.fbc_builds` and omit individual FBC shipment files. Operators, operands,
 and bundles remain in the image shipment. The separate `lp-unified-fbc` job
 consumes these records; this option does not itself build a unified catalog.
-Omitting the option preserves individual FBC shipments and clears outdated
-unified records. The option is LP-only and cannot be used with `--ocp-optional`.
+The option is LP-only and cannot be used with `--ocp-optional`.
 The group's `ignore_patch_version` policy is honored when recording FBCs and
 when the unified consumer reads them; major and minor versions must still match.
 Tekton exposes `unified-fbc`, defaulting to `false`; deploy matching art-tools
 support before selecting it. OCP optional shipments retain their existing path.
+
+Without `--unified-fbc`, both `release-from-fbc` and `prepare-release-lp`
+automatically combine multiple operators from one stream/assembly into a single
+FBC fragment per OCP target using the existing catalog builder. This is separate
+from preparing inputs for the multi-stream, multi-assembly unified shipment
+workflow selected by `--unified-fbc`; that option's behavior is unchanged.
+Every input must belong to the requested group. Each target is built
+separately under the standard product/target lock; a target containing only one
+operator keeps its individual catalog. The resulting FBC shipments retain the
+release's group and assembly and use the product's unified application and RP
+mappings. Both stage and production mappings must be registered under that
+application in shipment-data `main`'s `config.yaml` before catalog builds or
+refreshes can start, including local-output and dry-run invocations.
+
+Automatic combination resolves the named assembly's effective group
+configuration and pins remote build-data reads to one revision. Source FBC
+builds/refreshes, merge-worker validation, the Doozer command, and source-group
+validation use this same assembly and revision. An assembly can therefore add
+an OCP target absent from `stream`. Local build-data checkouts continue to use
+their checked-out contents. Standalone multi-stream unified builds retain their
+existing assembly-selection and configuration contracts.
+
+After successful builds, `basis.fbc_pullspecs` points at the final merged
+digests. Original operator NVRs, digests, and effective operand pins remain in
+`group.fbc_builds`, and the merged source commit contains
+`unified-provenance.json`. Supplied unified catalogs are expanded through that
+immutable provenance before source validation or refresh, allowing reruns with
+the assembly's merged basis. Missing provenance and sources from other groups
+are rejected. `prepare-release-lp` preserves the existing assembly image pins
+and inheritance while persisting catalog outputs and the shipment MR pointer
+together, including MR reuse. Failed merges do not publish assembly or shipment
+changes. `release-from-fbc` dry runs render existing source catalogs without
+building. `prepare-release-lp` dry runs report the source-build and combination
+plan; final assembly and shipment files require real built catalog digests.
+Normal `prepare-release-lp` dry runs perform read-only operator discovery, so
+multi-operator ReleasePlan checks and the combination plan are still evaluated.
+Reused catalog shipment MRs stay draft until catalog references and the assembly
+pointer are persisted successfully; failed persistence leaves the MR draft.
+
+Both normal release pipelines also retain per-operator `group.fbc_builds` for
+single-operator streams, without combining their catalogs or changing their
+shipment application. Consequently `lp-unified-fbc --assembly` accepts a mixture
+of normally prepared single-operator and combined multi-operator assemblies.
+It consumes the original per-operator records, never treats a combined basis
+catalog as one operator, and validates those records against the assembly pins.
+Rerunning either producer preserves these source identities; `release-from-fbc`
+can recover them from a combined `basis.fbc_pullspecs` catalog's committed
+provenance.
+
+Normal FBC-only releases retain original catalogs with `operand_nvrs: []` when
+there are no effective image pins. Unified shipment participation additionally
+requires nonempty image pins and an associated image shipment. Targetless legacy
+catalogs remain individual shipments and cannot supply unified target records.
+Automatic combination rejects mirrored catalog repositories during preflight;
+use each successful build's recorded repository and digest.
+
+Direct `lp-unified-fbc --fbc-build` inputs support combined catalog NVRs and
+pullspecs as well. ARTCD pins the input digest and expands committed provenance
+into successful original per-operator builds before merging. Each expanded
+stream uses its recorded assembly and build-data revision, including
+assembly-only OCP targets. Missing or incompatible provenance, mismatched
+digests, and conflicting source contexts fail before building. This remains
+the existing build-only explicit-input mode; full multi-assembly shipment
+generation still uses `--assembly` and its contributor/MR checks.
 
 Layered product builds support `version: auto` in `group.yml`. This derives the
 image build version from the group's `MAJOR.MINOR` suffix and fixes the patch
