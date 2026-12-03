@@ -196,10 +196,21 @@ class PrepareReleaseKonfluxPipeline:
         build_data_gitref = None
         if "@" in build_data_repo_pull_url:
             build_data_repo_pull_url, build_data_gitref = build_data_repo_pull_url.split("@", 1)
+            build_data_gitref = build_data_gitref.removeprefix("refs/heads/")
+            if not build_data_gitref:
+                raise ValueError("Build-data URL is missing a ref after '@'")
 
+        build_data_repo_pull_url = build_data_repo_pull_url.rstrip("/")
         build_data_push_url = (
             self.runtime.config.get("build_config", {}).get("ocp_build_data_push_url") or constants.OCP_BUILD_DATA_URL
         )
+        if re.fullmatch(r"https://github\.com/(?:openshift-eng|openshift-priv)/[\w.-]+", build_data_repo_pull_url):
+            build_data_push_url = build_data_repo_pull_url
+        elif not self.dry_run and (build_data_repo_url or build_data_gitref):
+            raise ValueError(
+                "Live build-data overrides must use a GitHub repository in openshift-eng or openshift-priv"
+            )
+
         return build_data_repo_pull_url, build_data_gitref, build_data_push_url
 
     def _shipment_data_repo_vars(self, shipment_data_repo_url: Optional[str]):
@@ -369,7 +380,12 @@ class PrepareReleaseKonfluxPipeline:
             remote_url=convert_remote_git_to_ssh(self.build_data_push_url),
             upstream_remote_url=self.build_data_repo_pull_url,
         )
-        await self.build_data_repo.fetch_switch_branch(self.build_data_gitref or self.group)
+        branch = self.build_data_gitref or self.group
+        if self.dry_run:
+            await self.build_data_repo.fetch_switch_branch(branch)
+        else:
+            # The update PR must merge into this ref so later commands can read the changes.
+            await self.build_data_repo.fetch_switch_branch(branch, upstream_ref=f"refs/heads/{branch}")
 
         # Keep the remote URL clean; GitLab credentials are supplied through GIT_ASKPASS.
         await self.shipment_data_repo.setup(
@@ -1598,12 +1614,16 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info("No changes in assembly config. PR will not be created or updated.")
             return False
 
-        target_repo = self.build_data_repo_pull_url.split('/')[-1].replace('.git', '')
+        if self.dry_run:
+            self.logger.info("[DRY-RUN] Would have opened or updated an assembly PR")
+            return True
+
+        target_repo = self.build_data_repo_pull_url.split('/')[-1].removesuffix('.git')
         source_owner = self.build_data_push_url.split('/')[-2]
         target_owner = self.build_data_repo_pull_url.split('/')[-2]
 
         head = f"{source_owner}:{branch}"
-        base = self.group
+        base = self.build_data_gitref or self.group
         gh_repo = get_github_client_for_org(target_owner).get_repo(f"{target_owner}/{target_repo}")
         existing_prs = list(gh_repo.get_pulls(state="open", head=head, base=base))
 
@@ -1612,10 +1632,6 @@ class PrepareReleaseKonfluxPipeline:
             pr_body = f"This PR updates {self.assembly} assembly definition."
             if self.job_url:
                 pr_body += f"\n\nCreated by job: {self.job_url}"
-
-            if self.dry_run:
-                self.logger.info("[DRY-RUN] Would have created a new PR with title '%s'", pr_title)
-                return True
 
             result = gh_repo.create_pull(
                 head=head,
@@ -1631,10 +1647,6 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info("Existing PR to update assembly found: %s", existing_prs[0].html_url)
             pull_number = existing_prs[0].number
 
-            if self.dry_run:
-                self.logger.info("[DRY-RUN] Would have updated PR with number %s", pull_number)
-                return True
-
             pr_body = existing_prs[0].body or ""
             if self.job_url:
                 pr_body += f"\n\nUpdated by job: {self.job_url}"
@@ -1648,25 +1660,24 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info(
                 "Push and pull URLs are from same project (%s), attempting to auto-merge PR...", source_owner
             )
-            if self.dry_run:
-                self.logger.info("[DRY-RUN] Would have auto-merged PR with number %s", pull_number)
-            else:
-                try:
+            try:
 
-                    @retry(reraise=True, stop=stop_after_attempt(3), wait=wait_fixed(5))
-                    def merge_pr():
-                        gh_repo.get_pull(pull_number).merge()
+                @retry(reraise=True, stop=stop_after_attempt(3), wait=wait_fixed(5))
+                def merge_pr():
+                    merge_result = gh_repo.get_pull(pull_number).merge()
+                    if not merge_result.merged:
+                        raise RuntimeError(f"GitHub did not merge the update PR: {merge_result.message}")
 
-                    merge_pr()
+                merge_pr()
 
-                    self.logger.info("PR to update assembly was auto-merged: %s", result.html_url)
-                    await self._slack_client.say_in_thread(f":white_check_mark: PR auto-merged: {result.html_url}")
-                except Exception as ex:
-                    self.logger.warning(f"Failed to auto-merge PR {pull_number}: {ex}")
-                    await self._slack_client.say_in_thread(
-                        f"Failed to auto-merge PR, will wait for manual merge: {result.html_url}"
-                    )
-                    await self._wait_for_pr_merge(gh_repo, pull_number, result.html_url)
+                self.logger.info("PR to update assembly was auto-merged: %s", result.html_url)
+                await self._slack_client.say_in_thread(f":white_check_mark: PR auto-merged: {result.html_url}")
+            except Exception as ex:
+                self.logger.warning(f"Failed to auto-merge PR {pull_number}: {ex}")
+                await self._slack_client.say_in_thread(
+                    f"Failed to auto-merge PR, will wait for manual merge: {result.html_url}"
+                )
+                await self._wait_for_pr_merge(gh_repo, pull_number, result.html_url)
         else:
             self.logger.info(
                 "Push owner (%s) differs from pull owner (%s), waiting for manual merge...", source_owner, target_owner
@@ -2044,7 +2055,11 @@ class PrepareReleaseKonfluxPipeline:
 )
 @click.option(
     '--build-data-repo-url',
-    help='ocp-build-data repo to use. Defaults to group branch - to use a different branch/commit use repo@branch',
+    help=(
+        'Build-data repository, optionally as repo@branch. Defaults to the group branch. '
+        'Live updates merge into that branch of the same openshift-eng or openshift-priv repository. '
+        'A SHA or tag can be used for dry runs.'
+    ),
 )
 @click.option(
     "--inject-build-data-repo",
