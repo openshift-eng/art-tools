@@ -420,16 +420,19 @@ def get_release_name_for_assembly(group_name: str, releases_config: Model, assem
     """Get release name for an assembly."""
     assembly_type = artcommonlib.assembly.assembly_type(releases_config, assembly_name)
     patch_version = artcommonlib.assembly.assembly_basis(releases_config, assembly_name).get('patch_version')
+    is_hotfix = False
     if assembly_type is AssemblyTypes.CUSTOM:
-        patch_version = artcommonlib.assembly.assembly_basis(releases_config, assembly_name).get('patch_version')
-        # If patch_version is not set, go through the chain of assembly inheritance and determine one
+        # Find a standard basis even when a patch version was explicitly set.
+        # Timestamp-based and stream-based custom assemblies retain prerelease names.
         current_assembly = assembly_name
-        while patch_version is None:
+        while True:
             parent_assembly = releases_config.releases[current_assembly].assembly.basis.assembly
-            if parent_assembly is Missing:
+            if parent_assembly is Missing or parent_assembly == 'stream':
                 break
             if artcommonlib.assembly.assembly_type(releases_config, parent_assembly) is AssemblyTypes.STANDARD:
-                patch_version = int(parent_assembly.rsplit('.', 1)[-1])
+                is_hotfix = True
+                if patch_version is None:
+                    patch_version = int(parent_assembly.rsplit('.', 1)[-1])
                 break
             current_assembly = parent_assembly
         if patch_version is None:
@@ -442,7 +445,7 @@ def get_release_name_for_assembly(group_name: str, releases_config: Model, assem
                 raise ValueError(
                     "patch_version is not set in assembly definition and can't be auto-determined through the chain of inheritance."
                 )
-    return get_release_name(assembly_type, group_name, assembly_name, patch_version)
+    return get_release_name(assembly_type, group_name, assembly_name, patch_version, is_hotfix=is_hotfix)
 
 
 async def oc_image_extract_async(pullspec: str, path_specs: list[str], registry_config: Optional[str] = None):

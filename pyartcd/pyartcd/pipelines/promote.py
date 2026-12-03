@@ -45,7 +45,7 @@ from artcommonlib.model import Missing, Model
 from artcommonlib.oc_image_info import oc_image_info__cached_async
 from artcommonlib.registry_config import RegistryConfig
 from artcommonlib.rhcos import get_primary_container_name
-from artcommonlib.util import get_art_prod_image_repo_for_version, isolate_major_minor_in_group
+from artcommonlib.util import get_art_prod_image_repo_for_version, get_release_image_tag, isolate_major_minor_in_group
 from doozerlib.cli.release_gen_payload import (
     assembly_imagestream_base_name_generic,
     default_imagestream_namespace_base_name,
@@ -871,7 +871,7 @@ class PromotePipeline:
             pullspec = f"{PRIVATE_RELEASE_IMAGE_REPO}@{digest}"
             if self.runtime.dry_run and digest.startswith("fake:"):
                 pullspec = info["image"]
-            image_stream_tag = f"{stream}:{info['metadata']['version']}"
+            image_stream_tag = f"{stream}:{get_release_image_tag(info['metadata']['version'])}"
             existing = await self.get_image_stream_tag(namespace, image_stream_tag)
             if existing and existing["tag"]["from"]["name"] != pullspec and not self.permit_overwrite:
                 raise ValueError(f"Private ImageStreamTag {namespace}/{image_stream_tag} has a different pullspec")
@@ -2215,7 +2215,7 @@ class PromotePipeline:
         brew_arch = brew_arch_for_go_arch(
             arch
         )  # ensure we are using Brew arches (e.g. aarch64) instead of golang arches (e.g. arm64).
-        dest_image_tag = f"{release_name}-{brew_arch}"
+        dest_image_tag = f"{get_release_image_tag(release_name)}-{brew_arch}"
         destination_repo = PRIVATE_RELEASE_IMAGE_REPO if self.private_only else self.DEST_RELEASE_IMAGE_REPO
         dest_image_pullspec = f"{destination_repo}:{dest_image_tag}"
         self._logger.info(
@@ -2223,6 +2223,16 @@ class PromotePipeline:
         )
         registry_config = self._registry_config
         dest_image_info = await get_release_image_info(dest_image_pullspec, registry_config=registry_config)
+        if (
+            dest_image_info
+            and not self.permit_overwrite
+            and '+' in release_name
+            and dest_image_info['metadata']['version'] != release_name
+        ):
+            raise ValueError(
+                f"Existing payload {dest_image_pullspec} has version {dest_image_info['metadata']['version']}; "
+                f"expected {release_name}"
+            )
         if dest_image_info:  # this arch-specific release image is already promoted
             self._logger.warning(
                 "Release image %s for %s (%s) already exists", release_name, arch, dest_image_info["image"]
@@ -2272,7 +2282,7 @@ class PromotePipeline:
             else:
                 # populate fake data for dry run
                 dest_image_info = {
-                    "image": f"example.com/fake-release:{release_name}{brew_suffix_for_arch(arch)}",
+                    "image": f"example.com/fake-release:{get_release_image_tag(release_name)}{brew_suffix_for_arch(arch)}",
                     "digest": f"fake:deadbeef{brew_suffix_for_arch(arch)}",
                     "metadata": {
                         "version": release_name,
@@ -2305,7 +2315,7 @@ class PromotePipeline:
 
         namespace = f"ocp{go_arch_suffix}"
         image_stream_name = self._get_image_stream_name(assembly_type, arch)
-        image_stream_tag = f"{image_stream_name}:{release_name}"
+        image_stream_tag = f"{image_stream_name}:{get_release_image_tag(release_name)}"
         namespace_image_stream_tag = f"{namespace}/{image_stream_tag}"
         self._logger.info("Checking if ImageStreamTag %s exists...", namespace_image_stream_tag)
         ist = await self.get_image_stream_tag(namespace, image_stream_tag)
@@ -2352,7 +2362,7 @@ class PromotePipeline:
         :param tag_stable: Whether to tag the promoted payload to "4-stable[-$arch]" release stream.
         :return: A dict. Keys are architecture name, values are release_info dicts.
         """
-        dest_image_tag = f"{release_name}-multi"
+        dest_image_tag = f"{get_release_image_tag(release_name)}-multi"
         destination_repo = PRIVATE_RELEASE_IMAGE_REPO if self.private_only else self.DEST_RELEASE_IMAGE_REPO
         dest_image_pullspec = f"{destination_repo}:{dest_image_tag}"
         self._logger.info("Checking if multi/heterogeneous payload %s exists...", dest_image_pullspec)
@@ -2377,6 +2387,19 @@ class PromotePipeline:
             release_name = str(parsed_version)
             # No previous list is required until we get rid of the "having `-multi` string in the release name" workaround
             previous_list = []
+
+        if dest_image_digest and not self.permit_overwrite and '+' in release_name:
+            for manifest in dest_manifest_list['manifests']:
+                child_pullspec = f"{destination_repo}@{manifest['digest']}"
+                child_info = await get_release_image_info(
+                    child_pullspec, raise_if_not_found=True, registry_config=self._registry_config
+                )
+                child_version = child_info.get('metadata', {}).get('version')
+                if child_version != release_name:
+                    raise ValueError(
+                        f"Existing payload {dest_image_pullspec} child {child_pullspec} has version {child_version}; "
+                        f"expected {release_name}"
+                    )
 
         if not dest_image_digest or self.permit_overwrite:
             if dest_image_digest:
@@ -2497,7 +2520,7 @@ class PromotePipeline:
         # Check if the heterogeneous release payload is already tagged into the image stream.
         namespace = "ocp-multi"
         image_stream_name = self._get_image_stream_name(assembly_type, "multi")
-        image_stream_tag = f"{image_stream_name}:{release_name}"
+        image_stream_tag = f"{image_stream_name}:{get_release_image_tag(release_name)}"
         namespace_image_stream_tag = f"{namespace}/{image_stream_tag}"
         self._logger.info("Checking if ImageStreamTag %s exists...", namespace_image_stream_tag)
         ist = await self.get_image_stream_tag(namespace, image_stream_tag)
