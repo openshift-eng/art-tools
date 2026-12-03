@@ -97,6 +97,11 @@ class VerifyAdvisoryTransitionPipeline:
         ):
             raise ValueError("Unable to determine valid assembly advisory states")
         for advisory in advisories:
+            url = advisory.get("url")
+            if url:
+                LOGGER.info("Advisory %s is in %s", url, advisory["status"])
+
+        for advisory in advisories:
             if advisory["status"] != "QE":
                 continue
             advisory_id = advisory["advisory_id"]
