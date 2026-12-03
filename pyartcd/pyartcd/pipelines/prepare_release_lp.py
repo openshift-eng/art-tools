@@ -56,7 +56,7 @@ from pyartcd.fbc_util import (
     validate_layered_product_group_assembly,
 )
 from pyartcd.git import GitRepository
-from pyartcd.lp_assembly import persist_direct_assembly
+from pyartcd.lp_assembly import persist_direct_assembly, replace_assembly_mapping
 from pyartcd.lp_fbc import assembly_fbc_records, update_assembly_fbcs
 from pyartcd.lp_shipment import (
     FbcRefreshRecord,
@@ -1026,14 +1026,18 @@ class PrepareReleaseLPPipeline:
             if not target or len(snapshot.spec.components) != 1:
                 raise ValueError(f'Cannot record complete FBC provenance for {nvr}')
             catalogs.setdefault(target, []).append(snapshot.spec.components[0].containerImage)
-        definition.setdefault('basis', {})['fbc_pullspecs'] = {
-            target: specs[0] if len(specs) == 1 else specs for target, specs in sorted(catalogs.items())
-        }
+        basis = definition.setdefault('basis', {})
+        inherited = bool(basis.get('assembly'))
+        replace_assembly_mapping(
+            basis,
+            'fbc_pullspecs',
+            {target: specs[0] if len(specs) == 1 else specs for target, specs in sorted(catalogs.items())},
+            inherited=inherited,
+        )
         group = definition.setdefault('group', {})
         group.setdefault('shipment', {})
-        group['fbc_builds'] = source_fbc_records(
-            self.assembly, sources, operand_nvrs, auto_version=self._auto_build_version
-        )
+        records = source_fbc_records(self.assembly, sources, operand_nvrs, auto_version=self._auto_build_version)
+        replace_assembly_mapping(group, 'fbc_builds', records, inherited=inherited)
         self._combined_assembly_definition = definition
         yaml.dump({'releases': {self.assembly: {'assembly': definition}}}, self._working_dir / 'assembly.yml')
 

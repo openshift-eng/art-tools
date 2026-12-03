@@ -41,7 +41,16 @@ def image_pin_members(pins: dict[str, str], parent: dict[str, str] | None = None
     ]
 
 
-def direct_release_assembly(releases: dict, assembly: str, pins: dict[str, str], fbcs: dict) -> dict:
+def replace_assembly_mapping(container: dict, key: str, value: dict, *, inherited: bool) -> None:
+    """Replace an owned mapping without retaining merge operators or inherited entries."""
+    for suffix in ('', '!', '?', '-'):
+        container.pop(key + suffix, None)
+    container[key + '!' if inherited else key] = deepcopy(value)
+
+
+def direct_release_assembly(
+    releases: dict, assembly: str, pins: dict[str, str], fbcs: dict, *, replace_catalogs: bool = True
+) -> dict:
     """Reconcile generated fields while retaining inheritance and explicit exclusions.
 
     Args:
@@ -49,6 +58,7 @@ def direct_release_assembly(releases: dict, assembly: str, pins: dict[str, str],
         assembly: Release assembly to populate.
         pins: Product operator and operand pins from validated release inputs.
         fbcs: Source pullspecs grouped by OCP target.
+        replace_catalogs: Use replacement semantics for normal catalog preparation.
 
     Returns:
         A complete assembly definition preserving unrelated configuration.
@@ -73,7 +83,10 @@ def direct_release_assembly(releases: dict, assembly: str, pins: dict[str, str],
         metadata['is'] = member['metadata']['is']
         member.update(old)
     definition['type'] = 'standard'
-    basis['fbc_pullspecs'] = fbcs
+    if replace_catalogs:
+        replace_assembly_mapping(basis, 'fbc_pullspecs', fbcs, inherited=bool(parent_name))
+    else:
+        basis['fbc_pullspecs'] = fbcs
     generated_keys = {member['distgit_key'] for member in generated}
     for old in old_members:
         if old['distgit_key'] in generated_keys:
@@ -114,7 +127,7 @@ def _release_inputs(releases: dict, assembly: str) -> tuple:
         definition.get('type'),
         definition.get('basis'),
         definition.get('members'),
-        group.get('fbc_builds'),
+        {key: group[key] for key in ('fbc_builds', 'fbc_builds!', 'fbc_builds?', 'fbc_builds-') if key in group},
         group.get('shipment'),
         assembly_image_pins(Model(releases), assembly),
     )
@@ -159,10 +172,10 @@ async def persist_direct_assembly(
     desired_group = desired.setdefault('group', {})
     desired_group['shipment'] = deepcopy(definition['group']['shipment'])
     desired_group['shipment']['mr'] = mr_url
-    if 'fbc_builds' in definition['group']:
-        desired_group['fbc_builds'] = deepcopy(definition['group']['fbc_builds'])
-    else:
-        desired_group.pop('fbc_builds', None)
+    for key in ('fbc_builds', 'fbc_builds!', 'fbc_builds?', 'fbc_builds-'):
+        desired_group.pop(key, None)
+        if key in definition['group']:
+            desired_group[key] = deepcopy(definition['group'][key])
     if entry.get('assembly') == desired:
         return False
     entry['assembly'] = desired

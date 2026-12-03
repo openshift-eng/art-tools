@@ -32,7 +32,8 @@ def effective_inputs(releases: dict, assembly: str, target: str) -> dict:
         ValueError: If the contributing assembly or target records are absent.
     """
     definition = releases.get('releases', {}).get(assembly, {}).get('assembly', {})
-    records = definition.get('group', {}).get('fbc_builds', {}).get(target)
+    group = definition.get('group', {})
+    records = group.get('fbc_builds!', group.get('fbc_builds', {})).get(target)
     if not records:
         raise ValueError(f'{assembly} has no FBC records for OCP {target}')
     pins = sorted(set(assembly_image_pins(Model(releases), assembly).values()))

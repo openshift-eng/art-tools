@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from artcommonlib.assembly import assembly_group_config
+from artcommonlib.assembly import assembly_basis, assembly_group_config
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildRecord,
     KonfluxBundleBuildRecord,
@@ -412,7 +412,7 @@ class Services:
         runtime = MagicMock(working_dir=work, dry_run=False, config={})
         if kind == 'release':
             specs = (
-                list(self.documents[group]['releases'][version]['assembly']['basis']['fbc_pullspecs'].values())
+                list(assembly_basis(Model(self.documents[group]), version).fbc_pullspecs.primitive().values())
                 if rerun
                 else [r.image_pullspec for r in leaves]
             )
@@ -465,7 +465,9 @@ class Services:
         else:
             pipeline._create_snapshot = snapshot
         await pipeline.run()
-        self.publish(group, safe_load((work / 'assembly.yml').read_text()))
+        document = deepcopy(self.documents[group])
+        document['releases'].update(safe_load((work / 'assembly.yml').read_text())['releases'])
+        self.publish(group, document)
         return deepcopy(self.documents[group])
 
 
@@ -484,19 +486,19 @@ def test_producer_yaml_hands_original_operators_to_multi_stream_unified(services
         original = deepcopy(services.documents)
         for group, document in original.items():
             version = next(iter(document['releases']))
-            definition = document['releases'][version]['assembly']
-            for target, spec in definition['basis']['fbc_pullspecs'].items():
+            effective = services.config(group, version)
+            for target, spec in assembly_basis(Model(document), version).fbc_pullspecs.primitive().items():
                 catalog = next(record for record in services.records.values() if record.image_pullspec == spec)
                 assert catalog.name == ('quay-fbc-unified' if group.endswith('3.18') else 'quay-operator-fbc')
-                assert len(definition['group']['fbc_builds'][target]) == (2 if group.endswith('3.18') else 1)
+                assert len(effective['fbc_builds'][target]) == (2 if group.endswith('3.18') else 1)
         for rerun in (False, True):
             if rerun:
                 for group, kind in zip(['quay-3.18', 'quay-3.17'], producers):
                     await services.produce(kind, group, rerun=True)
                     version = next(iter(services.documents[group]['releases']))
                     assert (
-                        services.documents[group]['releases'][version]['assembly']['group']['fbc_builds']
-                        == original[group]['releases'][version]['assembly']['group']['fbc_builds']
+                        services.config(group, version)['fbc_builds']
+                        == assembly_group_config(Model(original[group]), version, Model({})).fbc_builds.primitive()
                     )
             work = services.root / ('consumer-rerun' if rerun else 'consumer')
             repo, project = services.shipment_services(monkeypatch, work)
@@ -544,6 +546,30 @@ def test_producer_yaml_hands_original_operators_to_multi_stream_unified(services
 def test_inferred_product_survives_complete_producer_to_shipment_handoff(services, monkeypatch):
     services.omit_product = True
     test_producer_yaml_hands_original_operators_to_multi_stream_unified(services, monkeypatch, ('prepare', 'release'))
+
+
+@pytest.mark.parametrize('plain_first', [False, True])
+@pytest.mark.parametrize('producers', [('prepare', 'release'), ('release', 'prepare')])
+def test_inherited_overrides_survive_complete_shipment_handoff_and_reruns(
+    services, monkeypatch, plain_first, producers
+):
+    for group, document in list(services.documents.items()):
+        document = deepcopy(document)
+        version = next(iter(document['releases']))
+        definition = document['releases'][version]['assembly']
+        definition['basis'] = {'assembly': 'parent'}
+        group_config = definition['group']
+        for suffix in ('', '!') if plain_first else ('!', ''):
+            definition['basis']['fbc_pullspecs' + suffix] = {'4.19': 'stale catalog'}
+            group_config['fbc_builds' + suffix] = {'4.19': {'stale': {}}}
+        document['releases']['parent'] = {
+            'assembly': {
+                'basis': {'fbc_pullspecs': {'4.18': 'stale parent catalog'}},
+                'group': {'fbc_builds': {'4.22': {'stale-parent-operator': {}}}},
+            }
+        }
+        services.publish(group, document)
+    test_producer_yaml_hands_original_operators_to_multi_stream_unified(services, monkeypatch, producers)
 
 
 def test_complete_handoff_rejects_unadmitted_package_before_any_publication(services, monkeypatch):

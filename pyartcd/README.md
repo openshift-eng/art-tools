@@ -82,6 +82,12 @@ multi-operator ReleasePlan checks and the combination plan are still evaluated.
 Reused catalog shipment MRs stay draft until catalog references and the assembly
 pointer are persisted successfully; failed persistence leaves the MR draft.
 
+Normal preparation replaces stale catalog mappings and their merge-operator
+siblings. Inherited assemblies write `basis.fbc_pullspecs!` and
+`group.fbc_builds!` so parent targets and removed operators cannot reappear.
+Unified consumers accept these replacement records as well as ordinary keys.
+The explicit `--unified-fbc` preparation workflow retains its existing output.
+
 Both normal release pipelines also retain per-operator `group.fbc_builds` for
 single-operator streams, without combining their catalogs or changing their
 shipment application. Consequently `lp-unified-fbc --assembly` accepts a mixture

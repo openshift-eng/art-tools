@@ -25,6 +25,11 @@ run: the consumer reads each assembly's original operator records, not its
 combined basis catalog. Reruns retain the same source identities and validation
 of assembly pins and image-shipment associations.
 
+For inherited assemblies, normal preparation writes `fbc_pullspecs!` and
+`fbc_builds!` to replace the parent catalog maps completely. The consumer reads
+those replacement records with the same provenance and pin checks as plain
+`fbc_builds`. The explicit `--unified-fbc` preparation format is unchanged.
+
 The unified job accepts full assembly versions and discovers their OCP targets:
 
 ```sh

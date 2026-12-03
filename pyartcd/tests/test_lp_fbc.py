@@ -105,6 +105,31 @@ def test_record_metadata_must_match_its_operator_and_target():
         recorded_assembly_fbcs(config, ASSEMBLY, '4.22')
 
 
+@pytest.mark.parametrize('replacement', [False, True])
+def test_record_only_update_preserves_existing_catalog_mapping_form(monkeypatch, replacement):
+    original = releases()
+    key = 'fbc_builds!' if replacement else 'fbc_builds'
+    original['releases'][ASSEMBLY]['assembly']['group'][key] = records()
+    updated = records()
+    updated['4.22']['quay-operator']['pullspec'] = PULLSPEC.replace('a' * 64, 'b' * 64)
+    out = StringIO()
+    YAML.dump(original, out)
+    repo = MagicMock(
+        fetch_switch_branch=AsyncMock(), read_file=AsyncMock(return_value=out.getvalue()), write_file=AsyncMock()
+    )
+    merge = AsyncMock(return_value=True)
+    monkeypatch.setattr('pyartcd.lp_fbc.merge_assembly_pr', merge)
+    assert asyncio.run(update_assembly_fbcs(repo, 'quay-3.18', ASSEMBLY, updated, original, repo_url=REPO_URL))
+    saved = YAML.load(repo.write_file.await_args.args[1])
+    saved_group = saved['releases'][ASSEMBLY]['assembly']['group']
+    assert {k: saved_group[k] for k in saved_group if k.startswith('fbc_builds')} == {key: updated}
+    assert recorded_assembly_fbcs(saved, ASSEMBLY, '4.22') == updated['4.22']
+    repo.read_file.return_value = repo.write_file.await_args.args[1]
+    repo.write_file.reset_mock()
+    assert not asyncio.run(update_assembly_fbcs(repo, 'quay-3.18', ASSEMBLY, updated, original, repo_url=REPO_URL))
+    repo.write_file.assert_not_awaited()
+
+
 def test_update_refetches_preserves_unrelated_changes_and_is_idempotent(monkeypatch):
     config = releases()
     repo = MagicMock()

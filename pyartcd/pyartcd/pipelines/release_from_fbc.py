@@ -53,7 +53,7 @@ from pyartcd.fbc_util import (
 )
 from pyartcd.fbc_util import validate_fbc_related_images as _validate_fbc_related_images
 from pyartcd.git import GitRepository
-from pyartcd.lp_assembly import direct_release_assembly, persist_direct_assembly
+from pyartcd.lp_assembly import direct_release_assembly, persist_direct_assembly, replace_assembly_mapping
 from pyartcd.lp_fbc import assembly_fbc_records
 from pyartcd.lp_shipment import (
     FbcRefreshRecord,
@@ -409,7 +409,9 @@ class ReleaseFromFbcPipeline:
         source_fbcs = {
             target: sorted(set(specs)) if len(set(specs)) > 1 else specs[0] for target, specs in sorted(fbcs.items())
         }
-        self._assembly_definition = direct_release_assembly(self._releases_config, self.assembly, pins, source_fbcs)
+        self._assembly_definition = direct_release_assembly(
+            self._releases_config, self.assembly, pins, source_fbcs, replace_catalogs=not self.unified_fbc
+        )
         releases = {
             'releases': {
                 **self._releases_config.get('releases', {}),
@@ -427,16 +429,23 @@ class ReleaseFromFbcPipeline:
                 skip_nvr_version_check=self._auto_build_version,
             )
         elif self._source_fbc_inputs or nvrs:
-            self._assembly_definition['group']['fbc_builds'] = source_fbc_records(
+            records = source_fbc_records(
                 self.assembly,
                 self._source_fbc_inputs or list(zip(nvrs, pullspecs)),
                 effective_pins,
                 ignore_patch_version=self._ignore_patch_version,
                 auto_version=self._auto_build_version,
             )
+            replace_assembly_mapping(
+                self._assembly_definition['group'],
+                'fbc_builds',
+                records,
+                inherited=bool(self._assembly_definition['basis'].get('assembly')),
+            )
         else:
             # Records from a previous unified run no longer describe this preparation.
-            self._assembly_definition['group'].pop('fbc_builds', None)
+            for suffix in ('', '!', '?', '-'):
+                self._assembly_definition['group'].pop('fbc_builds' + suffix, None)
         if write_output:
             output = self.working_dir / 'assembly.yml'
             yaml.dump({'releases': {self.assembly: {'assembly': self._assembly_definition}}}, output)
