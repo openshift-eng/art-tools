@@ -62,7 +62,7 @@ class TestAggregationOptions(TestCase):
     def test_combined_aggregation_rejects_overrides_before_starting_work(self):
         for options in (
             {"shipment_kind": "image"},
-            {"shipment_kind": "binaries"},
+            {"shipment_kind": "binaries-dev-preview"},
             {"release_plan_key": "oc-mirror-2-0"},
         ):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "--aggregate cannot use"):
@@ -76,9 +76,11 @@ class TestAggregationOptions(TestCase):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "exactly one source NVR"):
                 _pipeline("/tmp/test", **options)
 
-    def test_build_only_requires_aggregation(self):
-        with self.assertRaisesRegex(ValueError, "--build-only requires --aggregate"):
-            _pipeline("/tmp/test", aggregate=False, build_only=True)
+    def test_binaries_only_can_build_an_aggregate(self):
+        _pipeline("/tmp/test", shipment_kind="binaries")
+
+    def test_build_only_can_verify_an_existing_image_without_aggregation(self):
+        _pipeline("/tmp/test", aggregate=False, build_only=True, shipment_kind="image")
 
     def test_build_only_needs_no_gitlab_token(self):
         pipeline = _pipeline("/tmp/test", create_mr=True, build_only=True)
@@ -553,6 +555,19 @@ class TestAggregationRun(IsolatedAsyncioTestCase):
         self.pipeline.create_shipment_mr.assert_awaited_once()
         self.assertEqual(set(self.pipeline.create_shipment_mr.await_args.args[0]), {"image", "binaries"})
 
+    async def test_binaries_only_builds_from_source_and_excludes_container_shipment(self):
+        self.pipeline.shipment_kind = "binaries"
+        await self.pipeline.run()
+        self.pipeline.build_aggregate.assert_awaited_once_with(_snapshot())
+        self.assertEqual(
+            self.pipeline.create_snapshot.await_args_list,
+            [call([SOURCE_NVR]), call([AGGREGATE_NVR])],
+        )
+        self.pipeline.create_shipment_config.assert_called_once_with(
+            _snapshot(aggregate=True), rhel_suffix=None, shipment_kind="binaries"
+        )
+        self.assertEqual(set(self.pipeline.create_shipment_mr.await_args.args[0]), {"binaries"})
+
     async def test_existing_container_and_aggregate_can_be_shipped_without_rebuilding(self):
         self.pipeline.aggregate = False
         self.pipeline.nvrs = [SOURCE_NVR, AGGREGATE_NVR]
@@ -578,6 +593,27 @@ class TestAggregationRun(IsolatedAsyncioTestCase):
         self.pipeline.setup_shipment_repo.assert_not_awaited()
         self.pipeline.create_shipment_mr.assert_not_awaited()
         self.assertEqual(self.pipeline.create_snapshot.await_count, 1)
+
+    async def test_build_only_image_validates_snapshot_without_creating_a_shipment(self):
+        self.pipeline.aggregate = False
+        self.pipeline.shipment_kind = "image"
+        self.pipeline.build_only = True
+        await self.pipeline.run()
+        self.pipeline.create_snapshot.assert_awaited_once_with([SOURCE_NVR])
+        self.pipeline.build_aggregate.assert_not_awaited()
+        self.pipeline.setup_shipment_repo.assert_not_awaited()
+        self.pipeline.create_shipment_config.assert_not_called()
+        self.pipeline.create_shipment_mr.assert_not_awaited()
+
+    async def test_build_only_rejects_a_mismatched_image_snapshot(self):
+        self.pipeline.aggregate = False
+        self.pipeline.shipment_kind = "image"
+        self.pipeline.build_only = True
+        self.pipeline.create_snapshot.side_effect = [_snapshot(aggregate=True)]
+        with self.assertRaisesRegex(ValueError, "Unexpected oc-mirror image snapshot"):
+            await self.pipeline.run()
+        self.pipeline.setup_shipment_repo.assert_not_awaited()
+        self.pipeline.create_shipment_mr.assert_not_awaited()
 
     async def test_dry_run_does_not_build_or_create_a_shipment(self):
         self.pipeline.dry_run = True
