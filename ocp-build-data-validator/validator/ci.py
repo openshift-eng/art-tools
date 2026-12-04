@@ -10,9 +10,11 @@ from pathlib import Path
 from artcommonlib.image_version import get_image_build_ordering, resolve_build_version
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
+from schema import SchemaError
 from semver import Version
 
 from . import checks, pyxis, releases, schema
+from .schema.group_schema import _demerge
 
 ROOT_FILES = {'group.yml', 'streams.yml', 'releases.yml', 'erratatool.yml', 'bug.yml', 'bugzilla.yml'}
 
@@ -142,7 +144,8 @@ def validate_version_change(root: Path, base: str) -> list[str]:
     )
     if not isinstance(previous, dict):
         raise ValueError('Target branch group.yml must contain a mapping for version comparison')
-    current = read_metadata(root, Path('group.yml'))
+    previous = _demerge(previous)
+    current = _demerge(read_metadata(root, Path('group.yml')))
     current_fields = version_fields(current)
     image_build_ordering = get_image_build_ordering(current_fields[1] or current.get('name'), current)
     if 'version' not in previous:
@@ -286,6 +289,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     root = args.repo.resolve()
     selected = []
+    errors = []
     try:
         if not root.is_dir() or not (root / 'group.yml').is_file():
             raise ValueError('Expected a build-data release branch containing group.yml; main is not a release branch')
@@ -311,9 +315,9 @@ def main(argv=None) -> int:
         if base:
             errors.extend(validate_version_change(root, base))
     except subprocess.CalledProcessError:
-        errors = ['Could not compare the requested base revision; ensure the Prow checkout contains its history']
-    except (ValueError, OSError, YAMLError) as error:
-        errors = [str(error)]
+        errors.append('Could not compare the requested base revision; ensure the Prow checkout contains its history')
+    except (ValueError, OSError, YAMLError, SchemaError) as error:
+        errors.append(str(error))
     errors = list(dict.fromkeys(errors))
     for error in errors:
         print(f'ERROR: {error}')

@@ -103,6 +103,33 @@ def repository(tmp_path):
 
 
 @pytest.mark.parametrize(
+    'configuration,message',
+    [
+        ('version: auto\nimage_build_ordering: invalid\n', 'image_build_ordering must be nvr or timestamp'),
+        ('version: "{MISSING}"\nvars: {MAJOR: 6, MINOR: 5}\n', 'Could not resolve group.yml version variables'),
+    ],
+)
+def test_cli_preserves_file_errors_when_version_comparison_raises(tmp_path, configuration, message):
+    repository(tmp_path)
+    group = tmp_path / 'group.yml'
+    group.write_text('name: logging-6.5\nversion: "6.5.7"\n')
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'existing version')
+    base = git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
+    group.write_text(f'name: logging-6.5\n{configuration}')
+    (tmp_path / 'streams.yml').write_text('builder:\n  image: registry.access.redhat.com/ubi9/ubi:latest\n')
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'proposed metadata')
+    report = tmp_path / 'report.json'
+
+    assert ci.main(['--repo', str(tmp_path), '--base-ref', base, '--schema-only', '--report', str(report)]) == 1
+
+    errors = json.loads(report.read_text())['errors']
+    assert any('streams.yml' in error and 'registry.redhat.io' in error for error in errors), errors
+    assert any(message in error for error in errors), errors
+
+
+@pytest.mark.parametrize(
     'before,after,decrease',
     [
         ('3.18.2', '3.18.1', True),
@@ -622,13 +649,14 @@ def test_prow_limits_source_checks_but_keeps_full_local_validation(tmp_path, mon
 @pytest.mark.parametrize(
     'before,ordering,rejected', [('3.18.6', 'nvr', True), ('3.18.6', 'timestamp', False), ('3.19.6', 'timestamp', True)]
 )
-def test_timestamp_ordering_allows_only_same_stream_patch_reset(tmp_path, before, ordering, rejected):
+@pytest.mark.parametrize('ordering_key', ['image_build_ordering', 'image_build_ordering!'])
+def test_timestamp_ordering_allows_only_same_stream_patch_reset(tmp_path, before, ordering, rejected, ordering_key):
     repository(tmp_path)
     group = tmp_path / 'group.yml'
     group.write_text(f'name: quay-3.18\nversion: {before}\n')
     git(tmp_path, 'add', '.')
     git(tmp_path, 'commit', '-m', 'previous version')
-    group.write_text(f'name: quay-3.18\nversion: auto\nimage_build_ordering: {ordering}\n')
+    group.write_text(f'name: quay-3.18\nversion: auto\n{ordering_key}: {ordering}\n')
     assert ci.main(['--repo', str(tmp_path), '--base-ref', 'HEAD', '--schema-only']) == int(rejected)
 
 

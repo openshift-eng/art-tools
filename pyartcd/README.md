@@ -73,8 +73,9 @@ streams can also use it when no higher patch baseline blocks them. Opt into
 Timestamp ordering requires `version: auto` and is rejected for OpenShift and
 OKD groups. OCP ordering and ordinary external NVR comparisons are unchanged.
 
-Image freshness uses the latest successful build in the LP group and RHEL major
-target, independently of assembly pins or time cutoffs. Historical versions may
+Image freshness uses the greatest successful release timestamp across all history
+in the LP group and RHEL major target, independently of build start times,
+assembly pins, or time cutoffs. Historical versions may
 have two or three fields. RHEL minor suffixes such as `el9_6` share the `el9` target;
 different majors and `el`/`scos` variants remain distinct. Incoming images must use
 `MAJOR.MINOR.0`, including CLI overrides. Stale/invalid timestamps, ambiguous equal
