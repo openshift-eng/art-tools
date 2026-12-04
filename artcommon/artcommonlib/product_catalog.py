@@ -119,8 +119,8 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
         fbc_stage_release_plans={
-            (1, 4): "kueue-advisory-stage-1-4",
-            (1, 5): "kueue-advisory-stage-1-5",
+            (1, 4): "kueue-advisory-stage-auto-1-4",
+            (1, 5): "kueue-advisory-stage-auto-1-5",
         },
         cpe_product_name="kueue_operator",
     ),
