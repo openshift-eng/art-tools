@@ -27,6 +27,10 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
             ('rewire_enabled', {'rewire': True}),
             ('repair_enabled', {'repair': True}),
             ('skips_graph', {'skips_graph': True}),
+            (
+                'skips_graph_without_policy',
+                {'skips_graph': True, 'policy': False, 'update_shared': True, 'expected_head': '1.1.2'},
+            ),
             ('assembly_insertion', {'assembly': True}),
             ('v_prefix_operator', {'package': 'vault-operator'}),
             (
@@ -186,6 +190,7 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(new_name, logged_names)
             else:
                 replaced = {e.get('replaces') for e in channels[shared]['entries']}
+                replaced.update(name for e in channels[shared]['entries'] for name in e.get('skips', []))
                 heads = [e['name'] for e in channels[shared]['entries'] if e['name'] not in replaced]
                 expected_head = package + '.v' + options.get('expected_head', head)
                 expected_heads = (
