@@ -1006,6 +1006,28 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         self.installer_trigger.assert_awaited_once()
         self.assertIn('4.10.99-x86_64', self.installer_trigger.await_args.args[0])
+
+        # A PR or its notification can fail without blocking the remaining promotion work.
+        steps.reset_mock()
+        self.installer_trigger.reset_mock()
+        send_promote_complete_email.reset_mock()
+        pipeline._slack_client.say_in_thread.reset_mock()
+        pr_error = RuntimeError("Cincinnati PR failed")
+        create_cincinnati_prs.side_effect = pr_error
+        with self.assertRaises(RuntimeError) as raised:
+            await pipeline.run()
+        self.assertIs(raised.exception, pr_error)
+        self.assertEqual(
+            [step[0] for step in steps.mock_calls],
+            ["wait_for_stable"] * 4
+            + ["create_cincinnati_prs", "send_image_list_email", "extract_and_publish_clients", "sign_artifacts"]
+            + ["start_rhcos_sync"] * 4,
+        )
+        send_promote_complete_email.assert_not_called()
+        self.installer_trigger.assert_not_awaited()
+        pipeline._slack_client.say_in_thread.assert_any_await("Promoting release 4.10.99 failed")
+        create_cincinnati_prs.side_effect = None
+
         # Neither acceptance failure nor a later promotion failure may submit an ISO build.
         for step in ("wait_for_stable", "extract_and_publish_clients", "ocp_doomsday_backup"):
             with self.subTest(failed_step=step):

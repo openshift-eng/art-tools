@@ -712,10 +712,15 @@ class PromotePipeline:
                 await self._slack_client.say_in_thread(message)
 
                 # Open the candidate channel PR as soon as all payloads are accepted.
+                cincinnati_error = None
                 if self.skip_cincinnati_prs or self.runtime.dry_run:
                     self._logger.info("Skipping Cincinnati PRs creation since skip param is set")
                 else:
-                    await self.create_cincinnati_prs(assembly_type, data)
+                    try:
+                        await self.create_cincinnati_prs(assembly_type, data)
+                    except Exception as err:
+                        self._logger.exception("Failed to create Cincinnati PRs; continuing promotion")
+                        cincinnati_error = err
 
                 # Send image list
                 if not image_advisory:
@@ -773,6 +778,9 @@ class PromotePipeline:
                             continue
                         short_name = pullspec.split(":")[-1]
                         jenkins.start_rhcos_sync(short_name, dry_run=self.runtime.dry_run, sign_only=True)
+
+                if cincinnati_error is not None:
+                    raise cincinnati_error
 
         except Exception as err:
             self._logger.exception(err)
