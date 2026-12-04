@@ -955,3 +955,16 @@ def test_enabled_repo_name_with_unresolved_variable_is_skipped():
 def test_unresolved_rpm_profile_does_not_assume_branch_target():
     group = {'default_rpm_build_profile': '{UNKNOWN}', 'branch': 'rhaos-4.9-rhel-8'}
     assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-9-baseos-rpms']}, group, rpm=True) == []
+
+
+@pytest.mark.parametrize('enabled', [0, False, 'false', 'NO'])
+def test_disabled_group_repos_are_not_checked_for_rhel_target(enabled):
+    group = {'branch': 'rhaos-4.18-rhel-9', 'repos': {'rhel-8-baseos-rpms': {'conf': {'enabled': enabled}}}}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group) == []
+
+
+@pytest.mark.parametrize('enabled', [1, True, 'true', 'yes', None])
+def test_enabled_group_repos_are_checked_for_rhel_target(enabled):
+    conf = {} if enabled is None else {'enabled': enabled}
+    group = {'branch': 'rhaos-4.18-rhel-9', 'repos': {'rhel-8-baseos-rpms': {'conf': conf}}}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group)

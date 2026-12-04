@@ -178,6 +178,11 @@ def validate_enabled_repo_targets(data: dict, group: dict, *, rpm: bool = False)
             continue
         if '{' in repo or '}' in repo:
             continue
+        repo_config = (group.get('repos') or {}).get(repo) or {}
+        conf = repo_config.get('conf') or {}
+        enabled = conf.get('enabled')
+        if enabled is False or enabled == 0 or (isinstance(enabled, str) and enabled.lower() in {'false', 'no'}):
+            continue
         match = re.match(r'^rhel-(10|[789])(?:[0-9])?(?:-|$)', repo)
         if match and match.group(1) not in versions:
             errors.append(

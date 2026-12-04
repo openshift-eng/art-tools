@@ -644,3 +644,16 @@ def test_prow_limits_source_checks_but_keeps_full_local_validation(tmp_path, mon
     assert ci.main(['--repo', str(tmp_path)]) == 0
     assert {call.args[0]['name'] for call in sources.call_args_list} == expected
     assert {'images/first.yml', 'images/second.yml'} <= {call.args[0] for call in schema.call_args_list}
+
+
+def test_validator_skips_globally_disabled_rhel_repo(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\nrepos:\n  rhel-8-baseos-rpms:\n    conf:\n      enabled: 0\n'
+    )
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'from:\n  image: quay.io/example/base:latest\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert not any('enabled_repos:' in error for error in errors), errors
