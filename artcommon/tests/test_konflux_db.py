@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime, timedelta, timezone
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
@@ -19,12 +20,18 @@ from sqlalchemy import Column, DateTime, MetaData, String, Table, create_engine,
 
 
 class TestKonfluxDB(IsolatedAsyncioTestCase):
-    @patch('os.environ', {'GOOGLE_APPLICATION_CREDENTIALS': ''})
     @patch('artcommonlib.bigquery.bigquery.Client')
     def setUp(self, _):
+        environment = patch.dict(os.environ, {'GOOGLE_APPLICATION_CREDENTIALS': '', 'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
         # Clear the shared cache before each test to ensure test isolation
         KonfluxDb.clear_shared_cache()
 
+        firestore_patcher = patch('artcommonlib.firestore._get_client')
+        self.firestore_client = firestore_patcher.start().return_value
+        self.addCleanup(firestore_patcher.stop)
         self.db = KonfluxDb()
         self.db.bind(KonfluxBuildRecord)
         self.db.bq_client._table_ref = constants.BUILDS_TABLE_ID
@@ -86,6 +93,35 @@ class TestKonfluxDB(IsolatedAsyncioTestCase):
         query_mock.reset_mock()
         asyncio.run(self.db.add_builds([build for _ in range(10)]))
         self.assertEqual(query_mock.call_count, 10)
+
+    @patch('artcommonlib.bigquery.BigQueryClient.query')
+    def test_all_build_types_are_mirrored_after_bigquery(self, query):
+        for record_cls in (KonfluxBuildRecord, KonfluxBundleBuildRecord, KonfluxFbcBuildRecord):
+            with self.subTest(record=record_cls.__name__):
+                self.db.bind(record_cls)
+                events = []
+                query.side_effect = lambda *args: events.append('bigquery')
+                insert = self.firestore_client[constants.FIRESTORE_DATABASE_ID][record_cls.TABLE_ID].insert_many
+                insert.side_effect = lambda *args, **kwargs: events.append('firestore')
+                build = record_cls(build_variant=BuildVariant.OCP)
+                self.db.add_build(build)
+                self.assertEqual(events, ['bigquery', 'firestore'])
+                document = insert.call_args.args[0][0]
+                self.assertEqual(document['_id'], build.record_id)
+                self.assertIsInstance(document['ingestion_time'], datetime)
+
+    @patch('artcommonlib.bigquery.BigQueryClient.query', side_effect=RuntimeError('BigQuery failed'))
+    def test_bigquery_failure_is_not_mirrored(self, _):
+        with self.assertRaisesRegex(RuntimeError, 'BigQuery failed'):
+            self.db.add_build(KonfluxBuildRecord(build_variant=BuildVariant.OCP))
+        self.firestore_client.__getitem__.assert_not_called()
+
+    @patch('artcommonlib.bigquery.BigQueryClient.query')
+    def test_firestore_failure_does_not_fail_build_insert(self, query):
+        self.firestore_client.__getitem__.side_effect = TimeoutError('Firestore unavailable')
+        with self.assertLogs('artcommonlib.firestore', level='WARNING'):
+            self.db.add_build(KonfluxBuildRecord(build_variant=BuildVariant.OCP))
+        query.assert_called_once()
 
     @patch('artcommonlib.bigquery.BigQueryClient.query')
     def test_add_build_rejects_missing_variant_for_konflux_record(self, query_mock):
