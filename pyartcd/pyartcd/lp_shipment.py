@@ -20,7 +20,8 @@ from urllib.parse import urlparse
 
 import yaml as stdlib_yaml
 from artcommonlib import exectools
-from artcommonlib.rpm_utils import compare_nvr, parse_nvr
+from artcommonlib.image_version import compare_image_nvr, validate_auto_force_nvr
+from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import new_roundtrip_yaml_handler
 from elliottlib.shipment_model import ReleaseNotes, ShipmentConfig
 from elliottlib.shipment_utils import ShipmentMRCIState, inspect_shipment_mr_ci_state
@@ -782,6 +783,8 @@ async def validate_fbc_refresh_provenance(
     group: str,
     assembly: str,
     operator_nvrs: Sequence[str],
+    *,
+    version_policy: str | None = None,
 ) -> None:
     """Reject a refreshed catalog build that would downgrade an existing shipment operator.
 
@@ -796,6 +799,7 @@ async def validate_fbc_refresh_provenance(
         group: Expected layered-product group.
         assembly: Expected assembly.
         operator_nvrs: Operator builds selected for the requested refresh.
+        version_policy: Effective group version; auto-force orders image builds by timestamp.
 
     Raises:
         ValueError: If an operator build would move backward or the existing
@@ -829,10 +833,19 @@ async def validate_fbc_refresh_provenance(
                     raise ValueError(f"Shipment MR has conflicting operator builds for {name}: {current[name]}, {nvr}")
                 current[name] = nvr
 
+        if version_policy == 'auto-force':
+            for name, nvr in selected.items():
+                if current.get(name) != nvr:
+                    validate_auto_force_nvr(parse_nvr(nvr), group)
+
         downgrades = [
             (name, existing, selected[name])
             for name, existing in current.items()
-            if compare_nvr(parse_nvr(selected[name]), parse_nvr(existing)) < 0
+            if selected[name] != existing
+            and compare_image_nvr(
+                parse_nvr(selected[name]), parse_nvr(existing), group=group, version_policy=version_policy
+            )
+            < 0
         ]
         if downgrades:
             details = "; ".join(

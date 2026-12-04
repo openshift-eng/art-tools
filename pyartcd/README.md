@@ -59,6 +59,24 @@ scan resolves `auto` before triggering bundle and FBC builds.
 CSV timestamping still uses the operator's `art.yaml` substitutions. With
 `version: auto`, `{FULL_VER}` expands to `MAJOR.MINOR.0-<build timestamp>`.
 
+For layered products only, use `version: auto-force` in the effective group configuration to migrate an
+existing stream from nonzero image patches to `MAJOR.MINOR.0`. It resolves the
+same image version as `auto`, but image builds and shipment refreshes compare
+the leading release timestamps, including against historical nonzero patches.
+For example, `6.5.0-202612051611...` can follow `6.5.6-202612041611...`.
+With `auto`, that transition still fails ordinary NVR ordering.
+
+`auto-force` requires incoming images to use the group's `MAJOR.MINOR.0`, even
+with an explicit CLI override. Older or invalid timestamps, different NVRs with
+equal timestamps, and comparisons across components, major/minor streams, or
+RHEL targets are rejected. Exact successful NVRs cannot be rebuilt; shipment
+refreshes may reuse the same NVR. Historical builds remain available for pins
+and comparison. Keep `auto-force` on migrated streams while those comparisons
+are needed; new streams can use `auto`. Explicit versions retain their existing
+ordering. Neither automatic mode changes the operator upgrade graph: review
+the product's `art.yaml` and CSV version substitutions before migrating.
+`auto-force` is rejected for OpenShift and OKD groups; OCP ordering is unchanged.
+
 `prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}`,
 `v{{ assembly }}-{{ incrementer }}`, `{{ assembly }}`, and
 `{{ assembly }}-{{ incrementer }}` to layered-product image shipments regardless

@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from artcommonlib.util import product_version_from_group_name
+from artcommonlib.image_version import AUTO_VERSION_MODES, resolve_build_version
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from semver import Version
@@ -108,19 +108,16 @@ def version_fields(group: dict) -> tuple[object, object]:
             raise ValueError(f'Could not resolve group.yml version variables: {error}') from error
 
     version = resolve(group.get('version'))
-    return version, resolve(group.get('name')) if version == 'auto' else None
+    return version, resolve(group.get('name')) if version in AUTO_VERSION_MODES else None
 
 
 def effective_version(version: object, group_name: object) -> Version:
-    """Interpret auto as MAJOR.MINOR.0, as the product build pipeline does."""
+    """Interpret automatic versions as MAJOR.MINOR.0, as the LP build pipeline does."""
     value = version
-    if version == 'auto':
+    if version in AUTO_VERSION_MODES:
         if not isinstance(group_name, str):
-            raise ValueError("Cannot resolve version 'auto': group name must be a string")
-        product_version = product_version_from_group_name(group_name)
-        if product_version is None:
-            raise ValueError("Cannot resolve version 'auto': group name must end in MAJOR.MINOR")
-        value = f'{product_version[0]}.{product_version[1]}.0'
+            raise ValueError(f"Cannot resolve version '{version}': group name must be a string")
+        value = resolve_build_version(group_name, version)
     if not isinstance(value, str):
         raise ValueError('group.yml.version must be a version string when comparing against an existing version')
     if re.fullmatch(r'[0-9]+\.[0-9]+', value):
@@ -152,7 +149,14 @@ def validate_version_change(root: Path, base: str) -> list[str]:
     current_fields = version_fields(current)
     if previous_fields == current_fields:
         return []
-    if effective_version(*current_fields) < effective_version(*previous_fields):
+    current_version = effective_version(*current_fields)
+    previous_version = effective_version(*previous_fields)
+    if current_fields[0] == 'auto-force' and (current_version.major, current_version.minor) == (
+        previous_version.major,
+        previous_version.minor,
+    ):
+        return []  # Explicitly opted-in LP patch reset; cross-stream decreases still fail.
+    if current_version < previous_version:
         return [f'group.yml: version must not decrease ({previous_fields[0]} -> {current_fields[0]})']
     return []
 

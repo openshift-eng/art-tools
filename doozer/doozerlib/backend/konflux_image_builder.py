@@ -16,6 +16,7 @@ from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.build_priority import BuildPriorityPolicy
 from artcommonlib.build_visibility import is_release_embargoed
+from artcommonlib.image_version import compare_image_nvr, validate_auto_force_nvr
 from artcommonlib.konflux.konflux_build_record import (
     ArtifactType,
     Engine,
@@ -26,7 +27,7 @@ from artcommonlib.model import Missing
 from artcommonlib.oc_image_info import oc_image_info__cached_async
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.release_util import SoftwareLifecyclePhase, isolate_el_version_in_release, split_el_suffix_in_release
-from artcommonlib.rpm_utils import compare_nvr, parse_nvr
+from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import fetch_slsa_attestation, get_konflux_data
 from artcommonlib.variants import BuildVariant
 from dockerfile_parse import DockerfileParser
@@ -252,6 +253,10 @@ class KonfluxImageBuilder:
                     "To rebuild, please do another rebase to get a newer NVR"
                 )
 
+            version_policy = metadata.runtime.group_config.get('version')
+            if version_policy == 'auto-force':
+                validate_auto_force_nvr(parse_nvr(nvr), metadata.runtime.group)
+
             # Sanity check to ensure we're not rebuilding an existing or older NVR
             latest_build = await metadata.get_latest_build(
                 engine=Engine.KONFLUX.value,
@@ -272,10 +277,17 @@ class KonfluxImageBuilder:
                 # openshift-golang-builder-container component.
                 # compare_nvr returns: 1 if target > latest, 0 if equal, -1 if target < latest
                 ignore_name = metadata.runtime.assembly == "test" or metadata.is_golang_builder()
-                if compare_nvr(target_nvr_dict, latest_nvr_dict, ignore_name=ignore_name) <= 0:
+                ordering = compare_image_nvr(
+                    target_nvr_dict,
+                    latest_nvr_dict,
+                    group=metadata.runtime.group,
+                    version_policy=version_policy,
+                    ignore_name=ignore_name,
+                )
+                if ordering <= 0:
                     ignore_incorrect_nvr = (
                         metadata.config.ignore_incorrect_nvr or metadata.runtime.group_config.ignore_incorrect_nvr
-                    )
+                    ) and version_policy != 'auto-force'
                     if ignore_incorrect_nvr:
                         logger.warning(
                             "NVR validation skipped for %s: target NVR %s is not greater than "

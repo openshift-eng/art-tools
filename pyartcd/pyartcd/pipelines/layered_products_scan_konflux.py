@@ -350,7 +350,7 @@ class LayeredProductsScanPipeline:
         Prefer ``version`` from group config (same source BLP uses) so rescheduled
         FBC builds get the full semver (e.g. kueue ``1.4.4``) rather than the
         group-name MAJOR.MINOR padded to ``.0``. Also loads ``OCP_TARGET_VERSIONS``
-        for multi-version FBC builds. ``version: auto`` derives MAJOR.MINOR.0 from
+        for multi-version FBC builds. ``auto`` and ``auto-force`` derive MAJOR.MINOR.0 from
         the group name.
         """
 

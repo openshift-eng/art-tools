@@ -12,6 +12,7 @@ import click
 from artcommonlib import exectools
 from artcommonlib.git_helper import validate_git_branch, validate_git_group_name, validate_git_remote_url
 from artcommonlib.github_auth import get_github_client_for_org
+from artcommonlib.image_version import AUTO_VERSION_MODES
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxFbcBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.product_catalog import find_product_config
@@ -155,7 +156,7 @@ class MergeLayeredFbcPipeline:
                     assembly,
                     target,
                     ignore_patch_version=config.get('ignore_patch_version') is True,
-                    skip_nvr_version_check=config.get('version') == 'auto',
+                    skip_nvr_version_check=config.get('version') in AUTO_VERSION_MODES,
                 )
                 inputs = inputs_by_target.setdefault(target, {})
                 for operator, record in sorted(entries.items()):

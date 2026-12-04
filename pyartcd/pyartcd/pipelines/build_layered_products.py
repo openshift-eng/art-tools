@@ -222,6 +222,10 @@ class BuildLayeredProductsPipeline:
                 raise ValueError(f"No version found in group config for {self.group}")
 
         self.version = resolve_build_version(self.group, self.version)
+        if group_config.get('version') == 'auto-force':
+            expected_version = resolve_build_version(self.group, 'auto-force')
+            if self.version != expected_version:
+                raise ValueError(f'auto-force requires image version {expected_version}; got {self.version}')
         self._logger.info(f"Using build version {self.version}")
         if product == 'openshift_agent_installer':
             await self._configure_installer_payload(group_config)
@@ -544,7 +548,7 @@ class BuildLayeredProductsPipeline:
     "--version",
     metavar='NAME',
     required=False,
-    help="Layered product version (defaults to group config); 'auto' derives MAJOR.MINOR.0 from the group name",
+    help="Layered product version (defaults to group config); 'auto' and 'auto-force' derive MAJOR.MINOR.0",
 )
 @click.option(
     "--assembly",

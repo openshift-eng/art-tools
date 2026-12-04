@@ -2321,6 +2321,51 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                         await self.builder.build(metadata)
                 self.assertEqual(record_logger.add_record.call_args.args[0], expected)
 
+    @parameterized.expand(
+        [
+            ('migration', 'logging-6.5', 'auto-force', '6.5.0', '202612051611', False, True),
+            ('auto_stays_strict', 'logging-6.5', 'auto', '6.5.0', '202612051611', False, False),
+            ('older_timestamp', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', False, False),
+            ('cannot_bypass', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', True, False),
+            ('equal_timestamp', 'logging-6.5', 'auto-force', '6.5.0', '202612041611', False, False),
+            ('nonzero_patch', 'logging-6.5', 'auto-force', '6.5.7', '202612051611', False, False),
+            ('ocp_excluded', 'openshift-6.5', 'auto-force', '6.5.0', '202612051611', False, False),
+            ('first_build', 'logging-6.5', 'auto-force', '6.5.0', '202612051611', False, True, False),
+            ('first_build_wrong_version', 'logging-6.5', 'auto-force', '6.5.6', '202612051611', False, False, False),
+        ]
+    )
+    async def test_fixed_lp_version_ordering(
+        self, _, group, policy, version, timestamp, ignore, accepted, has_previous=True
+    ):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = group
+        metadata.runtime.group_config = Model({'version': policy, 'ignore_incorrect_nvr': ignore})
+        metadata.config.ignore_incorrect_nvr = ignore
+        metadata.get_latest_build.return_value = (
+            MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9') if has_previous else None
+        )
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', version, f'{timestamp}.p2.el9'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted) as parents,
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+            if not accepted:
+                parents.assert_not_called()
+
     async def test_build_skips_nvr_ordering_check_when_ignore_incorrect_nvr_set(self):
         """When ignore_incorrect_nvr is set in assembly config, a lower NVR should be accepted."""
         metadata = self._metadata()

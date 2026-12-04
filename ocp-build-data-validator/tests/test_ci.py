@@ -118,6 +118,10 @@ def repository(tmp_path):
         ('3.18.2', 'auto', True),
         ('auto', '3.18.1', False),
         ('auto', 'auto', False),
+        ('3.18.6', 'auto-force', False),
+        ('3.19.6', 'auto-force', True),
+        ('auto-force', 'auto-force', False),
+        ('auto-force', '3.17.9', True),
     ],
 )
 @pytest.mark.parametrize('committed', [False, True])
@@ -170,7 +174,7 @@ def test_rehearsal_without_metadata_pr_does_not_use_release_base(tmp_path, monke
     assert ci.main(['--repo', str(tmp_path), '--schema-only']) == 0
 
 
-@pytest.mark.parametrize('after', ['', 'version: nonsense\n', 'version: auto\n'])
+@pytest.mark.parametrize('after', ['', 'version: nonsense\n', 'version: auto\n', 'version: auto-force\n'])
 def test_cannot_bypass_guard_with_missing_or_unresolvable_version(tmp_path, after):
     """Removing or making an existing version incomparable must fail closed."""
     repository(tmp_path)
