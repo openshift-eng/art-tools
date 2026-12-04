@@ -377,7 +377,4 @@ class TestHandleTrigger(TestCase):
                 with self.assertRaisesRegex(ClickException, "Gangway HTTP 500"):
                     _handle_trigger(runtime, "json")
 
-                if previous_success:
-                    mock_set_label.assert_not_called()
-                else:
-                    mock_set_label.assert_called_once_with(mock_shipment_url.return_value, "stage-testing-fail")
+                mock_set_label.assert_called_once_with(mock_shipment_url.return_value, "stage-testing-fail")
