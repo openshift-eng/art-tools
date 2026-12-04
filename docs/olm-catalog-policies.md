@@ -117,10 +117,18 @@ For ESO 1.1.2 advertising both `stable-v1` and `stable-v1.1`:
 - An overlapping catalog with shared head 1.2.z or a later 1.x minor: leave
   `stable-v1` unchanged and update only `stable-v1.1`.
 
-With the flag disabled, both channels receive the bundle, requiring a valid
-mid-stream insertion when the shared head is newer. With it enabled,
-advertising a channel no longer guarantees adding the bundle there in every
-catalog. Default-channel selection remains independent of this decision.
+With the flag disabled, both channels receive the bundle. A channel using
+`replaces` requires a valid mid-stream insertion when its head is newer;
+skips-only channels can append an older bundle through their existing skips
+path without requiring that insertion. With the flag enabled, advertising a
+channel no longer guarantees adding the bundle there in every catalog.
+Default-channel selection remains independent of this decision.
+
+If skipping leaves the incoming bundle without an entry in any channel, the
+rebase fails before writing an unreferenced `olm.bundle`. Advertise a
+minor-specific channel to receive the patch. An existing reference in another
+channel also keeps the bundle valid, even if that channel is not advertised
+by this bundle build.
 
 ## Upgrade edges and opt-in mid-stream rewiring
 

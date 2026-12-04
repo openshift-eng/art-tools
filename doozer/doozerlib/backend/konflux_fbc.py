@@ -829,10 +829,10 @@ class KonfluxFbcRebaser:
         :raises ValueError: If version cannot be parsed from bundle name
         """
         # Find the version part (starts with .v followed by semantic version)
-        # Split by '.' and look for the part starting with 'v'
+        # Match the whole marker so names like vault-operator are not parsed as versions.
         parts = bundle_name.split('.')
         for i, part in enumerate(parts):
-            if part.startswith('v') and len(parts) > i + 2:
+            if re.fullmatch(r'v\d+', part) and len(parts) > i + 2:
                 # Extract vX.Y.Z format
                 version_str = '.'.join([part[1:]] + parts[i + 1 : i + 3])  # Remove 'v' prefix
                 try:
@@ -1422,12 +1422,15 @@ class KonfluxFbcRebaser:
         logger.info(f"Get assembly csv info: {assembly_csv_info}")
 
         # Update the catalog
+        skipped_channels = []
+
         def _update_channel(channel: Dict):
             if (
                 not self.group.startswith('openshift-')
                 and getattr(group_config.vars, 'FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY', False) is True
                 and self._should_skip_shared_channel_update(channel, olm_bundle_name, logger)
             ):
+                skipped_channels.append(channel['name'])
                 return
             # Update "skips" in the channel
             # FIXME: We try to mimic how `skips` field is updated by the old ET centric process.
@@ -1616,6 +1619,17 @@ class KonfluxFbcRebaser:
                 categorized_catalog_blobs[olm_package].setdefault("olm.channel", {})[channel_name] = channel
                 catalog_blobs.append(channel)
             _update_channel(channel)
+
+        if skipped_channels and not any(
+            entry['name'] == olm_bundle_name
+            for channel in categorized_catalog_blobs[olm_package]['olm.channel'].values()
+            for entry in channel['entries']
+        ):
+            raise IOError(
+                f"FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY skipped {olm_bundle_name} in {skipped_channels}, "
+                "leaving no channel entry for the bundle. Advertise a minor-specific channel "
+                "to receive this update; refusing to write an unreferenced bundle."
+            )
 
         # Add the assembly bundle blob to the catalog if available
         if assembly_csv_info and assembly_csv_info.bundle_blob:

@@ -28,6 +28,16 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
             ('repair_enabled', {'repair': True}),
             ('skips_graph', {'skips_graph': True}),
             ('assembly_insertion', {'assembly': True}),
+            ('v_prefix_operator', {'package': 'vault-operator'}),
+            (
+                'v_prefix_operator_same_minor',
+                {'package': 'vault-operator', 'head': '1.1.1', 'update_shared': True, 'expected_head': '1.1.2'},
+            ),
+            (
+                'only_shared_channel_skipped',
+                {'shared_only': True, 'error': 'leaving no channel entry.*Advertise a minor-specific channel'},
+            ),
+            ('existing_unadvertised_membership', {'shared_only': True, 'minor_head': '1.1.2'}),
             ('new_minor', {'incoming': '1.3.0', 'update_shared': True, 'expected_head': '1.3.0'}),
             ('same_minor_patch', {'head': '1.1.1', 'update_shared': True, 'expected_head': '1.1.2'}),
             ('same_minor_backfill', {'head': '1.1.3', 'rewire': True, 'update_shared': True}),
@@ -51,7 +61,7 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
     )
     async def test_catalog_membership(self, name, options):
         """Only explicit opt-in skips an older minor, without suppressing its pinned channel."""
-        package = 'openshift-external-secrets-operator'
+        package = options.get('package', 'openshift-external-secrets-operator')
         shared = options.get('shared', 'stable-v1')
         head = options.get('head', '1.2.1')
         incoming = options.get('incoming', '1.1.2')
@@ -99,7 +109,7 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
             source_repo='https://example.com/eso',
             commitish='abc',
         )
-        advertised = [shared, minor]
+        advertised = [shared] if options.get('shared_only') else [shared, minor]
         if options.get('reverse'):
             advertised.reverse()
         labels = {

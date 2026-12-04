@@ -1156,6 +1156,10 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
         version = self.rebaser._extract_version_from_bundle_name("test-bundle-name.v2.1.0")
         self.assertEqual(version, VersionInfo(2, 1, 0))
 
+        # Operator names beginning with v must not be mistaken for the version marker.
+        version = self.rebaser._extract_version_from_bundle_name("vault-operator.v1.1.2")
+        self.assertEqual(version, VersionInfo(1, 1, 2))
+
         # Test invalid format - should raise ValueError
         with self.assertRaises(ValueError) as cm:
             self.rebaser._extract_version_from_bundle_name("invalid-name")
