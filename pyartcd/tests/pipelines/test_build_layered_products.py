@@ -838,6 +838,14 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             ('openshift-4.22', None, {'version': 'auto'}, 'ocp', '4.22.0'),
             ('acm-5.1', '5.1.2', {'version': 'auto'}, 'ocp', '5.1.2'),
             ('acm-5.1', 'auto', {'version': '5.1.2'}, 'ocp', '5.1.0'),
+            (
+                'logging-6.5',
+                None,
+                {'version': 'auto', 'image_build_ordering': 'timestamp', 'product': 'openshift-logging'},
+                'openshift-logging',
+                '6.5.0',
+            ),
+            ('acm-5.1', '5.1.0', {'version': 'auto', 'image_build_ordering': 'timestamp'}, 'ocp', '5.1.0'),
         ]
         for group, version, config, expected_product, expected_version in cases:
             with self.subTest(group=group, version=version, config=config):
@@ -853,6 +861,20 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 self.assertEqual(self.pipeline.version, expected_version)
                 mock_build.assert_awaited_once_with(expected_product, KONFLUX_DEFAULT_IMAGE_REPO)
                 mock_trigger.assert_called_once()
+
+    async def test_timestamp_ordering_rejects_conflicting_override_before_rebase(self):
+        self.pipeline.group = 'logging-6.5'
+        self.pipeline.version = '6.5.6'
+        with (
+            patch(
+                'pyartcd.pipelines.build_layered_products.load_group_config',
+                return_value={'version': 'auto', 'image_build_ordering': 'timestamp'},
+            ),
+            patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock) as build,
+            self.assertRaisesRegex(ValueError, 'timestamp ordering requires image version 6.5.0'),
+        ):
+            await self.pipeline.run()
+        build.assert_not_awaited()
 
     async def test_run_auto_version_keeps_zero_patch_for_z_stream_assembly(self):
         self.pipeline.group = 'mce-5.1'

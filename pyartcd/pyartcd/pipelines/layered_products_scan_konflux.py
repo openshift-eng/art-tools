@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Set
 import click
 import yaml
 from artcommonlib import exectools
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -362,6 +363,7 @@ class LayeredProductsScanPipeline:
                 doozer_data_gitref=self.data_gitref,
             )
 
+            get_image_build_ordering(self.group, group_config)
             cfg_version = group_config.get('version')
             if cfg_version:
                 self.version = resolve_build_version(self.group, str(cfg_version))

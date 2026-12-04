@@ -4,6 +4,43 @@ from validator.schema import group_schema
 
 
 class TestGroupSchema(unittest.TestCase):
+    def test_image_build_ordering_validated_without_version_history(self):
+        for config, error in (
+            ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'timestamp'}, ''),
+            (
+                {
+                    'name': 'logging-{MAJOR}.{MINOR}',
+                    'vars': {'MAJOR': 6, 'MINOR': 5},
+                    'version': 'auto',
+                    'image_build_ordering': 'timestamp',
+                },
+                '',
+            ),
+            ({'name': 'openshift-4.22', 'image_build_ordering': 'nvr'}, ''),
+            (
+                {'name': 'openshift-4.22', 'version': 'auto', 'image_build_ordering': 'timestamp'},
+                'only supported for layered products',
+            ),
+            (
+                {'name': 'okd-4.22', 'version': 'auto', 'image_build_ordering': 'timestamp'},
+                'only supported for layered products',
+            ),
+            (
+                {'name': 'logging-6.5', 'version': '6.5.6', 'image_build_ordering': 'timestamp'},
+                'requires version: auto',
+            ),
+            ({'name': 'logging-6.5', 'image_build_ordering': 'timestamp'}, 'requires version: auto'),
+            ({'version': 'auto', 'image_build_ordering': 'timestamp'}, 'only supported for layered products'),
+            ({'name': 'logging', 'version': 'auto', 'image_build_ordering': 'timestamp'}, 'expected a group ending'),
+            ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'invalid'}, 'not one of'),
+        ):
+            with self.subTest(config=config):
+                result = group_schema.validate('group.yml', config)
+                if error:
+                    self.assertIn(error, result)
+                else:
+                    self.assertEqual('', result)
+
     def test_art_yaml_overrides_enabled_only_for_openshift_4_23(self):
         flag = 'art_yaml_overrides_enabled'
         for name, variables, enabled, expected_error in (

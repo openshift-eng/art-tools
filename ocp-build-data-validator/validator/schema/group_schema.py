@@ -7,6 +7,7 @@ This module provides validation for group.yml files using JSON schemas.
 import importlib.resources as importlib_resources
 import json
 
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.util import validate_bridge_release_basis_group
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
@@ -78,6 +79,11 @@ def validate(_, data):
     # Resolve group.yml names such as openshift-{MAJOR}.{MINOR} as Doozer does.
     if group_name and "MAJOR" in vars_map and "MINOR" in vars_map:
         group_name = replace_vars(group_name, vars_map)
+
+    try:
+        get_image_build_ordering(group_name, demerged_data)
+    except ValueError as error:
+        return str(error)
 
     if demerged_data.get("art_yaml_overrides_enabled") and group_name != "openshift-4.23":
         return "art_yaml_overrides_enabled may only be true for openshift-4.23"

@@ -33,6 +33,46 @@ class TestKonfluxDB(IsolatedAsyncioTestCase):
         # Clear the shared cache after each test to ensure test isolation
         KonfluxDb.clear_shared_cache()
 
+    @patch('artcommonlib.bigquery.BigQueryClient.query_async')
+    async def test_image_release_timestamp_lookup_includes_archived_history(self, query_mock):
+        fields = ('name', 'group', 'version', 'release', 'start_time')
+        query_mock.return_value = [
+            Row(
+                (
+                    'test-image',
+                    'logging-6.5',
+                    '6.5.7',
+                    '202402061611.p2.el9',
+                    datetime(2024, 2, 6, tzinfo=timezone.utc),
+                ),
+                {field: index for index, field in enumerate(fields)},
+            )
+        ]
+
+        build = await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9')
+
+        self.assertEqual(build.nvr, 'test-image-6.5.7-202402061611.p2.el9')
+        query_mock.assert_awaited_once()
+        query = query_mock.call_args.args[0]
+        for clause in (
+            "name = 'test-image'",
+            "`group` = 'logging-6.5'",
+            "el_target = 'el9'",
+            "engine = 'konflux'",
+            "artifact_type = 'image'",
+            "outcome = 'success'",
+            "ORDER BY RPAD(REGEXP_EXTRACT(`release`, '^([0-9]{12}(?:[0-9]{2})?)(?:[.]|$)'), 14, '0') DESC LIMIT 1",
+        ):
+            self.assertIn(clause, query)
+        self.assertNotIn('start_time', query)
+        self.assertNotIn('assembly', query)
+
+    @patch('artcommonlib.bigquery.BigQueryClient.query_async')
+    async def test_image_release_timestamp_lookup_without_history(self, query_mock):
+        query_mock.return_value = []
+        self.assertIsNone(await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9'))
+        query_mock.assert_awaited_once()
+
     def test_kueue_build_variants_load_and_serialize_canonically(self):
         """Decode legacy and canonical stored variants through real records and result rows."""
         for stored_variant in ("kueue-operator", "kueue"):

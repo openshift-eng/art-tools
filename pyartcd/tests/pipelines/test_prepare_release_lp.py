@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from elliottlib.cli.konflux_release_cli import CreateReleaseCli
 from elliottlib.shipment_model import ReleaseNotes, ShipmentConfig, Snapshot, SnapshotSpec
+from parameterized import parameterized
 from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.lp_shipment import ShipmentMRActiveStageError
 from pyartcd.pipelines.prepare_release_lp import PrepareReleaseLPPipeline
@@ -35,6 +36,18 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
         )
         kwargs.update(overrides)
         return PrepareReleaseLPPipeline(**kwargs)
+
+    @patch('pyartcd.pipelines.prepare_release_lp.load_group_config', new_callable=AsyncMock)
+    def test_timestamp_ordering_loads_effective_version_policy(self, load_config):
+        load_config.return_value = {
+            'product': 'openshift-logging',
+            'version': 'auto',
+            'image_build_ordering': 'timestamp',
+        }
+        pipeline = self._make_pipeline(group='logging-6.5', assembly='6.5.7')
+        self.assertEqual(asyncio.run(pipeline._load_product_from_group_config()), 'openshift-logging')
+        self.assertTrue(pipeline._auto_build_version)
+        self.assertEqual(pipeline._image_build_ordering, 'timestamp')
 
     @patch("pyartcd.pipelines.prepare_release_lp.resolve_shipment_release_plans")
     def test_shipment_resolves_registered_release_plans(self, mock_resolve):
@@ -797,9 +810,10 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
                     with self.subTest(title=title, dry_run=dry_run, changed=changed):
                         self._assert_reuses_existing_shipment_mr(title, dry_run, changed)
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch('pyartcd.pipelines.prepare_release_lp.validate_fbc_refresh_provenance', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.prepare_release_lp.validate_shipment_mr_for_operation', new_callable=AsyncMock)
-    def test_refresh_reused_mr_checks_assembly_operator_before_fbc_build(self, mock_validate, mock_guard):
+    def test_refresh_reused_mr_checks_assembly_operator_before_fbc_build(self, policy, mock_validate, mock_guard):
         """A stale assembly operator cannot start FBC builds against an advanced MR."""
         import tempfile
 
@@ -809,6 +823,7 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
         operator_nvr = "acm-operator-container-2.17.3-202610110001.p2.el9"
         with tempfile.TemporaryDirectory() as tmp_dir:
             pipeline = self._make_pipeline(tmp_dir, create_mr=True, refresh_fbcs=True)
+            pipeline._image_build_ordering = policy
             pipeline._configured_shipment_mr_url = "https://gitlab.example/project/-/merge_requests/42"
             pipeline._check_env_vars = MagicMock()
             pipeline._setup_working_dir = MagicMock()
@@ -825,7 +840,13 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
                 asyncio.run(pipeline.run())
 
             mock_guard.assert_awaited_once_with(
-                pipeline.shipment_data_repo, mr, "rhacm2", "acm-2.17", "2.17.3", [operator_nvr]
+                pipeline.shipment_data_repo,
+                mr,
+                "rhacm2",
+                "acm-2.17",
+                "2.17.3",
+                [operator_nvr],
+                image_build_ordering=policy,
             )
             pipeline._trigger_fbc_build.assert_not_awaited()
 
@@ -1112,6 +1133,7 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
             ["quay.io/test/fbc@sha256:a18", "quay.io/test/fbc@sha256:a19"],
             "logging",
             assembly="6.4.1",
+            ignore_patch_version=False,
         )
 
 

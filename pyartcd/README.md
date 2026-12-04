@@ -59,6 +59,32 @@ scan resolves `auto` before triggering bundle and FBC builds.
 CSV timestamping still uses the operator's `art.yaml` substitutions. With
 `version: auto`, `{FULL_VER}` expands to `MAJOR.MINOR.0-<build timestamp>`.
 
+For layered products, version generation and build ordering are separate:
+
+```yaml
+version: auto
+image_build_ordering: timestamp
+```
+
+`image_build_ordering` defaults to `nvr`, preserving ordinary version-then-release
+ordering. A new Y-stream is the straightforward point to adopt `auto`; existing
+streams can also use it when no higher patch baseline blocks them. Opt into
+`timestamp` to let `6.5.0-202612051611...` follow `6.5.6-202612041611...`.
+Timestamp ordering requires `version: auto` and is rejected for OpenShift and
+OKD groups. OCP ordering and ordinary external NVR comparisons are unchanged.
+
+Image freshness uses the greatest successful release timestamp across all history
+in the LP group and RHEL major target, independently of build start times,
+assembly pins, or time cutoffs. Historical versions may
+have two or three fields. RHEL minor suffixes such as `el9_6` share the `el9` target;
+different majors and `el`/`scos` variants remain distinct. Incoming images must use
+`MAJOR.MINOR.0`, including CLI overrides. Stale/invalid timestamps, ambiguous equal
+timestamps, and duplicate builds are rejected; exact shipment NVR reuse remains
+valid. Named releases can stay at `6.5.7` while ART image NVRs use `6.5.0`.
+Product teams must keep CSV upgrade versions and graphs configured correctly:
+existing `art.yaml` substitutions and bundle generation still apply. Stage-release
+operator tags continue to come from the actual bundle CSV's `spec.version`.
+
 `prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}`,
 `v{{ assembly }}-{{ incrementer }}`, `{{ assembly }}`, and
 `{{ assembly }}-{{ incrementer }}` to layered-product image shipments regardless
