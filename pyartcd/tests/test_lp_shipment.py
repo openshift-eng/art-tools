@@ -70,6 +70,18 @@ YAML = new_roundtrip_yaml_handler()
             'auto-force',
             '5.0.0',
         ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9_6",
+            False,
+            'auto-force',
+            '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9_6",
+            True,
+            'auto-force',
+            '5.0.6',
+        ),
     ],
 )
 def test_refresh_reuse_rejects_older_operator_build(incoming, blocked, policy, existing_version):

@@ -2332,10 +2332,22 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             ('ocp_excluded', 'openshift-6.5', 'auto-force', '6.5.0', '202612051611', False, False),
             ('first_build', 'logging-6.5', 'auto-force', '6.5.0', '202612051611', False, True, False),
             ('first_build_wrong_version', 'logging-6.5', 'auto-force', '6.5.6', '202612051611', False, False, False),
+            (
+                'minor_suffix_migration',
+                'logging-6.5',
+                'auto-force',
+                '6.5.0',
+                '202612051611',
+                False,
+                True,
+                True,
+                'el9_6',
+            ),
+            ('minor_suffix_stale', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', False, False, True, 'el9_6'),
         ]
     )
     async def test_fixed_lp_version_ordering(
-        self, _, group, policy, version, timestamp, ignore, accepted, has_previous=True
+        self, _, group, policy, version, timestamp, ignore, accepted, has_previous=True, previous_suffix='el9'
     ):
         from artcommonlib.model import Model
 
@@ -2344,7 +2356,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.group_config = Model({'version': policy, 'ignore_incorrect_nvr': ignore})
         metadata.config.ignore_incorrect_nvr = ignore
         metadata.get_latest_build.return_value = (
-            MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9') if has_previous else None
+            MagicMock(nvr=f'test-component-6.5.6-202612041611.p2.{previous_suffix}') if has_previous else None
         )
         self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
 

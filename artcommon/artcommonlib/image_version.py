@@ -72,6 +72,11 @@ def compare_image_nvr(
         raise ValueError('auto-force requires the same image component and major/minor train')
     incoming_el = split_el_suffix_in_release(incoming['release'] or '')[1]
     previous_el = split_el_suffix_in_release(previous['release'] or '')[1]
+    # Match the major-only el_target stored in Konflux build records.
+    if incoming_el is not None:
+        incoming_el = re.sub(r'_\d+$', '', incoming_el)
+    if previous_el is not None:
+        previous_el = re.sub(r'_\d+$', '', previous_el)
     if incoming_el is None or incoming_el != previous_el:
         raise ValueError('auto-force requires the same RHEL target and variant')
     incoming_time, previous_time = _build_timestamp(incoming), _build_timestamp(previous)

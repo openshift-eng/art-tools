@@ -26,9 +26,31 @@ def test_auto_force_is_lp_only(group):
 
 
 @pytest.mark.parametrize('policy, expected', [('auto', -1), (None, -1), ('6.5.6', -1), ('auto-force', 1)])
-def test_patch_reset_requires_auto_force(policy, expected):
+@pytest.mark.parametrize('previous_suffix', ['el9', 'el9_6'])
+def test_patch_reset_requires_auto_force(policy, expected, previous_suffix):
     assert (
-        compare_image_nvr(image(), image('6.5.6', '202612041611.p2.el9'), group='logging-6.5', version_policy=policy)
+        compare_image_nvr(
+            image(), image('6.5.6', f'202612041611.p2.{previous_suffix}'), group='logging-6.5', version_policy=policy
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    'incoming_suffix, previous_suffix',
+    [('el9', 'el9_6'), ('el9_6', 'el9'), ('el9_7', 'el9_6'), ('el10_1', 'el10')],
+)
+@pytest.mark.parametrize('timestamp, expected', [('202612031611', -1), ('202612051611', 1)])
+def test_auto_force_compares_timestamps_across_rhel_minor_suffixes(
+    incoming_suffix, previous_suffix, timestamp, expected
+):
+    assert (
+        compare_image_nvr(
+            image(release=f'{timestamp}.p2.{incoming_suffix}'),
+            image('6.5.6', f'202612041611.p2.{previous_suffix}'),
+            group='logging-6.5',
+            version_policy='auto-force',
+        )
         == expected
     )
 
@@ -55,9 +77,12 @@ def test_auto_force_allows_exact_reuse():
         (image(), image('6.6.6'), 'same image component and major/minor'),
         (image(), image(name='other-container'), 'same image component'),
         (image(), image(release='202612041611.p2.el8'), 'same RHEL target'),
+        (image(), image(release='202612041611.p2.el8_10'), 'same RHEL target'),
         (image(), image(release='202612041611.p2.scos9'), 'same RHEL target'),
+        (image(), image(release='202612041611.p2.scos9_6'), 'same RHEL target'),
         (image(), image(release='202612041611.p2'), 'same RHEL target'),
         (image(), image('6.5.6'), 'same build timestamp'),
+        (image(), image(release='202612051611.p2.el9_6'), 'same build timestamp'),
         (image(), image(release='202612051611.p3.gdef.assembly.stream.el9'), 'same build timestamp'),
         (image(release='202602301611.p2.el9'), image(), 'valid leading build timestamp'),
         (image(), image(release='202602301611.p2.el9'), 'valid leading build timestamp'),
