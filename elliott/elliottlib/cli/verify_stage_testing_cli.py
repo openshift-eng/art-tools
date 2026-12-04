@@ -314,6 +314,8 @@ def verify_stage_testing_cli(runtime, job_id, trigger, output):
 
     With --trigger, triggers a new stage testing Prow job via Gangway
     API and sets the 'stage-testing-triggered' label on the MR.
+    If the trigger fails, records 'stage-testing-fail' when stage testing
+    has not already passed.
 
     With --job-id, checks the Prow job status and sets the appropriate
     label on the MR: 'stage-testing-success' or 'stage-testing-fail'
@@ -365,7 +367,16 @@ def _handle_trigger(runtime, output):
             "Stage release (payload + FBC merge) must complete first."
         )
 
-    job_id, job_name = trigger_prow_job(version, release_name)
+    try:
+        job_id, job_name = trigger_prow_job(version, release_name)
+    except Exception:
+        if STAGE_TESTING_SUCCESS_LABEL not in labels:
+            try:
+                _set_mr_label(mr_url, STAGE_TESTING_FAIL_LABEL)
+            except Exception:
+                LOGGER.exception("Failed to set stage-testing failure label on %s", mr_url)
+        raise
+
     try:
         _set_mr_label(mr_url, STAGE_TESTING_TRIGGERED_LABEL)
     except Exception as exc:

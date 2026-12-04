@@ -351,3 +351,33 @@ class TestHandleTrigger(TestCase):
         result = mock_handle.call_args[0][0]
         self.assertIsInstance(result, TriggerResult)
         self.assertEqual(result.job_id, "job-789")
+
+    @patch("elliottlib.cli.verify_stage_testing_cli._set_mr_label")
+    @patch(
+        "elliottlib.cli.verify_stage_testing_cli.trigger_prow_job",
+        side_effect=ClickException("Gangway HTTP 500"),
+    )
+    @patch("elliottlib.cli.verify_stage_testing_cli._get_mr_labels")
+    @patch(
+        "elliottlib.cli.verify_stage_testing_cli.get_assembly_shipment_url",
+        return_value="https://gitlab.example.com/project/-/merge_requests/1",
+    )
+    def test_trigger_error_records_failure_and_preserves_original_error(
+        self, mock_shipment_url, mock_labels, mock_trigger, mock_set_label
+    ):
+        runtime = MagicMock(group="openshift-4.23", assembly="4.23.0", assembly_type=AssemblyTypes.STANDARD)
+        for previous_success, label_error in [(False, None), (False, RuntimeError("GitLab failed")), (True, None)]:
+            with self.subTest(previous_success=previous_success, label_error=label_error):
+                mock_labels.return_value = ["stage-release-success"]
+                if previous_success:
+                    mock_labels.return_value.append("stage-testing-success")
+                mock_set_label.reset_mock()
+                mock_set_label.side_effect = label_error
+
+                with self.assertRaisesRegex(ClickException, "Gangway HTTP 500"):
+                    _handle_trigger(runtime, "json")
+
+                if previous_success:
+                    mock_set_label.assert_not_called()
+                else:
+                    mock_set_label.assert_called_once_with(mock_shipment_url.return_value, "stage-testing-fail")
