@@ -126,6 +126,15 @@ def is_greenwave_all_pass_on_advisory(advisory_id: int) -> bool:
     return True
 
 
+def split_build_data_repo_url(repo_url: str) -> tuple[str, str]:
+    """Split a build-data URL and its optional @ref suffix."""
+    url, separator, gitref = repo_url.partition("@")
+    gitref = gitref.removeprefix("refs/heads/")
+    if separator and not gitref:
+        raise ValueError("Build-data URL is missing a ref after '@'")
+    return url.rstrip("/"), gitref
+
+
 async def load_group_config(
     group: str,
     assembly: str,

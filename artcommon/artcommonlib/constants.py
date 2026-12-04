@@ -17,6 +17,8 @@ GIT_NO_PROMPTS = {
     "GIT_TERMINAL_PROMPT": "0",
 }
 
+CDN_PUSH_ADVISORY_TYPES = ("rpm", "rhcos")
+
 ACTIVE_OCP_VERSIONS = [
     "4.12",
     "4.13",
