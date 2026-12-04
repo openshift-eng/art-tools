@@ -1528,6 +1528,10 @@ class PrepareReleaseKonfluxPipeline:
 
     def trigger_verify_cdn_push(self):
         """Trigger verify-cdn-push Jenkins job (non-blocking) to poll until CDN staging pushes complete."""
+        if self.assembly_type in (AssemblyTypes.PREVIEW, AssemblyTypes.CANDIDATE):
+            self.logger.info("Skipping automatic verify-cdn-push for prerelease %s", self.release_name)
+            return
+
         major, minor = self.release_name.split('.')[:2]
         version = f"{major}.{minor}"
         if self.dry_run:
