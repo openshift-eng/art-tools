@@ -1584,19 +1584,24 @@ class KonfluxOlmBundleBuilder:
         logger.info(f"Using Konflux application: {app_name}")
         await konflux_client.ensure_application(name=app_name, display_name=app_name)
         logger.info(f"Konflux application {app_name} created")
-        # Ensure the Component resource exists
         component_name = metadata.get_konflux_bundle_component_name(app_name)
-        logger.info(f"Creating Konflux component: {component_name}")
         dest_image_repo = output_image.split(":")[0]
-        await konflux_client.ensure_component(
-            name=component_name,
-            application=app_name,
-            component_name=component_name,
-            image_repo=dest_image_repo,
-            source_url=bundle_build_repo.https_url,
-            revision=target_branch,
-        )
-        logger.info(f"Konflux component {component_name} created")
+        existing_component = await konflux_client.get_component(component_name, strict=False)
+        # Bundle runs sharing a Component select their revision in the PipelineRun.
+        # Reuse the Component to preserve its owner references across branch switches.
+        if existing_component and KonfluxClient._component_matches(
+            existing_component, app_name, component_name, dest_image_repo, bundle_build_repo.https_url, revision=None
+        ):
+            logger.info(f"Reusing Konflux bundle Component {component_name}")
+        else:
+            await konflux_client.ensure_component(
+                name=component_name,
+                application=app_name,
+                component_name=component_name,
+                image_repo=dest_image_repo,
+                source_url=bundle_build_repo.https_url,
+                revision=target_branch,
+            )
         # Start a PipelineRun
         build_kwargs = dict(
             generate_name=f"{component_name}-",
