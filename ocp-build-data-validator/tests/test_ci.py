@@ -118,10 +118,6 @@ def repository(tmp_path):
         ('3.18.2', 'auto', True),
         ('auto', '3.18.1', False),
         ('auto', 'auto', False),
-        ('3.18.6', 'auto-force', False),
-        ('3.19.6', 'auto-force', True),
-        ('auto-force', 'auto-force', False),
-        ('auto-force', '3.17.9', True),
     ],
 )
 @pytest.mark.parametrize('committed', [False, True])
@@ -174,7 +170,7 @@ def test_rehearsal_without_metadata_pr_does_not_use_release_base(tmp_path, monke
     assert ci.main(['--repo', str(tmp_path), '--schema-only']) == 0
 
 
-@pytest.mark.parametrize('after', ['', 'version: nonsense\n', 'version: auto\n', 'version: auto-force\n'])
+@pytest.mark.parametrize('after', ['', 'version: nonsense\n', 'version: auto\n'])
 def test_cannot_bypass_guard_with_missing_or_unresolvable_version(tmp_path, after):
     """Removing or making an existing version incomparable must fail closed."""
     repository(tmp_path)
@@ -621,3 +617,29 @@ def test_prow_limits_source_checks_but_keeps_full_local_validation(tmp_path, mon
     assert ci.main(['--repo', str(tmp_path)]) == 0
     assert {call.args[0]['name'] for call in sources.call_args_list} == expected
     assert {'images/first.yml', 'images/second.yml'} <= {call.args[0] for call in schema.call_args_list}
+
+
+@pytest.mark.parametrize(
+    'before,ordering,rejected', [('3.18.6', 'nvr', True), ('3.18.6', 'timestamp', False), ('3.19.6', 'timestamp', True)]
+)
+def test_timestamp_ordering_allows_only_same_stream_patch_reset(tmp_path, before, ordering, rejected):
+    repository(tmp_path)
+    group = tmp_path / 'group.yml'
+    group.write_text(f'name: quay-3.18\nversion: {before}\n')
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'previous version')
+    group.write_text(f'name: quay-3.18\nversion: auto\nimage_build_ordering: {ordering}\n')
+    assert ci.main(['--repo', str(tmp_path), '--base-ref', 'HEAD', '--schema-only']) == int(rejected)
+
+
+@pytest.mark.parametrize('group_name', ['openshift-4.22', 'okd-4.22'])
+@pytest.mark.parametrize('use_base', [False, True])
+def test_timestamp_ordering_rejected_for_ocp_without_previous_version(tmp_path, group_name, use_base):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(f'name: {group_name}\nversion: auto\nimage_build_ordering: timestamp\n')
+    report = tmp_path / 'report.json'
+    args = ['--repo', str(tmp_path), '--schema-only', '--report', str(report)]
+    if use_base:
+        args += ['--base-ref', 'HEAD']
+    assert ci.main(args) == 1
+    assert any('only supported for layered products' in error for error in json.loads(report.read_text())['errors'])

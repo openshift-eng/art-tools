@@ -10,6 +10,7 @@ import yaml
 from artcommonlib import exectools
 from artcommonlib.build_priority import load_build_priority_policy
 from artcommonlib.build_visibility import is_nvr_embargoed
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.product_catalog import get_kubeconfig_env_vars
 from artcommonlib.util import (
@@ -222,10 +223,10 @@ class BuildLayeredProductsPipeline:
                 raise ValueError(f"No version found in group config for {self.group}")
 
         self.version = resolve_build_version(self.group, self.version)
-        if group_config.get('version') == 'auto-force':
-            expected_version = resolve_build_version(self.group, 'auto-force')
+        if get_image_build_ordering(self.group, group_config) == 'timestamp':
+            expected_version = resolve_build_version(self.group, 'auto')
             if self.version != expected_version:
-                raise ValueError(f'auto-force requires image version {expected_version}; got {self.version}')
+                raise ValueError(f'timestamp ordering requires image version {expected_version}; got {self.version}')
         self._logger.info(f"Using build version {self.version}")
         if product == 'openshift_agent_installer':
             await self._configure_installer_payload(group_config)
@@ -548,7 +549,7 @@ class BuildLayeredProductsPipeline:
     "--version",
     metavar='NAME',
     required=False,
-    help="Layered product version (defaults to group config); 'auto' and 'auto-force' derive MAJOR.MINOR.0",
+    help="Layered product version (defaults to group config); 'auto' derives MAJOR.MINOR.0 from the group name",
 )
 @click.option(
     "--assembly",

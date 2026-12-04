@@ -21,7 +21,7 @@ from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
 from artcommonlib.gitdata import SafeFormatter
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
-from artcommonlib.image_version import AUTO_VERSION_MODES
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.model import Model
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import convert_remote_git_to_https, new_roundtrip_yaml_handler
@@ -211,7 +211,7 @@ class ReleaseFromFbcPipeline:
         self.dry_run = self.runtime.dry_run
         self.ocp_optional = ocp_optional
         self._auto_build_version = False
-        self._build_version_policy: Optional[str] = None
+        self._image_build_ordering = 'nvr'
         self._ignore_patch_version = False
         self._component_doozer_keys: Optional[dict[str, str]] = None
         self._group_components: Optional[set[str]] = None
@@ -650,8 +650,8 @@ class ReleaseFromFbcPipeline:
             doozer_data_path=data_path,
             doozer_data_gitref=data_gitref,
         )
-        self._build_version_policy = group_config.get('version')
-        self._auto_build_version = not self.ocp_optional and self._build_version_policy in AUTO_VERSION_MODES
+        self._image_build_ordering = get_image_build_ordering(self.group, group_config)
+        self._auto_build_version = not self.ocp_optional and group_config.get('version') == 'auto'
         if group_config.get('product'):
             return group_config['product']
         # Fallback: extract product from group name (e.g., "oadp-1.3" -> "oadp")
@@ -1503,7 +1503,7 @@ class ReleaseFromFbcPipeline:
                 self.group,
                 self.assembly,
                 [nvr for nvrs in operator_nvrs_by_target.values() for nvr in nvrs],
-                version_policy=self._build_version_policy,
+                image_build_ordering=self._image_build_ordering,
             )
 
         results = await build_fbc_catalogs(

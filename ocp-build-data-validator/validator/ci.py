@@ -7,7 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from artcommonlib.image_version import AUTO_VERSION_MODES, resolve_build_version
+from artcommonlib.image_version import get_image_build_ordering, resolve_build_version
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from semver import Version
@@ -108,13 +108,13 @@ def version_fields(group: dict) -> tuple[object, object]:
             raise ValueError(f'Could not resolve group.yml version variables: {error}') from error
 
     version = resolve(group.get('version'))
-    return version, resolve(group.get('name')) if version in AUTO_VERSION_MODES else None
+    return version, resolve(group.get('name')) if version == 'auto' else None
 
 
 def effective_version(version: object, group_name: object) -> Version:
     """Interpret automatic versions as MAJOR.MINOR.0, as the LP build pipeline does."""
     value = version
-    if version in AUTO_VERSION_MODES:
+    if version == 'auto':
         if not isinstance(group_name, str):
             raise ValueError(f"Cannot resolve version '{version}': group name must be a string")
         value = resolve_build_version(group_name, version)
@@ -143,15 +143,16 @@ def validate_version_change(root: Path, base: str) -> list[str]:
     if not isinstance(previous, dict):
         raise ValueError('Target branch group.yml must contain a mapping for version comparison')
     current = read_metadata(root, Path('group.yml'))
+    current_fields = version_fields(current)
+    image_build_ordering = get_image_build_ordering(current_fields[1] or current.get('name'), current)
     if 'version' not in previous:
         return []
     previous_fields = version_fields(previous)
-    current_fields = version_fields(current)
     if previous_fields == current_fields:
         return []
     current_version = effective_version(*current_fields)
     previous_version = effective_version(*previous_fields)
-    if current_fields[0] == 'auto-force' and (current_version.major, current_version.minor) == (
+    if image_build_ordering == 'timestamp' and (current_version.major, current_version.minor) == (
         previous_version.major,
         previous_version.minor,
     ):

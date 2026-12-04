@@ -16,7 +16,12 @@ from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.build_priority import BuildPriorityPolicy
 from artcommonlib.build_visibility import is_release_embargoed
-from artcommonlib.image_version import compare_image_nvr, validate_auto_force_nvr
+from artcommonlib.image_version import (
+    compare_image_nvr,
+    get_image_build_ordering,
+    image_build_target,
+    validate_timestamp_nvr,
+)
 from artcommonlib.konflux.konflux_build_record import (
     ArtifactType,
     Engine,
@@ -253,16 +258,24 @@ class KonfluxImageBuilder:
                     "To rebuild, please do another rebase to get a newer NVR"
                 )
 
-            version_policy = metadata.runtime.group_config.get('version')
-            if version_policy == 'auto-force':
-                validate_auto_force_nvr(parse_nvr(nvr), metadata.runtime.group)
-
-            # Sanity check to ensure we're not rebuilding an existing or older NVR
-            latest_build = await metadata.get_latest_build(
-                engine=Engine.KONFLUX.value,
-                outcome=KonfluxBuildOutcome.SUCCESS,
-                exclude_large_columns=True,
-            )
+            image_build_ordering = get_image_build_ordering(metadata.runtime.group, metadata.runtime.group_config)
+            if image_build_ordering == 'timestamp':
+                validate_timestamp_nvr(parse_nvr(nvr), metadata.runtime.group)
+                # Ordering protects the build stream, independently of assembly pins or basis cutoffs.
+                latest_build = await metadata.runtime.konflux_db.get_latest_build(
+                    name=metadata.distgit_key,
+                    group=metadata.runtime.group,
+                    el_target=image_build_target(release),
+                    engine=Engine.KONFLUX.value,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
+            else:
+                latest_build = await metadata.get_latest_build(
+                    engine=Engine.KONFLUX.value,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
             if latest_build:
                 # Parse both NVRs and normalize versions to 3 segments so that
                 # "v4.20" and "v4.20.0" compare as equal (microshift-bootc transition)
@@ -281,13 +294,13 @@ class KonfluxImageBuilder:
                     target_nvr_dict,
                     latest_nvr_dict,
                     group=metadata.runtime.group,
-                    version_policy=version_policy,
+                    image_build_ordering=image_build_ordering,
                     ignore_name=ignore_name,
                 )
                 if ordering <= 0:
                     ignore_incorrect_nvr = (
                         metadata.config.ignore_incorrect_nvr or metadata.runtime.group_config.ignore_incorrect_nvr
-                    ) and version_policy != 'auto-force'
+                    ) and image_build_ordering != 'timestamp'
                     if ignore_incorrect_nvr:
                         logger.warning(
                             "NVR validation skipped for %s: target NVR %s is not greater than "

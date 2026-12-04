@@ -11,7 +11,7 @@ from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.pipelines.prepare_release_lp import PrepareReleaseLPPipeline
 
 
-@pytest.mark.parametrize('policy', ['auto', 'auto-force'])
+@pytest.mark.parametrize('policy', ['nvr', 'timestamp'])
 def test_fixed_version_pins_reach_release_shipments(tmp_path, monkeypatch, policy):
     """A z-stream assembly ships exact .0 pins, selected bundles, and every target FBC."""
     operator = 'ose-cluster-logging-operator-container-6.5.0-202612051611.p2.gabc.assembly.stream.el9'
@@ -61,7 +61,7 @@ def test_fixed_version_pins_reach_release_shipments(tmp_path, monkeypatch, polic
     )
     monkeypatch.setattr(
         'pyartcd.pipelines.prepare_release_lp.load_group_config',
-        AsyncMock(return_value={'version': policy, 'product': 'openshift-logging'}),
+        AsyncMock(return_value={'version': 'auto', 'image_build_ordering': policy, 'product': 'openshift-logging'}),
     )
     build_fbc = AsyncMock(return_value=results)
     monkeypatch.setattr('pyartcd.pipelines.prepare_release_lp.build_fbc_catalogs', build_fbc)

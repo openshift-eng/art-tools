@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 import yaml as stdlib_yaml
 from artcommonlib import exectools
-from artcommonlib.image_version import compare_image_nvr, validate_auto_force_nvr
+from artcommonlib.image_version import compare_image_nvr, validate_timestamp_nvr
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import new_roundtrip_yaml_handler
 from elliottlib.shipment_model import ReleaseNotes, ShipmentConfig
@@ -784,7 +784,7 @@ async def validate_fbc_refresh_provenance(
     assembly: str,
     operator_nvrs: Sequence[str],
     *,
-    version_policy: str | None = None,
+    image_build_ordering: str = 'nvr',
 ) -> None:
     """Reject a refreshed catalog build that would downgrade an existing shipment operator.
 
@@ -799,7 +799,7 @@ async def validate_fbc_refresh_provenance(
         group: Expected layered-product group.
         assembly: Expected assembly.
         operator_nvrs: Operator builds selected for the requested refresh.
-        version_policy: Effective group version; auto-force orders image builds by timestamp.
+        image_build_ordering: Validated group ordering policy, shared with image builds.
 
     Raises:
         ValueError: If an operator build would move backward or the existing
@@ -833,17 +833,17 @@ async def validate_fbc_refresh_provenance(
                     raise ValueError(f"Shipment MR has conflicting operator builds for {name}: {current[name]}, {nvr}")
                 current[name] = nvr
 
-        if version_policy == 'auto-force':
+        if image_build_ordering == 'timestamp':
             for name, nvr in selected.items():
                 if current.get(name) != nvr:
-                    validate_auto_force_nvr(parse_nvr(nvr), group)
+                    validate_timestamp_nvr(parse_nvr(nvr), group)
 
         downgrades = [
             (name, existing, selected[name])
             for name, existing in current.items()
             if selected[name] != existing
             and compare_image_nvr(
-                parse_nvr(selected[name]), parse_nvr(existing), group=group, version_policy=version_policy
+                parse_nvr(selected[name]), parse_nvr(existing), group=group, image_build_ordering=image_build_ordering
             )
             < 0
         ]

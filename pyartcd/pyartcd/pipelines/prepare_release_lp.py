@@ -19,7 +19,7 @@ from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY, SHIPMENT_DATA
 from artcommonlib.gitdata import SafeFormatter
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
-from artcommonlib.image_version import AUTO_VERSION_MODES
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import KonfluxBundleBuildRecord, KonfluxFbcBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.model import Model
@@ -168,7 +168,7 @@ class PrepareReleaseLPPipeline:
 
         self.product: Optional[str] = None
         self._auto_build_version = False
-        self._build_version_policy: Optional[str] = None
+        self._image_build_ordering = 'nvr'
         self._releases_config: Optional[Dict] = None
         self._fbc_refresh_records: list[FbcRefreshRecord] = []
 
@@ -232,8 +232,8 @@ class PrepareReleaseLPPipeline:
         group_config = await load_group_config(
             group=self.group, assembly=self.assembly, doozer_data_path=self.build_data_repo_url
         )
-        self._build_version_policy = group_config.get('version')
-        self._auto_build_version = self._build_version_policy in AUTO_VERSION_MODES
+        self._image_build_ordering = get_image_build_ordering(self.group, group_config)
+        self._auto_build_version = group_config.get('version') == 'auto'
         if group_config.get('product'):
             return group_config['product']
         product = self.group.split('-')[0]
@@ -1017,7 +1017,7 @@ class PrepareReleaseLPPipeline:
                 self.group,
                 self.assembly,
                 assembly_operator_nvrs,
-                version_policy=self._build_version_policy,
+                image_build_ordering=self._image_build_ordering,
             )
 
         fbc_nvrs, fbc_pullspecs = await self._trigger_fbc_build(assembly_operator_nvrs)

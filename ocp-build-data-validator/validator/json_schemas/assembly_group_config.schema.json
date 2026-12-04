@@ -83,6 +83,14 @@
     "ignore_incorrect_nvr-": {},
     "product": {"type": "string", "minLength": 1, "description": "Product identifier for layered-product build and release workflows."},
     "version": {"type": "string", "minLength": 1, "description": "Layered-product release version; independent of OCP MAJOR/MINOR variables."},
+    "image_build_ordering": {
+      "type": "string",
+      "enum": ["nvr", "timestamp"],
+      "description": "Image build ordering, defaulting to nvr. Timestamp ordering requires version: auto in a layered-product group."
+    },
+    "image_build_ordering!": {"$ref": "#/properties/image_build_ordering"},
+    "image_build_ordering?": {"$ref": "#/properties/image_build_ordering"},
+    "image_build_ordering-": {},
     "OCP_TARGET_VERSIONS": {"type": "array", "items": {"type": "string", "pattern": "^\\d+\\.\\d+$"}, "uniqueItems": true},
 
     "arches": {

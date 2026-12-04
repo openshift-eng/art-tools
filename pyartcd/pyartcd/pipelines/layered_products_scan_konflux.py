@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Set
 import click
 import yaml
 from artcommonlib import exectools
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -350,7 +351,7 @@ class LayeredProductsScanPipeline:
         Prefer ``version`` from group config (same source BLP uses) so rescheduled
         FBC builds get the full semver (e.g. kueue ``1.4.4``) rather than the
         group-name MAJOR.MINOR padded to ``.0``. Also loads ``OCP_TARGET_VERSIONS``
-        for multi-version FBC builds. ``auto`` and ``auto-force`` derive MAJOR.MINOR.0 from
+        for multi-version FBC builds. ``version: auto`` derives MAJOR.MINOR.0 from
         the group name.
         """
 
@@ -362,6 +363,7 @@ class LayeredProductsScanPipeline:
                 doozer_data_gitref=self.data_gitref,
             )
 
+            get_image_build_ordering(self.group, group_config)
             cfg_version = group_config.get('version')
             if cfg_version:
                 self.version = resolve_build_version(self.group, str(cfg_version))

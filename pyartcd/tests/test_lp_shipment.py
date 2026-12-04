@@ -42,45 +42,57 @@ YAML = new_roundtrip_yaml_handler()
 @pytest.mark.parametrize(
     ("incoming", "blocked", "policy", "existing_version"),
     [
-        ("mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9", True, None, '5.0.0'),
-        ("mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9", False, None, '5.0.0'),
-        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", False, None, '5.0.0'),
+        ("mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9", True, 'nvr', '5.0.0'),
+        ("mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9", False, 'nvr', '5.0.0'),
+        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", False, 'nvr', '5.0.0'),
         (
             "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9",
             False,
-            'auto-force',
+            'timestamp',
             '5.0.6',
         ),
         (
             "mce-backplane-operator-container-5.0.6-202611060443.p2.g113ec7d.assembly.stream.el9",
             False,
-            'auto-force',
+            'timestamp',
             '5.0.6',
         ),
-        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", True, 'auto', '5.0.6'),
+        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", True, 'nvr', '5.0.6'),
         (
             "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9",
             True,
-            'auto-force',
+            'timestamp',
             '5.0.6',
         ),
         (
             "mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9",
             False,
-            'auto-force',
+            'timestamp',
             '5.0.0',
         ),
         (
             "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9_6",
             False,
-            'auto-force',
+            'timestamp',
             '5.0.6',
         ),
         (
             "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9_6",
             True,
-            'auto-force',
+            'timestamp',
             '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9",
+            False,
+            'timestamp',
+            '5.0',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9",
+            True,
+            'timestamp',
+            'v5.0',
         ),
     ],
 )
@@ -105,7 +117,7 @@ def test_refresh_reuse_rejects_older_operator_build(incoming, blocked, policy, e
         mr.changes.return_value = {"changes": [{"new_path": str(path.relative_to(directory))}]}
 
         operation = validate_fbc_refresh_provenance(
-            repo, mr, "multicluster-engine", "mce-5.0", "5.0.0", [incoming], version_policy=policy
+            repo, mr, "multicluster-engine", "mce-5.0", "5.0.0", [incoming], image_build_ordering=policy
         )
         if blocked:
             with pytest.raises(ValueError, match="older than the one in shipment MR"):

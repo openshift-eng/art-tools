@@ -168,9 +168,7 @@ def test_rejects_invalid_or_non_layered_product(tmp_path, product):
         asyncio.run(pipeline(tmp_path, product=product)._resolve_assemblies())
 
 
-@pytest.mark.parametrize(
-    'version,ignore_patch_version', [('3.18.5', False), ('3.18.5', True), ('auto', False), ('auto-force', False)]
-)
+@pytest.mark.parametrize('version,ignore_patch_version', [('3.18.5', False), ('3.18.5', True), ('auto', False)])
 def test_assembly_consumer_honors_effective_group_version_policy(
     tmp_path, sources, monkeypatch, version, ignore_patch_version
 ):
@@ -189,7 +187,7 @@ def test_assembly_consumer_honors_effective_group_version_policy(
     )
     monkeypatch.setattr('pyartcd.pipelines.merge_layered_fbc.load_group_config', config)
     consumer = pipeline(tmp_path, assemblies=('3.18.5',))
-    if version not in ('auto', 'auto-force') and not ignore_patch_version:
+    if version != 'auto' and not ignore_patch_version:
         with pytest.raises(ValueError, match='do not match'):
             asyncio.run(consumer._resolve_assemblies())
     else:

@@ -65,6 +65,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.konflux_db = MagicMock()
 
         metadata.runtime.konflux_db.get_latest_build = AsyncMock(return_value=None)
+        metadata.runtime.group_config.get.side_effect = lambda key, default=None: default
         metadata.runtime.group_config.software_lifecycle.phase = "release"
         metadata.config.konflux.get.return_value = False
         metadata.for_release = True
@@ -2323,19 +2324,19 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
     @parameterized.expand(
         [
-            ('migration', 'logging-6.5', 'auto-force', '6.5.0', '202612051611', False, True),
-            ('auto_stays_strict', 'logging-6.5', 'auto', '6.5.0', '202612051611', False, False),
-            ('older_timestamp', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', False, False),
-            ('cannot_bypass', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', True, False),
-            ('equal_timestamp', 'logging-6.5', 'auto-force', '6.5.0', '202612041611', False, False),
-            ('nonzero_patch', 'logging-6.5', 'auto-force', '6.5.7', '202612051611', False, False),
-            ('ocp_excluded', 'openshift-6.5', 'auto-force', '6.5.0', '202612051611', False, False),
-            ('first_build', 'logging-6.5', 'auto-force', '6.5.0', '202612051611', False, True, False),
-            ('first_build_wrong_version', 'logging-6.5', 'auto-force', '6.5.6', '202612051611', False, False, False),
+            ('migration', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True),
+            ('auto_stays_strict', 'logging-6.5', 'nvr', '6.5.0', '202612051611', False, False),
+            ('older_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False),
+            ('cannot_bypass', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', True, False),
+            ('equal_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612041611', False, False),
+            ('nonzero_patch', 'logging-6.5', 'timestamp', '6.5.7', '202612051611', False, False),
+            ('ocp_excluded', 'openshift-6.5', 'timestamp', '6.5.0', '202612051611', False, False),
+            ('first_build', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True, False),
+            ('first_build_wrong_version', 'logging-6.5', 'timestamp', '6.5.6', '202612051611', False, False, False),
             (
                 'minor_suffix_migration',
                 'logging-6.5',
-                'auto-force',
+                'timestamp',
                 '6.5.0',
                 '202612051611',
                 False,
@@ -2343,7 +2344,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 True,
                 'el9_6',
             ),
-            ('minor_suffix_stale', 'logging-6.5', 'auto-force', '6.5.0', '202612031611', False, False, True, 'el9_6'),
+            ('minor_suffix_stale', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False, True, 'el9_6'),
         ]
     )
     async def test_fixed_lp_version_ordering(
@@ -2353,11 +2354,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         metadata = self._metadata()
         metadata.runtime.group = group
-        metadata.runtime.group_config = Model({'version': policy, 'ignore_incorrect_nvr': ignore})
+        metadata.runtime.group_config = Model(
+            {'version': 'auto', 'image_build_ordering': policy, 'ignore_incorrect_nvr': ignore}
+        )
         metadata.config.ignore_incorrect_nvr = ignore
         metadata.get_latest_build.return_value = (
             MagicMock(nvr=f'test-component-6.5.6-202612041611.p2.{previous_suffix}') if has_previous else None
         )
+        metadata.runtime.konflux_db.get_latest_build.return_value = metadata.get_latest_build.return_value
         self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
 
         class OrderingAccepted(Exception):
@@ -2377,6 +2381,54 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 await self.builder.build(metadata)
             if not accepted:
                 parents.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ('pinned', '202612051611', False),
+            ('pinned', '202612071611', True),
+            ('time_basis', '202612051611', False),
+            ('time_basis', '202612071611', True),
+        ]
+    )
+    async def test_timestamp_ordering_ignores_assembly_content_selection(self, selection, timestamp, accepted):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = 'logging-6.5'
+        metadata.runtime.assembly = '6.5.7'
+        metadata.runtime.assembly_basis_event = '2026-12-04T23:00:00Z' if selection == 'time_basis' else None
+        metadata.config['is'] = {'nvr': 'test-component-6.5.6-202612041611.p2.el9'}
+        metadata.runtime.group_config = Model({'version': 'auto', 'image_build_ordering': 'timestamp'})
+        metadata.get_latest_build.return_value = MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9')
+        metadata.runtime.konflux_db.get_latest_build.return_value = MagicMock(
+            nvr='test-component-6.5.0-202612061611.p2.el9'
+        )
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', '6.5.0', f'{timestamp}.p2.el9_6'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted),
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+        metadata.get_latest_build.assert_not_awaited()
+        metadata.runtime.konflux_db.get_latest_build.assert_awaited_once_with(
+            name=metadata.distgit_key,
+            group='logging-6.5',
+            el_target='el9',
+            engine=Engine.KONFLUX.value,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
+        )
 
     async def test_build_skips_nvr_ordering_check_when_ignore_incorrect_nvr_set(self):
         """When ignore_incorrect_nvr is set in assembly config, a lower NVR should be accepted."""

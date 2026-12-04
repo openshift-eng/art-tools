@@ -492,8 +492,12 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
 
     @patch('pyartcd.pipelines.layered_products_scan_konflux.load_group_config', new_callable=AsyncMock)
     async def test_auto_version_from_group_name(self, mock_load_group_config):
-        for policy, group in ((policy, group) for policy in ('auto', 'auto-force') for group in ('acm-5.1', 'mce-5.1')):
-            mock_load_group_config.return_value = {'version': policy, 'OCP_TARGET_VERSIONS': ['4.22']}
+        for policy, group in ((policy, group) for policy in ('nvr', 'timestamp') for group in ('acm-5.1', 'mce-5.1')):
+            mock_load_group_config.return_value = {
+                'version': 'auto',
+                'image_build_ordering': policy,
+                'OCP_TARGET_VERSIONS': ['4.22'],
+            }
             with self.subTest(group=group, policy=policy):
                 pipeline = self._make_pipeline(group=group)
 
