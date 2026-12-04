@@ -71,6 +71,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                     group=self.group,
                     assembly=self.assembly,
                 )
+                pipeline.assembly_type = AssemblyTypes.STANDARD
                 pipeline.release_name = "4.18.1"
 
                 pipeline.trigger_verify_cdn_push()
@@ -89,6 +90,23 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                         },
                         block_until_building=False,
                     )
+
+    @patch("pyartcd.jenkins.start_verify_cdn_push")
+    def test_trigger_verify_cdn_push_skips_prereleases(self, start_verify_cdn_push):
+        for assembly_type, assembly in [(AssemblyTypes.PREVIEW, "ec.1"), (AssemblyTypes.CANDIDATE, "rc.0")]:
+            with self.subTest(assembly_type=assembly_type):
+                pipeline = PrepareReleaseKonfluxPipeline(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=assembly,
+                )
+                pipeline.assembly_type = assembly_type
+                pipeline.release_name = f"4.18.0-{assembly}"
+
+                pipeline.trigger_verify_cdn_push()
+
+                start_verify_cdn_push.assert_not_called()
 
     def test_init(self):
         pipeline = PrepareReleaseKonfluxPipeline(
