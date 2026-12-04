@@ -366,6 +366,10 @@ class KonfluxBuildCli:
         else:
             runtime.initialize(mode='images', clone_distgits=False)
             metas = _filter_okd_excluded_metas(runtime, runtime.ordered_image_metas())
+            if runtime.variant == BuildVariant.OKD:
+                # Rebase merges image OKD overrides separately; build loads fresh metadata.
+                for meta in metas:
+                    meta.config = meta.get_okd_config()
 
         runtime.konflux_db.bind(KonfluxBuildRecord)
         assert runtime.source_resolver is not None, "source_resolver is not initialized. Doozer bug?"
