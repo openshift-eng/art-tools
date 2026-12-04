@@ -917,6 +917,46 @@ class KonfluxFbcRebaser:
         successor['replaces'] = new_entry['name']
         entries.insert(entries.index(successor), new_entry)
 
+    @classmethod
+    def _should_skip_shared_channel_update(cls, channel: Dict, bundle_name: str, logger: logging.Logger) -> bool:
+        """Keep older-minor patches out of an explicitly opted-in shared channel.
+
+        Only stable-v<major> and stable-<major> are shared channels for this
+        policy. Inspect the graph before skip migration or assembly insertion
+        can mutate it. Same-minor backfills retain the existing rewire checks.
+
+        :param channel: Channel from the target catalog, before any updates
+        :param bundle_name: Incoming bundle CSV name
+        :param logger: Logger for the channel skip decision
+        :return: Whether to leave this channel unchanged
+        :raises IOError: If a shared channel's head or versions are ambiguous
+        """
+        if not re.fullmatch(r'stable-v?\d+', channel['name']) or not channel['entries']:
+            return False
+        superseded = {entry['replaces'] for entry in channel['entries'] if entry.get('replaces')}
+        superseded.update(name for entry in channel['entries'] for name in entry.get('skips', []))
+        heads = [entry['name'] for entry in channel['entries'] if entry['name'] not in superseded]
+        if len(heads) != 1:
+            raise IOError(f"Cannot apply FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY to {channel['name']}: expected one head")
+        head = heads[0]
+        try:
+            incoming_version = cls._extract_version_from_bundle_name(bundle_name)
+            head_version = cls._extract_version_from_bundle_name(head)
+        except ValueError as e:
+            raise IOError(f"Cannot apply FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY to {channel['name']}: {e}") from e
+        if incoming_version.major != head_version.major or incoming_version.minor >= head_version.minor:
+            return False
+        logger.info(
+            "Skipping bundle %s (version %s) in shared channel %s: head %s (version %s) has a newer minor; "
+            "FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY is enabled",
+            bundle_name,
+            incoming_version,
+            channel['name'],
+            head,
+            head_version,
+        )
+        return True
+
     _VERSIONED_CHANNEL_RE = re.compile(r'^(.+)-v?(\d+(?:\.\d+)*)$')
 
     @staticmethod
@@ -1383,6 +1423,12 @@ class KonfluxFbcRebaser:
 
         # Update the catalog
         def _update_channel(channel: Dict):
+            if (
+                not self.group.startswith('openshift-')
+                and getattr(group_config.vars, 'FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY', False) is True
+                and self._should_skip_shared_channel_update(channel, olm_bundle_name, logger)
+            ):
+                return
             # Update "skips" in the channel
             # FIXME: We try to mimic how `skips` field is updated by the old ET centric process.
             # We should verify if this is correct.

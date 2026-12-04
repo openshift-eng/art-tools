@@ -44,7 +44,7 @@ policies, and missing or empty selected defaults still fail. OpenShift groups
 retain their direct default selection rather than the layered-product
 highest-version policy.
 
-For example, ESO 1.1.2 advertising both `stable-v1` and `stable-v1.1` is added
+By default, ESO 1.1.2 advertising both `stable-v1` and `stable-v1.1` is added
 to both. The minor-specific channel advances normally; the rolling channel
 advances or uses the existing opt-in mid-stream rewire, preserving a newer
 minor's head. The package default stays `stable-v1`. If the bundle advertises
@@ -53,3 +53,50 @@ still be the package default.
 
 This policy does not change upgrade edges or relax the unified merger's
 overlapping-channel ownership and published-entry checks.
+
+## Opt-in shared-channel publishing
+
+Layered products can explicitly opt in to conditional channel membership in
+their `group.yml`:
+
+```yaml
+vars:
+  FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY: true
+```
+
+Only boolean `true` enables this policy. An absent value, `false`, strings
+such as `"true"`, and other values leave existing publishing behavior unchanged.
+Products are not opted in automatically. OpenShift groups are unaffected.
+
+For this policy, shared channels are names matching `stable-v<major>` or
+`stable-<major>` exactly, such as `stable-v1` or `stable-1`. Minor-specific
+names such as `stable-v1.1` and `stable-6.5`, non-versioned names such as
+`stable`, and other families such as `release-v1` are outside its scope.
+Classification uses the channel name, not the number of minors already in
+the catalog.
+
+With the flag enabled, each advertised shared channel is inspected separately
+in the target OCP catalog. If its head belongs to a newer minor of the same
+major than the incoming bundle, that channel is left unchanged. The log
+records the skipped channel, incoming version, existing head, and policy.
+Advertised minor-specific channels still receive their updates. For ESO 1.1.2:
+
+- OCP 4.18, with `stable-v1` head 1.1.1: publish to both `stable-v1` and
+  `stable-v1.1`.
+- An overlapping catalog with `stable-v1` head 1.2.z or a later 1.x minor:
+  leave `stable-v1` unchanged and publish to `stable-v1.1` only.
+
+Empty shared channels, patches in the current minor, and releases introducing
+a newer minor follow the existing update path. Same-minor out-of-order patches
+are not silently skipped; existing rewire requirements and validation still
+apply. An ambiguous shared-channel head or an unparseable version fails rather
+than guessing whether to skip.
+
+The skip decision happens before changes to channel entries, including skip
+migration or assembly insertion. It takes precedence over
+`FBC_ENABLE_MID_STREAM_REWIRE` and `--insert-missing-entry` for older-minor
+shared-channel updates. Those mechanisms retain their behavior for other
+updates. Package default selection remains independent of membership, and
+unified-merger graph/ownership checks are unchanged. With this opt-in policy,
+advertising a channel no longer guarantees adding the bundle to that channel
+in every target catalog.
