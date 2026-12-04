@@ -28,6 +28,7 @@ from artcommonlib.assembly import (
     assembly_targeted_fixes_only,
 )
 from artcommonlib.constants import (
+    CDN_PUSH_ADVISORY_TYPES,
     KONFLUX_RELEASE_BUILD_PRIORITY,
     OCP_RPA_BASE_URL,
     REGISTRY_QUAY_OCP_RELEASE_DEV,
@@ -74,6 +75,7 @@ from pyartcd.util import (
     get_release_name_for_assembly,
     nightlies_with_pullspecs,
     select_package_owner,
+    split_build_data_repo_url,
 )
 
 yaml = new_roundtrip_yaml_handler()
@@ -193,25 +195,19 @@ class PrepareReleaseKonfluxPipeline:
             or self.runtime.config.get("build_config", {}).get("ocp_build_data_url")
             or constants.OCP_BUILD_DATA_URL
         )
-        build_data_gitref = None
-        if "@" in build_data_repo_pull_url:
-            build_data_repo_pull_url, build_data_gitref = build_data_repo_pull_url.split("@", 1)
-            build_data_gitref = build_data_gitref.removeprefix("refs/heads/")
-            if not build_data_gitref:
-                raise ValueError("Build-data URL is missing a ref after '@'")
-
-        build_data_repo_pull_url = build_data_repo_pull_url.rstrip("/")
+        build_data_repo_pull_url, build_data_gitref = split_build_data_repo_url(build_data_repo_pull_url)
         build_data_push_url = (
             self.runtime.config.get("build_config", {}).get("ocp_build_data_push_url") or constants.OCP_BUILD_DATA_URL
         )
-        if re.fullmatch(r"https://github\.com/(?:openshift-eng|openshift-priv)/[\w.-]+", build_data_repo_pull_url):
-            build_data_push_url = build_data_repo_pull_url
-        elif not self.dry_run and (build_data_repo_url or build_data_gitref):
-            raise ValueError(
-                "Live build-data overrides must use a GitHub repository in openshift-eng or openshift-priv"
-            )
+        if build_data_repo_url or build_data_gitref:
+            if re.fullmatch(r"https://github\.com/(?:openshift-eng|openshift-priv)/[\w.-]+", build_data_repo_pull_url):
+                build_data_push_url = build_data_repo_pull_url
+            elif not self.dry_run:
+                raise ValueError(
+                    "Live build-data overrides must use a GitHub repository in openshift-eng or openshift-priv"
+                )
 
-        return build_data_repo_pull_url, build_data_gitref, build_data_push_url
+        return build_data_repo_pull_url, build_data_gitref or None, build_data_push_url
 
     def _shipment_data_repo_vars(self, shipment_data_repo_url: Optional[str]):
         shipment_data_repo_pull_url = (
@@ -336,7 +332,7 @@ class PrepareReleaseKonfluxPipeline:
         await self.verify_payload()
         await self.set_shipment_mr_ready()
 
-        self.trigger_verify_cdn_push()
+        self.trigger_verify_cdn_push(impetus_advisories)
 
         # Check for deferred bundle/FBC build errors and exit with code 2 for UNSTABLE status
         deferred_build_errors = self._deferred_build_errors()
@@ -1542,19 +1538,30 @@ class PrepareReleaseKonfluxPipeline:
             except Exception as e:
                 self.logger.warning(f"Failed to trigger CI MR pipeline for branch {mr.source_branch}: {e}")
 
-    def trigger_verify_cdn_push(self):
+    def trigger_verify_cdn_push(self, impetus_advisories: dict[str, int]):
         """Trigger verify-cdn-push Jenkins job (non-blocking) to poll until CDN staging pushes complete."""
+        if not any(impetus_advisories.get(kind, 0) > 0 for kind in CDN_PUSH_ADVISORY_TYPES):
+            self.logger.info(
+                "Skipping verify-cdn-push for %s because there are no RPM or RHCOS advisories", self.assembly
+            )
+            return
         major, minor = self.release_name.split('.')[:2]
         version = f"{major}.{minor}"
         if self.dry_run:
             self.logger.info("[DRY-RUN] Would have triggered verify-cdn-push for %s/%s", version, self.assembly)
             return
+        build_data_repo_url = self.build_data_repo_pull_url
+        if self.build_data_gitref:
+            build_data_repo_url = f"{build_data_repo_url}@{self.build_data_gitref}"
+        elif build_data_repo_url.removesuffix(".git") == constants.OCP_BUILD_DATA_URL:
+            build_data_repo_url = None
         try:
             jenkins.start_verify_cdn_push(
                 version=version,
                 assembly=self.assembly,
                 report_to_slack=True,
                 report_to_mr=True,
+                build_data_repo_url=build_data_repo_url,
                 block_until_building=False,
             )
             self.logger.info("Triggered verify-cdn-push job for %s/%s", version, self.assembly)

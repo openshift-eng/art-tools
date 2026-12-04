@@ -61,6 +61,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
     @patch("pyartcd.jenkins.start_build")
     @patch.dict(os.environ, {"BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550/"})
     def test_trigger_verify_cdn_push_enables_reporting_and_records_parent(self, start_build):
+        self.runtime.config["build_config"]["ocp_build_data_url"] = constants.OCP_BUILD_DATA_URL + ".git"
         for dry_run in (False, True):
             with self.subTest(dry_run=dry_run):
                 start_build.reset_mock()
@@ -73,7 +74,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 )
                 pipeline.release_name = "4.18.1"
 
-                pipeline.trigger_verify_cdn_push()
+                pipeline.trigger_verify_cdn_push({"rpm": 123})
 
                 if dry_run:
                     start_build.assert_not_called()
@@ -89,6 +90,47 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                         },
                         block_until_building=False,
                     )
+
+    @patch("pyartcd.jenkins.start_build")
+    def test_trigger_verify_cdn_push_uses_selected_repo_and_ref_for_rhcos(self, start_build):
+        repo = "https://github.com/openshift-priv/ocp-build-data.git@assembly-branch"
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+            build_data_repo_url=repo,
+        )
+        pipeline.release_name = "4.18.1"
+
+        pipeline.trigger_verify_cdn_push({"rhcos": 123, "microshift": 456})
+
+        start_build.assert_called_once()
+        self.assertEqual(start_build.call_args.kwargs["params"]["BUILD_DATA_REPO_URL"], repo)
+
+    @patch("pyartcd.jenkins.start_verify_cdn_push")
+    def test_trigger_verify_cdn_push_skips_without_rpm_or_rhcos_advisories(self, start_verify):
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+        )
+        for advisories in ({}, {"microshift": 123}, {"rpm": 0}):
+            with self.subTest(advisories=advisories):
+                pipeline.trigger_verify_cdn_push(advisories)
+                start_verify.assert_not_called()
+
+    def test_default_upstream_keeps_configured_fork_push_url(self):
+        self.runtime.config["build_config"]["ocp_build_data_url"] = constants.OCP_BUILD_DATA_URL + ".git"
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+        )
+
+        self.assertEqual(pipeline.build_data_push_url, self.runtime.config["build_config"]["ocp_build_data_push_url"])
 
     def test_init(self):
         pipeline = PrepareReleaseKonfluxPipeline(

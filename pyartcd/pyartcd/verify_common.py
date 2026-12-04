@@ -4,7 +4,7 @@ import logging
 
 from artcommonlib.gitlab import GitLabClient
 
-from pyartcd import jenkins, util
+from pyartcd import constants, jenkins, util
 from pyartcd.runtime import Runtime
 
 LOGGER = logging.getLogger(__name__)
@@ -31,7 +31,15 @@ async def notify_verify_result(runtime: Runtime, version: str, assembly: str, pa
         LOGGER.warning("Unable to send verification Slack result for %s/%s", version, assembly, exc_info=True)
 
 
-async def report_verify_job_link(runtime: Runtime, version: str, assembly: str, *, job_name: str) -> None:
+async def report_verify_job_link(
+    runtime: Runtime,
+    version: str,
+    assembly: str,
+    *,
+    job_name: str,
+    data_path: str = constants.OCP_BUILD_DATA_URL,
+    data_gitref: str = "",
+) -> None:
     """Append the verification worker name and run URL to the shipment MR, best effort."""
     if runtime.dry_run:
         LOGGER.info("[DRY-RUN] Skipping verification job comment for %s/%s", version, assembly)
@@ -41,7 +49,9 @@ async def report_verify_job_link(runtime: Runtime, version: str, assembly: str, 
         build_url = jenkins.get_build_url()
         if not build_url:
             raise ValueError("BUILD_URL is required for verification job comments")
-        config = await util.load_group_config(group=f"openshift-{version}", assembly=assembly)
+        config = await util.load_group_config(
+            group=f"openshift-{version}", assembly=assembly, doozer_data_path=data_path, doozer_data_gitref=data_gitref
+        )
         mr_url = config.get("shipment", {}).get("url")
         if not mr_url:
             raise ValueError(f"No shipment MR configured for openshift-{version}/{assembly}")
