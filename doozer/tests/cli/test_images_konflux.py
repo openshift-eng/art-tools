@@ -1,4 +1,5 @@
 import json
+import logging
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
+from doozerlib.backend.konflux_image_builder import KonfluxImageBuilder
 from doozerlib.cli.images_konflux import (
     BundleStageReleaseRelatedImagesCli,
     KonfluxBuildCli,
@@ -22,6 +24,7 @@ from doozerlib.cli.images_konflux import (
     _filter_okd_excluded_metas,
 )
 from doozerlib.exceptions import DoozerFatalError, ParentRebaseFailedError
+from doozerlib.image import ImageMetadata
 from doozerlib.runtime import Runtime
 from doozerlib.source_resolver import SourceResolver
 
@@ -131,6 +134,106 @@ class TestOkdBuildPriority(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(config.build_priority_policy, expected_policy)
 
         policy_loader.assert_awaited_once()
+
+
+class TestOkdImageOverrides(unittest.IsolatedAsyncioTestCase):
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxImageBuilder")
+    async def test_build_prefetch_honors_variant_overrides(self, builder_cls):
+        for variant, group_enabled, image_konflux, okd_config, expected_enabled in (
+            (BuildVariant.OKD, False, {}, {"konflux": {"cachi2": {"enabled": True}}}, True),
+            (
+                BuildVariant.OKD,
+                False,
+                {"cachi2": {"enabled": True}},
+                {"konflux": {"cachi2": {"enabled": False}}},
+                False,
+            ),
+            (BuildVariant.OKD, False, {"cachi2": {"enabled": True}}, {}, True),
+            (BuildVariant.OKD, False, {}, {"content": {}}, False),
+            (BuildVariant.OKD, False, None, {"konflux": {"cachi2": {"enabled": True}}}, True),
+            (BuildVariant.OCP, True, {"cachi2": {"enabled": True}}, {"konflux": {"cachi2": {"enabled": False}}}, True),
+            (BuildVariant.OCP, False, {}, {"konflux": {"cachi2": {"enabled": True}}}, False),
+            (
+                BuildVariant.OKD,
+                False,
+                {},
+                {
+                    "konflux": {"cachi2": {"enabled": True}},
+                    "content": {"source": {"git": {"url": "https://example.org/okd.git"}}},
+                    "from": {"stream": "centos"},
+                    "arches": ["aarch64"],
+                    "enabled_repos": ["centos"],
+                },
+                True,
+            ),
+        ):
+            with self.subTest(variant=variant, image=image_konflux, okd=okd_config):
+                runtime = mock.MagicMock(spec=Runtime)
+                runtime.variant = variant
+                runtime.group = "openshift-5.1"
+                runtime.assembly = "test"
+                runtime.product = "okd" if variant == BuildVariant.OKD else "ocp"
+                runtime.working_dir = "/tmp"
+                runtime.exclude = ()
+                runtime.get_major_minor_fields.return_value = (5, 1)
+                runtime.group_config = Model(
+                    {"konflux": {"cachi2": {"enabled": group_enabled}, "network_mode": "open"}}
+                )
+                runtime.source_resolver = mock.Mock()
+                runtime.konflux_db = mock.Mock()
+                runtime.record_logger = mock.Mock()
+
+                metadata = ImageMetadata.__new__(ImageMetadata)
+                metadata.runtime = runtime
+                metadata.logger = logging.getLogger(__name__)
+                metadata.distgit_key = "networking-console-plugin"
+                config = {
+                    "content": {"source": {"pkg_managers": ["npm"]}},
+                    "from": {"member": "ocp-base", "builder": [{"member": "ocp-builder"}]},
+                    "arches": ["x86_64"],
+                    "enabled_repos": ["rhel"],
+                    "okd": okd_config,
+                }
+                if image_konflux is not None:
+                    config["konflux"] = {"vm_override": {"aarch64": "test-vm"}, **image_konflux}
+                    config["konflux"].setdefault("cachi2", {})["lockfile"] = {"enabled": False}
+                metadata.config = Model(config)
+                metadata.should_trigger_base_image_release = mock.Mock(return_value=False)
+                runtime.ordered_image_metas.return_value = [metadata]
+
+                prefetch_inputs = []
+
+                async def build(meta, **kwargs):
+                    prefetch_inputs.append(
+                        KonfluxImageBuilder._prefetch(SimpleNamespace(_logger=metadata.logger), meta, "okd-5.1")
+                    )
+                    return ("nvr", "plr", {})
+
+                builder = mock.Mock()
+                builder.build = mock.AsyncMock(side_effect=build)
+                builder.validate_custom_integration_test_scenarios = mock.AsyncMock()
+                builder._konflux_client = mock.AsyncMock()
+                builder_cls.return_value = builder
+
+                cli = KonfluxBuildCli(
+                    runtime, None, None, "test", "test", None, False, True, None, "1", skip_post_build=True
+                )
+                await cli.run()
+
+                self.assertEqual(prefetch_inputs, [[{"type": "npm", "path": "."}]] if expected_enabled else [[]])
+                self.assertEqual(metadata.get_konflux_network_mode(), "open")
+                if variant == BuildVariant.OKD:
+                    self.assertEqual(metadata.config.enabled_repos, okd_config.get("enabled_repos", []))
+                    if "from" in okd_config:
+                        self.assertEqual(metadata.config['from'].primitive(), {"stream": "centos"})
+                        self.assertEqual(metadata.config.arches, ["aarch64"])
+                        self.assertEqual(metadata.config.content.source.git.url, "https://example.org/okd.git")
+                else:
+                    self.assertEqual(metadata.config.enabled_repos, ["rhel"])
+                    self.assertEqual(metadata.config.arches, ["x86_64"])
+                if image_konflux is not None:
+                    self.assertEqual(metadata.config.konflux.vm_override.aarch64, "test-vm")
+                    self.assertFalse(metadata.config.konflux.cachi2.lockfile.enabled)
 
 
 class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):

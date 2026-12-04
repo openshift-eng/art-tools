@@ -1107,6 +1107,25 @@ class ImageMetadata(Metadata):
             parent_members[member_name] = member
         return parent_members
 
+    def get_okd_config(self) -> Model:
+        """
+        Return image configuration with OKD overrides applied for rebase and build.
+
+        Clear OCP repositories before merging and replace an explicit OKD parent
+        configuration in full, so OCP builder or member references cannot leak in.
+        """
+        base_config = self.config.primitive()
+        base_config['enabled_repos'] = []
+        if self.config.okd is Missing:
+            return Model(base_config)
+
+        self.logger.info('Merging OKD configuration into image configuration for %s', self.distgit_key)
+        okd_config = self.config.okd.primitive()
+        merged_config = deep_merge(base_config, okd_config)
+        if 'from' in okd_config:
+            merged_config['from'] = okd_config['from']
+        return Model(merged_config)
+
     def is_cachi2_enabled(self):
         """
         Determine if cachi2 is enabled or not
