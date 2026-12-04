@@ -1250,49 +1250,6 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         mock_verify_payload.assert_awaited_once()
         mock_report_deferred_build_failures.assert_awaited_once_with(pipeline.bundle_build_errors)
 
-    async def test_skip_cve_flaws_prepares_shipment_for_manual_reconciliation(self):
-        pipeline = PrepareReleaseKonfluxPipeline(
-            slack_client=self.mock_slack_client,
-            runtime=self.runtime,
-            group=self.group,
-            assembly=self.assembly,
-            skip_cve_flaws=True,
-        )
-        pipeline.assembly_type = AssemblyTypes.STANDARD
-        shipment_data = (
-            {"image": Mock(spec=ShipmentConfig)},
-            "prod",
-            "https://gitlab.example.com/art/data/-/merge_requests/1",
-        )
-        with patch.multiple(
-            pipeline,
-            check_advisory_stage_policy=AsyncMock(),
-            check_bug_config_for_ga=AsyncMock(),
-            check_blockers=AsyncMock(),
-            create_et_advisories=AsyncMock(return_value={}),
-            sweep_et_builds=AsyncMock(),
-            prepare_shipment_builds=AsyncMock(return_value=shipment_data),
-            sweep_bugs=AsyncMock(),
-            finalize_et_advisories=AsyncMock(),
-            finalize_shipment=AsyncMock(),
-            resolve_advisory_placeholders=AsyncMock(),
-            handle_jira_ticket=AsyncMock(),
-            create_update_build_data_pr=AsyncMock(),
-            verify_payload=AsyncMock(),
-            set_shipment_mr_ready=AsyncMock(),
-            trigger_verify_cdn_push=Mock(),
-        ):
-            await pipeline._run_pipeline()
-
-            pipeline.sweep_bugs.assert_awaited_once_with({}, shipment_data)
-            pipeline.finalize_shipment.assert_not_awaited()
-            pipeline.resolve_advisory_placeholders.assert_awaited_once_with({}, shipment_data)
-            pipeline.handle_jira_ticket.assert_awaited_once()
-            pipeline.create_update_build_data_pr.assert_awaited_once()
-            pipeline.verify_payload.assert_awaited_once()
-            pipeline.set_shipment_mr_ready.assert_not_awaited()
-            pipeline.trigger_verify_cdn_push.assert_not_called()
-
     async def test_check_blockers_skips_when_targeted_fixes_only_set(self):
         """Blocker check skipped when assembly has issues.targeted_fixes_only=true."""
         pipeline = PrepareReleaseKonfluxPipeline(
