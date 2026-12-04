@@ -129,6 +129,9 @@ rebase fails before writing an unreferenced `olm.bundle`. Advertise a
 minor-specific channel to receive the patch. An existing reference in another
 channel also keeps the bundle valid, even if that channel is not advertised
 by this bundle build.
+If shared-channel skipping leaves an assembly bundle without any channel
+reference, its blob is not added. Assembly bundles referenced by updated or
+existing channels retain their normal insertion behavior.
 
 ## Upgrade edges and opt-in mid-stream rewiring
 

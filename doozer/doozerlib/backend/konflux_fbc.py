@@ -1635,11 +1635,21 @@ class KonfluxFbcRebaser:
         if assembly_csv_info and assembly_csv_info.bundle_blob:
             assembly_bundle_name = assembly_csv_info.csv_name
             if assembly_bundle_name not in categorized_catalog_blobs[olm_package].setdefault("olm.bundle", {}):
-                logger.info("Adding assembly bundle %s to package %s", assembly_bundle_name, olm_package)
-                categorized_catalog_blobs[olm_package]["olm.bundle"][assembly_bundle_name] = (
-                    assembly_csv_info.bundle_blob
-                )
-                catalog_blobs.append(assembly_csv_info.bundle_blob)
+                if skipped_channels and not any(
+                    entry['name'] == assembly_bundle_name
+                    for channel in categorized_catalog_blobs[olm_package]['olm.channel'].values()
+                    for entry in channel['entries']
+                ):
+                    logger.info(
+                        "Not adding assembly bundle %s: no channel references it after shared-channel skipping",
+                        assembly_bundle_name,
+                    )
+                else:
+                    logger.info("Adding assembly bundle %s to package %s", assembly_bundle_name, olm_package)
+                    categorized_catalog_blobs[olm_package]["olm.bundle"][assembly_bundle_name] = (
+                        assembly_csv_info.bundle_blob
+                    )
+                    catalog_blobs.append(assembly_csv_info.bundle_blob)
 
         # Set default channel
         if default_channel_name:

@@ -31,7 +31,28 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
                 'skips_graph_without_policy',
                 {'skips_graph': True, 'policy': False, 'update_shared': True, 'expected_head': '1.1.2'},
             ),
-            ('assembly_insertion', {'assembly': True}),
+            ('assembly_insertion', {'assembly': True, 'assembly_blob': True}),
+            (
+                'assembly_without_policy',
+                {
+                    'assembly': True,
+                    'assembly_blob': True,
+                    'policy': False,
+                    'head': '1.1.1',
+                    'update_shared': True,
+                    'expected_head': '1.1.2',
+                },
+            ),
+            (
+                'all_skipped_without_assembly_reference',
+                {
+                    'shared_only': True,
+                    'minor_head': '1.1.2',
+                    'assembly': True,
+                    'assembly_blob': True,
+                    'expect_assembly_blob': False,
+                },
+            ),
             ('v_prefix_operator', {'package': 'vault-operator'}),
             (
                 'v_prefix_operator_same_minor',
@@ -158,7 +179,18 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
                     rebaser,
                     '_get_assembly_bundle_csv_info',
                     AsyncMock(
-                        return_value=SimpleNamespace(csv_name=package + '.v1.1.0', skip_range=None, bundle_blob=None)
+                        return_value=SimpleNamespace(
+                            csv_name=package + '.v1.1.0',
+                            skip_range=None,
+                            bundle_blob={
+                                'schema': 'olm.bundle',
+                                'name': package + '.v1.1.0',
+                                'package': package,
+                                'image': 'registry.example/assembly@sha256:abc',
+                            }
+                            if options.get('assembly_blob')
+                            else None,
+                        )
                         if options.get('assembly')
                         else None
                     ),
@@ -177,6 +209,16 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
             with path.open() as f:
                 result = list(opm.yaml.load_all(f))
             channels = {b['name']: b for b in result if b['schema'] == 'olm.channel'}
+            if options.get('assembly_blob'):
+                assembly_name = package + '.v1.1.0'
+                self.assertEqual(
+                    any(b['schema'] == 'olm.bundle' and b['name'] == assembly_name for b in result),
+                    options.get('expect_assembly_blob', True),
+                )
+                self.assertEqual(
+                    any(e['name'] == assembly_name for channel in channels.values() for e in channel['entries']),
+                    options.get('expect_assembly_blob', True),
+                )
             self.assertIn(new_name, [e['name'] for e in channels[minor]['entries']])
             update_shared = options.get('update_shared', False)
             self.assertEqual(new_name in [e['name'] for e in channels[shared]['entries']], update_shared)
