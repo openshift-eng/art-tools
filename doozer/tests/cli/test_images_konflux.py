@@ -970,7 +970,7 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
     @mock.patch("doozerlib.backend.konflux_fbc.util.oc_image_extract_async")
     @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
-    async def test_stage_release_creates_snapshot_and_tags_operator_from_bundle_csv(
+    async def test_stage_release_creates_snapshot_with_csv_version_default_tags(
         self, mock_db_class, mock_get_refs, mock_extract
     ):
         client = self._mock_konflux_client({"type": "Released", "status": "True", "reason": "Succeeded"})
@@ -1022,8 +1022,8 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         release = client._create.call_args_list[1].args[0]
         self.assertEqual(release["spec"]["releasePlan"], "acm-advisory-stage-2-16")
         self.assertEqual(
-            release["spec"]["data"]["mapping"]["components"],
-            [{"name": "operator-a-component", "componentTags": ["v2.16.7-rc.1_build.9"]}],
+            release["spec"]["data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.7-rc.1_build.9", "2.16.7-rc.1_build.9"]}}},
         )
         self.assertEqual(release["metadata"]["annotations"]["art.redhat.com/operator-nvr"], "operator-a-1-1")
         client.wait_for_release.assert_awaited_once_with("release-xyz")
@@ -1130,12 +1130,12 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(second.kwargs["operator_nvr"], "operator-b-1-1")
         self.assertEqual(
-            first.kwargs["release_data"]["mapping"]["components"],
-            [{"name": "operator-a-component", "componentTags": ["v2.16.1"]}],
+            first.kwargs["release_data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.1", "2.16.1"]}}},
         )
         self.assertEqual(
-            second.kwargs["release_data"]["mapping"]["components"],
-            [{"name": "operator-b-component", "componentTags": ["v2.16.2"]}],
+            second.kwargs["release_data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.2", "2.16.2"]}}},
         )
 
         statuses = [call.kwargs["status"] for call in runtime.record_logger.add_record.call_args_list]
