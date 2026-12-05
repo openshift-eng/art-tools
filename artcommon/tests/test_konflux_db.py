@@ -64,8 +64,47 @@ class TestKonfluxDB(IsolatedAsyncioTestCase):
             "ORDER BY RPAD(REGEXP_EXTRACT(`release`, '^([0-9]{12}(?:[0-9]{2})?)(?:[.]|$)'), 14, '0') DESC LIMIT 1",
         ):
             self.assertIn(clause, query)
-        self.assertNotIn('start_time', query)
+        self.assertIn("start_time >= '0001-01-01 00:00:00+00:00'", query)
         self.assertNotIn('assembly', query)
+
+    @patch('artcommonlib.bigquery.BigQueryClient.select')
+    async def test_image_release_timestamp_partition_filter_preserves_all_history(self, select_mock):
+        select_mock.return_value = []
+        await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9')
+        partition_filters = [
+            clause
+            for clause in select_mock.call_args.kwargs['where_clauses']
+            if getattr(clause.left, 'name', None) == 'start_time'
+        ]
+        self.assertTrue(partition_filters, 'The production table requires a start_time partition predicate')
+
+        # Exercise the actual predicate, including BigQuery's timestamp limits,
+        # dates outside regular time partitions, and history older than 448 days.
+        start_times = [
+            datetime.min,
+            datetime(1900, 1, 1),
+            datetime(1959, 12, 31),
+            datetime(1960, 1, 1),
+            datetime(2024, 2, 6),
+            datetime(2160, 1, 1),
+            datetime.max,
+        ]
+        engine = create_engine('sqlite://')
+        try:
+            history = Table('history', MetaData(), Column('start_time', DateTime, nullable=False))
+            history.create(engine)
+            with engine.begin() as connection:
+                connection.execute(history.insert(), [{'start_time': value} for value in start_times])
+                actual = (
+                    connection.execute(
+                        select(history.c.start_time).where(*partition_filters).order_by(history.c.start_time)
+                    )
+                    .scalars()
+                    .all()
+                )
+            self.assertEqual(actual, start_times)
+        finally:
+            engine.dispose()
 
     @patch('artcommonlib.bigquery.BigQueryClient.query_async')
     async def test_image_release_timestamp_lookup_without_history(self, query_mock):

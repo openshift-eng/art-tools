@@ -906,10 +906,15 @@ class KonfluxDb:
         selection, or the bounded exponential history search. Padding minute
         timestamps to seconds makes the 12- and 14-digit formats comparable.
         The caller validates the selected NVR, including its timestamp.
+        The required start_time partition filter spans the complete BigQuery
+        TIMESTAMP range, rather than imposing a history window.
         """
         release_timestamp = func.REGEXP_EXTRACT(Column('release', String), r'^([0-9]{12}(?:[0-9]{2})?)(?:[.]|$)')
         rows = await self.bq_client.select(
             where_clauses=[
+                # start_time is REQUIRED. BigQuery's minimum TIMESTAMP retains
+                # every build while satisfying the table's partition filter.
+                Column('start_time', DateTime) >= datetime.min.replace(tzinfo=timezone.utc),
                 Column('name', String) == name,
                 Column('group', String) == group,
                 Column('el_target', String) == el_target,
