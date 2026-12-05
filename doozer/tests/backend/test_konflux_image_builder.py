@@ -65,7 +65,6 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.konflux_db = MagicMock()
 
         metadata.runtime.konflux_db.get_latest_build = AsyncMock(return_value=None)
-        metadata.runtime.konflux_db.get_latest_image_build_by_release_timestamp = AsyncMock(return_value=None)
         metadata.runtime.group_config.get.side_effect = lambda key, default=None: default
         metadata.runtime.group_config.software_lifecycle.phase = "release"
         metadata.config.konflux.get.return_value = False
@@ -2362,9 +2361,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.get_latest_build.return_value = (
             MagicMock(nvr=f'test-component-6.5.6-202612041611.p2.{previous_suffix}') if has_previous else None
         )
-        metadata.runtime.konflux_db.get_latest_image_build_by_release_timestamp.return_value = (
-            metadata.get_latest_build.return_value
-        )
+        metadata.runtime.konflux_db.get_latest_build.return_value = metadata.get_latest_build.return_value
         self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
 
         class OrderingAccepted(Exception):
@@ -2391,11 +2388,11 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             ('pinned', '202612071611', True),
             ('time_basis', '202612051611', False),
             ('time_basis', '202612071611', True),
-            ('archived', '202402051611', False),
-            ('archived', '202402071611', True),
+            ('outside_cache', '202610051611', False),
+            ('outside_cache', '202610071611', True),
         ]
     )
-    async def test_timestamp_ordering_uses_greatest_release_timestamp(self, selection, timestamp, accepted):
+    async def test_timestamp_ordering_reuses_standard_lookup(self, selection, timestamp, accepted):
         from artcommonlib.model import Model
 
         metadata = self._metadata()
@@ -2405,13 +2402,10 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.config['is'] = {'nvr': 'test-component-6.5.6-202612041611.p2.el9'}
         metadata.runtime.group_config = Model({'version': 'auto', 'image_build_ordering': 'timestamp'})
         metadata.get_latest_build.return_value = MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9')
-        # A later-started build can have an older release, or the start-time
-        # lookup can miss history older than its 448-day search window.
-        metadata.runtime.konflux_db.get_latest_build.return_value = (
-            None if selection == 'archived' else metadata.get_latest_build.return_value
-        )
-        baseline = '202402061611' if selection == 'archived' else '202612061611'
-        metadata.runtime.konflux_db.get_latest_image_build_by_release_timestamp.return_value = MagicMock(
+        # Assembly content selection must not replace the standard LP stream
+        # lookup, which retains its cache and bounded history fallback.
+        baseline = '202610061611' if selection == 'outside_cache' else '202612061611'
+        metadata.runtime.konflux_db.get_latest_build.return_value = MagicMock(
             nvr=f'test-component-6.5.5-{baseline}.p2.el9'
         )
         self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
@@ -2432,11 +2426,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(OrderingAccepted if accepted else ValueError):
                 await self.builder.build(metadata)
         metadata.get_latest_build.assert_not_awaited()
-        metadata.runtime.konflux_db.get_latest_build.assert_not_awaited()
-        metadata.runtime.konflux_db.get_latest_image_build_by_release_timestamp.assert_awaited_once_with(
+        metadata.runtime.konflux_db.get_latest_build.assert_awaited_once_with(
             name=metadata.distgit_key,
             group='logging-6.5',
             el_target='el9',
+            engine=Engine.KONFLUX,
+            artifact_type=ArtifactType.IMAGE,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
         )
 
     async def test_build_skips_nvr_ordering_check_when_ignore_incorrect_nvr_set(self):

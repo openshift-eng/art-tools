@@ -12,7 +12,7 @@ from artcommonlib.konflux.konflux_build_record import (
     KonfluxBundleBuildRecord,
     KonfluxFbcBuildRecord,
 )
-from artcommonlib.konflux.konflux_db import CacheRecordsType, KonfluxDb
+from artcommonlib.konflux.konflux_db import BuildCache, CacheRecordsType, KonfluxDb
 from artcommonlib.variants import BuildVariant, ProductId
 from google.cloud.bigquery import Row, SchemaField
 from sqlalchemy import Column, DateTime, MetaData, String, Table, create_engine, select
@@ -33,84 +33,112 @@ class TestKonfluxDB(IsolatedAsyncioTestCase):
         # Clear the shared cache after each test to ensure test isolation
         KonfluxDb.clear_shared_cache()
 
+    @patch('artcommonlib.konflux.konflux_db.datetime')
     @patch('artcommonlib.bigquery.BigQueryClient.query_async')
-    async def test_image_release_timestamp_lookup_includes_archived_history(self, query_mock):
+    async def test_lp_image_lookup_retains_cache_and_windowed_fallback(self, query_mock, datetime_mock):
+        self.db.cache = BuildCache()
+        now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        datetime_mock.now.return_value = now
+        fields = (
+            'name',
+            'group',
+            'version',
+            'release',
+            'start_time',
+            'engine',
+            'artifact_type',
+            'outcome',
+            'el_target',
+        )
+        build_row = Row(
+            (
+                'test-image',
+                'logging-6.5',
+                '6.5.7',
+                '202510301611.p2.el9',
+                now - timedelta(days=400),
+                'konflux',
+                'image',
+                'success',
+                'el9',
+            ),
+            {field: index for index, field in enumerate(fields)},
+        )
+
+        def response(values):
+            rows = MagicMock()
+            rows.total_rows = len(values)
+            rows.__iter__.return_value = iter(values)
+            rows.__next__.side_effect = iter(values)
+            return rows
+
+        # A cache miss searches each incremental range, including the last
+        # (224, 448]-day range, then caches the returned historical build.
+        query_mock.side_effect = [response([]) for _ in range(7)] + [response([build_row])]
+        kwargs = dict(
+            name='test-image',
+            group='logging-6.5',
+            el_target='el9',
+            engine=Engine.KONFLUX,
+            artifact_type=ArtifactType.IMAGE,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
+        )
+        build = await self.db.get_latest_build(**kwargs)
+        self.assertEqual(build.nvr, 'test-image-6.5.7-202510301611.p2.el9')
+        self.assertEqual(query_mock.await_count, 8)
+        cache_query = query_mock.call_args_list[0].args[0]
+        self.assertIn(f"start_time >= '{now - timedelta(days=30)}'", cache_query)
+        previous = now
+        for call, days in zip(query_mock.call_args_list[1:], [7, 14, 28, 56, 112, 224, 448], strict=True):
+            query = call.args[0]
+            lower = now - timedelta(days=days)
+            for clause in (
+                f"start_time >= '{lower}'",
+                f"start_time < '{previous}'",
+                "name = 'test-image'",
+                "`group` = 'logging-6.5'",
+                "el_target = 'el9'",
+                "engine = 'konflux'",
+                "artifact_type = 'image'",
+                "outcome = 'success'",
+                'ORDER BY `start_time` DESC LIMIT 1',
+            ):
+                self.assertIn(clause, query)
+            self.assertNotIn('0001-01-01', query)
+            previous = lower
+
+        self.assertEqual((await self.db.get_latest_build(**kwargs)).nvr, build.nvr)
+        self.assertEqual(query_mock.await_count, 8, 'The repeated LP lookup must use the cache')
+
+    @patch('artcommonlib.konflux.konflux_db.datetime')
+    @patch('artcommonlib.bigquery.BigQueryClient.query_async')
+    async def test_lp_image_lookup_stops_at_first_matching_window(self, query_mock, datetime_mock):
+        self.db.cache = BuildCache()
+        now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        datetime_mock.now.return_value = now
+        self.db.cache.get_group_cache('logging-6.5', cache_type=CacheRecordsType.SMALL_COLUMNS)
         fields = ('name', 'group', 'version', 'release', 'start_time')
-        query_mock.return_value = [
-            Row(
-                (
-                    'test-image',
-                    'logging-6.5',
-                    '6.5.7',
-                    '202402061611.p2.el9',
-                    datetime(2024, 2, 6, tzinfo=timezone.utc),
-                ),
-                {field: index for index, field in enumerate(fields)},
-            )
-        ]
-
-        build = await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9')
-
-        self.assertEqual(build.nvr, 'test-image-6.5.7-202402061611.p2.el9')
+        row = Row(
+            ('test-image', 'logging-6.5', '6.5.7', '202612031611.p2.el9', now - timedelta(days=1)),
+            {field: index for index, field in enumerate(fields)},
+        )
+        rows = MagicMock()
+        rows.total_rows = 1
+        rows.__next__.return_value = row
+        query_mock.return_value = rows
+        result = await self.db.get_latest_build(
+            name='test-image',
+            group='logging-6.5',
+            el_target='el9',
+            engine=Engine.KONFLUX,
+            artifact_type=ArtifactType.IMAGE,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
+        )
+        self.assertEqual(result.nvr, 'test-image-6.5.7-202612031611.p2.el9')
         query_mock.assert_awaited_once()
-        query = query_mock.call_args.args[0]
-        for clause in (
-            "name = 'test-image'",
-            "`group` = 'logging-6.5'",
-            "el_target = 'el9'",
-            "engine = 'konflux'",
-            "artifact_type = 'image'",
-            "outcome = 'success'",
-            "ORDER BY RPAD(REGEXP_EXTRACT(`release`, '^([0-9]{12}(?:[0-9]{2})?)(?:[.]|$)'), 14, '0') DESC LIMIT 1",
-        ):
-            self.assertIn(clause, query)
-        self.assertIn("start_time >= '0001-01-01 00:00:00+00:00'", query)
-        self.assertNotIn('assembly', query)
-
-    @patch('artcommonlib.bigquery.BigQueryClient.select')
-    async def test_image_release_timestamp_partition_filter_preserves_all_history(self, select_mock):
-        select_mock.return_value = []
-        await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9')
-        partition_filters = [
-            clause
-            for clause in select_mock.call_args.kwargs['where_clauses']
-            if getattr(clause.left, 'name', None) == 'start_time'
-        ]
-        self.assertTrue(partition_filters, 'The production table requires a start_time partition predicate')
-
-        # Exercise the actual predicate, including BigQuery's timestamp limits,
-        # dates outside regular time partitions, and history older than 448 days.
-        start_times = [
-            datetime.min,
-            datetime(1900, 1, 1),
-            datetime(1959, 12, 31),
-            datetime(1960, 1, 1),
-            datetime(2024, 2, 6),
-            datetime(2160, 1, 1),
-            datetime.max,
-        ]
-        engine = create_engine('sqlite://')
-        try:
-            history = Table('history', MetaData(), Column('start_time', DateTime, nullable=False))
-            history.create(engine)
-            with engine.begin() as connection:
-                connection.execute(history.insert(), [{'start_time': value} for value in start_times])
-                actual = (
-                    connection.execute(
-                        select(history.c.start_time).where(*partition_filters).order_by(history.c.start_time)
-                    )
-                    .scalars()
-                    .all()
-                )
-            self.assertEqual(actual, start_times)
-        finally:
-            engine.dispose()
-
-    @patch('artcommonlib.bigquery.BigQueryClient.query_async')
-    async def test_image_release_timestamp_lookup_without_history(self, query_mock):
-        query_mock.return_value = []
-        self.assertIsNone(await self.db.get_latest_image_build_by_release_timestamp('test-image', 'logging-6.5', 'el9'))
-        query_mock.assert_awaited_once()
+        self.assertIn(f"start_time >= '{now - timedelta(days=7)}'", query_mock.call_args.args[0])
 
     def test_kueue_build_variants_load_and_serialize_canonically(self):
         """Decode legacy and canonical stored variants through real records and result rows."""

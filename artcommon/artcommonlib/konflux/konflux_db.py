@@ -897,39 +897,6 @@ class KonfluxDb:
             if strict:
                 raise IOError('No builds found with the given criteria')
 
-    async def get_latest_image_build_by_release_timestamp(
-        self, name: str, group: str, el_target: str
-    ) -> typing.Optional[KonfluxRecord]:
-        """Find the greatest successful image release timestamp across all history.
-
-        LP timestamp ordering must not use the start-time cache, assembly
-        selection, or the bounded exponential history search. Padding minute
-        timestamps to seconds makes the 12- and 14-digit formats comparable.
-        The caller validates the selected NVR, including its timestamp.
-        The required start_time partition filter spans the complete BigQuery
-        TIMESTAMP range, rather than imposing a history window.
-        """
-        release_timestamp = func.REGEXP_EXTRACT(Column('release', String), r'^([0-9]{12}(?:[0-9]{2})?)(?:[.]|$)')
-        rows = await self.bq_client.select(
-            where_clauses=[
-                # start_time is REQUIRED. BigQuery's minimum TIMESTAMP retains
-                # every build while satisfying the table's partition filter.
-                Column('start_time', DateTime) >= datetime.min.replace(tzinfo=timezone.utc),
-                Column('name', String) == name,
-                Column('group', String) == group,
-                Column('el_target', String) == el_target,
-                Column('engine', String) == Engine.KONFLUX.value,
-                Column('artifact_type', String) == ArtifactType.IMAGE.value,
-                Column('outcome', String) == KonfluxBuildOutcome.SUCCESS.value,
-            ],
-            order_by_clause=func.RPAD(release_timestamp, 14, '0').desc(),
-            limit=1,
-            exclude_columns=LARGE_COLUMNS,
-        )
-        for row in rows:
-            return self.from_result_row(row)
-        return None
-
     async def get_latest_builds(
         self,
         names: typing.List[str],
