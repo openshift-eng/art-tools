@@ -303,6 +303,30 @@ class TestCollectAndBuild(IsolatedAsyncioTestCase):
         get_image_info.assert_awaited_once()
         self.assertEqual(get_image_info.await_args.args[0], "quay.io/openshift-release-dev/ocp-release:4.22.18-multi")
 
+    @patch("pyartcd.pipelines.binaries_cdn_release.oc.get_image_info", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.binaries_cdn_release.oc.get_release_image_info", new_callable=AsyncMock)
+    async def test_collect_hotfix_values_preserves_version_and_encodes_tags(self, release_info, image_info):
+        version = "4.22.18+assembly.art26861"
+        info = self._release_info("x86_64")
+        info["metadata"]["version"] = version
+        release_info.return_value = info
+        image_info.return_value = [{"listDigest": "sha256:multi"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            values, parents = await _pipeline(tmp, release_name=version).collect_release_values(["x86_64"], True)
+        self.assertEqual(
+            values,
+            [f"RELEASE_VERSION={version}", "DIGEST_X86_64=sha256:x86_64release", "DIGEST_MULTI=sha256:multi"],
+        )
+        self.assertEqual(parents, {"x86_64": EXPECTED_PARENTS["x86_64"]})
+        self.assertEqual(
+            release_info.await_args.args[0],
+            "quay.io/openshift-release-dev/ocp-release:4.22.18_assembly.art26861-x86_64",
+        )
+        self.assertEqual(
+            image_info.await_args.args[0],
+            "quay.io/openshift-release-dev/ocp-release:4.22.18_assembly.art26861-multi",
+        )
+
     @patch("pyartcd.pipelines.binaries_cdn_release.oc.get_release_image_info", new_callable=AsyncMock)
     async def test_collect_release_values_rejects_wrong_version(self, get_release_image_info):
         info = self._release_info("x86_64")

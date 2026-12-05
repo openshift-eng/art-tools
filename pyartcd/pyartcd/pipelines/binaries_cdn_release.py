@@ -18,7 +18,7 @@ from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.release_util import isolate_assembly_in_release
 from artcommonlib.rpm_utils import parse_nvr
-from artcommonlib.util import fetch_slsa_attestation
+from artcommonlib.util import fetch_slsa_attestation, get_release_image_tag
 from gitlab.exceptions import GitlabGetError
 from semver import VersionInfo
 
@@ -287,9 +287,10 @@ class BinariesCdnReleasePipeline:
             expected_parents is {brew_arch: {payload_tag: digest}}.
         """
         release_values = [f"RELEASE_VERSION={self.release_name}"]
+        release_tag = get_release_image_tag(self.release_name)
         expected_parents: Dict[str, Dict[str, str]] = {}
         for arch in arches:
-            pullspec = f"{constants.RELEASE_IMAGE_REPO}:{self.release_name}-{arch}"
+            pullspec = f"{constants.RELEASE_IMAGE_REPO}:{release_tag}-{arch}"
             info = await oc.get_release_image_info(
                 pullspec, raise_if_not_found=True, registry_config=self.registry_config
             )
@@ -304,7 +305,7 @@ class BinariesCdnReleasePipeline:
                     raise ValueError(f"{pullspec} has no {tag} image")
                 expected_parents[arch][tag] = tags[tag].split("@", 1)[1]
         if multi:
-            pullspec = f"{constants.RELEASE_IMAGE_REPO}:{self.release_name}-multi"
+            pullspec = f"{constants.RELEASE_IMAGE_REPO}:{release_tag}-multi"
             info = await oc.get_image_info(pullspec, raise_if_not_found=True, registry_config=self.registry_config)
             if not isinstance(info, list) or not info or not info[0].get("listDigest"):
                 raise ValueError(f"{pullspec} is not a manifest list")
