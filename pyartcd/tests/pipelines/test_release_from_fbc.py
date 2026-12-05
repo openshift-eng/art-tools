@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import click
+import pytest
 from elliottlib.cli.konflux_release_cli import CreateReleaseCli
 from elliottlib.shipment_model import (
     ComponentSource,
@@ -25,8 +26,24 @@ from pyartcd.pipelines.release_from_fbc import (
     _is_test_shipment_mr,
     _normalize_release_date,
 )
+from pyartcd.release_fbc import FbcMergeContext
 
 from pyartcd import constants
+
+
+@pytest.fixture(autouse=True)
+def configuration_revision_service(monkeypatch):
+    """Keep these product-policy unit tests independent of remote Git resolution."""
+    from pyartcd.pipelines import release_from_fbc as module
+
+    async def resolve(runtime, group, assembly, data_path, data_gitref=None):
+        config = await module.load_group_config(
+            group=group, assembly=assembly, doozer_data_path=data_path, doozer_data_gitref=data_gitref or ''
+        )
+        return FbcMergeContext(data_gitref, config)
+
+    monkeypatch.setattr(module, 'resolve_fbc_merge_context', resolve)
+
 
 _SHIPMENT_TAGS_BY_KIND = {
     'image': [

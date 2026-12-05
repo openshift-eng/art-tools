@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
+from artcommonlib.model import Model
 from doozerlib.cli.fbc_merge import fbc_merge_layered
 from doozerlib.runtime import Runtime
 
@@ -18,6 +19,31 @@ pytestmark = subprocess_calls_legit(
 
 
 class TestFbcMergeLayeredCli(unittest.IsolatedAsyncioTestCase):
+    async def test_infers_missing_product_without_accepting_explicit_ocp(self):
+        for configured in (None, 'ocp'):
+            with self.subTest(configured=configured):
+                runtime = Mock(spec=Runtime, product='ocp', group='quay-3.18', upcycle=False)
+                runtime.group_config = Model({} if configured is None else {'product': configured})
+                with fbc_merge_layered.make_context(
+                    'beta:fbc:merge-layered', ['--major-minor=4.22', '--fbc-build=operator-fbc']
+                ) as context:
+                    options = context.params
+                merger = Mock(prepare=AsyncMock(), merge=AsyncMock(return_value={}))
+                with (
+                    patch('doozerlib.cli.fbc_merge.LayeredFbcMerger', return_value=merger),
+                    patch('doozerlib.cli.fbc_merge.resolve_konflux_kubeconfig_by_product', return_value=None),
+                    patch('doozerlib.cli.fbc_merge.click.echo'),
+                ):
+                    if configured == 'ocp':
+                        with self.assertRaisesRegex(click.ClickException, 'OpenShift FBCs'):
+                            await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+                        merger.prepare.assert_not_awaited()
+                    else:
+                        await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+                        self.assertEqual(runtime.product, 'quay')
+                        self.assertEqual(runtime.group_config.product, 'quay')
+                        merger.prepare.assert_awaited_once()
+
     async def test_skip_rebase_bypasses_catalog_preparation(self):
         runtime = Mock(spec=Runtime)
         runtime.product = 'quay'
@@ -113,3 +139,43 @@ class TestFbcMergeLayeredCli(unittest.IsolatedAsyncioTestCase):
                         await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
                     runtime.initialize.assert_not_called()
                     self.assertNotIn('dummy-secret', str(exc.exception))
+
+    async def test_combined_catalog_source_contexts_reach_preparation(self):
+        runtime = Mock(spec=Runtime, product='quay', group='quay-3.18', upcycle=False)
+        contexts = {'quay-3.18': {'assembly': '3.18.5', 'revision': 'a' * 40}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'contexts.json'
+            path.write_text(json.dumps(contexts))
+            with fbc_merge_layered.make_context(
+                'beta:fbc:merge-layered',
+                ['--major-minor=4.22', '--fbc-build=source-nvr', '--source-contexts-file=' + str(path)],
+            ) as context:
+                options = context.params
+            merger = Mock(prepare=AsyncMock(), merge=AsyncMock(return_value={}))
+            with (
+                patch('doozerlib.cli.fbc_merge.LayeredFbcMerger', return_value=merger),
+                patch('doozerlib.cli.fbc_merge.resolve_konflux_kubeconfig_by_product', return_value=None),
+                patch('doozerlib.cli.fbc_merge.click.echo'),
+            ):
+                await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+            merger.prepare.assert_awaited_once_with(('source-nvr',), source_contexts=contexts)
+
+    async def test_combined_contexts_cannot_select_assembly_shipment_or_existing_source_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'contexts.json'
+            path.write_text('{}')
+            for incompatible in ('--skip-rebase', '--fbc-branch=existing', '--assembly-inputs-file=' + str(path)):
+                with fbc_merge_layered.make_context(
+                    'beta:fbc:merge-layered',
+                    [
+                        '--major-minor=4.22',
+                        '--fbc-build=source-nvr',
+                        '--source-contexts-file=' + str(path),
+                        incompatible,
+                    ],
+                ) as context:
+                    options = context.params
+                runtime = Mock(spec=Runtime)
+                with self.assertRaises(click.ClickException):
+                    await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+                runtime.initialize.assert_not_called()

@@ -267,15 +267,33 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             gitdata=gitdata,
         )
         config = loader.load_group_config(assembly=assembly, releases_config=None)
-        if config.get('product') != self.product or self.target_version not in config.get('OCP_TARGET_VERSIONS', []):
+        if (config.get('product') or group.split('-')[0]) != self.product or self.target_version not in config.get(
+            'OCP_TARGET_VERSIONS', []
+        ):
             raise ValueError(f'{group} does not support product {self.product} on OCP {self.target_version}')
         return config, gitdata.commit_hash
 
-    async def prepare(self, builds: tuple[str, ...], assembly_inputs: dict | None = None):
+    async def prepare(
+        self, builds: tuple[str, ...], assembly_inputs: dict | None = None, source_contexts: dict | None = None
+    ):
         if not builds:
             raise ValueError('At least one FBC build is required')
         if assembly_inputs is not None and not isinstance(assembly_inputs, dict):
             raise ValueError('Assembly provenance must be an object')
+        if source_contexts is not None:
+            if not isinstance(source_contexts, dict) or assembly_inputs is not None:
+                raise ValueError('Source contexts must be an object separate from assembly shipment inputs')
+            for group, context in source_contexts.items():
+                validate_git_group_name(group)
+                if (
+                    not isinstance(context, dict)
+                    or set(context) != {'assembly', 'revision'}
+                    or not isinstance(context['assembly'], str)
+                    or not re.fullmatch(r'[A-Za-z0-9_.-]+', context['assembly'])
+                    or not isinstance(context['revision'], str)
+                    or not re.fullmatch(r'[0-9a-f]{40}', context['revision'])
+                ):
+                    raise ValueError(f'Invalid combined-catalog source context for {group}')
         self._build_arches = None
         self._build_arches = await get_target_fbc_arches(
             self.runtime.data_path, self.major_minor_override, self._logger
@@ -335,7 +353,28 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                         assembly=source_selection['assembly'],
                     )
                 else:
-                    _, revisions[record.group] = await asyncio.to_thread(self._load_group, record.group)
+                    # Explicit execution-group refs also govern its source configuration.
+                    ref = self.runtime.group_commitish
+                    context = (source_contexts or {}).get(record.group)
+                    if context:
+                        _, revisions[record.group] = await asyncio.to_thread(
+                            self._load_group, record.group, revision=context['revision'], assembly=context['assembly']
+                        )
+                        if revisions[record.group] != context['revision']:
+                            raise ValueError(f'Source group revision changed for {record.group}')
+                    elif record.group == self.runtime.group and self.runtime.assembly != 'stream':
+                        _, revisions[record.group] = await asyncio.to_thread(
+                            self._load_group,
+                            record.group,
+                            revision=self.runtime.gitdata.commit_hash,
+                            assembly=self.runtime.assembly,
+                        )
+                    elif record.group == self.runtime.group and isinstance(ref, str) and ref != record.group:
+                        _, revisions[record.group] = await asyncio.to_thread(
+                            self._load_group, record.group, revision=self.runtime.gitdata.commit_hash
+                        )
+                    else:
+                        _, revisions[record.group] = await asyncio.to_thread(self._load_group, record.group)
             if source_selection is not None and revisions[record.group] != source_selection['group_revision']:
                 raise ValueError(f'Resolved source group revision does not match assembly provenance for {nvr}')
             if len(record.bundle_nvrs) != 1:
@@ -379,6 +418,8 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 LayeredFbcInput(record, bundle, package, channels, catalog, revisions[record.group], csv_name)
             )
 
+        if source_contexts and set(source_contexts) - set(revisions):
+            raise ValueError('Combined-catalog contexts contain unselected source groups')
         if assembly_inputs is not None:
             if not isinstance(assembly_inputs, dict) or set(assembly_inputs) != {s.record.nvr for s in self.inputs}:
                 raise ValueError('Assembly provenance does not match selected FBC builds')
@@ -421,6 +462,11 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 for source in sorted(self.inputs, key=lambda source: source.record.nvr)
             ],
         }
+        if source_contexts:
+            for source in self.provenance['inputs']:
+                context = source_contexts.get(source['group'])
+                if context:
+                    source['assembly'] = context['assembly']
         if assembly_inputs is not None:
             for source in self.provenance['inputs']:
                 selected = assembly_inputs[source['nvr']]
