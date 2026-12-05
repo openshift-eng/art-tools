@@ -261,11 +261,16 @@ class KonfluxImageBuilder:
             image_build_ordering = get_image_build_ordering(metadata.runtime.group, metadata.runtime.group_config)
             if image_build_ordering == 'timestamp':
                 validate_timestamp_nvr(parse_nvr(nvr), metadata.runtime.group)
-                # Ordering protects the build stream, independently of assembly pins or basis cutoffs.
-                latest_build = await metadata.runtime.konflux_db.get_latest_image_build_by_release_timestamp(
+                # Reuse the standard cache and windowed lookup. Assembly content
+                # pins do not restrict the LP stream ordering check.
+                latest_build = await metadata.runtime.konflux_db.get_latest_build(
                     name=metadata.distgit_key,
                     group=metadata.runtime.group,
                     el_target=image_build_target(release),
+                    engine=Engine.KONFLUX,
+                    artifact_type=ArtifactType.IMAGE,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
                 )
             else:
                 latest_build = await metadata.get_latest_build(
