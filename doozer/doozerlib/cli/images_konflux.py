@@ -1367,15 +1367,17 @@ class BundleStageReleaseRelatedImagesCli:
                 ) from exc
 
             # OCI tags use underscores in place of SemVer's build metadata separator.
-            tag = f"v{version}".replace("+", "_")
+            version_tag = str(version).replace("+", "_")
+            tag = f"v{version_tag}"
             if len(tag) > 128:
                 raise DoozerFatalError(
                     f"CSV version tag {tag!r} from bundle {bundle_build.nvr} for operator {record.nvr} "
                     "exceeds the 128-character tag limit"
                 )
+            # Apply both CSV version tags to the operator, operands, and bundle in this snapshot.
             release_data = {
                 "mapping": {
-                    "components": [{"name": record.get_konflux_component_name(), "componentTags": [tag]}],
+                    "defaults": {"tags": [tag, version_tag]},
                 },
             }
 
