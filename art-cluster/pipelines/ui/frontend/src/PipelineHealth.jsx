@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { viewHref } from './navigation';
 
@@ -63,6 +63,43 @@ function Attention({ item, onExpand }) {
   return <RunLink run={item.latestScan}>Open latest scan</RunLink>;
 }
 
+export function ChainHistory({ item, request }) {
+  const [older, setOlder] = useState([]);
+  const [cursor, setCursor] = useState(undefined);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const controller = useRef(null);
+  useEffect(() => () => controller.current?.abort(), []);
+  const nextCursor = cursor === undefined ? item.nextCursor : cursor;
+  const chains = [...new Map([...older, ...item.history].map((chain) => [chain.root.uid, chain])).values()]
+    .filter((chain) => chain.root.uid !== item.currentChain?.root.uid)
+    .sort((a, b) => (b.root.created || '').localeCompare(a.root.created || '') || b.root.uid.localeCompare(a.root.uid));
+  const showMore = async () => {
+    const activeController = new AbortController();
+    controller.current = activeController;
+    setLoading(true); setError('');
+    try {
+      const params = new URLSearchParams({ namespace: item.namespace, group: item.group, before: nextCursor });
+      const data = await request(`/api/pipeline-health?${params}`, { signal: activeController.signal });
+      if (activeController.signal.aborted) return;
+      if (data.errors?.length) throw new Error(data.errors.map((entry) => entry.message).join('. '));
+      const page = data.items[0];
+      setOlder((previous) => [...previous, ...(page?.history || [])]);
+      setCursor(page?.nextCursor || null);
+    } catch (cause) {
+      if (!activeController.signal.aborted) setError(cause.message);
+    } finally {
+      if (!activeController.signal.aborted) setLoading(false);
+    }
+  };
+  if (!chains.length && !nextCursor) return null;
+  return <div className="health-history">
+    {chains.map((chain) => <div key={chain.root.uid} className="health-earlier-chain"><HealthStatus status={chain.status} /><ChainDetails chain={chain} /></div>)}
+    {error && <Alert variant="warning" title={error} isInline className="notice" />}
+    {nextCursor && <Button variant="secondary" isLoading={loading} isDisabled={loading} onClick={showMore}>Show more chains</Button>}
+  </div>;
+}
+
 export default function PipelineHealth({ namespace, request }) {
   const [items, setItems] = useState([]);
   const [warnings, setWarnings] = useState([]);
@@ -113,7 +150,7 @@ export default function PipelineHealth({ namespace, request }) {
       return <React.Fragment key={key}><tr><td><button className="health-group-toggle" type="button" aria-expanded={expanded.has(key)} aria-controls={detailId} onClick={() => toggle(key)}><span className={expanded.has(key) ? 'health-chevron expanded' : 'health-chevron'} aria-hidden="true">▾</span>{item.group}</button><span className="health-subline">{item.assembly}{!namespace && ` · ${item.namespace}`}</span></td>
         <td><HealthStatus status={item.health}>{item.health === 'Succeeded' ? 'E2E green' : item.health === 'Unknown' ? 'No confirmed E2E' : `E2E ${item.health.toLowerCase()}`}</HealthStatus><span className="health-subline">{item.incompleteHistory ? 'History unavailable in part' : item.lastCompletedChain ? date(item.lastCompletedChain.completed || item.lastCompletedChain.root.created) : 'No completed build chain'}</span>{item.lastSuccessfulChain && item.health !== 'Succeeded' && <span className="health-subline">Previous green: {date(item.lastSuccessfulChain.completed)}</span>}</td>
         <td><ChainRail chain={chain} onExpand={() => expand(key)} /><span className="health-subline">Latest scan {date(item.latestScan.created)} · {item.latestScan.status}{chain?.recovered && ' · Linked retries'}</span></td><td><Attention item={item} onExpand={() => expand(key)} /></td></tr>
-        <tr className="health-detail-row" id={detailId} hidden={!expanded.has(key)}><td colSpan="4">{chain ? <ChainDetails chain={chain} /> : <div className="health-scan-only">Latest scan: {item.latestScan.status}. No linked downstream builds observed. <RunLink run={item.latestScan}>Open scan</RunLink></div>}{item.history.filter((entry) => entry.root.uid !== chain?.root.uid).length > 0 && <details className="health-history"><summary>Earlier build chains</summary>{item.history.filter((entry) => entry.root.uid !== chain?.root.uid).map((entry) => <div key={entry.root.uid} className="health-earlier-chain"><HealthStatus status={entry.status} /><ChainDetails chain={entry} /></div>)}</details>}</td></tr>
+        <tr className="health-detail-row" id={detailId} hidden={!expanded.has(key)}><td colSpan="4">{chain ? <ChainDetails chain={chain} /> : <div className="health-scan-only">Latest scan: {item.latestScan.status}. No linked downstream builds observed. <RunLink run={item.latestScan}>Open scan</RunLink></div>}<ChainHistory key={`${key}/${refreshKey}`} item={item} request={request} /></td></tr>
       </React.Fragment>;
     })}</tbody></table></div>}
     <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.</p>

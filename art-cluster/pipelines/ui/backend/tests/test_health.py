@@ -620,6 +620,15 @@ class HealthApiTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/pipeline-health")
         self.assertEqual(response.status_code, 401)
 
+    async def test_history_requires_a_group_namespace_and_valid_cursor(self):
+        for params in (
+            {"group": "acm-2.15"},
+            {"namespace": "art-acm-tenant", "before": "invalid"},
+            {"namespace": "art-acm-tenant", "group": "acm-2.15", "before": "invalid"},
+        ):
+            response = await self.client.get("/api/pipeline-health", params=params)
+            self.assertEqual(response.status_code, 400)
+
     async def test_authentication_failures_propagate_from_either_source(self):
         for source in ("list_records", "list_kube"):
             with self.subTest(source=source):

@@ -30,7 +30,7 @@ test('health shows direct scan branches and retains failed FBC attempts during r
     build: { ssr: new URL('../src/PipelineHealth.jsx', import.meta.url).pathname, write: false },
   });
   const code = bundle.output.find((output) => output.type === 'chunk').code;
-  const { ChainDetails } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const { ChainDetails, ChainHistory } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
   const run = (name, pipeline, values = {}) => ({
     name, pipeline, uid: `uid-${name}`, namespace: 'tenant', status: 'Succeeded',
     created: '2026-10-29T23:01:29Z', ...values,
@@ -74,4 +74,13 @@ test('health shows direct scan branches and retains failed FBC attempts during r
   root.triggered = ['unrelated-run'];
   const unrelatedHtml = renderToStaticMarkup(createElement(ChainDetails, { chain }));
   assert.doesNotMatch(unrelatedHtml, /Triggered directly by scan/);
+
+  const previous = { ...chain, root: { ...root, name: 'previous-scan', uid: 'previous-uid' } };
+  const item = { namespace: 'tenant', group: 'product', history: [chain, previous], currentChain: chain, nextCursor: 'older-cursor' };
+  const history = renderToStaticMarkup(createElement(ChainHistory, { item, request() {} }));
+  assert.match(history, /Show more chains/);
+  assert.match(history, /previous-scan\?uid=previous-uid/);
+  assert.equal((history.match(/Open root scan/g) || []).length, 1);
+  const exhausted = renderToStaticMarkup(createElement(ChainHistory, { item: { ...item, nextCursor: null }, request() {} }));
+  assert.doesNotMatch(exhausted, /Show more chains/);
 });

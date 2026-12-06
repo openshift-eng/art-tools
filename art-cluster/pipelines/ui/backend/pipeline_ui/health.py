@@ -1,5 +1,6 @@
 """Reconstruct scan-to-FBC build chains and identify matching scan recoveries."""
 
+import base64
 import json
 from collections import defaultdict
 
@@ -44,19 +45,27 @@ def health_run(run: dict, summary: dict) -> dict:
             if isinstance(operator_nvrs, str)
             else []
         ),
-        "triggered": [
-            value
-            for key, value in annotations.items()
-            if any(
-                key == f"{LABEL_PREFIX}triggered-{name}" or key.startswith(f"{LABEL_PREFIX}triggered-{name}-")
-                for name in PIPELINES[1:]
-            )
-        ],
+        "triggered": sorted(
+            {
+                value
+                for key, value in annotations.items()
+                if any(
+                    key == f"{LABEL_PREFIX}triggered-{name}" or key.startswith(f"{LABEL_PREFIX}triggered-{name}-")
+                    for name in PIPELINES[1:]
+                )
+            }
+        ),
         "dryRun": str(params.get("dry-run", "false")).lower() == "true",
     }
 
 
-def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None) -> list[dict]:
+def build_health(
+    runs: list[dict],
+    incomplete_namespaces: set[str] | None = None,
+    *,
+    history_limit: int = 10,
+    before: tuple[str, str] | None = None,
+) -> list[dict]:
     """A group is green only when a complete, unambiguous, non-dry-run chain succeeded."""
     incomplete_namespaces = incomplete_namespaces or set()
     runs = [
@@ -192,6 +201,8 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         while pending:
             original = pending.pop()
             related = [item for item in family(original) if before is None or (item["created"] or "") < before]
+            if not related:
+                continue
             effective = related[0]
             downstream_parent = effective
             if effective["pipeline"] == PIPELINES[0] and effective["status"] == "Succeeded" and not effective["dryRun"]:
@@ -275,25 +286,39 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         if not scans:
             continue
         roots = [run for run in scans if not run["rebuiltFrom"] or run["rebuiltFrom"] not in by_uid]
-        chains = [chain(run) for run in roots]
-        meaningful = [
-            item
-            for item in chains
-            if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")
-        ]
-        current = meaningful[0] if meaningful else None
-        completed_versions = []
-        for item in meaningful:
-            completed_versions.append(item)
+        meaningful = []
+        current = None
+        last_completed = None
+        last_successful = None
+        for root in roots:
+            item = chain(root)
+            if not (any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")):
+                continue
+            if current is None:
+                current = item
+            if before is None or order(root) < before:
+                meaningful.append(item)
+            completed_versions = [item]
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            completed_versions.extend(chain(item["root"], before=timestamp) for timestamp in retry_times)
-        last_completed = next(
-            (item for item in completed_versions if item["status"] in ("Succeeded", "Failed", "Cancelled", "Warning")),
-            None,
-        )
-        last_successful = next((item for item in completed_versions if item["status"] == "Succeeded"), None)
+            if last_completed is None or last_successful is None:
+                completed_versions.extend(chain(item["root"], before=timestamp) for timestamp in retry_times)
+            if last_completed is None:
+                last_completed = next(
+                    (
+                        version
+                        for version in completed_versions
+                        if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning")
+                    ),
+                    None,
+                )
+            if last_successful is None:
+                last_successful = next(
+                    (version for version in completed_versions if version["status"] == "Succeeded"), None
+                )
+            if len(meaningful) > history_limit and last_completed and last_successful:
+                break
         health = last_completed["status"] if last_completed else "Unknown"
         if namespace in incomplete_namespaces and health == "Succeeded":
             health = "Unknown"
@@ -307,7 +332,13 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 "currentChain": current,
                 "lastCompletedChain": last_completed,
                 "lastSuccessfulChain": last_successful,
-                "history": meaningful[:10],
+                "history": meaningful[:history_limit],
+                "hasMore": len(meaningful) > history_limit,
+                "nextCursor": base64.urlsafe_b64encode(
+                    json.dumps(order(meaningful[history_limit - 1]["root"])).encode()
+                ).decode()
+                if len(meaningful) > history_limit
+                else None,
                 "incompleteHistory": namespace in incomplete_namespaces,
                 "active": any(run["status"] == "Running" for run in values),
             }

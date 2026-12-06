@@ -1,0 +1,133 @@
+import base64
+import json
+import unittest
+from unittest.mock import MagicMock
+
+from pipeline_ui.health import PIPELINES, build_health
+from pipeline_ui.health_history import HEALTH_FIELDS, load_group_health
+from tests.test_health import complete_chain, items, run
+
+
+class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
+    def chains(self, count):
+        return [complete_chain(f"{index}-", created=f"2026-10-{index + 1:02d}T10:00:00Z") for index in range(count)]
+
+    async def load(self, chains, pages, *, before=None, live=None, named_records=()):
+        gateway = MagicMock()
+        queued = iter(pages)
+
+        def records(_namespace, *, filter_text, fields):
+            if 'data.metadata.uid in []' in filter_text:
+                return items((None, value) for value in named_records)
+            return items((None, value) for value in next(queued))
+
+        gateway.list_records.side_effect = records
+        scans = {chain[0]["uid"]: chain[0] for chain in chains}
+        errors = []
+        result = await load_group_health(
+            gateway,
+            "art-acm-tenant",
+            "acm-2.15",
+            scans,
+            live or {},
+            errors,
+            lambda raw, _source: raw,
+            before=before,
+        )
+        self.assertEqual(errors, [])
+        for call in gateway.list_records.call_args_list:
+            self.assertEqual(call.kwargs["fields"], HEALTH_FIELDS)
+        return result, gateway
+
+    async def test_only_recent_window_is_fetched_and_history_has_two_chains(self):
+        chains = self.chains(10)
+        result, gateway = await self.load(chains, [sum(chains[-2:], []), sum(chains[-4:-2], [])])
+        self.assertEqual([entry["root"]["name"] for entry in result["history"]], ["9-scan", "8-scan"])
+        self.assertTrue(result["hasMore"])
+        windows = [call for call in gateway.list_records.call_args_list if 'timestamp(' in call.kwargs['filter_text']]
+        self.assertEqual(len(windows), 2)
+        self.assertIn('timestamp("2026-10-09T10:00:00Z")', gateway.list_records.call_args_list[0].kwargs["filter_text"])
+        cursor = tuple(json.loads(base64.urlsafe_b64decode(result["nextCursor"])))
+        page, _ = await self.load(chains, [sum(chains[6:], []), sum(chains[2:6], [])], before=cursor)
+        self.assertEqual([entry["root"]["name"] for entry in page["history"]], ["7-scan", "6-scan"])
+        self.assertEqual(page["health"], result["health"])
+
+    async def test_completed_health_older_than_two_active_chains_is_retained(self):
+        chains = self.chains(6)
+        for chain in chains[1:]:
+            chain[-1].update(status="Running", completed=None)
+        result, _ = await self.load(chains, [sum(chains[4:], []), sum(chains[2:4], []), sum(chains[:2], [])])
+        self.assertEqual(len(result["history"]), 2)
+        self.assertEqual(result["currentChain"]["status"], "Running")
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result["lastCompletedChain"]["root"]["name"], "0-scan")
+
+    async def test_scan_only_runs_do_not_replace_completed_health(self):
+        chains = self.chains(5)
+        chains[1:] = [[chain[0]] for chain in chains[1:]]
+        result, _ = await self.load(chains, [sum(chains[3:], []), sum(chains[1:3], []), chains[0]])
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result["latestScan"]["name"], "4-scan")
+        self.assertEqual(result["lastCompletedChain"]["root"]["name"], "0-scan")
+        self.assertFalse(result["hasMore"])
+
+    async def test_retry_outside_window_pulls_its_old_chain_and_preserves_failure(self):
+        chains = self.chains(5)
+        chains[0][-1]["status"] = "Failed"
+        retry = run(
+            "retry",
+            PIPELINES[-1],
+            status="Running",
+            completed=None,
+            created="2026-10-06T10:00:00Z",
+            rebuiltFrom=chains[0][-1]["uid"],
+            target="4.20",
+        )
+        result, _ = await self.load(chains, [sum(chains[3:], []) + [retry], [chains[0][-1]], sum(chains[:3], [])])
+        expected = build_health(sum(chains, []) + [retry], history_limit=2)[0]
+        self.assertEqual(result, expected)
+
+    async def test_live_state_overrides_archive_snapshot(self):
+        chains = self.chains(1)
+        updated = {**chains[0][-1], "status": "Failed", "source": "live"}
+        result, _ = await self.load(chains, [chains[0]], live={updated["uid"]: updated})
+        self.assertEqual(result["health"], "Failed")
+        self.assertFalse(result["hasMore"])
+
+    async def test_reused_name_outside_recent_window_prevents_false_green(self):
+        chains = self.chains(6)
+        duplicate = {**chains[0][1], "name": "5-images", "uid": "older-reused-image"}
+        result, _ = await self.load(
+            chains,
+            [sum(chains[4:], []), sum(chains[:4], [])],
+            named_records=[duplicate],
+        )
+        expected = build_health(sum(chains, []) + [duplicate], history_limit=2)[0]
+        self.assertEqual(result, expected)
+        self.assertEqual(result["currentChain"]["status"], "Incomplete")
+
+    def test_cursor_tie_breaks_identical_timestamps_without_duplicates(self):
+        chains = [complete_chain(f"{index}-") for index in range(5)]
+        runs = sum(chains, [])
+        first = build_health(runs, history_limit=2)[0]
+        cursor = tuple(json.loads(base64.urlsafe_b64decode(first["nextCursor"])))
+        second = build_health(runs, history_limit=2, before=cursor)[0]
+        self.assertEqual([entry["root"]["name"] for entry in first["history"]], ["4-scan", "3-scan"])
+        self.assertEqual([entry["root"]["name"] for entry in second["history"]], ["2-scan", "1-scan"])
+        self.assertEqual(first["lastCompletedChain"], second["lastCompletedChain"])
+
+    def test_historical_snapshot_skips_children_created_after_the_retry(self):
+        runs = complete_chain()
+        retry = run(
+            "retry",
+            PIPELINES[1],
+            status="Running",
+            completed=None,
+            created="2026-10-09T10:00:00Z",
+            rebuiltFrom=runs[1]["uid"],
+        )
+        runs[1]["status"] = "Failed"
+        runs[2]["parent"] = retry["name"]
+        runs[2]["created"] = "2026-10-10T10:00:00Z"
+        result = build_health(runs + [retry], history_limit=2)[0]
+        self.assertEqual(result["health"], "Failed")
