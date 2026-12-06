@@ -21,7 +21,7 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
         if (id === '\0patternfly-stub') return `
           import React from 'react';
           export const Label = ({ children, color }) => React.createElement('span', { 'data-color': color }, children);
-          export const Alert = () => null;
+          export const Alert = ({ title }) => React.createElement('section', null, title);
           export const Button = () => null;
           export const Spinner = () => null;
           export const Title = () => null;
@@ -34,7 +34,7 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
     build: { ssr: entry, write: false },
   });
   const code = bundle.output.find((output) => output.type === 'chunk').code;
-  const { HealthStatus, ChainRail, Attention } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const { HealthStatus, ChainRail, Attention, HealthFreshness, HealthCacheWarning } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
   const run = {
     namespace: 'art-acm-tenant', name: 'images-partial', uid: 'images-uid',
     status: 'Warning', message: 'Images excluded after rebase failure: must-gather',
@@ -54,4 +54,16 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
   assert.match(attention, /Images excluded after rebase failure: must-gather/);
   assert.match(attention, /#\/run\/art-acm-tenant\/images-partial\?uid=images-uid/);
   assert.doesNotMatch(attention, /Inspect incomplete chain/);
+  const updated = Date.parse('2026-12-05T20:00:00Z');
+  const freshness = renderToStaticMarkup(createElement(HealthFreshness, { updated, cache: { refreshing: true } }));
+  assert.match(freshness, /Data as of/);
+  assert.match(freshness, /Refreshing/);
+  const warming = renderToStaticMarkup(createElement(HealthFreshness, { updated: null, cache: { warming: true } }));
+  assert.match(warming, /Preparing health/);
+  const stale = renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: true, refreshing: false } }));
+  assert.match(stale, /Cached health is out of date/);
+  assert.match(stale, /Use Refresh to retry/);
+  const refreshing = renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: true, refreshing: true } }));
+  assert.match(refreshing, /Refreshing in the background/);
+  assert.equal(renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: false } })), '');
 });
