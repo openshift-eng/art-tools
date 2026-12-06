@@ -13,6 +13,7 @@ from pipeline_ui import app as api
 from pipeline_ui.cluster import UpstreamError
 from pipeline_ui.health import build_health
 from pipeline_ui.health_cache import HealthCache
+from pipeline_ui.health_shared import SharedHealthCache
 from tests.test_health import complete_chain, items
 
 
@@ -165,6 +166,32 @@ class CacheApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [call.args[0] for call in self.gateway_factory.call_args_list], ["viewer-token", "another-viewer"]
         )
+        self.gateway.list_records.assert_not_called()
+        self.gateway.list_kube.assert_not_called()
+
+    async def test_shared_refresh_inside_window_returns_fresh_snapshot_without_queuing(self):
+        for entry in self.cache.entries.values():
+            entry["generation"] = 1
+        store = SharedHealthCache(self.names, MagicMock())
+        store.read = AsyncMock(return_value=self.cache)
+        store.request = AsyncMock(
+            return_value=[{"namespace": name, "requested": False, "refreshing": False} for name in self.names]
+        )
+        with patch.object(api.app.state, "health_cache", store):
+            response = await self.client.get("/api/pipeline-health?refresh=true")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["cache"]["refreshing"])
+        self.assertEqual(response.json()["cache"]["generations"], dict.fromkeys(self.names, 1))
+        self.gateway.list_records.assert_not_called()
+        self.gateway.list_kube.assert_not_called()
+
+    async def test_shared_database_outage_does_not_trigger_per_replica_collection(self):
+        store = SharedHealthCache(self.names, MagicMock())
+        store.read = AsyncMock(side_effect=OSError("Database unavailable"))
+        with patch.object(api.app.state, "health_cache", store):
+            with self.assertLogs("pipeline_ui.app", level="ERROR"):
+                response = await self.client.get("/api/pipeline-health")
+        self.assertEqual(response.status_code, 503)
         self.gateway.list_records.assert_not_called()
         self.gateway.list_kube.assert_not_called()
 

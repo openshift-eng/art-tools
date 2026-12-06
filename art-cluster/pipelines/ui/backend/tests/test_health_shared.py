@@ -79,12 +79,16 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_cross_replica_requests_coalesce_and_idle_tenants_pause(self):
         await self.refresh()
         await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(20)))
+        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots WHERE requested"), 0)
+        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=now()-interval '31 seconds'")
+        await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(20)))
         self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots WHERE requested"), 1)
-        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=now()-interval '10 seconds'")
         async with self.cache.pool.acquire() as connection:
             await self.cache.collect_once(connection, self.collect)
             await self.cache.collect_once(connection, self.collect)
         self.assertEqual(self.collect.await_count, 2)
+        await self.reader.request(("tenant",), force=True)
+        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
         await self.cache.pool.execute(
             "UPDATE health_snapshots SET attempted_at=now()-interval '1 hour', last_used=now()-interval '1 hour'"
         )
@@ -96,6 +100,27 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
             await self.cache.collect_once(connection, self.collect)
         self.assertEqual(self.collect.await_count, 3)
 
+    async def test_clicks_during_collection_do_not_schedule_another_job(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def collect(names):
+            started.set()
+            await release.wait()
+            return {name: {"items": [], "errors": []} for name in names}
+
+        async with self.cache.pool.acquire() as connection:
+            task = asyncio.create_task(self.cache.collect_once(connection, collect))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=10)
+                await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(10)))
+                self.assertFalse(await self.reader.pool.fetchval("SELECT requested FROM health_snapshots"))
+                self.assertTrue(await self.reader.pool.fetchval("SELECT refreshing FROM health_snapshots"))
+            finally:
+                release.set()
+                await task
+        self.assertEqual(await self.cache.pool.fetchval("SELECT generation FROM health_snapshots"), 1)
+
     async def test_startup_migrates_the_initial_smaller_limit(self):
         await self.cache.pool.execute(
             "ALTER TABLE health_snapshots DROP CONSTRAINT health_snapshots_payload_check; "
@@ -103,14 +128,14 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
             "CHECK (octet_length(payload) <= 4194304)"
         )
         await self.cache.initialize()
-        await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (8 * 1024 * 1024))
+        await self.cache.pool.execute("UPDATE health_snapshots SET payload=repeat('x', 8388608)::bytea")
         self.assertEqual(
             await self.cache.pool.fetchval("SELECT octet_length(payload) FROM health_snapshots"), 8 * 1024 * 1024
         )
 
     async def test_database_also_enforces_payload_limit(self):
         with self.assertRaises(asyncpg.CheckViolationError):
-            await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (16 * 1024 * 1024 + 1))
+            await self.cache.pool.execute("UPDATE health_snapshots SET payload=repeat('x', 16777217)::bytea")
         self.assertIsNone(await self.cache.pool.fetchval("SELECT payload FROM health_snapshots"))
 
     async def test_only_one_collector_can_hold_the_lock(self):

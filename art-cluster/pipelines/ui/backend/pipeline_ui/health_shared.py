@@ -114,12 +114,13 @@ class SharedHealthCache:
     async def request(self, namespaces, *, force=False):
         # Throttle activity writes during polling. A boolean request coalesces
         # refreshes across replicas, including requests during an active job.
-        await self.pool.execute(
+        return await self.pool.fetch(
             """UPDATE health_snapshots SET last_used=clock_timestamp(),
-               requested=requested OR (NOT refreshing AND ($2 OR payload IS NULL
+               requested=requested OR (NOT refreshing AND (attempted_at IS NULL
                    OR attempted_at < clock_timestamp()-interval '30 seconds'))
                WHERE namespace=ANY($1::text[])
-                 AND ($2 OR last_used IS NULL OR last_used < clock_timestamp()-interval '5 seconds')""",
+                 AND ($2 OR last_used IS NULL OR last_used < clock_timestamp()-interval '5 seconds')
+               RETURNING namespace, requested, refreshing""",
             list(namespaces),
             force,
         )
@@ -127,7 +128,7 @@ class SharedHealthCache:
     async def collect_once(self, connection, collect):
         records = await connection.fetch(
             """UPDATE health_snapshots SET refreshing=true, requested=false, attempted_at=clock_timestamp()
-               WHERE (attempted_at IS NULL OR attempted_at < clock_timestamp()-interval '5 seconds')
+               WHERE (attempted_at IS NULL OR attempted_at < clock_timestamp()-interval '30 seconds')
                  AND (requested OR ((payload IS NULL OR last_used > clock_timestamp()-interval '300 seconds')
                    AND (attempted_at IS NULL OR attempted_at < clock_timestamp()-interval '30 seconds')))
                RETURNING namespace"""

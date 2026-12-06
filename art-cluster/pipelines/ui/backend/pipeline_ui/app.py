@@ -435,11 +435,16 @@ async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
     groups = await asyncio.gather(*(read(namespace) for namespace in names))
     if store:
         try:
-            await store.request(cached_names, force=refresh)
+            states = await store.request(cached_names, force=refresh)
+            for state in states:
+                namespace = state["namespace"]
+                (cache.pending.add if state["requested"] else cache.pending.discard)(namespace)
+                (cache.refreshing.add if state["refreshing"] else cache.refreshing.discard)(namespace)
         except Exception:
             logger.exception("Could not request shared health refresh")
             cache.failures.update(cached_names)
-    cache.request(cached_names, force=refresh)
+    else:
+        cache.request(cached_names, force=refresh)
     rows = sorted((row for group in groups for row in group), key=lambda row: row[0])
     visible = {row[0][2] for row in rows}
     errors = [error for error in errors if selected or error["status"] != 403 or error["namespace"] in visible]
