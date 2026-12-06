@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import logging
 import os
 import re
 import time
@@ -25,6 +26,7 @@ RUN_HOSTS = {
     if host.strip()
 }
 _shipment_cache = OrderedDict()
+logger = logging.getLogger(__name__)
 
 
 def ci_status(value):
@@ -290,6 +292,38 @@ async def pipeline_is_current(reader, mr, pipeline):
     return mr["sha"] in commit.get("parent_ids", [])
 
 
+class ShipmentReadError(GitLabReadError):
+    def __init__(self, message, groups):
+        super().__init__(message)
+        self.groups = groups
+
+
+def optional_mapping(value):
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("Expected a shipment mapping")
+    return value
+
+
+def shipment_environments(shipment, reader):
+    environments = optional_mapping(shipment.get("environments"))
+    details = {}
+    for env in ("stage", "prod"):
+        config = optional_mapping(environments.get(env))
+        result = optional_mapping(config.get("result"))
+        advisory = optional_mapping(config.get("advisory"))
+        release_plan = config.get("releasePlan")
+        if release_plan is not None and not isinstance(release_plan, str):
+            raise ValueError("Expected a release plan name")
+        details[env] = {
+            "releasePlan": release_plan,
+            "pipelineUrl": reader.safe_url(result.get("pipeline")),
+            "advisoryUrl": safe_https(advisory.get("url")),
+        }
+    return details
+
+
 async def shipment_records(reader, mr, owners):
     cache_key = (*reader.cache_key, mr["iid"], mr.get("source_project_id"), mr.get("sha"))
     cached = _shipment_cache.get(cache_key)
@@ -298,20 +332,24 @@ async def shipment_records(reader, mr, owners):
     path = f"{reader.project_path}/merge_requests/{int(mr['iid'])}"
     diffs = await reader.all(f"{path}/diffs")
     files = [
-        d["new_path"] for d in diffs if not d.get("deleted_file") and SHIPMENT_PATH.fullmatch(d.get("new_path", ""))
+        match
+        for diff in diffs
+        if not diff.get("deleted_file") and (match := SHIPMENT_PATH.fullmatch(diff.get("new_path", "")))
     ]
-    if any(SHIPMENT_PATH.fullmatch(filename).group(2) not in owners for filename in files):
+    groups = sorted({match.group(2) for match in files})
+    if any(group not in owners for group in groups):
         return []
     if len(files) > 50:
-        raise GitLabReadError("Shipment has more than 50 files; evidence is incomplete")
+        raise ShipmentReadError("Shipment has more than 50 files; evidence is incomplete", groups)
     records = []
-    for filename in files:
-        match = SHIPMENT_PATH.fullmatch(filename)
+    for match in files:
+        filename = match[0]
         product, group, application, _env, basename = match.groups()
-        file = await reader.object(
-            f"/projects/{int(mr['source_project_id'])}/repository/files/{quote(filename, safe='')}?ref={quote(mr['sha'], safe='')}"
-        )
         try:
+            file = await reader.object(
+                f"/projects/{int(mr['source_project_id'])}/repository/files/{quote(filename, safe='')}"
+                f"?ref={quote(mr['sha'], safe='')}"
+            )
             raw = base64.b64decode(file["content"], validate=True)
             if len(raw) > 2_000_000:
                 raise ValueError("oversize shipment")
@@ -329,22 +367,13 @@ async def shipment_records(reader, mr, owners):
                     "assembly": str(metadata["assembly"]),
                     "application": application,
                     "kind": "fbc" if metadata.get("fbc") else ("metadata" if ".metadata." in basename else "image"),
-                    "environments": {
-                        env: {
-                            "releasePlan": (shipment.get("environments", {}).get(env) or {}).get("releasePlan"),
-                            "pipelineUrl": reader.safe_url(
-                                ((shipment.get("environments", {}).get(env) or {}).get("result") or {}).get("pipeline")
-                            ),
-                            "advisoryUrl": safe_https(
-                                ((shipment.get("environments", {}).get(env) or {}).get("advisory") or {}).get("url")
-                            ),
-                        }
-                        for env in ("stage", "prod")
-                    },
+                    "environments": shipment_environments(shipment, reader),
                 }
             )
-        except (KeyError, TypeError, ValueError, yaml.YAMLError) as error:
-            raise GitLabReadError("Shipment file could not be verified against its path metadata") from error
+        except GitLabReadError as error:
+            raise ShipmentReadError(str(error), groups) from error
+        except (AttributeError, KeyError, TypeError, ValueError, yaml.YAMLError) as error:
+            raise ShipmentReadError("Shipment file could not be verified against its path metadata", groups) from error
     _shipment_cache[cache_key] = (time.monotonic(), records)
     _shipment_cache.move_to_end(cache_key)
     while len(_shipment_cache) > 512:
@@ -376,7 +405,7 @@ def mr_view(reader, mr):
 DISCOVERY_LIMIT_WARNING = "MR discovery is limited to 300 records per query; some history may be missing"
 
 
-async def discover_shipments(reader, days, errors, owners):
+async def discover_shipments(reader, days, owners):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     mrs = {}
     truncation = {}
@@ -397,15 +426,18 @@ async def discover_shipments(reader, days, errors, owners):
             truncation[params["state"]] = data[-1].get("updated_at", "") if data else ""
 
     semaphore = asyncio.Semaphore(6)
+    issues = []
 
     async def load(summary):
         async with semaphore:
+            records = []
             try:
                 records = await shipment_records(reader, summary, owners)
                 if not records or not all(record["group"] in owners for record in records):
                     return None
                 mr = await reader.object(f"{reader.project_path}/merge_requests/{int(summary['iid'])}")
                 if mr.get("sha") != summary.get("sha"):
+                    records = []
                     records = await shipment_records(reader, mr, owners)
                 if not records:
                     return None
@@ -426,12 +458,28 @@ async def discover_shipments(reader, days, errors, owners):
                     else None,
                     "testMode": "<!-- release-from-fbc-test-mode -->" in (mr.get("description") or ""),
                 }
-            except GitLabReadError as error:
-                errors.append(f"MR !{summary['iid']}: {error}")
+            except (GitLabReadError, AttributeError, KeyError, TypeError, ValueError) as error:
+                groups = (
+                    error.groups
+                    if isinstance(error, ShipmentReadError)
+                    else sorted({record["group"] for record in records})
+                )
+                # A failed revision may have different files. Only report groups verified for this revision.
+                if groups:
+                    updated = summary.get("updated_at")
+                    issues.append(
+                        {
+                            "groups": groups,
+                            "state": summary.get("state"),
+                            "updated": updated if isinstance(updated, str) else None,
+                        }
+                    )
+                reason = str(error) if isinstance(error, GitLabReadError) else type(error).__name__
+                logger.warning("Release evidence unavailable for MR !%s: %s", summary["iid"], reason)
                 return None
 
     shipments = await asyncio.gather(*(load(mr) for mr in mrs.values()))
-    return {"shipments": [item for item in shipments if item is not None], "truncation": truncation}
+    return {"shipments": [item for item in shipments if item is not None], "truncation": truncation, "issues": issues}
 
 
 def scoped_releases(snapshot, owners, errors, *, cutoff=None):
@@ -439,6 +487,12 @@ def scoped_releases(snapshot, owners, errors, *, cutoff=None):
     oldest = truncation.get("all")
     if "opened" in truncation or ("all" in truncation and (not cutoff or not oldest or oldest >= cutoff)):
         errors.append(DISCOVERY_LIMIT_WARNING)
+    for issue in snapshot.get("issues", ()):
+        if cutoff and issue["state"] != "opened" and (issue["updated"] or "") < cutoff:
+            continue
+        if all(len(owners.get(group, ())) == 1 for group in issue["groups"]):
+            errors.append("Some shipment merge requests could not be verified")
+            break
     releases = []
     for item in snapshot["shipments"]:
         if cutoff and item["mr"]["state"] != "opened" and (item["updated"] or "") < cutoff:
@@ -471,7 +525,7 @@ def scoped_releases(snapshot, owners, errors, *, cutoff=None):
 
 
 async def discover_releases(reader, days, errors, owners):
-    snapshot = await discover_shipments(reader, days, errors, owners)
+    snapshot = await discover_shipments(reader, days, owners)
     return scoped_releases(snapshot, owners, errors)
 
 
