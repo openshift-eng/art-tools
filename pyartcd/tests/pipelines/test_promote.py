@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import call as mock_call
 
 from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.exceptions import VerificationError
@@ -13,6 +14,8 @@ from artcommonlib.model import Model
 from pyartcd.pipelines.advisory_drop import drop_advisory
 from pyartcd.pipelines.promote import PromotePipeline
 from ruamel.yaml import YAML
+
+from pyartcd import constants
 
 
 class TestPromotePipeline(IsolatedAsyncioTestCase):
@@ -3410,21 +3413,27 @@ class TestPromoteBinariesCdnTrigger(IsolatedAsyncioTestCase):
     def test_trigger_queues_job_without_blocking(self, start_binaries_cdn_release):
         pipeline = self._pipeline()
         pipeline._trigger_binaries_cdn_release("4.22.18", "ocp")
-        start_binaries_cdn_release.assert_called_once_with(
-            binary="openshift-install",
-            build_version="4.22",
-            assembly="4.22.18",
-            release_name="4.22.18",
-            client_type="ocp",
-            dry_run=True,
-            block_until_building=False,
+        self.assertEqual(
+            start_binaries_cdn_release.call_args_list,
+            [
+                mock_call(
+                    binary=binary,
+                    build_version="4.22",
+                    assembly="4.22.18",
+                    release_name="4.22.18",
+                    client_type="ocp",
+                    dry_run=True,
+                    block_until_building=False,
+                )
+                for binary in constants.CDN_BINARIES
+            ],
         )
 
     @patch("pyartcd.pipelines.promote.jenkins.start_binaries_cdn_release", side_effect=RuntimeError("jenkins down"))
     def test_trigger_failure_only_logs_error(self, _):
         pipeline = self._pipeline()
         pipeline._trigger_binaries_cdn_release("4.23.0-ec.1", "ocp-dev-preview")
-        pipeline._logger.error.assert_called_once()
+        self.assertEqual(pipeline._logger.error.call_count, len(constants.CDN_BINARIES))
 
     @patch("pyartcd.pipelines.promote.jenkins.start_binaries_cdn_release")
     def test_trigger_skips_unparsable_group(self, start_binaries_cdn_release):

@@ -60,7 +60,7 @@ class TestGroupNvrsByRhelVersion(unittest.TestCase):
 
 
 class TestBinaryReleaseKonfluxPipeline(unittest.TestCase):
-    def _make_pipeline(self, nvrs=None, create_mr=False, dry_run=False):
+    def _make_pipeline(self, nvrs=None, create_mr=False, dry_run=False, binary=None, target_release_date=None):
         runtime = MagicMock()
         runtime.dry_run = dry_run
         runtime.working_dir = MagicMock()
@@ -73,6 +73,8 @@ class TestBinaryReleaseKonfluxPipeline(unittest.TestCase):
             assembly="stream",
             nvrs=nvrs or ["oc-mirror-container-2.0-202607291654.p2.g90b54b1.assembly.stream.el9"],
             create_mr=create_mr,
+            binary=binary,
+            target_release_date=target_release_date,
         )
         pipeline.product = "oc-mirror"
         return pipeline
@@ -331,6 +333,49 @@ class TestBinaryReleaseKonfluxPipeline(unittest.TestCase):
             filepath = asyncio.run(pipeline._write_shipment_file("image-el8", config, "prod", "20260804120000"))
 
         self.assertIn(".image-el8.", filepath)
+
+
+class TestCreateShipmentMr(unittest.TestCase):
+    _make_pipeline = TestBinaryReleaseKonfluxPipeline._make_pipeline
+
+    def _run_create_shipment_mr(self, pipeline):
+        pipeline.shipment_data_repo.create_branch = AsyncMock()
+        pipeline.update_shipment_data = AsyncMock(return_value=True)
+        pipeline._load_mr_approvers_from_group_config = AsyncMock(return_value={})
+
+        mock_source_project = MagicMock()
+        mock_target_project = MagicMock()
+        mock_target_project.id = 123
+        mock_mr = MagicMock()
+        mock_mr.web_url = "https://gitlab.cee.redhat.com/a/b/-/merge_requests/1"
+        mock_source_project.mergerequests.create.return_value = mock_mr
+        pipeline._get_gitlab_project = MagicMock(side_effect=[mock_source_project, mock_target_project])
+
+        asyncio.run(pipeline.create_shipment_mr({}))
+
+        return mock_source_project.mergerequests.create.call_args.args[0]
+
+    def test_create_shipment_mr_without_binary(self):
+        pipeline = self._make_pipeline(create_mr=True)
+        mr_payload = self._run_create_shipment_mr(pipeline)
+
+        self.assertRegex(mr_payload["source_branch"], r"^binary-release-stream-\d{14}$")
+        self.assertEqual(mr_payload["title"], "Draft: Shipment for oc-mirror stream")
+        pipeline.shipment_data_repo.create_branch.assert_awaited_once_with(mr_payload["source_branch"])
+
+    def test_create_shipment_mr_with_binary(self):
+        pipeline = self._make_pipeline(create_mr=True, binary="opm")
+        mr_payload = self._run_create_shipment_mr(pipeline)
+
+        self.assertRegex(mr_payload["source_branch"], r"^binary-release-opm-stream-\d{14}$")
+        self.assertEqual(mr_payload["title"], "Draft: Shipment for oc-mirror stream (opm)")
+        pipeline.shipment_data_repo.create_branch.assert_awaited_once_with(mr_payload["source_branch"])
+
+    def test_create_shipment_mr_with_binary_and_target_release_date(self):
+        pipeline = self._make_pipeline(create_mr=True, binary="opm", target_release_date="2026-12-04")
+        mr_payload = self._run_create_shipment_mr(pipeline)
+
+        self.assertEqual(mr_payload["title"], "Draft: Shipment for oc-mirror stream (opm) (ship date: 2026-12-04)")
 
 
 class TestOcpGroupShipment(unittest.TestCase):
