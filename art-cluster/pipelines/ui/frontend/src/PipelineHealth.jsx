@@ -100,28 +100,48 @@ export function ChainHistory({ item, request }) {
   </div>;
 }
 
+export function HealthFreshness({ cache, updated, loading, onRefresh }) {
+  if (cache?.warming) return <span className="count">Preparing health…</span>;
+  const refreshing = Boolean(loading || cache?.refreshing);
+  return <span className="health-freshness"><span className="count">{updated ? `${cache ? 'Data as of' : 'Updated'} ${new Date(updated).toLocaleTimeString()}` : 'Loading health…'}</span><button type="button" className="health-refresh" disabled={refreshing} aria-busy={refreshing} onClick={onRefresh}>{refreshing ? 'Refreshing…' : 'Refresh'}</button><HealthCacheWarning cache={cache} updated={updated} /></span>;
+}
+
+export function HealthCacheWarning({ cache, updated }) {
+  if (!cache?.stale) return null;
+  const message = `Cached health is out of date${updated ? ` (${new Date(updated).toLocaleString()})` : ''}. ${cache.refreshing ? 'Refreshing in the background.' : 'Use Refresh to retry.'}`;
+  return <span className="health-cache-stale" role="status" title={message} aria-label={message}>Stale data</span>;
+}
+
 export default function PipelineHealth({ namespace, request }) {
   const [items, setItems] = useState([]);
   const [warnings, setWarnings] = useState([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [updated, setUpdated] = useState(null);
+  const [cache, setCache] = useState(null);
   const [search, setSearch] = useState('');
   const [expanded, setExpanded] = useState(new Set());
   const [refreshKey, setRefreshKey] = useState(0);
-  useEffect(() => { setExpanded(new Set()); setItems([]); setUpdated(null); }, [namespace]);
+  useEffect(() => { setExpanded(new Set()); setItems([]); setUpdated(null); setCache(null); }, [namespace]);
   useEffect(() => {
     const controller = new AbortController();
     let active = true;
     let timer;
+    let forceRefresh = refreshKey > 0;
     setLoading(true);
     const load = async () => {
       let delay = 30000;
       try {
-        const data = await request(`/api/pipeline-health${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`, { signal: controller.signal });
+        const params = new URLSearchParams();
+        if (namespace) params.set('namespace', namespace);
+        if (forceRefresh) params.set('refresh', 'true');
+        forceRefresh = false;
+        const data = await request(`/api/pipeline-health${params.size ? `?${params}` : ''}`, { signal: controller.signal });
         if (!active) return;
-        setItems(data.items); setWarnings(data.errors || []); setError(''); setUpdated(Date.now());
+        setItems(data.items); setWarnings(data.errors || []); setError(''); setCache(data.cache || null);
+        setUpdated(data.cache ? (data.cache.updatedAt ? Date.parse(data.cache.updatedAt) : null) : Date.now());
         if (data.items.some((item) => item.active)) delay = 10000;
+        if (data.cache?.refreshing || data.cache?.warming) delay = 1000;
       } catch (cause) {
         if (active && !controller.signal.aborted) setError(cause.message);
       } finally {
@@ -139,11 +159,11 @@ export default function PipelineHealth({ namespace, request }) {
   const toggle = (key) => setExpanded((previous) => { const next = new Set(previous); next.has(key) ? next.delete(key) : next.add(key); return next; });
   const expand = (key) => setExpanded((previous) => new Set([...previous, key]));
   return <FilterNamespace.Provider value={namespace}>
-    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><span className="count">{updated ? `Updated ${new Date(updated).toLocaleTimeString()}` : 'Loading health…'}</span></div>
-    <div className="toolbar"><input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div><Button variant="secondary" isDisabled={loading} onClick={() => setRefreshKey((value) => value + 1)}>Refresh</Button></div>
+    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} /></div>
+    <div className="toolbar"><input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div></div>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${[...new Set(warnings.map((item) => item.namespace))].join(', ')}). Health may be incomplete.`} className="notice" />}
-    {loading && !items.length ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No scan-rooted build groups match this view.</div> : <div className="table-wrap"><table className="data-table health-table"><thead><tr><th>Group</th><th>Last completed E2E</th><th>Latest build chain</th><th>Attention</th></tr></thead><tbody>{filtered.map((item) => {
+    {(loading || cache?.warming) && !items.length ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No scan-rooted build groups match this view.</div> : <div className="table-wrap"><table className="data-table health-table"><thead><tr><th>Group</th><th>Last completed E2E</th><th>Latest build chain</th><th>Attention</th></tr></thead><tbody>{filtered.map((item) => {
       const key = groupKey(item);
       const detailId = `health-${encodeURIComponent(key)}`;
       const chain = item.currentChain;
@@ -153,6 +173,6 @@ export default function PipelineHealth({ namespace, request }) {
         <tr className="health-detail-row" id={detailId} hidden={!expanded.has(key)}><td colSpan="4">{chain ? <ChainDetails chain={chain} /> : <div className="health-scan-only">Latest scan: {item.latestScan.status}. No linked downstream builds observed. <RunLink run={item.latestScan}>Open scan</RunLink></div>}<ChainHistory key={`${key}/${refreshKey}`} item={item} request={request} /></td></tr>
       </React.Fragment>;
     })}</tbody></table></div>}
-    <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.</p>
+    <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 30} seconds while this page is in use.</>} All times use your browser’s local time.</p>
   </FilterNamespace.Provider>;
 }

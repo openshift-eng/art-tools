@@ -13,6 +13,10 @@ TRIGGER_ANNOTATIONS = tuple(f"{LABEL_PREFIX}triggered-{name}" for name in PIPELI
 TRIGGER_PREFIXES = tuple(f"{key}-" for key in TRIGGER_ANNOTATIONS)
 
 
+def health_order(item):
+    return item["health"] != "Failed", not item["active"], item["namespace"], item["group"], item["assembly"]
+
+
 def health_run(run: dict, summary: dict) -> dict:
     metadata = run.get("metadata", {})
     labels = metadata.get("labels") or {}
@@ -335,13 +339,4 @@ def build_health(
                 "active": any(run["status"] == "Running" for run in values),
             }
         )
-    return sorted(
-        result,
-        key=lambda item: (
-            item["health"] != "Failed",
-            not item["active"],
-            item["namespace"],
-            item["group"],
-            item["assembly"],
-        ),
-    )
+    return sorted(result, key=health_order)

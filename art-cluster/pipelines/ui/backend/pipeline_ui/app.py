@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -23,8 +24,10 @@ from . import loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
-from .health import health_run
+from .health import health_order, health_run
+from .health_cache import HealthCache, encode_rows
 from .health_history import load_namespace_health
+from .health_shared import SharedHealthCache
 from .messages import lp_rebase_warning, status_message
 from .rebuild import (
     REBUILT_FROM_ANNOTATION,
@@ -63,7 +66,45 @@ MAX_INCIDENTS = 20
 MAX_INCIDENT_HISTORY_ENTRIES = 50
 MAX_INCIDENTS_JSON_BYTES = 900 * 1024
 logger = logging.getLogger(__name__)
-app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+async def collect_health(namespaces):
+    token = Path(os.environ["HEALTH_CACHE_TOKEN_FILE"]).read_text().strip()
+    if not token:
+        raise RuntimeError("The health collector token is empty")
+    async with Gateway(token) as gateway:
+
+        async def collect_namespace(namespace):
+            errors = []
+            items = await load_namespace_health(
+                gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
+            )
+            return namespace, {"items": items, "errors": errors}
+
+        async with asyncio.TaskGroup() as tasks:
+            collected = [tasks.create_task(collect_namespace(namespace)) for namespace in namespaces]
+        return dict(task.result() for task in collected)
+
+
+@asynccontextmanager
+async def lifespan(application):
+    cache = None
+    dsn = os.getenv("HEALTH_CACHE_DATABASE_URL", "")
+    if dsn:
+        cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+    elif os.getenv("HEALTH_CACHE_TOKEN_FILE", ""):
+        cache = HealthCache(NAMESPACES, collect_health)
+        cache.start()
+    application.state.health_cache = cache
+    try:
+        yield
+    finally:
+        if cache:
+            await cache.close()
+        application.state.health_cache = None
+
+
+app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 class SourceRun(BaseModel):
@@ -321,6 +362,107 @@ async def read_run_summaries(
     return list(items.values())
 
 
+async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
+    store = cache if isinstance(cache, SharedHealthCache) else None
+    if store:
+        try:
+            cache = await store.read(names)
+        except Exception:
+            logger.exception("Shared health cache read failed")
+            raise HTTPException(status_code=503, detail="Shared health cache is temporarily unavailable") from None
+    errors = []
+    cached_names = []
+    snapshots = {}
+
+    async def read(namespace):
+        # Check current permissions with the viewer's credential on every request.
+        # Users lacking review permission or one source retain the existing
+        # request-scoped path, which can return their accessible partial history.
+        attributes = [("tekton.dev", "pipelineruns", "list")]
+        attributes.extend(
+            ("results.tekton.dev", resource, verb) for resource in ("results", "records") for verb in ("get", "list")
+        )
+        try:
+            reviews = await asyncio.gather(
+                *(
+                    gateway.kube_json(
+                        "POST",
+                        "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                        json={
+                            "apiVersion": "authorization.k8s.io/v1",
+                            "kind": "SelfSubjectAccessReview",
+                            "spec": {
+                                "resourceAttributes": {
+                                    "namespace": namespace,
+                                    "group": group,
+                                    "resource": resource,
+                                    "verb": verb,
+                                }
+                            },
+                        },
+                    )
+                    for group, resource, verb in attributes
+                )
+            )
+            if any(review.get("status", {}).get("evaluationError") for review in reviews):
+                raise UpstreamError(503, "Namespace authorization could not be verified")
+            allowed = all(review.get("status", {}).get("allowed") is True for review in reviews)
+        except UpstreamError as error:
+            if error.status != 403:
+                raise
+            allowed = False
+        if allowed:
+            cached_names.append(namespace)
+            if namespace in cache.failures:
+                errors.append(
+                    {
+                        "namespace": namespace,
+                        "source": "cache",
+                        "status": 502,
+                        "message": "Background health refresh failed. Showing the previous snapshot.",
+                    }
+                )
+            snapshot = cache.entries.get(namespace)
+            if snapshot is not None:
+                snapshots[namespace] = snapshot
+                return snapshot["rows"]
+            return []
+        items = await load_namespace_health(
+            gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
+        )
+        return encode_rows(items)
+
+    groups = await asyncio.gather(*(read(namespace) for namespace in names))
+    if store:
+        try:
+            states = await store.request(cached_names, force=refresh)
+            for state in states:
+                namespace = state["namespace"]
+                (cache.pending.add if state["requested"] else cache.pending.discard)(namespace)
+                (cache.refreshing.add if state["refreshing"] else cache.refreshing.discard)(namespace)
+        except Exception:
+            logger.exception("Could not request shared health refresh")
+            cache.failures.update(cached_names)
+    else:
+        cache.request(cached_names, force=refresh)
+    rows = sorted((row for group in groups for row in group), key=lambda row: row[0])
+    visible = {row[0][2] for row in rows}
+    errors = [error for error in errors if selected or error["status"] != 403 or error["namespace"] in visible]
+    metadata = cache.metadata(cached_names, snapshots=snapshots) if cached_names else None
+    if store and metadata is not None:
+        metadata["generations"] = {name: snapshot["generation"] for name, snapshot in snapshots.items()}
+    body = b'{"items":[' + b",".join(row[1] for row in rows) + b'],"errors":' + json.dumps(errors).encode()
+    if metadata is not None:
+        body += b',"cache":' + json.dumps(metadata).encode()
+    body += b'}'
+    return Response(
+        content=body,
+        media_type="application/json",
+        status_code=202 if metadata and metadata["warming"] else 200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/pipeline-health")
 async def pipeline_health(
     request: Request,
@@ -328,6 +470,7 @@ async def pipeline_health(
     namespace: str | None = None,
     group: str | None = Query(None, min_length=1, max_length=128),
     before: str | None = Query(None, max_length=1024),
+    refresh: bool = False,
 ):
     if (group or before) and not namespace:
         raise HTTPException(status_code=400, detail="Select a namespace for group history")
@@ -350,6 +493,9 @@ async def pipeline_health(
     names = selected_namespaces(namespace)
     errors = []
     async with Gateway(user_token(request)) as gateway:
+        cache = getattr(request.app.state, "health_cache", None)
+        if cache is not None and group is None and before is None:
+            return await cached_pipeline_health(gateway, cache, names, selected=namespace is not None, refresh=refresh)
         groups = await asyncio.gather(
             *(
                 load_namespace_health(
@@ -369,13 +515,7 @@ async def pipeline_health(
     return {
         "items": sorted(
             [item for items in groups for item in items],
-            key=lambda item: (
-                item["health"] != "Failed",
-                not item["active"],
-                item["namespace"],
-                item["group"],
-                item["assembly"],
-            ),
+            key=health_order,
         ),
         "errors": errors,
     }
@@ -460,6 +600,13 @@ async def find_run(gateway: Gateway, namespace: str, name: str, uid: str | None 
 @app.get("/api/health")
 async def health():
     return {"ready": True}
+
+
+@app.get("/api/ready")
+async def ready(request: Request):
+    cache = getattr(request.app.state, "health_cache", None)
+    is_ready = await cache.is_ready() if isinstance(cache, SharedHealthCache) else cache is None or cache.ready
+    return JSONResponse({"ready": is_ready}, status_code=200 if is_ready else 503)
 
 
 @app.get("/api/incidents")
