@@ -98,6 +98,7 @@ def start_pipeline_run(
     kubeconfig: Optional[str] = None,
     run_name: Optional[str] = None,
     scheduler_job: Optional[str] = None,
+    pipeline_timeout: Optional[str] = None,
 ) -> Optional[str]:
     """Create a Tekton PipelineRun to trigger a downstream pipeline.
 
@@ -117,6 +118,7 @@ def start_pipeline_run(
     ``run_name`` uses a deterministic name and reuses a matching existing run on
     AlreadyExists. Other failures propagate; deduplication lasts while the run exists.
     ``scheduler_job`` records the triggering Kubernetes Job as ``namespace/name``.
+    ``pipeline_timeout`` sets an optional overall Tekton duration, such as ``20m``.
 
     Returns the created PipelineRun name, or None if it could not be parsed.
     """
@@ -194,6 +196,8 @@ def start_pipeline_run(
     if run_name:
         pipeline_run['metadata'].pop('generateName')
         pipeline_run['metadata']['name'] = run_name
+    if pipeline_timeout:
+        pipeline_run['spec']['timeouts'] = {'pipeline': pipeline_timeout}
     oc_command = ['oc']
     if kubeconfig:
         oc_command.extend(['--kubeconfig', kubeconfig])
