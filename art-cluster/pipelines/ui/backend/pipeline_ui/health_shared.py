@@ -11,14 +11,14 @@ import asyncpg
 from .health_cache import HealthCache, encode_rows
 
 logger = logging.getLogger(__name__)
-MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_DATABASE_BYTES = 512 * 1024 * 1024
 COLLECTOR_LOCK = 4182076301
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS health_snapshots (
     namespace text PRIMARY KEY,
-    payload bytea CHECK (octet_length(payload) <= 4194304),
+    payload bytea CHECK (octet_length(payload) <= 16777216),
     observed_at timestamptz,
     generation bigint NOT NULL DEFAULT 0,
     last_used timestamptz,
@@ -28,13 +28,16 @@ CREATE TABLE IF NOT EXISTS health_snapshots (
     failed boolean NOT NULL DEFAULT false
 ) WITH (autovacuum_vacuum_threshold=1, autovacuum_vacuum_scale_factor=0.01,
         toast.autovacuum_vacuum_threshold=1, toast.autovacuum_vacuum_scale_factor=0.01);
+ALTER TABLE health_snapshots DROP CONSTRAINT IF EXISTS health_snapshots_payload_check;
+ALTER TABLE health_snapshots ADD CONSTRAINT health_snapshots_payload_check
+    CHECK (octet_length(payload) <= 16777216);
 """
 
 
 def serialize(items):
     payload = json.dumps(items, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
     if len(payload) > MAX_SNAPSHOT_BYTES:
-        raise ValueError("Health snapshot exceeds the 4 MiB tenant limit")
+        raise ValueError("Health snapshot exceeds the 16 MiB tenant limit")
     return payload
 
 

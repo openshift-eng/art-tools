@@ -9,8 +9,8 @@ from pipeline_ui.health_shared import COLLECTOR_LOCK, SharedHealthCache, seriali
 
 class SnapshotLimitTests(unittest.TestCase):
     def test_oversize_and_invalid_json_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "4 MiB"):
-            serialize(["x" * (4 * 1024 * 1024)])
+        with self.assertRaisesRegex(ValueError, "16 MiB"):
+            serialize(["x" * (16 * 1024 * 1024)])
         with self.assertRaises(ValueError):
             serialize([float("nan")])
 
@@ -62,7 +62,7 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
         await self.refresh()
         for response in (
             {"items": [], "errors": ["Results unavailable"]},
-            {"items": ["x" * (4 * 1024 * 1024)], "errors": []},
+            {"items": ["x" * (16 * 1024 * 1024)], "errors": []},
         ):
             self.collect.return_value = {"tenant": response}
             with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
@@ -96,9 +96,21 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
             await self.cache.collect_once(connection, self.collect)
         self.assertEqual(self.collect.await_count, 3)
 
+    async def test_startup_migrates_the_initial_smaller_limit(self):
+        await self.cache.pool.execute(
+            "ALTER TABLE health_snapshots DROP CONSTRAINT health_snapshots_payload_check; "
+            "ALTER TABLE health_snapshots ADD CONSTRAINT health_snapshots_payload_check "
+            "CHECK (octet_length(payload) <= 4194304)"
+        )
+        await self.cache.initialize()
+        await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (8 * 1024 * 1024))
+        self.assertEqual(
+            await self.cache.pool.fetchval("SELECT octet_length(payload) FROM health_snapshots"), 8 * 1024 * 1024
+        )
+
     async def test_database_also_enforces_payload_limit(self):
         with self.assertRaises(asyncpg.CheckViolationError):
-            await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (4 * 1024 * 1024 + 1))
+            await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (16 * 1024 * 1024 + 1))
         self.assertIsNone(await self.cache.pool.fetchval("SELECT payload FROM health_snapshots"))
 
     async def test_only_one_collector_can_hold_the_lock(self):
