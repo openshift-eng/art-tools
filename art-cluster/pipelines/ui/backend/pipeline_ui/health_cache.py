@@ -9,6 +9,7 @@ from time import monotonic
 from .health import health_order
 
 logger = logging.getLogger(__name__)
+REFRESH_SECONDS = 60
 
 
 def encode_rows(items):
@@ -19,7 +20,7 @@ def encode_rows(items):
 
 
 class HealthCache:
-    def __init__(self, namespaces, collect, *, refresh_seconds=30, idle_seconds=300):
+    def __init__(self, namespaces, collect, *, refresh_seconds=REFRESH_SECONDS, idle_seconds=300):
         self.namespaces = tuple(namespaces)
         self.collect = collect
         self.refresh_seconds = refresh_seconds

@@ -222,27 +222,33 @@ def attach_preparation(releases, runs, *, include_orphans=True):
     return sorted(releases, key=lambda release: release.get("updated") or "", reverse=True)
 
 
-async def release_catalog(gateway, namespaces, errors, *, selected=False):
+async def release_pipeline_groups(gateway, namespace, errors, *, selected=False):
+    try:
+        pipeline = await gateway.pipeline(namespace, "release-from-fbc")
+    except UpstreamError as error:
+        if error.status == 404 or (error.status == 403 and not selected):
+            return None
+        if error.status in (401, 403):
+            raise
+        errors.append(f"{namespace}: release pipeline is unavailable")
+        return None
+    except (httpx.RequestError, OSError, ValueError):
+        errors.append(f"{namespace}: release pipeline is unavailable")
+        return None
+    parameter = next((p for p in pipeline.get("spec", {}).get("params", []) if p.get("name") == "group"), {})
+    return {g for g in [parameter.get("default"), *parameter.get("enum", [])] if isinstance(g, str) and g}
+
+
+async def release_catalog(gateway, namespaces, errors, *, selected=False, include_runs=True):
     """Derive capabilities and group ownership from viewer-readable tenant pipelines."""
     semaphore = asyncio.Semaphore(4)
 
     async def load(namespace):
         async with semaphore:
-            try:
-                pipeline = await gateway.pipeline(namespace, "release-from-fbc")
-            except UpstreamError as error:
-                if error.status == 404 or (error.status == 403 and not selected):
-                    return None
-                if error.status in (401, 403):
-                    raise
-                errors.append(f"{namespace}: release pipeline is unavailable")
+            groups = await release_pipeline_groups(gateway, namespace, errors, selected=selected)
+            if groups is None:
                 return None
-            except (httpx.RequestError, OSError, ValueError):
-                errors.append(f"{namespace}: release pipeline is unavailable")
-                return None
-            parameter = next((p for p in pipeline.get("spec", {}).get("params", []) if p.get("name") == "group"), {})
-            groups = {g for g in [parameter.get("default"), *parameter.get("enum", [])] if isinstance(g, str) and g}
-            runs = await preparation_runs(gateway, errors, namespace)
+            runs = await preparation_runs(gateway, errors, namespace) if include_runs else []
             return {"namespace": namespace, "groups": groups, "runs": runs}
 
     return [tenant for tenant in await asyncio.gather(*(load(ns) for ns in namespaces)) if tenant]
@@ -367,9 +373,13 @@ def mr_view(reader, mr):
     }
 
 
-async def discover_releases(reader, days, errors, owners):
+DISCOVERY_LIMIT_WARNING = "MR discovery is limited to 300 records per query; some history may be missing"
+
+
+async def discover_shipments(reader, days, errors, owners):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     mrs = {}
+    truncation = {}
     for params in ({"state": "opened"}, {"state": "all", "updated_after": cutoff}):
         data, truncated = await reader.pages(
             f"{reader.project_path}/merge_requests",
@@ -384,60 +394,85 @@ async def discover_releases(reader, days, errors, owners):
         )
         mrs.update((mr["iid"], mr) for mr in data)
         if truncated:
-            errors.append("MR discovery is limited to 300 records per query; some history may be missing")
+            truncation[params["state"]] = data[-1].get("updated_at", "") if data else ""
+
     semaphore = asyncio.Semaphore(6)
 
     async def load(summary):
         async with semaphore:
             try:
-                # Verified paths and viewer-readable pipeline groups establish tenant membership.
                 records = await shipment_records(reader, summary, owners)
                 if not records or not all(record["group"] in owners for record in records):
-                    return []
+                    return None
                 mr = await reader.object(f"{reader.project_path}/merge_requests/{int(summary['iid'])}")
                 if mr.get("sha") != summary.get("sha"):
                     records = await shipment_records(reader, mr, owners)
-                creator = creator_run(mr.get("description"))
-                records = scoped_shipments(records, owners, creator)
                 if not records:
-                    return []
+                    return None
                 head = mr.get("head_pipeline")
-                current = await pipeline_is_current(reader, mr, head) if head else False
-                identities = sorted({(file["namespace"], file["group"], file["assembly"]) for file in records})
-                return [
-                    {
-                        "id": f"mr:{mr['project_id']}:{mr['iid']}:{namespace}:{group}:{assembly}",
-                        "namespace": namespace,
-                        "group": group,
-                        "assembly": assembly,
-                        "updated": mr.get("updated_at"),
-                        "mr": mr_view(reader, mr),
-                        "creator": creator,
-                        "shipments": [
-                            r
-                            for r in records
-                            if (r["namespace"], r["group"], r["assembly"]) == (namespace, group, assembly)
-                        ],
-                        "ci": {
-                            "status": ci_status(head.get("status")),
-                            "current": current,
-                            "url": reader.safe_url(head.get("web_url")),
-                            "id": head.get("id"),
-                        }
-                        if head
-                        else None,
-                        "testMode": "<!-- release-from-fbc-test-mode -->" in (mr.get("description") or ""),
-                        "dryRun": False,
-                        "issues": [],
+                return {
+                    "projectId": mr["project_id"],
+                    "updated": mr.get("updated_at"),
+                    "mr": mr_view(reader, mr),
+                    "creator": creator_run(mr.get("description")),
+                    "shipments": records,
+                    "ci": {
+                        "status": ci_status(head.get("status")),
+                        "current": await pipeline_is_current(reader, mr, head),
+                        "url": reader.safe_url(head.get("web_url")),
+                        "id": head.get("id"),
                     }
-                    for namespace, group, assembly in identities
-                ]
+                    if head
+                    else None,
+                    "testMode": "<!-- release-from-fbc-test-mode -->" in (mr.get("description") or ""),
+                }
             except GitLabReadError as error:
                 errors.append(f"MR !{summary['iid']}: {error}")
-                return []
+                return None
 
-    groups = await asyncio.gather(*(load(mr) for mr in mrs.values()))
-    return [release for group in groups for release in group]
+    shipments = await asyncio.gather(*(load(mr) for mr in mrs.values()))
+    return {"shipments": [item for item in shipments if item is not None], "truncation": truncation}
+
+
+def scoped_releases(snapshot, owners, errors, *, cutoff=None):
+    truncation = snapshot["truncation"]
+    oldest = truncation.get("all")
+    if "opened" in truncation or ("all" in truncation and (not cutoff or not oldest or oldest >= cutoff)):
+        errors.append(DISCOVERY_LIMIT_WARNING)
+    releases = []
+    for item in snapshot["shipments"]:
+        if cutoff and item["mr"]["state"] != "opened" and (item["updated"] or "") < cutoff:
+            continue
+        # Validate ownership for the entire MR before returning any of its rows.
+        records = scoped_shipments(item["shipments"], owners, item["creator"])
+        identities = sorted({(record["namespace"], record["group"], record["assembly"]) for record in records})
+        for namespace, group, assembly in identities:
+            releases.append(
+                {
+                    "id": f"mr:{item['projectId']}:{item['mr']['iid']}:{namespace}:{group}:{assembly}",
+                    "namespace": namespace,
+                    "group": group,
+                    "assembly": assembly,
+                    "updated": item["updated"],
+                    "mr": item["mr"],
+                    "creator": item["creator"],
+                    "shipments": [
+                        record
+                        for record in records
+                        if (record["namespace"], record["group"], record["assembly"]) == (namespace, group, assembly)
+                    ],
+                    "ci": item["ci"],
+                    "testMode": item["testMode"],
+                    "dryRun": False,
+                    "issues": [],
+                }
+            )
+    return releases
+
+
+async def discover_releases(reader, days, errors, owners):
+    snapshot = await discover_shipments(reader, days, errors, owners)
+    return scoped_releases(snapshot, owners, errors)
 
 
 def job_view(reader, job, environment=None):

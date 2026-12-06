@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, patch
 
 import asyncpg
 from pipeline_ui.health_shared import COLLECTOR_LOCK, SharedHealthCache, serialize
+from pipeline_ui.release_cache import GITLAB_KEY, SharedReleaseCache
 
 
 class SnapshotLimitTests(unittest.TestCase):
@@ -19,7 +20,7 @@ class SnapshotLimitTests(unittest.TestCase):
 class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.cache = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
-        await self.cache.pool.execute("DROP TABLE IF EXISTS health_snapshots")
+        await self.cache.pool.execute("DROP TABLE IF EXISTS build_health_snapshots, release_health_snapshots")
         await self.cache.initialize()
         self.reader = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
         self.collect = AsyncMock(return_value={"tenant": {"items": [], "errors": []}})
@@ -29,7 +30,7 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
         await self.cache.close()
 
     async def refresh(self):
-        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=NULL, requested=true")
+        await self.cache.pool.execute("UPDATE build_health_snapshots SET attempted_at=NULL, requested=true")
         async with self.cache.pool.acquire() as connection:
             await self.cache.collect_once(connection, self.collect)
 
@@ -46,33 +47,34 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
             (first["rows"], first["updatedAt"], first["generation"]),
         )
         self.assertTrue(await self.reader.is_ready())
+        self.assertEqual((await self.reader.read(("tenant",))).metadata(("tenant",))["refreshIntervalSeconds"], 60)
 
     async def test_startup_refresh_queues_idle_tenants_without_discarding_snapshots(self):
         await self.refresh()
-        await self.cache.pool.execute("UPDATE health_snapshots SET last_used=NULL")
+        await self.cache.pool.execute("UPDATE build_health_snapshots SET last_used=NULL")
         await self.cache.initialize(refresh_on_start=True)
         existing = (await self.reader.read(("tenant",))).entries["tenant"]
         self.assertEqual(existing["generation"], 1)
-        self.assertTrue(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
+        self.assertTrue(await self.cache.pool.fetchval("SELECT requested FROM build_health_snapshots"))
         async with self.cache.pool.acquire() as connection:
             await self.cache.collect_once(connection, self.collect)
             self.assertEqual(self.collect.await_count, 1)
-            await connection.execute("UPDATE health_snapshots SET attempted_at=now()-interval '31 seconds'")
+            await connection.execute("UPDATE build_health_snapshots SET attempted_at=now()-interval '61 seconds'")
             await self.cache.collect_once(connection, self.collect)
         updated = (await self.reader.read(("tenant",))).entries["tenant"]
         self.assertEqual(updated["generation"], 2)
-        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
+        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM build_health_snapshots"))
 
     async def test_repeated_refreshes_replace_rows_and_remove_unconfigured_tenants(self):
         for _ in range(40):
             await self.refresh()
         record = await self.cache.pool.fetchrow(
-            "SELECT count(*) AS rows, max(generation) AS generation FROM health_snapshots"
+            "SELECT count(*) AS rows, max(generation) AS generation FROM build_health_snapshots"
         )
         self.assertEqual((record["rows"], record["generation"]), (1, 40))
-        await self.cache.pool.execute("INSERT INTO health_snapshots(namespace) VALUES('removed-tenant')")
+        await self.cache.pool.execute("INSERT INTO build_health_snapshots(namespace) VALUES('removed-tenant')")
         await self.cache.initialize()
-        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots"), 1)
+        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM build_health_snapshots"), 1)
 
     async def test_failed_oversized_and_over_budget_updates_retain_previous_snapshot(self):
         await self.refresh()
@@ -95,18 +97,28 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_cross_replica_requests_coalesce_and_idle_tenants_pause(self):
         await self.refresh()
         await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(20)))
-        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots WHERE requested"), 0)
-        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=now()-interval '31 seconds'")
+        self.assertEqual(
+            await self.cache.pool.fetchval("SELECT count(*) FROM build_health_snapshots WHERE requested"), 0
+        )
+        await self.cache.pool.execute("UPDATE build_health_snapshots SET attempted_at=now()-interval '31 seconds'")
+        await self.reader.request(("tenant",), force=True)
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM build_health_snapshots"))
+        self.assertEqual(self.collect.await_count, 1)
+        await self.cache.pool.execute("UPDATE build_health_snapshots SET attempted_at=now()-interval '61 seconds'")
         await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(20)))
-        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots WHERE requested"), 1)
+        self.assertEqual(
+            await self.cache.pool.fetchval("SELECT count(*) FROM build_health_snapshots WHERE requested"), 1
+        )
         async with self.cache.pool.acquire() as connection:
             await self.cache.collect_once(connection, self.collect)
             await self.cache.collect_once(connection, self.collect)
         self.assertEqual(self.collect.await_count, 2)
         await self.reader.request(("tenant",), force=True)
-        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
+        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM build_health_snapshots"))
         await self.cache.pool.execute(
-            "UPDATE health_snapshots SET attempted_at=now()-interval '1 hour', last_used=now()-interval '1 hour'"
+            "UPDATE build_health_snapshots SET attempted_at=now()-interval '1 hour', last_used=now()-interval '1 hour'"
         )
         async with self.cache.pool.acquire() as connection:
             await self.cache.collect_once(connection, self.collect)
@@ -130,29 +142,41 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
             try:
                 await asyncio.wait_for(started.wait(), timeout=10)
                 await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(10)))
-                self.assertFalse(await self.reader.pool.fetchval("SELECT requested FROM health_snapshots"))
-                self.assertTrue(await self.reader.pool.fetchval("SELECT refreshing FROM health_snapshots"))
+                self.assertFalse(await self.reader.pool.fetchval("SELECT requested FROM build_health_snapshots"))
+                self.assertTrue(await self.reader.pool.fetchval("SELECT refreshing FROM build_health_snapshots"))
             finally:
                 release.set()
                 await task
-        self.assertEqual(await self.cache.pool.fetchval("SELECT generation FROM health_snapshots"), 1)
+        self.assertEqual(await self.cache.pool.fetchval("SELECT generation FROM build_health_snapshots"), 1)
 
-    async def test_startup_migrates_the_initial_smaller_limit(self):
-        await self.cache.pool.execute(
-            "ALTER TABLE health_snapshots DROP CONSTRAINT health_snapshots_payload_check; "
-            "ALTER TABLE health_snapshots ADD CONSTRAINT health_snapshots_payload_check "
-            "CHECK (octet_length(payload) <= 4194304)"
+    async def test_failed_gitlab_refresh_preserves_release_rows_and_build_can_publish(self):
+        release = await SharedReleaseCache.connect(("tenant", GITLAB_KEY), os.environ["HEALTH_TEST_DATABASE_URL"])
+        self.addAsyncCleanup(release.close)
+        await release.initialize()
+        release_data = {"shipments": [], "truncation": {}}
+        collect = AsyncMock(
+            return_value={
+                GITLAB_KEY: {"items": release_data, "errors": []},
+                "tenant": {"items": ["prepared"], "errors": []},
+            }
         )
-        await self.cache.initialize()
-        await self.cache.pool.execute("UPDATE health_snapshots SET payload=repeat('x', 8388608)::bytea")
-        self.assertEqual(
-            await self.cache.pool.fetchval("SELECT octet_length(payload) FROM health_snapshots"), 8 * 1024 * 1024
-        )
+        async with release.pool.acquire() as connection:
+            await release.collect_once(connection, collect)
+            await connection.execute("UPDATE release_health_snapshots SET attempted_at=NULL, requested=true")
+            collect.return_value[GITLAB_KEY] = {"items": {}, "errors": ["GitLab unavailable"]}
+            with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
+                await asyncio.gather(release.collect_once(connection, collect), self.refresh())
+        view = await release.read(("tenant", GITLAB_KEY))
+        self.assertEqual(view.entries[GITLAB_KEY]["generation"], 1)
+        self.assertEqual(view.entries[GITLAB_KEY]["data"], release_data)
+        self.assertTrue(view.metadata(("tenant", GITLAB_KEY))["stale"])
+        self.assertEqual(view.entries["tenant"]["generation"], 2)
+        self.assertEqual((await self.reader.read(("tenant",))).entries["tenant"]["generation"], 1)
 
     async def test_database_also_enforces_payload_limit(self):
         with self.assertRaises(asyncpg.CheckViolationError):
-            await self.cache.pool.execute("UPDATE health_snapshots SET payload=repeat('x', 16777217)::bytea")
-        self.assertIsNone(await self.cache.pool.fetchval("SELECT payload FROM health_snapshots"))
+            await self.cache.pool.execute("UPDATE build_health_snapshots SET payload=repeat('x', 16777217)::bytea")
+        self.assertIsNone(await self.cache.pool.fetchval("SELECT payload FROM build_health_snapshots"))
 
     async def test_only_one_collector_can_hold_the_lock(self):
         async with self.cache.pool.acquire() as connection:
