@@ -180,7 +180,7 @@ export default function PipelineHealth({ namespace, request }) {
   const toggle = (key) => setExpanded((previous) => { const next = new Set(previous); next.has(key) ? next.delete(key) : next.add(key); return next; });
   const expand = (key) => setExpanded((previous) => new Set([...previous, key]));
   return <FilterNamespace.Provider value={namespace}>
-    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} /></div>
+    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Build status</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} /></div>
     <div className="toolbar">
       <input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} />
       <select aria-label="Last completed E2E status" value={e2eStatus} onChange={(event) => setE2eStatus(event.target.value)}>
