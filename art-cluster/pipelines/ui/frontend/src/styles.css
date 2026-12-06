@@ -253,7 +253,7 @@ button { cursor: pointer; }
 .health-chevron { width: 12px; color: var(--ui-muted); transform: rotate(-90deg); }
 .health-chevron.expanded { transform: rotate(0); }
 .health-subline { display: block; margin-top: 7px; color: var(--ui-muted); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
-.health-symbol { display: inline-block; margin-right: 5px; }
+.health-symbol { display: inline-block; margin-right: 5px; font-size: .85em; }
 .health-rail { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .health-rail-node { display: inline-flex; align-items: center; white-space: nowrap; background: transparent; border: 0; padding: 5px 0; color: var(--ui-muted); font-size: 13.75px; }
 .health-rail-node.health-succeeded { color: #216e43; }
@@ -284,6 +284,8 @@ button { cursor: pointer; }
 .health-target .pf-v6-c-label { font-size: 11.5px; }
 .health-history { margin-top: 16px; color: var(--ui-body); font-size: 13px; }
 .health-history summary { cursor: pointer; padding: 5px 0; }
+.health-show-more.pf-v6-c-button { margin-top: 12px; padding: 4px 10px; border-radius: 4px; font-size: 12px; line-height: 1.5; }
+.health-show-more .pf-v6-c-spinner { width: 12px; height: 12px; }
 .health-attempt { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 9px 0; }
 .health-attempt a { overflow-wrap: anywhere; }
 .health-attempt > span:last-child { color: var(--ui-muted); font-size: 12.5px; }

@@ -3,11 +3,14 @@
 import base64
 import json
 from collections import defaultdict
+from itertools import chain as chain_versions
 
 from .messages import lp_rebase_warning
 
 PIPELINES = ("layered-products-scan", "build-layered-products", "olm-bundle-konflux", "build-fbc")
 LABEL_PREFIX = "art.openshift.io/"
+TRIGGER_ANNOTATIONS = tuple(f"{LABEL_PREFIX}triggered-{name}" for name in PIPELINES[1:])
+TRIGGER_PREFIXES = tuple(f"{key}-" for key in TRIGGER_ANNOTATIONS)
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -49,10 +52,7 @@ def health_run(run: dict, summary: dict) -> dict:
             {
                 value
                 for key, value in annotations.items()
-                if any(
-                    key == f"{LABEL_PREFIX}triggered-{name}" or key.startswith(f"{LABEL_PREFIX}triggered-{name}-")
-                    for name in PIPELINES[1:]
-                )
+                if key in TRIGGER_ANNOTATIONS or key.startswith(TRIGGER_PREFIXES)
             }
         ),
         "dryRun": str(params.get("dry-run", "false")).lower() == "true",
@@ -298,25 +298,18 @@ def build_health(
                 current = item
             if before is None or order(root) < before:
                 meaningful.append(item)
-            completed_versions = [item]
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
             if last_completed is None or last_successful is None:
-                completed_versions.extend(chain(item["root"], before=timestamp) for timestamp in retry_times)
-            if last_completed is None:
-                last_completed = next(
-                    (
-                        version
-                        for version in completed_versions
-                        if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning")
-                    ),
-                    None,
-                )
-            if last_successful is None:
-                last_successful = next(
-                    (version for version in completed_versions if version["status"] == "Succeeded"), None
-                )
+                versions = chain_versions((item,), (chain(item["root"], before=timestamp) for timestamp in retry_times))
+                for version in versions:
+                    if last_completed is None and version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning"):
+                        last_completed = version
+                    if last_successful is None and version["status"] == "Succeeded":
+                        last_successful = version
+                    if last_completed and last_successful:
+                        break
             if len(meaningful) > history_limit and last_completed and last_successful:
                 break
         health = last_completed["status"] if last_completed else "Unknown"

@@ -96,7 +96,7 @@ export function ChainHistory({ item, request }) {
   return <div className="health-history">
     {chains.map((chain) => <div key={chain.root.uid} className="health-earlier-chain"><HealthStatus status={chain.status} /><ChainDetails chain={chain} /></div>)}
     {error && <Alert variant="warning" title={error} isInline className="notice" />}
-    {nextCursor && <Button variant="secondary" isLoading={loading} isDisabled={loading} onClick={showMore}>Show more chains</Button>}
+    {nextCursor && <Button variant="secondary" size="sm" className="health-show-more" isLoading={loading} isDisabled={loading} onClick={showMore}>Show more chains</Button>}
   </div>;
 }
 

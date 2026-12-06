@@ -77,9 +77,11 @@ class ResultsPaginationTests(unittest.IsolatedAsyncioTestCase):
                 "art-test-tenant",
                 filter_text="data_type == PIPELINE_RUN",
                 fields=("metadata.name", "metadata.uid"),
+                page_size=5000,
             )
         ]
         self.assertEqual(len(runs), 2)
+        self.assertTrue(all(request.url.params["page_size"] == "5000" for request in self.requests))
         self.assertEqual(
             self.requests[0].url.params["fields"],
             "records.data.value.metadata.name,records.data.value.metadata.uid,next_page_token",

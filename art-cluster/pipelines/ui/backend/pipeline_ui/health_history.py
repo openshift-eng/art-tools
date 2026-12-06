@@ -42,30 +42,39 @@ def source_error(errors, namespace, source, error):
 async def load_namespace_health(gateway, namespace, errors, summarize, *, group=None, before=None):
     scans = {}
     live = {}
-    try:
-        scan_filter = SCAN_FILTER
-        if group:
-            scan_filter += f" && (data.metadata.labels['art.openshift.io/group'] == {json.dumps(group)} || !data.metadata.labels.contains('art.openshift.io/group'))"
-        async for _record, raw in gateway.list_records(namespace, filter_text=scan_filter, fields=HEALTH_FIELDS):
-            summary = summarize(raw, "archive")
-            if summary["uid"] and summary["pipeline"] == PIPELINES[0]:
-                scans[summary["uid"]] = summary
-    except (UpstreamError, httpx.RequestError) as error:
-        source_error(errors, namespace, "archive", error)
-    try:
-        async for raw in gateway.list_kube(namespace, "pipelineruns"):
-            summary = summarize(raw, "live")
-            if summary["uid"] and summary["pipeline"] in PIPELINES:
-                live[summary["uid"]] = summary
-                if summary["pipeline"] == PIPELINES[0]:
+
+    async def read_scans():
+        try:
+            scan_filter = SCAN_FILTER
+            if group:
+                scan_filter += f" && (data.metadata.labels['art.openshift.io/group'] == {json.dumps(group)} || !data.metadata.labels.contains('art.openshift.io/group'))"
+            async for _record, raw in gateway.list_records(
+                namespace, filter_text=scan_filter, fields=HEALTH_FIELDS, page_size=5000
+            ):
+                summary = summarize(raw, "archive")
+                if summary["uid"] and summary["pipeline"] == PIPELINES[0]:
                     scans[summary["uid"]] = summary
-    except (UpstreamError, httpx.RequestError) as error:
-        source_error(errors, namespace, "live", error)
+        except (UpstreamError, httpx.RequestError) as error:
+            source_error(errors, namespace, "archive", error)
+
+    async def read_live():
+        try:
+            async for raw in gateway.list_kube(namespace, "pipelineruns"):
+                summary = summarize(raw, "live")
+                if summary["uid"] and summary["pipeline"] in PIPELINES:
+                    live[summary["uid"]] = summary
+        except (UpstreamError, httpx.RequestError) as error:
+            source_error(errors, namespace, "live", error)
+
+    await asyncio.gather(read_scans(), read_live())
+    # Apply live scans after both reads so completion order cannot restore an
+    # older archived snapshot over the current run state.
+    scans.update({uid: run for uid, run in live.items() if run["pipeline"] == PIPELINES[0]})
     groups = sorted({run["group"] for run in scans.values() if run["group"] and run["assembly"] == "stream"})
     if group:
         groups = [name for name in groups if name == group]
     # Bound database query concurrency when a tenant has many product groups.
-    semaphore = asyncio.Semaphore(4)
+    semaphore = asyncio.Semaphore(8)
 
     async def load(name):
         async with semaphore:
@@ -173,6 +182,7 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
         if missing and not failed:
             attempted.update(missing)
             references = sorted(missing)
+            queries = []
             for offset in range(0, len(references), 100):
                 batch = references[offset : offset + 100]
                 clauses = [
@@ -180,7 +190,8 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
                     for field in ("uid", "name")
                     if any(kind == field for kind, _value in batch)
                 ]
-                await fetch(f"{group_filter} && ({' || '.join(clauses)})")
+                queries.append(f"{group_filter} && ({' || '.join(clauses)})")
+            await asyncio.gather(*(fetch(query) for query in queries))
             loaded.update({uid: run for uid, run in live.items() if uid in loaded})
         earliest = min((run["created"] or "" for run in loaded.values()), default=cutoff)
         if legacy_recovery:

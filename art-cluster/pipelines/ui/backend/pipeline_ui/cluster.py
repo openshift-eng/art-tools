@@ -126,10 +126,21 @@ class Gateway:
             if not token:
                 return
 
-    async def list_records(self, namespace: str, *, filter_text: str, fields: tuple[str, ...] = ()):
+    async def list_records(
+        self,
+        namespace: str,
+        *,
+        filter_text: str,
+        fields: tuple[str, ...] = (),
+        page_size: int | None = None,
+    ):
         token = ""
         while True:
-            params = {"filter": filter_text, "page_size": RESULTS_PAGE_SIZE, "order_by": "create_time desc"}
+            params = {
+                "filter": filter_text,
+                "page_size": RESULTS_PAGE_SIZE if page_size is None else page_size,
+                "order_by": "create_time desc",
+            }
             if fields:
                 params["fields"] = ",".join(f"records.data.value.{field}" for field in fields) + ",next_page_token"
             if token:

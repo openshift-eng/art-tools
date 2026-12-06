@@ -1,10 +1,11 @@
+import asyncio
 import base64
 import json
 import unittest
 from unittest.mock import MagicMock
 
 from pipeline_ui.health import PIPELINES, build_health
-from pipeline_ui.health_history import HEALTH_FIELDS, load_group_health
+from pipeline_ui.health_history import HEALTH_FIELDS, load_group_health, load_namespace_health
 from tests.test_health import complete_chain, items, run
 
 
@@ -52,6 +53,68 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         page, _ = await self.load(chains, [sum(chains[6:], []), sum(chains[2:6], [])], before=cursor)
         self.assertEqual([entry["root"]["name"] for entry in page["history"]], ["7-scan", "6-scan"])
         self.assertEqual(page["health"], result["health"])
+
+    async def test_scan_and_live_reads_overlap_and_live_wins_when_archive_finishes_last(self):
+        live_started = asyncio.Event()
+        archived = run("scan", PIPELINES[0], status="Running", completed=None)
+        current = {**archived, "status": "Succeeded", "source": "live"}
+        gateway = MagicMock()
+
+        async def records(_namespace, **kwargs):
+            if kwargs.get("page_size") == 5000:
+                await live_started.wait()
+                yield None, archived
+
+        async def live_runs(*_args):
+            live_started.set()
+            yield current
+
+        gateway.list_records.side_effect = records
+        gateway.list_kube.side_effect = live_runs
+        result = await asyncio.wait_for(
+            load_namespace_health(
+                gateway,
+                "art-acm-tenant",
+                [],
+                lambda raw, _source: raw,
+            ),
+            timeout=1,
+        )
+        self.assertEqual(result[0]["latestScan"], current)
+
+    async def test_independent_dependency_batches_are_requested_concurrently(self):
+        chain = self.chains(1)[0]
+        chain[0]["triggered"] = [f"missing-target-{index}" for index in range(110)]
+        both_started = asyncio.Event()
+        started = 0
+        gateway = MagicMock()
+
+        async def records(_namespace, *, filter_text, fields):
+            nonlocal started
+            if 'timestamp(' in filter_text:
+                for value in chain:
+                    yield None, value
+            else:
+                started += 1
+                if started == 2:
+                    both_started.set()
+                await both_started.wait()
+
+        gateway.list_records.side_effect = records
+        result = await asyncio.wait_for(
+            load_group_health(
+                gateway,
+                "art-acm-tenant",
+                "acm-2.15",
+                {chain[0]["uid"]: chain[0]},
+                {},
+                [],
+                lambda raw, _source: raw,
+            ),
+            timeout=1,
+        )
+        self.assertEqual(started, 2)
+        self.assertNotEqual(result["health"], "Succeeded")
 
     async def test_completed_health_older_than_two_active_chains_is_retained(self):
         chains = self.chains(6)
