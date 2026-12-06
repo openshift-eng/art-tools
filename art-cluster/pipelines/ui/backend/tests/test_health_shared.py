@@ -1,0 +1,112 @@
+import asyncio
+import os
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import asyncpg
+from pipeline_ui.health_shared import COLLECTOR_LOCK, SharedHealthCache, serialize
+
+
+class SnapshotLimitTests(unittest.TestCase):
+    def test_oversize_and_invalid_json_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "4 MiB"):
+            serialize(["x" * (4 * 1024 * 1024)])
+        with self.assertRaises(ValueError):
+            serialize([float("nan")])
+
+
+@unittest.skipUnless(os.getenv("HEALTH_TEST_DATABASE_URL"), "Requires a disposable PostgreSQL test database")
+class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.cache = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
+        await self.cache.pool.execute("DROP TABLE IF EXISTS health_snapshots")
+        await self.cache.initialize()
+        self.reader = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
+        self.collect = AsyncMock(return_value={"tenant": {"items": [], "errors": []}})
+
+    async def asyncTearDown(self):
+        await self.reader.close()
+        await self.cache.close()
+
+    async def refresh(self):
+        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=NULL, requested=true")
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+
+    async def test_independent_readers_share_snapshots_and_survive_reconnect(self):
+        self.assertFalse(await self.reader.is_ready())
+        await self.refresh()
+        first = (await self.reader.read(("tenant",))).entries["tenant"]
+        self.assertEqual(first["generation"], 1)
+        await self.reader.close()
+        self.reader = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
+        second = (await self.reader.read(("tenant",))).entries["tenant"]
+        self.assertEqual(
+            (second["rows"], second["updatedAt"], second["generation"]),
+            (first["rows"], first["updatedAt"], first["generation"]),
+        )
+        self.assertTrue(await self.reader.is_ready())
+
+    async def test_repeated_refreshes_replace_rows_and_remove_unconfigured_tenants(self):
+        for _ in range(40):
+            await self.refresh()
+        record = await self.cache.pool.fetchrow(
+            "SELECT count(*) AS rows, max(generation) AS generation FROM health_snapshots"
+        )
+        self.assertEqual((record["rows"], record["generation"]), (1, 40))
+        await self.cache.pool.execute("INSERT INTO health_snapshots(namespace) VALUES('removed-tenant')")
+        await self.cache.initialize()
+        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots"), 1)
+
+    async def test_failed_oversized_and_over_budget_updates_retain_previous_snapshot(self):
+        await self.refresh()
+        for response in (
+            {"items": [], "errors": ["Results unavailable"]},
+            {"items": ["x" * (4 * 1024 * 1024)], "errors": []},
+        ):
+            self.collect.return_value = {"tenant": response}
+            with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
+                await self.refresh()
+            view = await self.reader.read(("tenant",))
+            self.assertEqual(view.entries["tenant"]["generation"], 1)
+            self.assertTrue(view.metadata(("tenant",))["stale"])
+        self.collect.return_value = {"tenant": {"items": [], "errors": []}}
+        with patch("pipeline_ui.health_shared.MAX_DATABASE_BYTES", 1):
+            with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
+                await self.refresh()
+        self.assertEqual((await self.reader.read(("tenant",))).entries["tenant"]["generation"], 1)
+
+    async def test_cross_replica_requests_coalesce_and_idle_tenants_pause(self):
+        await self.refresh()
+        await asyncio.gather(*(self.reader.request(("tenant",), force=True) for _ in range(20)))
+        self.assertEqual(await self.cache.pool.fetchval("SELECT count(*) FROM health_snapshots WHERE requested"), 1)
+        await self.cache.pool.execute("UPDATE health_snapshots SET attempted_at=now()-interval '10 seconds'")
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+            await self.cache.collect_once(connection, self.collect)
+        self.assertEqual(self.collect.await_count, 2)
+        await self.cache.pool.execute(
+            "UPDATE health_snapshots SET attempted_at=now()-interval '1 hour', last_used=now()-interval '1 hour'"
+        )
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+        self.assertEqual(self.collect.await_count, 2)
+        await self.reader.request(("tenant",))
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+        self.assertEqual(self.collect.await_count, 3)
+
+    async def test_database_also_enforces_payload_limit(self):
+        with self.assertRaises(asyncpg.CheckViolationError):
+            await self.cache.pool.execute("UPDATE health_snapshots SET payload=$1", b"x" * (4 * 1024 * 1024 + 1))
+        self.assertIsNone(await self.cache.pool.fetchval("SELECT payload FROM health_snapshots"))
+
+    async def test_only_one_collector_can_hold_the_lock(self):
+        async with self.cache.pool.acquire() as connection:
+            self.assertTrue(await connection.fetchval("SELECT pg_try_advisory_lock($1)", COLLECTOR_LOCK))
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Another health collector"):
+                    await self.reader.run(self.collect)
+                self.collect.assert_not_awaited()
+            finally:
+                await connection.execute("SELECT pg_advisory_unlock($1)", COLLECTOR_LOCK)

@@ -1,0 +1,21 @@
+spec:
+  replicas: 2
+  template:
+    spec:
+      volumes:
+      - name: health-cache-token
+        $patch: delete
+      containers:
+      - name: app
+        image: image-registry.openshift-image-registry.svc:5000/hackspace-ashwin/art-pipelines-ui-releases-live:latest
+        env:
+        - name: HEALTH_CACHE_TOKEN_FILE
+          $patch: delete
+        - name: HEALTH_CACHE_DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: art-health-db
+              key: url
+        volumeMounts:
+        - name: health-cache-token
+          $patch: delete

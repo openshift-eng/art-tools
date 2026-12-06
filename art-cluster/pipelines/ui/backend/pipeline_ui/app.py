@@ -27,6 +27,7 @@ from .gitlab_read import GitLabReader, GitLabReadError, service_token
 from .health import health_order, health_run
 from .health_cache import HealthCache, encode_rows
 from .health_history import load_namespace_health
+from .health_shared import SharedHealthCache
 from .messages import lp_rebase_warning, status_message
 from .rebuild import (
     REBUILT_FROM_ANNOTATION,
@@ -67,30 +68,32 @@ MAX_INCIDENTS_JSON_BYTES = 900 * 1024
 logger = logging.getLogger(__name__)
 
 
+async def collect_health(namespaces):
+    token = Path(os.environ["HEALTH_CACHE_TOKEN_FILE"]).read_text().strip()
+    if not token:
+        raise RuntimeError("The health collector token is empty")
+    async with Gateway(token) as gateway:
+
+        async def collect_namespace(namespace):
+            errors = []
+            items = await load_namespace_health(
+                gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
+            )
+            return namespace, {"items": items, "errors": errors}
+
+        async with asyncio.TaskGroup() as tasks:
+            collected = [tasks.create_task(collect_namespace(namespace)) for namespace in namespaces]
+        return dict(task.result() for task in collected)
+
+
 @asynccontextmanager
 async def lifespan(application):
     cache = None
-    token_file = os.getenv("HEALTH_CACHE_TOKEN_FILE", "")
-    if token_file:
-
-        async def collect(namespaces):
-            token = Path(token_file).read_text().strip()
-            if not token:
-                raise RuntimeError("The health collector token is empty")
-            async with Gateway(token) as gateway:
-
-                async def collect_namespace(namespace):
-                    errors = []
-                    items = await load_namespace_health(
-                        gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
-                    )
-                    return namespace, {"items": items, "errors": errors}
-
-                async with asyncio.TaskGroup() as tasks:
-                    collected = [tasks.create_task(collect_namespace(namespace)) for namespace in namespaces]
-                return dict(task.result() for task in collected)
-
-        cache = HealthCache(NAMESPACES, collect)
+    dsn = os.getenv("HEALTH_CACHE_DATABASE_URL", "")
+    if dsn:
+        cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+    elif os.getenv("HEALTH_CACHE_TOKEN_FILE", ""):
+        cache = HealthCache(NAMESPACES, collect_health)
         cache.start()
     application.state.health_cache = cache
     try:
@@ -360,6 +363,13 @@ async def read_run_summaries(
 
 
 async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
+    store = cache if isinstance(cache, SharedHealthCache) else None
+    if store:
+        try:
+            cache = await store.read(names)
+        except Exception:
+            logger.exception("Shared health cache read failed")
+            raise HTTPException(status_code=503, detail="Shared health cache is temporarily unavailable") from None
     errors = []
     cached_names = []
     snapshots = {}
@@ -423,11 +433,19 @@ async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
         return encode_rows(items)
 
     groups = await asyncio.gather(*(read(namespace) for namespace in names))
+    if store:
+        try:
+            await store.request(cached_names, force=refresh)
+        except Exception:
+            logger.exception("Could not request shared health refresh")
+            cache.failures.update(cached_names)
     cache.request(cached_names, force=refresh)
     rows = sorted((row for group in groups for row in group), key=lambda row: row[0])
     visible = {row[0][2] for row in rows}
     errors = [error for error in errors if selected or error["status"] != 403 or error["namespace"] in visible]
     metadata = cache.metadata(cached_names, snapshots=snapshots) if cached_names else None
+    if store and metadata is not None:
+        metadata["generations"] = {name: snapshot["generation"] for name, snapshot in snapshots.items()}
     body = b'{"items":[' + b",".join(row[1] for row in rows) + b'],"errors":' + json.dumps(errors).encode()
     if metadata is not None:
         body += b',"cache":' + json.dumps(metadata).encode()
@@ -582,7 +600,7 @@ async def health():
 @app.get("/api/ready")
 async def ready(request: Request):
     cache = getattr(request.app.state, "health_cache", None)
-    is_ready = cache is None or cache.ready
+    is_ready = await cache.is_ready() if isinstance(cache, SharedHealthCache) else cache is None or cache.ready
     return JSONResponse({"ready": is_ready}, status_code=200 if is_ready else 503)
 
 

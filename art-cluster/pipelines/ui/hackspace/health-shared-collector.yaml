@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: art-health-collector
+  namespace: hackspace-ashwin
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: art-health-collector
+  template:
+    metadata:
+      labels:
+        app: art-health-collector
+    spec:
+      serviceAccountName: art-pipelines-ui
+      automountServiceAccountToken: false
+      containers:
+      - name: collector
+        image: image-registry.openshift-image-registry.svc:5000/hackspace-ashwin/art-pipelines-ui-releases-live:latest
+        command:
+        - python
+        - -m
+        - pipeline_ui.health_collector
+        envFrom:
+        - configMapRef:
+            name: art-pipelines-ui-config
+        env:
+        - name: HEALTH_CACHE_TOKEN_FILE
+          value: /var/run/health-cache/token
+        - name: KUBE_CA_FILE
+          value: /var/run/secrets/kube-ca/ca.crt
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: RESULTS_PAGE_SIZE
+          value: '1000'
+        - name: HEALTH_CACHE_DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: art-health-db
+              key: url
+        volumeMounts:
+        - mountPath: /var/run/health-cache
+          name: health-cache-token
+          readOnly: true
+        - mountPath: /var/run/secrets/service-ca
+          name: service-ca
+          readOnly: true
+        - mountPath: /var/run/secrets/kube-ca
+          name: kube-ca
+          readOnly: true
+        resources:
+          requests:
+            cpu: 250m
+            memory: 384Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+      volumes:
+      - name: health-cache-token
+        projected:
+          defaultMode: 420
+          sources:
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+      - configMap:
+          defaultMode: 420
+          name: art-pipelines-ui-service-ca
+        name: service-ca
+      - configMap:
+          defaultMode: 420
+          name: kube-root-ca.crt
+        name: kube-ca

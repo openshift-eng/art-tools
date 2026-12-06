@@ -1,0 +1,178 @@
+"""Bounded PostgreSQL health snapshots shared by all UI replicas."""
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from time import monotonic
+
+import asyncpg
+
+from .health_cache import HealthCache, encode_rows
+
+logger = logging.getLogger(__name__)
+MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024
+MAX_DATABASE_BYTES = 512 * 1024 * 1024
+COLLECTOR_LOCK = 4182076301
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS health_snapshots (
+    namespace text PRIMARY KEY,
+    payload bytea CHECK (octet_length(payload) <= 4194304),
+    observed_at timestamptz,
+    generation bigint NOT NULL DEFAULT 0,
+    last_used timestamptz,
+    requested boolean NOT NULL DEFAULT false,
+    attempted_at timestamptz,
+    refreshing boolean NOT NULL DEFAULT false,
+    failed boolean NOT NULL DEFAULT false
+) WITH (autovacuum_vacuum_threshold=1, autovacuum_vacuum_scale_factor=0.01,
+        toast.autovacuum_vacuum_threshold=1, toast.autovacuum_vacuum_scale_factor=0.01);
+"""
+
+
+def serialize(items):
+    payload = json.dumps(items, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+    if len(payload) > MAX_SNAPSHOT_BYTES:
+        raise ValueError("Health snapshot exceeds the 4 MiB tenant limit")
+    return payload
+
+
+class SharedHealthCache:
+    def __init__(self, namespaces, pool):
+        self.namespaces = tuple(namespaces)
+        self.pool = pool
+
+    @classmethod
+    async def connect(cls, namespaces, dsn):
+        pool = await asyncpg.create_pool(
+            dsn,
+            min_size=1,
+            max_size=3,
+            command_timeout=10,
+            server_settings={"application_name": "pipeline-health", "statement_timeout": "10000"},
+        )
+        return cls(namespaces, pool)
+
+    async def close(self):
+        await self.pool.close()
+
+    async def initialize(self):
+        async with self.pool.acquire() as connection:
+            async with connection.transaction():
+                await connection.execute(SCHEMA)
+                # Retention is exactly one row per configured namespace. Refresh
+                # requests live in that row, so no queue or history can accumulate.
+                await connection.execute(
+                    "DELETE FROM health_snapshots WHERE NOT (namespace = ANY($1::text[]))", list(self.namespaces)
+                )
+                await connection.executemany(
+                    "INSERT INTO health_snapshots(namespace) VALUES($1) ON CONFLICT DO NOTHING",
+                    [(name,) for name in self.namespaces],
+                )
+                await connection.execute("UPDATE health_snapshots SET refreshing=false")
+
+    async def is_ready(self):
+        try:
+            count = await self.pool.fetchval(
+                "SELECT count(*) FROM health_snapshots WHERE namespace=ANY($1::text[]) AND payload IS NOT NULL",
+                list(self.namespaces),
+            )
+            return count == len(self.namespaces)
+        except (asyncpg.PostgresError, OSError, TimeoutError):
+            return False
+
+    async def read(self, namespaces):
+        records = await self.pool.fetch(
+            "SELECT * FROM health_snapshots WHERE namespace=ANY($1::text[])", list(namespaces)
+        )
+        view = HealthCache(namespaces, None)
+        view.pending.clear()
+        wall_now = datetime.now(timezone.utc)
+        for record in records:
+            name = record["namespace"]
+            if record["payload"] is not None:
+                view.entries[name] = {
+                    "rows": encode_rows(json.loads(record["payload"])),
+                    "observed": monotonic() - (wall_now - record["observed_at"]).total_seconds(),
+                    "updatedAt": record["observed_at"].isoformat(),
+                    "generation": record["generation"],
+                }
+            if record["attempted_at"] is not None:
+                view.attempted[name] = monotonic() - (wall_now - record["attempted_at"]).total_seconds()
+            if record["failed"]:
+                view.failures.add(name)
+            if record["refreshing"]:
+                view.refreshing.add(name)
+            if record["requested"]:
+                view.pending.add(name)
+        return view
+
+    async def request(self, namespaces, *, force=False):
+        # Throttle activity writes during polling. A boolean request coalesces
+        # refreshes across replicas, including requests during an active job.
+        await self.pool.execute(
+            """UPDATE health_snapshots SET last_used=clock_timestamp(),
+               requested=requested OR (NOT refreshing AND ($2 OR payload IS NULL
+                   OR attempted_at < clock_timestamp()-interval '30 seconds'))
+               WHERE namespace=ANY($1::text[])
+                 AND ($2 OR last_used IS NULL OR last_used < clock_timestamp()-interval '5 seconds')""",
+            list(namespaces),
+            force,
+        )
+
+    async def collect_once(self, connection, collect):
+        records = await connection.fetch(
+            """UPDATE health_snapshots SET refreshing=true, requested=false, attempted_at=clock_timestamp()
+               WHERE (attempted_at IS NULL OR attempted_at < clock_timestamp()-interval '5 seconds')
+                 AND (requested OR ((payload IS NULL OR last_used > clock_timestamp()-interval '300 seconds')
+                   AND (attempted_at IS NULL OR attempted_at < clock_timestamp()-interval '30 seconds')))
+               RETURNING namespace"""
+        )
+        names = [record["namespace"] for record in records]
+        if not names:
+            return
+        observed = datetime.now(timezone.utc)
+        try:
+            async with asyncio.timeout(180):
+                collected = await collect(tuple(names))
+            for name in names:
+                try:
+                    data = collected[name]
+                    if data["errors"]:
+                        raise ValueError("Incomplete health collection")
+                    payload = serialize(data["items"])
+                    size = await connection.fetchval("SELECT pg_database_size(current_database())")
+                    if size >= MAX_DATABASE_BYTES:
+                        raise ValueError("Health database reached its 512 MiB write budget")
+                    await connection.execute(
+                        """UPDATE health_snapshots SET payload=$2, observed_at=$3,
+                           generation=generation+1, failed=false WHERE namespace=$1""",
+                        name,
+                        payload,
+                        observed,
+                    )
+                except Exception:
+                    logger.exception("Retaining previous health snapshot for %s", name)
+                    await connection.execute("UPDATE health_snapshots SET failed=true WHERE namespace=$1", name)
+        except Exception:
+            logger.exception("Shared health collection failed")
+            await connection.execute("UPDATE health_snapshots SET failed=true WHERE namespace=ANY($1::text[])", names)
+        finally:
+            await connection.execute(
+                "UPDATE health_snapshots SET refreshing=false WHERE namespace=ANY($1::text[])", names
+            )
+
+    async def run(self, collect):
+        # Hold the session lock through collection and publication. Rollouts can
+        # briefly overlap collectors, but only one may read Results or publish.
+        async with self.pool.acquire() as connection:
+            if not await connection.fetchval("SELECT pg_try_advisory_lock($1)", COLLECTOR_LOCK):
+                raise RuntimeError("Another health collector holds the database lock")
+            try:
+                await self.initialize()
+                while True:
+                    await self.collect_once(connection, collect)
+                    await asyncio.sleep(1)
+            finally:
+                await connection.execute("SELECT pg_advisory_unlock($1)", COLLECTOR_LOCK)
