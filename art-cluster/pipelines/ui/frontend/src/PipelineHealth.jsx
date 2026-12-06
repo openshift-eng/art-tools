@@ -203,6 +203,6 @@ export default function PipelineHealth({ namespace, request }) {
         <tr className="health-detail-row" id={detailId} hidden={!expanded.has(key)}><td colSpan="4">{chain ? <ChainDetails chain={chain} /> : <div className="health-scan-only">Latest scan: {item.latestScan.status}. No linked downstream builds observed. <RunLink run={item.latestScan}>Open scan</RunLink></div>}<ChainHistory key={`${key}/${refreshKey}`} item={item} request={request} /></td></tr>
       </React.Fragment>;
     })}</tbody></table></div>}
-    <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 30} seconds while this page is in use.</>} All times use your browser’s local time.</p>
+    <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 60} seconds while this page is in use.</>} All times use your browser’s local time.</p>
   </FilterNamespace.Provider>;
 }

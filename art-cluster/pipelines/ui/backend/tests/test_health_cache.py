@@ -106,7 +106,7 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.sleep(0)
                 self.assertTrue(cache.ready)
-                now[0] = 40
+                now[0] = 61
                 cache.wake.set()
                 await asyncio.sleep(0)
                 await asyncio.sleep(0)
