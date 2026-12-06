@@ -106,3 +106,25 @@ test('a running manual rebuild is shown alongside the last completed failure', a
   assert.match(html, /old-bundle\?uid=old-uid[^>]*>Last failure:/);
   assert.doesNotMatch(html, /Requested by scan/);
 });
+
+test('successful image-only chains label downstream applicability and link to the image build', async () => {
+  const { ChainRail, ChainDetails, Attention } = await healthComponents;
+  const scan = { namespace: 'art-installer-agent-tenant', name: 'scan', uid: 'scan-uid', status: 'Succeeded' };
+  const image = { ...scan, name: 'images', uid: 'images-uid' };
+  const chain = {
+    root: scan, status: 'Succeeded', issues: [], active: [], failures: [],
+    stages: ['layered-products-scan', 'build-layered-products', 'olm-bundle-konflux', 'build-fbc']
+      .map((pipeline, index) => ({ pipeline, runs: [[scan], [image], [], []][index] })),
+  };
+  for (const [operatorStages, label] of [['not-applicable', 'N/A'], ['not-required', 'Not required']]) {
+    const currentChain = { ...chain, operatorStages };
+    const rail = renderToStaticMarkup(createElement(ChainRail, { chain: currentChain }));
+    assert.ok(rail.includes('Bundle (' + label + ')'));
+    assert.ok(rail.includes('FBC (' + label + ')'));
+    const details = renderToStaticMarkup(createElement(ChainDetails, { chain: currentChain }));
+    assert.ok(details.includes(label));
+    const attention = renderToStaticMarkup(createElement(Attention, { item: { currentChain, health: 'Succeeded' } }));
+    assert.match(attention, /Open successful image build/);
+    assert.match(attention, /\/images\?uid=images-uid/);
+  }
+});

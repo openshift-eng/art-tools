@@ -23,6 +23,12 @@ function RecoveryRequest({ run }) {
   return <span className="health-subline">Requested by scan <RunLink run={{ namespace: run.namespace, name: run.recoveryScan }} /></span>;
 }
 
+const operatorStageLabels = {
+  'not-applicable': 'N/A',
+  'not-required': 'Not required',
+  unknown: 'Applicability unknown',
+};
+
 function stageStatus(stage) {
   if (!stage.runs.length) return 'Not started';
   for (const status of ['Failed', 'Cancelled', 'Running', 'Unknown', 'Warning']) {
@@ -34,9 +40,10 @@ function stageStatus(stage) {
 function ChainRail({ chain, onExpand }) {
   if (!chain) return <span className="health-subline">No downstream build chain observed</span>;
   return <div className="health-rail">{chain.stages.map((stage, index) => {
+    const operatorStageLabel = index >= 2 && operatorStageLabels[chain.operatorStages];
     const status = stageStatus(stage);
     const passed = stage.runs.filter((run) => run.status === 'Succeeded').length;
-    const text = <><span className="health-symbol" aria-hidden="true">{symbols[status] || '—'}</span>{stageNames[index]}{index === 3 && stage.runs.length > 0 && ` ${passed}/${stage.runs.length}`}</>;
+    const text = <><span className="health-symbol" aria-hidden="true">{symbols[status] || '—'}</span>{stageNames[index]}{!stage.runs.length && operatorStageLabel && ` (${operatorStageLabel})`}{index === 3 && stage.runs.length > 0 && ` ${passed}/${stage.runs.length}`}</>;
     const className = `health-rail-node health-${status.toLowerCase().replaceAll(' ', '-')}`;
     return <React.Fragment key={stage.pipeline}>
       {index > 0 && <span className="health-arrow" aria-hidden="true">→</span>}
@@ -51,7 +58,7 @@ export function ChainDetails({ chain }) {
     {chain.issues.length > 0 && <Alert variant="warning" title={chain.issues.join('. ')} isInline className="notice" />}
     <div className="health-step-grid">{chain.stages.map((stage, index) => <section className="health-step" key={stage.pipeline} aria-label={stageNames[index]}>
       <div className="health-step-number">STAGE {index + 1}</div><h3>{stageNames[index]}</h3>
-      {stage.runs.length === 0 ? <span className="health-subline">{chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started'}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}<RecoveryRequest run={run} /></div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span><RecoveryRequest run={run} /></div>)}
+      {stage.runs.length === 0 ? <span className="health-subline">{(index >= 2 && operatorStageLabels[chain.operatorStages]) || (chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started')}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}<RecoveryRequest run={run} /></div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span><RecoveryRequest run={run} /></div>)}
     </section>)}</div>
     {chain.recovered && <details className="health-history"><summary>Recovery history · {chain.attempts.length} scan, image, bundle, and FBC attempts</summary><div>{chain.attempts.map((run) => <div className="health-attempt" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span>{run.rebuiltFrom ? 'Retry' : 'Original attempt'} · {date(run.created)}</span></div>)}</div></details>}
   </div>;
@@ -75,7 +82,10 @@ function Attention({ item, onExpand }) {
   </div>;
   if (chain?.active.length) return <><RunLink run={chain.active[0]}>{chain.recovered ? 'View recovering chain' : 'View running stage'}</RunLink><span className="health-subline">{chain.active.length} active {chain.active.length === 1 ? 'run' : 'runs'}</span></>;
   if (chain?.status === 'Warning') return <div className="health-attention">{chain.stages.flatMap((stage) => stage.runs).filter((run) => run.status === 'Warning').map((run) => <RunLink key={run.uid} run={run}>{run.message || 'Images excluded after rebase failure'}</RunLink>)}</div>;
-  if (chain?.status === 'Succeeded') return <RunLink run={chain.stages[3].runs[0]}>Open successful FBC</RunLink>;
+  if (chain?.status === 'Succeeded') {
+    const fbc = chain.stages[3].runs[0];
+    return fbc ? <RunLink run={fbc}>Open successful FBC</RunLink> : <RunLink run={chain.stages[1].runs[0]}>Open successful image build</RunLink>;
+  }
   if (chain) return <button className="health-text-button" type="button" onClick={onExpand}>Inspect incomplete chain</button>;
   return <RunLink run={item.latestScan}>Open latest scan</RunLink>;
 }
@@ -203,6 +213,6 @@ export default function PipelineHealth({ namespace, request }) {
         <tr className="health-detail-row" id={detailId} hidden={!expanded.has(key)}><td colSpan="4">{chain ? <ChainDetails chain={chain} /> : <div className="health-scan-only">Latest scan: {item.latestScan.status}. No linked downstream builds observed. <RunLink run={item.latestScan}>Open scan</RunLink></div>}<ChainHistory key={`${key}/${refreshKey}`} item={item} request={request} /></td></tr>
       </React.Fragment>;
     })}</tbody></table></div>}
-    <p className="health-definition">Green requires a successful scan, image build, bundle build, and every triggered FBC target. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 60} seconds while this page is in use.</>} All times use your browser’s local time.</p>
+    <p className="health-definition">Green requires a successful scan and image build, plus Bundle and every triggered FBC target for products with OLM operators. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 60} seconds while this page is in use.</>} All times use your browser’s local time.</p>
   </FilterNamespace.Provider>;
 }

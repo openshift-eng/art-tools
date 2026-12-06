@@ -119,6 +119,26 @@ class BuildLayeredProductsPipeline:
 
         try:
             records = record_log.get('image_build_konflux', [])
+            if not self.runtime.dry_run and tekton.is_tekton_context():
+                has_operator = any(record.get('has_olm_bundle') == '1' for record in records)
+                # Only a complete, explicit image selection can prove an operand-only build.
+                requested = {name.strip() for name in self.image_list.split(',') if name.strip()}
+                only_operands = (
+                    self.image_build_strategy == BuildStrategy.ONLY
+                    and requested
+                    and requested <= {record.get('name') for record in records}
+                    and all(
+                        record.get('has_olm_bundle') == '0'
+                        and record.get('status') == '0'
+                        and record.get('nvrs') not in (None, '', 'n/a')
+                        for record in records
+                    )
+                )
+                if has_operator or only_operands:
+                    tekton.annotate_current_pipelinerun(
+                        {"art.openshift.io/has-olm-operators": "true" if has_operator else "false"}
+                    )
+
             operator_nvrs = []
             for record in records:
                 if record['has_olm_bundle'] == '1' and record['status'] == '0' and record.get('nvrs', None):
