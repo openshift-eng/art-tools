@@ -1,6 +1,7 @@
 """ART Pipelines UI API and static frontend."""
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -22,7 +23,8 @@ from . import loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
-from .health import build_health, health_run
+from .health import health_run
+from .health_history import load_namespace_health
 from .messages import lp_rebase_warning, status_message
 from .rebuild import (
     REBUILT_FROM_ANNOTATION,
@@ -196,7 +198,7 @@ def check_csrf(request: Request) -> None:
 
 def run_summary(run: dict, source: str) -> dict:
     metadata = run.get("metadata", {})
-    status = run.get("status", {})
+    status = run.get("status") or {}
     condition = (status.get("conditions") or [{}])[0]
     reason = condition.get("reason") or "Unknown"
     if condition.get("status") == "Unknown":
@@ -320,18 +322,61 @@ async def read_run_summaries(
 
 
 @app.get("/api/pipeline-health")
-async def pipeline_health(request: Request, response: Response, namespace: str | None = None):
+async def pipeline_health(
+    request: Request,
+    response: Response,
+    namespace: str | None = None,
+    group: str | None = Query(None, min_length=1, max_length=128),
+    before: str | None = Query(None, max_length=1024),
+):
+    if (group or before) and not namespace:
+        raise HTTPException(status_code=400, detail="Select a namespace for group history")
+    if before and not group:
+        raise HTTPException(status_code=400, detail="Select a group for earlier chains")
+    cursor = None
+    if before:
+        try:
+            values = json.loads(base64.b64decode(before, altchars=b"-_", validate=True))
+            if (
+                not isinstance(values, list)
+                or len(values) != 2
+                or not all(isinstance(value, str) and value for value in values)
+            ):
+                raise ValueError("Invalid cursor")
+            datetime.fromisoformat(values[0].replace("Z", "+00:00"))
+            cursor = tuple(values)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid history cursor") from None
     names = selected_namespaces(namespace)
     errors = []
     async with Gateway(user_token(request)) as gateway:
         groups = await asyncio.gather(
-            *(read_run_summaries(gateway, name, errors, namespace is not None, include_health=True) for name in names)
+            *(
+                load_namespace_health(
+                    gateway,
+                    name,
+                    errors,
+                    lambda run, source: health_run(run, run_summary(run, source)),
+                    group=group,
+                    before=cursor,
+                )
+                for name in names
+            )
         )
     visible = {run["namespace"] for group in groups for run in group}
     errors = [error for error in errors if namespace or error["status"] != 403 or error["namespace"] in visible]
     response.headers["Cache-Control"] = "no-store"
     return {
-        "items": build_health([run for group in groups for run in group], {error["namespace"] for error in errors}),
+        "items": sorted(
+            [item for items in groups for item in items],
+            key=lambda item: (
+                item["health"] != "Failed",
+                not item["active"],
+                item["namespace"],
+                item["group"],
+                item["assembly"],
+            ),
+        ),
         "errors": errors,
     }
 

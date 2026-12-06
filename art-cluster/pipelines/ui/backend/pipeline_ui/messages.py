@@ -16,9 +16,9 @@ def lp_rebase_warning(run):
     """Expose partial LP rebase failures only after a successful execution."""
     if pipeline_name(run) != "build-layered-products":
         return ""
+    conditions = (run.get("status") or {}).get("conditions") or []
     succeeded = any(
-        condition.get("type") == "Succeeded" and condition.get("status") == "True"
-        for condition in run.get("status", {}).get("conditions", [])
+        condition.get("type") == "Succeeded" and condition.get("status") == "True" for condition in conditions
     )
     annotations = run.get("metadata", {}).get("annotations") or {}
     warning = annotations.get("art.openshift.io/rebase-warning")

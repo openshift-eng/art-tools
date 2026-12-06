@@ -1,12 +1,16 @@
 """Reconstruct scan-to-FBC build chains and identify matching scan recoveries."""
 
+import base64
 import json
 from collections import defaultdict
+from itertools import chain as chain_versions
 
 from .messages import lp_rebase_warning
 
 PIPELINES = ("layered-products-scan", "build-layered-products", "olm-bundle-konflux", "build-fbc")
 LABEL_PREFIX = "art.openshift.io/"
+TRIGGER_ANNOTATIONS = tuple(f"{LABEL_PREFIX}triggered-{name}" for name in PIPELINES[1:])
+TRIGGER_PREFIXES = tuple(f"{key}-" for key in TRIGGER_ANNOTATIONS)
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -15,9 +19,8 @@ def health_run(run: dict, summary: dict) -> dict:
     annotations = metadata.get("annotations") or {}
     params = {param["name"]: param.get("value") for param in run.get("spec", {}).get("params", [])}
     operator_nvrs = params.get("operator-nvrs")
-    condition = next(
-        (item for item in run.get("status", {}).get("conditions", []) if item.get("type") == "Succeeded"), {}
-    )
+    conditions = (run.get("status") or {}).get("conditions") or []
+    condition = next((item for item in conditions if item.get("type") == "Succeeded"), {})
     outcome = {"True": "Succeeded", "Unknown": "Running", "False": "Failed"}.get(condition.get("status"), "Unknown")
     if outcome == "Failed" and "cancel" in (condition.get("reason") or "").lower():
         outcome = "Cancelled"
@@ -44,19 +47,24 @@ def health_run(run: dict, summary: dict) -> dict:
             if isinstance(operator_nvrs, str)
             else []
         ),
-        "triggered": [
-            value
-            for key, value in annotations.items()
-            if any(
-                key == f"{LABEL_PREFIX}triggered-{name}" or key.startswith(f"{LABEL_PREFIX}triggered-{name}-")
-                for name in PIPELINES[1:]
-            )
-        ],
+        "triggered": sorted(
+            {
+                value
+                for key, value in annotations.items()
+                if key in TRIGGER_ANNOTATIONS or key.startswith(TRIGGER_PREFIXES)
+            }
+        ),
         "dryRun": str(params.get("dry-run", "false")).lower() == "true",
     }
 
 
-def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None) -> list[dict]:
+def build_health(
+    runs: list[dict],
+    incomplete_namespaces: set[str] | None = None,
+    *,
+    history_limit: int = 10,
+    before: tuple[str, str] | None = None,
+) -> list[dict]:
     """A group is green only when a complete, unambiguous, non-dry-run chain succeeded."""
     incomplete_namespaces = incomplete_namespaces or set()
     runs = [
@@ -192,6 +200,8 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         while pending:
             original = pending.pop()
             related = [item for item in family(original) if before is None or (item["created"] or "") < before]
+            if not related:
+                continue
             effective = related[0]
             downstream_parent = effective
             if effective["pipeline"] == PIPELINES[0] and effective["status"] == "Succeeded" and not effective["dryRun"]:
@@ -275,25 +285,32 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         if not scans:
             continue
         roots = [run for run in scans if not run["rebuiltFrom"] or run["rebuiltFrom"] not in by_uid]
-        chains = [chain(run) for run in roots]
-        meaningful = [
-            item
-            for item in chains
-            if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")
-        ]
-        current = meaningful[0] if meaningful else None
-        completed_versions = []
-        for item in meaningful:
-            completed_versions.append(item)
+        meaningful = []
+        current = None
+        last_completed = None
+        last_successful = None
+        for root in roots:
+            item = chain(root)
+            if not (any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")):
+                continue
+            if current is None:
+                current = item
+            if before is None or order(root) < before:
+                meaningful.append(item)
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            completed_versions.extend(chain(item["root"], before=timestamp) for timestamp in retry_times)
-        last_completed = next(
-            (item for item in completed_versions if item["status"] in ("Succeeded", "Failed", "Cancelled", "Warning")),
-            None,
-        )
-        last_successful = next((item for item in completed_versions if item["status"] == "Succeeded"), None)
+            if last_completed is None or last_successful is None:
+                versions = chain_versions((item,), (chain(item["root"], before=timestamp) for timestamp in retry_times))
+                for version in versions:
+                    if last_completed is None and version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning"):
+                        last_completed = version
+                    if last_successful is None and version["status"] == "Succeeded":
+                        last_successful = version
+                    if last_completed and last_successful:
+                        break
+            if len(meaningful) > history_limit and last_completed and last_successful:
+                break
         health = last_completed["status"] if last_completed else "Unknown"
         if namespace in incomplete_namespaces and health == "Succeeded":
             health = "Unknown"
@@ -307,7 +324,13 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 "currentChain": current,
                 "lastCompletedChain": last_completed,
                 "lastSuccessfulChain": last_successful,
-                "history": meaningful[:10],
+                "history": meaningful[:history_limit],
+                "hasMore": len(meaningful) > history_limit,
+                "nextCursor": base64.urlsafe_b64encode(
+                    json.dumps(order(meaningful[history_limit - 1]["root"])).encode()
+                ).decode()
+                if len(meaningful) > history_limit
+                else None,
                 "incompleteHistory": namespace in incomplete_namespaces,
                 "active": any(run["status"] == "Running" for run in values),
             }
