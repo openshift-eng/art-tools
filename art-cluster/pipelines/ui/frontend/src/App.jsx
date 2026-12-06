@@ -58,12 +58,12 @@ function RunDetailField({ label, children }) {
   return <div className="run-detail-field"><strong>{label}</strong><div>{children ?? '—'}</div></div>;
 }
 
-function MetadataValues({ values, chips = false }) {
-  const entries = Object.entries(values || {}).sort(([left], [right]) => left.localeCompare(right));
+function RunLabels({ labels }) {
+  const entries = Object.entries(labels || {}).sort(([left], [right]) => left.localeCompare(right));
   if (!entries.length) return <span className="muted">None</span>;
-  return <div className={chips ? 'metadata-chips' : 'metadata-rows'}>{entries.map(([key, value]) => chips
-    ? <span className="metadata-chip" key={key}><code>{key}</code><span>=</span><code>{String(value)}</code></span>
-    : <div className="metadata-row" key={key}><code>{key}</code><span>{String(value)}</span></div>)}</div>;
+  return <div className="metadata-chips">{entries.map(([key, value]) =>
+    <span className="metadata-chip" key={key}><code>{key}</code><span>=</span><code>{String(value)}</code></span>
+  )}</div>;
 }
 
 function RunDetails({ run, filterNamespace }) {
@@ -80,8 +80,7 @@ function RunDetails({ run, filterNamespace }) {
       <div className="run-detail-column">
         <RunDetailField label="Name">{run.name}</RunDetailField>
         <RunDetailField label="Namespace">{run.namespace}</RunDetailField>
-        <RunDetailField label="Labels"><MetadataValues values={run.labels} chips /></RunDetailField>
-        <RunDetailField label="Annotations"><MetadataValues values={run.annotations} /></RunDetailField>
+        <RunDetailField label="Labels"><RunLabels labels={run.labels} /></RunDetailField>
         <RunDetailField label="Parent PipelineRun">{parentHref ? <a href={parentHref}>{run.parentPipelineRun}</a> : null}</RunDetailField>
         <RunDetailField label="OpenShift Console"><a href={consoleHref} target="_blank" rel="noopener noreferrer">View in OpenShift Console</a></RunDetailField>
       </div>
