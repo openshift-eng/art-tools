@@ -1301,6 +1301,7 @@ repos:
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
     async def test_run_brew_only_skips_updating_streams(self, mock_konflux_db, move_golang_bugs, mock_kinit):
         """Test brew-only runs skip streams.yml updates because streams use Konflux pullspecs"""
         pipeline = self._make_pipeline(build_system="brew")
@@ -1387,6 +1388,7 @@ repos:
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
     async def test_run_test_assembly_skips_production_operations(self, mock_konflux_db, move_golang_bugs, mock_kinit):
         pipeline = UpdateGolangPipeline(
             runtime=self._make_test_runtime(),
@@ -1422,6 +1424,7 @@ repos:
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
     async def test_run_go_extra_reuses_builder_without_processing_rpm(
         self, mock_konflux_db, move_golang_bugs, mock_kinit
     ):
@@ -1463,6 +1466,7 @@ repos:
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
     async def test_run_go_extra_fails_before_building_when_builder_is_missing(
         self, mock_konflux_db, move_golang_bugs, mock_kinit
     ):
@@ -1498,6 +1502,7 @@ repos:
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
     async def test_run_go_extra_external_rpms_builds_missing_builder(
         self, mock_konflux_db, move_golang_bugs, mock_kinit
     ):
