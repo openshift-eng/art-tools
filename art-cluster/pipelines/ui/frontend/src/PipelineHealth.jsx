@@ -120,6 +120,7 @@ export default function PipelineHealth({ namespace, request }) {
   const [updated, setUpdated] = useState(null);
   const [cache, setCache] = useState(null);
   const [search, setSearch] = useState('');
+  const [e2eStatus, setE2eStatus] = useState('');
   const [expanded, setExpanded] = useState(new Set());
   const [refreshKey, setRefreshKey] = useState(0);
   useEffect(() => { setExpanded(new Set()); setItems([]); setUpdated(null); setCache(null); }, [namespace]);
@@ -155,12 +156,24 @@ export default function PipelineHealth({ namespace, request }) {
     load();
     return () => { active = false; controller.abort(); window.clearTimeout(timer); };
   }, [namespace, request, refreshKey]);
-  const filtered = items.filter((item) => `${item.group} ${item.assembly} ${item.namespace}`.toLowerCase().includes(search.toLowerCase()));
+  const filtered = items.filter((item) =>
+    (!e2eStatus || item.health === e2eStatus) &&
+    `${item.group} ${item.assembly} ${item.namespace}`.toLowerCase().includes(search.toLowerCase())
+  );
   const toggle = (key) => setExpanded((previous) => { const next = new Set(previous); next.has(key) ? next.delete(key) : next.add(key); return next; });
   const expand = (key) => setExpanded((previous) => new Set([...previous, key]));
   return <FilterNamespace.Provider value={namespace}>
     <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} /></div>
-    <div className="toolbar"><input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div></div>
+    <div className="toolbar">
+      <input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} />
+      <select aria-label="Last completed E2E status" value={e2eStatus} onChange={(event) => setE2eStatus(event.target.value)}>
+        <option value="">All E2E statuses</option>
+        <option value="Failed">Failed</option>
+        <option value="Succeeded">Succeeded</option>
+        <option value="Cancelled">Cancelled</option>
+      </select>
+      <div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div>
+    </div>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${[...new Set(warnings.map((item) => item.namespace))].join(', ')}). Health may be incomplete.`} className="notice" />}
     {(loading || cache?.warming) && !items.length ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No scan-rooted build groups match this view.</div> : <div className="table-wrap"><table className="data-table health-table"><thead><tr><th>Group</th><th>Last completed E2E</th><th>Latest build chain</th><th>Attention</th></tr></thead><tbody>{filtered.map((item) => {
