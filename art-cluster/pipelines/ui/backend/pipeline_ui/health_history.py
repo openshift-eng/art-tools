@@ -178,6 +178,7 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
                 clauses = [
                     f"data.metadata.{field} in {json.dumps([value for kind, value in batch if kind == field])}"
                     for field in ("uid", "name")
+                    if any(kind == field for kind, _value in batch)
                 ]
                 await fetch(f"{group_filter} && ({' || '.join(clauses)})")
             loaded.update({uid: run for uid, run in live.items() if uid in loaded})

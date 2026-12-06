@@ -17,7 +17,7 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         queued = iter(pages)
 
         def records(_namespace, *, filter_text, fields):
-            if 'data.metadata.uid in []' in filter_text:
+            if 'data.metadata.name in ' in filter_text and 'data.metadata.uid in ' not in filter_text:
                 return items((None, value) for value in named_records)
             return items((None, value) for value in next(queued))
 
@@ -37,6 +37,7 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(errors, [])
         for call in gateway.list_records.call_args_list:
             self.assertEqual(call.kwargs["fields"], HEALTH_FIELDS)
+            self.assertNotIn("in []", call.kwargs["filter_text"])
         return result, gateway
 
     async def test_only_recent_window_is_fetched_and_history_has_two_chains(self):
