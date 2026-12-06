@@ -47,6 +47,22 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(await self.reader.is_ready())
 
+    async def test_startup_refresh_queues_idle_tenants_without_discarding_snapshots(self):
+        await self.refresh()
+        await self.cache.pool.execute("UPDATE health_snapshots SET last_used=NULL")
+        await self.cache.initialize(refresh_on_start=True)
+        existing = (await self.reader.read(("tenant",))).entries["tenant"]
+        self.assertEqual(existing["generation"], 1)
+        self.assertTrue(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
+        async with self.cache.pool.acquire() as connection:
+            await self.cache.collect_once(connection, self.collect)
+            self.assertEqual(self.collect.await_count, 1)
+            await connection.execute("UPDATE health_snapshots SET attempted_at=now()-interval '31 seconds'")
+            await self.cache.collect_once(connection, self.collect)
+        updated = (await self.reader.read(("tenant",))).entries["tenant"]
+        self.assertEqual(updated["generation"], 2)
+        self.assertFalse(await self.cache.pool.fetchval("SELECT requested FROM health_snapshots"))
+
     async def test_repeated_refreshes_replace_rows_and_remove_unconfigured_tenants(self):
         for _ in range(40):
             await self.refresh()

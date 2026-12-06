@@ -13,13 +13,15 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
     def chains(self, count):
         return [complete_chain(f"{index}-", created=f"2026-10-{index + 1:02d}T10:00:00Z") for index in range(count)]
 
-    async def load(self, chains, pages, *, before=None, live=None, named_records=()):
+    async def load(self, chains, pages, *, before=None, live=None, named_records=(), late_completions=()):
         gateway = MagicMock()
         queued = iter(pages)
 
         def records(_namespace, *, filter_text, fields):
             if 'data.metadata.name in ' in filter_text and 'data.metadata.uid in ' not in filter_text:
                 return items((None, value) for value in named_records)
+            if "has(data.status.completionTime)" in filter_text:
+                return items((None, value) for value in late_completions)
             return items((None, value) for value in next(queued))
 
         gateway.list_records.side_effect = records
@@ -46,7 +48,12 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         result, gateway = await self.load(chains, [sum(chains[-2:], []), sum(chains[-4:-2], [])])
         self.assertEqual([entry["root"]["name"] for entry in result["history"]], ["9-scan", "8-scan"])
         self.assertTrue(result["hasMore"])
-        windows = [call for call in gateway.list_records.call_args_list if 'timestamp(' in call.kwargs['filter_text']]
+        windows = [
+            call
+            for call in gateway.list_records.call_args_list
+            if 'timestamp(' in call.kwargs['filter_text']
+            and "has(data.status.completionTime)" not in call.kwargs['filter_text']
+        ]
         self.assertEqual(len(windows), 2)
         self.assertIn('timestamp("2026-10-09T10:00:00Z")', gateway.list_records.call_args_list[0].kwargs["filter_text"])
         cursor = tuple(json.loads(base64.urlsafe_b64decode(result["nextCursor"])))
@@ -150,6 +157,29 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         result, _ = await self.load(chains, [sum(chains[3:], []) + [retry], [chains[0][-1]], sum(chains[:3], [])])
         expected = build_health(sum(chains, []) + [retry], history_limit=2)[0]
         self.assertEqual(result, expected)
+
+    async def test_late_completion_outside_creation_window_wins_summary_from_either_source(self):
+        for source in ("archive", "live"):
+            with self.subTest(source=source):
+                chains = self.chains(6)
+                late = chains[0][-1]
+                late.update(source=source, status="Failed", completed="2026-10-07T10:00:00Z")
+                result, gateway = await self.load(
+                    chains,
+                    [sum(chains[4:], []), sum(chains[2:4], []), sum(chains[:2], [])],
+                    live={late["uid"]: late} if source == "live" else {},
+                    late_completions=[late] if source == "archive" else [],
+                )
+                self.assertEqual(result, build_health(sum(chains, []), history_limit=2)[0])
+                self.assertEqual(result["health"], "Failed")
+                self.assertEqual(result["currentChain"]["root"]["name"], "0-scan")
+                self.assertEqual([chain["root"]["name"] for chain in result["history"]], ["5-scan", "4-scan"])
+                self.assertTrue(
+                    any(
+                        "data.status.completionTime >= timestamp(" in call.kwargs["filter_text"]
+                        for call in gateway.list_records.call_args_list
+                    )
+                )
 
     async def test_live_state_overrides_archive_snapshot(self):
         chains = self.chains(1)

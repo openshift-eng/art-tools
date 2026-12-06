@@ -18,6 +18,11 @@ function RunLink({ run, children, className = '' }) {
   return <a className={className} href={viewHref({ kind: 'run', ...run, filterNamespace })}>{children || run.name}</a>;
 }
 
+function RecoveryRequest({ run }) {
+  if (!run.recoveryScan) return null;
+  return <span className="health-subline">Requested by scan <RunLink run={{ namespace: run.namespace, name: run.recoveryScan }} /></span>;
+}
+
 function stageStatus(stage) {
   if (!stage.runs.length) return 'Not started';
   for (const status of ['Failed', 'Cancelled', 'Running', 'Unknown', 'Warning']) {
@@ -46,7 +51,7 @@ export function ChainDetails({ chain }) {
     {chain.issues.length > 0 && <Alert variant="warning" title={chain.issues.join('. ')} isInline className="notice" />}
     <div className="health-step-grid">{chain.stages.map((stage, index) => <section className="health-step" key={stage.pipeline} aria-label={stageNames[index]}>
       <div className="health-step-number">STAGE {index + 1}</div><h3>{stageNames[index]}</h3>
-      {stage.runs.length === 0 ? <span className="health-subline">{chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started'}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}</div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span></div>)}
+      {stage.runs.length === 0 ? <span className="health-subline">{chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started'}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}<RecoveryRequest run={run} /></div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span><RecoveryRequest run={run} /></div>)}
     </section>)}</div>
     {chain.recovered && <details className="health-history"><summary>Recovery history · {chain.attempts.length} scan, image, bundle, and FBC attempts</summary><div>{chain.attempts.map((run) => <div className="health-attempt" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span>{run.rebuiltFrom ? 'Retry' : 'Original attempt'} · {date(run.created)}</span></div>)}</div></details>}
   </div>;
@@ -54,8 +59,20 @@ export function ChainDetails({ chain }) {
 
 function Attention({ item, onExpand }) {
   const chain = item.currentChain;
-  const failures = chain?.failures.length ? chain.failures : ['Failed', 'Cancelled'].includes(item.health) ? item.lastCompletedChain?.failures || [] : [];
-  if (failures.length) return <div className="health-attention">{failures.map((run) => <RunLink key={run.uid} run={run} className="health-failure-link">{!chain?.failures.length && 'Last failure: '}{run.pipeline}{run.target && ` · OCP ${run.target}`} {run.status.toLowerCase()}</RunLink>)}{chain?.active.length > 0 && <RunLink run={chain.active[0]}>View current running stage</RunLink>}</div>;
+  const lastFailures = ['Failed', 'Cancelled'].includes(item.health) ? item.lastCompletedChain?.failures || [] : [];
+  const failures = chain?.failures.length ? chain.failures : lastFailures;
+  if (failures.length) return <div className="health-attention">
+    {chain?.active.length > 0 && <RunLink run={chain.active[0]}>View current running stage</RunLink>}
+    {failures.map((run) => {
+      const recovery = run.recoveryScan && (run.pipeline === 'olm-bundle-konflux' ? 'Bundle recovery' :
+        run.pipeline === 'build-fbc' ? `FBC${run.target ? ` target ${run.target}` : ''} recovery` : null);
+      const label = recovery || `${run.pipeline}${run.target ? ` · OCP ${run.target}` : ''}`;
+      return <div key={run.uid}>
+        <RunLink run={run} className="health-failure-link">{!chain?.failures.length && 'Last failure: '}{label} {run.status.toLowerCase()}</RunLink>
+        <RecoveryRequest run={run} />
+      </div>;
+    })}
+  </div>;
   if (chain?.active.length) return <><RunLink run={chain.active[0]}>{chain.recovered ? 'View recovering chain' : 'View running stage'}</RunLink><span className="health-subline">{chain.active.length} active {chain.active.length === 1 ? 'run' : 'runs'}</span></>;
   if (chain?.status === 'Warning') return <div className="health-attention">{chain.stages.flatMap((stage) => stage.runs).filter((run) => run.status === 'Warning').map((run) => <RunLink key={run.uid} run={run}>{run.message || 'Images excluded after rebase failure'}</RunLink>)}</div>;
   if (chain?.status === 'Succeeded') return <RunLink run={chain.stages[3].runs[0]}>Open successful FBC</RunLink>;

@@ -3,7 +3,6 @@
 import base64
 import json
 from collections import defaultdict
-from itertools import chain as chain_versions
 
 from .messages import lp_rebase_warning
 
@@ -15,6 +14,20 @@ TRIGGER_PREFIXES = tuple(f"{key}-" for key in TRIGGER_ANNOTATIONS)
 
 def health_order(item):
     return item["health"] != "Failed", not item["active"], item["namespace"], item["group"], item["assembly"]
+
+
+def completed_order(chain):
+    root = chain["root"]
+    return chain["completed"] or root["created"] or "", root["created"] or "", root["uid"]
+
+
+def activity_order(chain):
+    root = chain["root"]
+    latest = max(
+        [chain["completed"] or "", root["created"] or ""]
+        + [run["created"] or "" for stage in chain["stages"][1:] for run in stage["runs"]]
+    )
+    return bool(chain["active"]), latest, root["created"] or "", root["uid"]
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -199,6 +212,9 @@ def build_health(
         stages = {name: {} for name in PIPELINES}
         attempts = {}
         chain_issues = set()
+        scan_completion = None
+        previous_scan = None
+        scan_attempts = []
         pending = [root]
         visited = set()
         while pending:
@@ -224,6 +240,11 @@ def build_health(
             if downstream_parent["dryRun"]:
                 chain_issues.add("Dry-run execution does not establish E2E health")
             stages[effective["pipeline"]][effective["uid"]] = effective
+            if effective["pipeline"] == PIPELINES[0]:
+                scan_completion = effective["completed"]
+                if downstream_parent["uid"] != effective["uid"]:
+                    previous_scan = downstream_parent
+                    scan_attempts = related
             if effective["pipeline"] == PIPELINES[-1]:
                 continue
             for child in children[downstream_parent["uid"]].values():
@@ -255,6 +276,25 @@ def build_health(
             status = "Incomplete"
         else:
             status = "Scan only"
+        # A scan-only retry contributes a new completion when it repairs the
+        # previous scan and all required stages now pass.
+        if previous_scan is not None and (previous_scan["status"] == "Succeeded" or status != "Succeeded"):
+            scan_completion = previous_scan["completed"]
+            if before and scan_completion and scan_completion >= before:
+                scan_completion = None
+        elif previous_scan is not None:
+            # Keep the first repair in the current streak of successful retries
+            # reusing the same downstream work.
+            for scan in scan_attempts:
+                if scan["uid"] == previous_scan["uid"]:
+                    break
+                completed_at = scan["completed"]
+                if not completed_at or scan["dryRun"] or (before and completed_at >= before):
+                    continue
+                if scan["status"] in ("Failed", "Cancelled") and scan_completion and completed_at <= scan_completion:
+                    break
+                if scan["status"] == "Succeeded" and (not scan_completion or completed_at < scan_completion):
+                    scan_completion = completed_at
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
@@ -268,7 +308,11 @@ def build_health(
         return {
             "root": root,
             "status": status,
-            "completed": max((run["completed"] for run in effective_runs if run["completed"]), default=None),
+            "completed": max(
+                [run["completed"] for run in effective_runs if run["pipeline"] != PIPELINES[0] and run["completed"]]
+                + ([scan_completion] if scan_completion else []),
+                default=None,
+            ),
             "stages": [
                 {"pipeline": name, "runs": sorted(stages[name].values(), key=lambda run: (run["target"], order(run)))}
                 for name in PIPELINES
@@ -295,26 +339,32 @@ def build_health(
         last_successful = None
         for root in roots:
             item = chain(root)
-            if not (any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")):
-                continue
-            if current is None:
-                current = item
-            if before is None or order(root) < before:
-                meaningful.append(item)
+            if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled"):
+                if current is None or activity_order(item) > activity_order(current):
+                    current = item
+                if before is None or order(root) < before:
+                    meaningful.append(item)
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            if last_completed is None or last_successful is None:
-                versions = chain_versions((item,), (chain(item["root"], before=timestamp) for timestamp in retry_times))
-                for version in versions:
-                    if last_completed is None and version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning"):
-                        last_completed = version
-                    if last_successful is None and version["status"] == "Succeeded":
-                        last_successful = version
-                    if last_completed and last_successful:
-                        break
-            if len(meaningful) > history_limit and last_completed and last_successful:
-                break
+            for timestamp in (None, *retry_times):
+                if (
+                    timestamp
+                    and last_completed
+                    and last_successful
+                    and timestamp <= min(completed_order(last_completed)[0], completed_order(last_successful)[0])
+                ):
+                    # A historical version can only contain completions strictly before its cutoff.
+                    break
+                version = chain(root, before=timestamp) if timestamp else item
+                if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning") and (
+                    last_completed is None or completed_order(version) > completed_order(last_completed)
+                ):
+                    last_completed = version
+                if version["status"] == "Succeeded" and (
+                    last_successful is None or completed_order(version) > completed_order(last_successful)
+                ):
+                    last_successful = version
         health = last_completed["status"] if last_completed else "Unknown"
         if namespace in incomplete_namespaces and health == "Succeeded":
             health = "Unknown"

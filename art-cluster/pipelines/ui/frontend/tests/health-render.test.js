@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
 
-test('LP rebase warnings render orange and link to the affected image run', async () => {
+const healthComponents = (async () => {
   const entry = new URL('../src/PipelineHealth.jsx', import.meta.url).pathname;
   const bundle = await build({
     configFile: false,
@@ -34,7 +34,11 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
     build: { ssr: entry, write: false },
   });
   const code = bundle.output.find((output) => output.type === 'chunk').code;
-  const { HealthStatus, ChainRail, Attention, HealthFreshness, HealthCacheWarning } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+})();
+
+test('LP rebase warnings render orange and link to the affected image run', async () => {
+  const { HealthStatus, ChainRail, Attention, HealthFreshness, HealthCacheWarning } = await healthComponents;
   const run = {
     namespace: 'art-acm-tenant', name: 'images-partial', uid: 'images-uid',
     status: 'Warning', message: 'Images excluded after rebase failure: must-gather',
@@ -66,4 +70,39 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
   const refreshing = renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: true, refreshing: true } }));
   assert.match(refreshing, /Refreshing in the background/);
   assert.equal(renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: false } })), '');
+});
+
+test('failed bundle and FBC recoveries link to the retry and its requesting scan', async () => {
+  const { Attention } = await healthComponents;
+  for (const [pipeline, target, label] of [
+    ['olm-bundle-konflux', '', 'Bundle recovery failed'],
+    ['build-fbc', '4.21', 'FBC target 4.21 recovery failed'],
+  ]) {
+    const run = {
+      namespace: 'art-osus-tenant', name: 'recovery-run', uid: 'recovery-uid', pipeline,
+      target, status: 'Failed', recoveryScan: 'requesting-scan',
+    };
+    const item = { currentChain: { failures: [run], active: [] }, health: 'Failed' };
+    const html = renderToStaticMarkup(createElement(Attention, { item }));
+    assert.match(html, new RegExp(label));
+    assert.match(html, /#\/run\/art-osus-tenant\/recovery-run\?uid=recovery-uid/);
+    assert.match(html, /Requested by scan <a[^>]* href="#\/run\/art-osus-tenant\/requesting-scan"/);
+  }
+});
+
+test('a running manual rebuild is shown alongside the last completed failure', async () => {
+  const { Attention } = await healthComponents;
+  const previous = {
+    namespace: 'art-acm-tenant', name: 'old-bundle', uid: 'old-uid', pipeline: 'olm-bundle-konflux', status: 'Failed',
+  };
+  const retry = { ...previous, name: 'manual-retry', uid: 'retry-uid', status: 'Running' };
+  const item = {
+    currentChain: { failures: [], active: [retry] },
+    lastCompletedChain: { failures: [previous] },
+    health: 'Failed',
+  };
+  const html = renderToStaticMarkup(createElement(Attention, { item }));
+  assert.match(html, /manual-retry\?uid=retry-uid[^>]*>View current running stage/);
+  assert.match(html, /old-bundle\?uid=old-uid[^>]*>Last failure:/);
+  assert.doesNotMatch(html, /Requested by scan/);
 });
