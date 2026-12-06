@@ -213,6 +213,7 @@ def build_health(
         attempts = {}
         chain_issues = set()
         scan_completion = None
+        previous_scan = None
         pending = [root]
         visited = set()
         while pending:
@@ -240,12 +241,8 @@ def build_health(
             stages[effective["pipeline"]][effective["uid"]] = effective
             if effective["pipeline"] == PIPELINES[0]:
                 scan_completion = effective["completed"]
-                # A successful scan-only retry of a successful scan contributes
-                # no new build activity. Keep the completion of the scan that did.
-                if downstream_parent["uid"] != effective["uid"] and downstream_parent["status"] == "Succeeded":
-                    completed_at = downstream_parent["completed"]
-                    if before is None or (completed_at and completed_at < before):
-                        scan_completion = completed_at
+                if downstream_parent["uid"] != effective["uid"]:
+                    previous_scan = downstream_parent
             if effective["pipeline"] == PIPELINES[-1]:
                 continue
             for child in children[downstream_parent["uid"]].values():
@@ -277,6 +274,12 @@ def build_health(
             status = "Incomplete"
         else:
             status = "Scan only"
+        # A scan-only retry contributes a new completion when it repairs the
+        # previous scan and all required stages now pass.
+        if previous_scan is not None and (previous_scan["status"] == "Succeeded" or status != "Succeeded"):
+            scan_completion = previous_scan["completed"]
+            if before and scan_completion and scan_completion >= before:
+                scan_completion = None
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
