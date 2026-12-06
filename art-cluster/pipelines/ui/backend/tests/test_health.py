@@ -386,6 +386,46 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(chain["failures"], [])
         self.assertIn(original_scan, chain["attempts"])
 
+    def test_later_scan_only_success_preserves_first_green_repair_time(self):
+        runs = complete_chain()
+        runs[0]["status"] = "Failed"
+        repair = run(
+            "first-repair",
+            PIPELINES[0],
+            rebuiltFrom=runs[0]["uid"],
+            created="2026-10-08T12:00:00Z",
+            completed="2026-10-08T12:05:00Z",
+        )
+        first = build_health(runs + [repair])[0]
+        self.assertEqual(first["health"], "Succeeded")
+        self.assertEqual(first["lastCompletedChain"]["completed"], repair["completed"])
+
+        newer_failure = run("newer-failure", PIPELINES[0], status="Failed", created="2026-10-08T13:00:00Z")
+        for source in (runs[0], repair):
+            with self.subTest(rebuilt_from=source["name"]):
+                repeat = run(
+                    "second-scan-only-success", PIPELINES[0], rebuiltFrom=source["uid"], created="2026-10-08T14:00:00Z"
+                )
+                result = build_health(runs + [repair, newer_failure, repeat])[0]
+                self.assertEqual(result["latestScan"], repeat)
+                self.assertEqual(result["health"], "Failed")
+                self.assertEqual(result["lastCompletedChain"]["root"], newer_failure)
+                self.assertEqual(result["currentChain"], result["lastCompletedChain"])
+                self.assertEqual(result["lastSuccessfulChain"]["completed"], repair["completed"])
+
+    def test_scan_only_retry_after_another_failed_attempt_counts_as_a_new_repair(self):
+        runs = complete_chain()
+        runs[0]["status"] = "Failed"
+        first = run("first-repair", PIPELINES[0], rebuiltFrom=runs[0]["uid"], created="2026-10-08T12:00:00Z")
+        failed = run(
+            "failed-retry", PIPELINES[0], rebuiltFrom=first["uid"], status="Failed", created="2026-10-08T13:00:00Z"
+        )
+        repaired = run("second-repair", PIPELINES[0], rebuiltFrom=failed["uid"], created="2026-10-08T14:00:00Z")
+        self.assertEqual(build_health(runs + [first, failed])[0]["health"], "Failed")
+        result = build_health(runs + [first, failed, repaired])[0]
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result["lastCompletedChain"]["completed"], repaired["completed"])
+
     def test_rebuilt_scan_with_a_new_build_follows_the_new_build(self):
         runs = complete_chain()
         scan_retry = run("scan-retry", PIPELINES[0], rebuiltFrom="uid-scan", created="2026-10-08T11:00:00Z")

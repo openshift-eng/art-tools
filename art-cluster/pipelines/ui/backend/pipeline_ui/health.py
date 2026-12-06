@@ -214,6 +214,7 @@ def build_health(
         chain_issues = set()
         scan_completion = None
         previous_scan = None
+        scan_attempts = []
         pending = [root]
         visited = set()
         while pending:
@@ -243,6 +244,7 @@ def build_health(
                 scan_completion = effective["completed"]
                 if downstream_parent["uid"] != effective["uid"]:
                     previous_scan = downstream_parent
+                    scan_attempts = related
             if effective["pipeline"] == PIPELINES[-1]:
                 continue
             for child in children[downstream_parent["uid"]].values():
@@ -280,6 +282,19 @@ def build_health(
             scan_completion = previous_scan["completed"]
             if before and scan_completion and scan_completion >= before:
                 scan_completion = None
+        elif previous_scan is not None:
+            # Keep the first repair in the current streak of successful retries
+            # reusing the same downstream work.
+            for scan in scan_attempts:
+                if scan["uid"] == previous_scan["uid"]:
+                    break
+                completed_at = scan["completed"]
+                if not completed_at or scan["dryRun"] or (before and completed_at >= before):
+                    continue
+                if scan["status"] in ("Failed", "Cancelled") and scan_completion and completed_at <= scan_completion:
+                    break
+                if scan["status"] == "Succeeded" and (not scan_completion or completed_at < scan_completion):
+                    scan_completion = completed_at
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
