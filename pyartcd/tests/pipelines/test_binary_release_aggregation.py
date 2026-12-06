@@ -740,6 +740,19 @@ class TestOcMirrorShipmentKinds(TestCase):
                     self.assertTrue(config.shipment.metadata.release_notes_in_rpa)
                     self.assertIsNone(config.shipment.data)
 
+    def test_named_assembly_adds_tags_to_the_container_shipment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pipeline = _pipeline(directory, assembly="2.1.0")
+            pipeline.product = "oc-mirror"
+            image = pipeline.create_shipment_config(_snapshot(), shipment_kind="image")
+            binaries = pipeline.create_shipment_config(_snapshot(aggregate=True), shipment_kind="binaries")
+
+        image_data = image.model_dump(exclude_unset=True, exclude_none=True)["shipment"]["data"]
+        self.assertEqual(
+            image_data, {"mapping": {"defaults": {"tags": ["v{{ assembly }}", "v{{ assembly }}-{{ incrementer }}"]}}}
+        )
+        self.assertNotIn("data", binaries.model_dump(exclude_unset=True, exclude_none=True)["shipment"])
+
     def test_binaries_never_fall_back_to_container_release_plans(self):
         with tempfile.TemporaryDirectory() as directory:
             pipeline = _pipeline(directory, aggregate=False, create_mr=True, shipment_kind="image")
