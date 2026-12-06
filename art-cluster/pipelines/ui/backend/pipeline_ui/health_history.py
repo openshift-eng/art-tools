@@ -6,7 +6,7 @@ import json
 import httpx
 
 from .cluster import UpstreamError
-from .health import PIPELINES, build_health
+from .health import PIPELINES, build_health, completed_order
 
 HEALTH_FIELDS = (
     "metadata.name",
@@ -117,6 +117,7 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
     loaded = {}
     attempted = set()
     cutoff = None
+    checked_completions_since = None
     failed = False
     group_filter = (
         f"{RUN_FILTER} && (data.metadata.labels['art.openshift.io/group'] == {json.dumps(group)}"
@@ -151,7 +152,9 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
             {
                 uid: run
                 for uid, run in live.items()
-                if run["group"] == group and run["assembly"] == "stream" and (run["created"] or "") >= cutoff
+                if run["group"] == group
+                and run["assembly"] == "stream"
+                and ((run["created"] or "") >= cutoff or run["status"] == "Running")
             }
         )
 
@@ -216,6 +219,35 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
         incomplete = {namespace} if any(error["namespace"] == namespace for error in errors) else set()
         result = build_health(list(loaded.values()), incomplete, history_limit=2, before=before)[0]
         enough = result["hasMore"] and result["lastCompletedChain"]
-        if enough or end == len(group_scans) or not cutoff or failed:
+        if end == len(group_scans) or not cutoff or failed:
+            return result
+        if enough:
+            # Creation-based history windows can miss an older run that just
+            # finished. Fetch possible winners and resolve their ancestry before
+            # returning the summary. Retain the separate root-ordered cursor.
+            completion_floor = min(
+                completed_order(chain)[0]
+                for chain in (result["lastCompletedChain"], result["lastSuccessfulChain"])
+                if chain is not None
+            )
+            if completion_floor and (checked_completions_since is None or completion_floor < checked_completions_since):
+                checked_completions_since = completion_floor
+                await fetch(
+                    group_filter
+                    + f" && data.metadata.creationTimestamp < timestamp({json.dumps(cutoff)})"
+                    + " && has(data.status.completionTime)"
+                    + f" && data.status.completionTime >= timestamp({json.dumps(completion_floor)})"
+                )
+                loaded.update(
+                    {
+                        uid: run
+                        for uid, run in live.items()
+                        if run["group"] == group
+                        and run["assembly"] == "stream"
+                        and (run["created"] or "") < cutoff
+                        and (run["completed"] or "") >= completion_floor
+                    }
+                )
+                continue
             return result
         end = min(max(end + 2, end * 2), len(group_scans))

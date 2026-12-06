@@ -184,6 +184,83 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result["health"], "Failed")
         self.assertEqual(result["lastSuccessfulChain"]["root"]["name"], "scan")
 
+    def test_normal_chains_are_ranked_by_outcome_time_not_scan_start(self):
+        old = complete_chain()
+        newer = complete_chain("new-", created="2026-10-08T11:00:00Z")
+        old[-1].update(status="Failed", completed="2026-10-08T13:00:00Z")
+        result = build_health(old + newer)[0]
+        self.assertEqual(result["health"], "Failed")
+        self.assertEqual(result["currentChain"]["root"]["name"], "scan")
+        self.assertEqual(result["lastCompletedChain"]["failures"], [old[-1]])
+        self.assertEqual(result["lastSuccessfulChain"]["root"]["name"], "new-scan")
+        self.assertEqual([chain["root"]["name"] for chain in result["history"]], ["new-scan", "scan"])
+
+    def test_manual_bundle_rebuild_keeps_completed_result_until_new_targets_finish(self):
+        runs = complete_chain()[:3]
+        runs[-1]["status"] = "Failed"
+        cancelled = run("cancelled", PIPELINES[0], status="Cancelled", created="2026-10-08T11:00:00Z")
+        retry = run("manual", PIPELINES[2], status="Running", created="2026-10-08T12:00:00Z", rebuiltFrom="uid-bundle")
+        runs.extend([cancelled, retry])
+
+        running = build_health(runs)[0]
+        self.assertEqual(running["health"], "Cancelled")
+        self.assertEqual(running["currentChain"]["active"], [retry])
+        retry.update(status="Succeeded", completed="2026-10-08T12:10:00Z")
+        target_a = run("new-fbc-a", PIPELINES[3], parent="manual", target="4.19", created="2026-10-08T12:15:00Z")
+        target_b = run(
+            "new-fbc-b", PIPELINES[3], parent="manual", target="4.20", status="Running", created="2026-10-08T12:15:00Z"
+        )
+        runs.extend([target_a, target_b])
+        self.assertEqual(build_health(runs)[0]["health"], "Cancelled")
+        target_b.update(status="Succeeded", completed="2026-10-08T12:30:00Z")
+
+        finished = build_health(runs)[0]
+        self.assertEqual(finished["health"], "Succeeded")
+        self.assertEqual(finished["lastCompletedChain"]["completed"], target_b["completed"])
+        self.assertEqual(finished["currentChain"]["stages"][3]["runs"], [target_a, target_b])
+        self.assertIn("uid-bundle", {item["uid"] for item in finished["currentChain"]["attempts"]})
+
+    def test_new_scan_bundle_and_fbc_recovery_failures_surface_above_older_cancellation(self):
+        for index, namespace, group in [(2, "art-osus-tenant", "osus-5.0"), (4, "art-acm-tenant", "acm-2.15")]:
+            with self.subTest(group=group):
+                identity = {"namespace": namespace, "group": group}
+                runs = complete_chain(**identity)[: index + 1]
+                original = runs[-1]
+                original["status"] = "Failed"
+                cancelled = run(
+                    "cancelled", PIPELINES[0], status="Cancelled", created="2026-10-08T11:00:00Z", **identity
+                )
+                scan = run("requesting-scan", PIPELINES[0], created="2026-10-08T12:00:00Z", **identity)
+                retry = run(
+                    "recovery",
+                    original["pipeline"],
+                    parent=original["parent"],
+                    status="Failed",
+                    created="2026-10-08T12:05:00Z",
+                    completed="2026-10-08T12:08:00Z",
+                    rebuiltFrom=original["uid"],
+                    recoveryScan=scan["name"],
+                    target=original["target"],
+                    **identity,
+                )
+                result = build_health(runs + [cancelled, scan, retry])[0]
+                self.assertEqual(result["latestScan"], scan)
+                self.assertEqual(result["health"], "Failed")
+                self.assertEqual(result["currentChain"], result["lastCompletedChain"])
+                self.assertEqual(result["currentChain"]["root"]["name"], "scan")
+                self.assertEqual(result["currentChain"]["failures"], [retry])
+                self.assertEqual(result["lastCompletedChain"]["completed"], retry["completed"])
+                self.assertEqual(result["currentChain"]["stages"][3]["runs"], [runs[-2], retry] if index == 4 else [])
+
+    def test_successful_scan_only_rebuild_does_not_make_an_old_completed_chain_new(self):
+        runs = complete_chain()
+        cancelled = run("cancelled", PIPELINES[0], status="Cancelled", created="2026-10-08T11:00:00Z")
+        scan = run("scan-retry", PIPELINES[0], rebuiltFrom="uid-scan", created="2026-10-08T12:00:00Z")
+        result = build_health(runs + [cancelled, scan])[0]
+        self.assertEqual(result["latestScan"], scan)
+        self.assertEqual(result["lastCompletedChain"]["root"], cancelled)
+        self.assertEqual(result["lastSuccessfulChain"]["completed"], runs[-1]["completed"])
+
     def test_image_retry_recovers_chain_and_retains_failure(self):
         runs = complete_chain()
         runs[1]["status"] = "Failed"

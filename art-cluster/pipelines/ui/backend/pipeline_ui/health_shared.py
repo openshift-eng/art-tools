@@ -60,7 +60,7 @@ class SharedHealthCache:
     async def close(self):
         await self.pool.close()
 
-    async def initialize(self):
+    async def initialize(self, *, refresh_on_start=False):
         async with self.pool.acquire() as connection:
             async with connection.transaction():
                 await connection.execute(SCHEMA)
@@ -73,7 +73,9 @@ class SharedHealthCache:
                     "INSERT INTO health_snapshots(namespace) VALUES($1) ON CONFLICT DO NOTHING",
                     [(name,) for name in self.namespaces],
                 )
-                await connection.execute("UPDATE health_snapshots SET refreshing=false")
+                await connection.execute(
+                    "UPDATE health_snapshots SET refreshing=false, requested=requested OR $1", refresh_on_start
+                )
 
     async def is_ready(self):
         try:
@@ -167,14 +169,14 @@ class SharedHealthCache:
                 "UPDATE health_snapshots SET refreshing=false WHERE namespace=ANY($1::text[])", names
             )
 
-    async def run(self, collect):
+    async def run(self, collect, *, refresh_on_start=False):
         # Hold the session lock through collection and publication. Rollouts can
         # briefly overlap collectors, but only one may read Results or publish.
         async with self.pool.acquire() as connection:
             if not await connection.fetchval("SELECT pg_try_advisory_lock($1)", COLLECTOR_LOCK):
                 raise RuntimeError("Another health collector holds the database lock")
             try:
-                await self.initialize()
+                await self.initialize(refresh_on_start=refresh_on_start)
                 while True:
                     await self.collect_once(connection, collect)
                     await asyncio.sleep(1)

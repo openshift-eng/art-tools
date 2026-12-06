@@ -11,7 +11,7 @@ from .health_shared import SharedHealthCache
 async def main():
     cache = await SharedHealthCache.connect(NAMESPACES, os.environ["HEALTH_CACHE_DATABASE_URL"])
     try:
-        await cache.run(collect_health)
+        await cache.run(collect_health, refresh_on_start=os.getenv("HEALTH_CACHE_REFRESH_ON_START") == "true")
     finally:
         await cache.close()
 
