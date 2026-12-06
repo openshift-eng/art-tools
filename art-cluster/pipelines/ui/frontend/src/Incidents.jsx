@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useId, useState } from 'react';
 import { Alert, Button, Label, Title } from '@patternfly/react-core';
-import { linkifyText, sortIncidentsNewestFirst } from './incidentUtils';
+import { incidentActivityTime, linkifyText, sortIncidentsNewestFirst } from './incidentUtils';
 
 const statusLabels = {
   investigating: 'Investigating',
@@ -11,6 +11,7 @@ const statusLabels = {
 };
 
 const severityColors = { danger: 'red', warning: 'orange', info: 'blue' };
+const severityLabels = { danger: 'Critical', warning: 'Warning', info: 'Information' };
 const emptyForm = { title: '', message: '', severity: 'warning', status: 'investigating', description: '', links: [], showOnBanner: true, updateNote: '' };
 
 export function buildIncidentPayload(form, isUpdate) {
@@ -27,13 +28,25 @@ function formatDate(value) {
   });
 }
 
+function formatDuration({ started, resolvedAt }) {
+  const minutes = Math.floor((Date.parse(resolvedAt) - Date.parse(started)) / 60000);
+  if (!Number.isFinite(minutes) || minutes < 0) return '';
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor(minutes / 60) % 24;
+  return [days && `${days}d`, hours && `${hours}h`, minutes % 60 && `${minutes % 60}m`].filter(Boolean).join(' ') || '0m';
+}
+
 function LinkedText({ value }) {
   return linkifyText(value).map((part, index) => typeof part === 'string'
     ? part
     : <React.Fragment key={`${part.url}-${index}`}><a href={part.url} target="_blank" rel="noopener noreferrer">{part.url}</a>{part.suffix}</React.Fragment>);
 }
 
-function IncidentCard({ incident, canManage, onEdit, onClose, onDelete, busy }) {
+function IncidentRow({ incident, expanded, onToggle, canManage, onEdit, onClose, onDelete, busy }) {
+  const detailsId = useId();
+  const timestamp = incidentActivityTime(incident);
+  const activity = timestamp && new Date(timestamp);
+  const duration = formatDuration(incident);
   const started = formatDate(incident.started);
   const updated = formatDate(incident.updated);
   const resolved = formatDate(incident.resolvedAt);
@@ -44,34 +57,77 @@ function IncidentCard({ incident, canManage, onEdit, onClose, onDelete, busy }) 
     const rightTime = Date.parse(right.timestamp) || 0;
     return leftTime - rightTime;
   });
-  return <Alert variant={incident.severity} title={incident.title} isInline className="incident-item">
-    <div className="incident-meta">
-      <Label color={severityColors[incident.severity] || 'grey'}>{statusLabels[incident.status] || incident.status}</Label>
-      {started && <span>Started <time dateTime={incident.started}>{started}</time></span>}
-      {updated && <span>Last updated <time dateTime={incident.updated}>{updated}</time></span>}
-      {resolved && <span>Closed <time dateTime={incident.resolvedAt}>{resolved}</time></span>}
-      {deleted && <span>Deleted <time dateTime={incident.deletedAt}>{deleted}</time></span>}
+  const statusColor = incident.status === 'resolved' ? 'green' : actionable ? severityColors[incident.severity] : 'grey';
+
+  return <li className={`incident-row severity-${incident.severity}`}>
+    <div className="incident-date">
+      {activity ? <time dateTime={timestamp}>
+        <strong>{activity.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</strong>
+        <span>{activity.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</span>
+        <span>{activity.getFullYear()}</span>
+      </time> : 'Date unavailable'}
     </div>
-    <p className="incident-message">{incident.message}</p>
-    {incident.description && <p>{incident.description}</p>}
-    {incident.links?.length > 0 && <div className="incident-links">{incident.links.map((link) =>
-      <a key={`${link.label}-${link.url}`} href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>
-    )}</div>}
-    {history.length > 0 && <details className="incident-history">
-      <summary><span>Incident history</span><span className="incident-history-count">{history.length} {history.length === 1 ? 'update' : 'updates'}</span></summary>
-      <ol>{history.map((entry, index) => <li key={`${entry.timestamp}-${index}`}>
-        <time dateTime={entry.timestamp || undefined}>{formatDate(entry.timestamp) || 'Time unavailable'}</time>
-        <strong className="incident-history-note"><LinkedText value={entry.note} /></strong>
-        {entry.details && <p><LinkedText value={entry.details} /></p>}
-      </li>)}</ol>
-    </details>}
-    {canManage && incident.status !== 'deleted' && <div className="incident-actions">
-      {actionable && <Button variant="secondary" onClick={() => onEdit(incident)}>Edit</Button>}
-      {incident.status === 'resolved' && <Button variant="secondary" onClick={() => onEdit(incident)}>Reopen incident</Button>}
-      {actionable && <Button variant="secondary" isDisabled={busy} onClick={() => onClose(incident)}>{busy ? 'Closing…' : 'Close incident'}</Button>}
-      <Button variant="secondary" isDisabled={busy} onClick={() => onDelete(incident)}>{busy ? 'Updating…' : 'Delete incident'}</Button>
-    </div>}
-  </Alert>;
+    <div className={`incident-entry${expanded ? ' is-expanded' : ''}`}>
+      <button type="button" className="incident-summary" aria-expanded={expanded} aria-controls={detailsId} onClick={onToggle}>
+        <span className="incident-title">{incident.title}</span>
+        <Label className="incident-status" color={statusColor} isCompact>{statusLabels[incident.status] || incident.status}</Label>
+        <span className="incident-chevron" aria-hidden="true" />
+        <span className="incident-summary-meta">
+          <span className="incident-severity">{severityLabels[incident.severity]}</span>
+          {duration && <span>{duration}</span>}
+          {history.length > 0 && <span>{history.length} {history.length === 1 ? 'update' : 'updates'}</span>}
+        </span>
+      </button>
+      <div className="incident-details" id={detailsId} hidden={!expanded}>
+        <p>{incident.message}</p>
+        {incident.description && <p>{incident.description}</p>}
+        {incident.links?.length > 0 && <div className="incident-links">{incident.links.map((link) =>
+          <a key={`${link.label}-${link.url}`} href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>
+        )}</div>}
+        <div className="incident-meta">
+          {started && <span>Started <time dateTime={incident.started}>{started}</time></span>}
+          {updated && <span>Last updated <time dateTime={incident.updated}>{updated}</time></span>}
+          {resolved && <span>Closed <time dateTime={incident.resolvedAt}>{resolved}</time></span>}
+          {deleted && <span>Deleted <time dateTime={incident.deletedAt}>{deleted}</time></span>}
+        </div>
+        {history.length > 0 && <ol className="incident-history" role="list" aria-label="Incident updates">
+          {history.map((entry, index) => <li key={`${entry.timestamp}-${index}`}>
+            <time dateTime={entry.timestamp || undefined}>{formatDate(entry.timestamp) || 'Time unavailable'}</time>
+            <div className="incident-history-note">
+              <strong><LinkedText value={entry.note} /></strong>
+              {entry.details && <p><LinkedText value={entry.details} /></p>}
+            </div>
+          </li>)}
+        </ol>}
+        {canManage && incident.status !== 'deleted' && <div className="incident-actions">
+          {actionable && <Button variant="secondary" onClick={() => onEdit(incident)}>Edit</Button>}
+          {incident.status === 'resolved' && <Button variant="secondary" onClick={() => onEdit(incident)}>Reopen incident</Button>}
+          {actionable && <Button variant="secondary" isDisabled={busy} onClick={() => onClose(incident)}>{busy ? 'Closing…' : 'Close incident'}</Button>}
+          <Button variant="secondary" isDisabled={busy} onClick={() => onDelete(incident)}>{busy ? 'Updating…' : 'Delete incident'}</Button>
+        </div>}
+      </div>
+    </div>
+  </li>;
+}
+
+function IncidentTimeline({ title, incidents, expandFirst = true, busyId, ...rowProps }) {
+  const headingId = useId();
+  const [selectedId, setSelectedId] = useState();
+  const hasSelection = selectedId === null || incidents.some((incident) => incident.id === selectedId);
+  const expandedId = hasSelection ? selectedId : expandFirst ? incidents[0]?.id : null;
+  return <section className="incident-timeline-section" aria-labelledby={headingId}>
+    <h2 id={headingId}>{title}</h2>
+    <ol className="incident-timeline" role="list">
+      {incidents.map((incident) => <IncidentRow
+        key={incident.id}
+        incident={incident}
+        expanded={incident.id === expandedId}
+        onToggle={() => setSelectedId(incident.id === expandedId ? null : incident.id)}
+        busy={busyId === incident.id}
+        {...rowProps}
+      />)}
+    </ol>
+  </section>;
 }
 
 export function IncidentEditor({ incident, csrfToken, request, onChange, onClose }) {
@@ -160,9 +216,9 @@ export function IncidentEditor({ incident, csrfToken, request, onChange, onClose
 }
 
 export default function Incidents({ incidents = [], canManage = false, csrfToken, error, onChange, request }) {
-  const active = sortIncidentsNewestFirst(incidents.filter((incident) => !['resolved', 'deleted'].includes(incident.status)));
-  const resolved = sortIncidentsNewestFirst(incidents.filter((incident) => incident.status === 'resolved'));
-  const deleted = sortIncidentsNewestFirst(incidents.filter((incident) => incident.status === 'deleted'));
+  const ordered = sortIncidentsNewestFirst(incidents);
+  const active = ordered.filter((incident) => !['resolved', 'deleted'].includes(incident.status));
+  const history = ordered.filter((incident) => ['resolved', 'deleted'].includes(incident.status));
   const [editor, setEditor] = useState(null);
   const [busyId, setBusyId] = useState('');
   const [actionError, setActionError] = useState('');
@@ -197,23 +253,19 @@ export default function Incidents({ incidents = [], canManage = false, csrfToken
     }
   };
 
+  const rowProps = { canManage, onEdit: setEditor, onClose: closeIncident, onDelete: deleteIncident, busyId };
+
   return <>
-    <div className="page-heading">
-      <div><div className="eyebrow">SERVICE STATUS</div><Title headingLevel="h1" size="2xl">Incidents</Title><p>Current service issues and their latest updates.</p></div>
-      <div className="incident-heading-actions"><span className="count">{active.length} active</span>{canManage && <Button variant="primary" onClick={() => setEditor({ ...emptyForm, links: [] })}>Create incident</Button>}</div>
+    <div className="page-heading incident-page-heading">
+      <Title headingLevel="h1" size="2xl">Incidents</Title>
+      <div className="incident-heading-actions">
+        {!error && <Label color={active.length ? 'orange' : 'green'}>{active.length ? `${active.length} active` : 'No active incidents'}</Label>}
+        {canManage && <Button variant="primary" onClick={() => setEditor({ ...emptyForm, links: [] })}>Create incident</Button>}
+      </div>
     </div>
     {(error || actionError) && <Alert variant="danger" title={error ? 'Incident information could not be loaded' : 'Incident update failed'} className="notice">{error || actionError}</Alert>}
-    {!error && active.length === 0 && <section className="panel incident-empty"><h2>No active incidents</h2><p>There are no reported issues right now.</p></section>}
-    {active.map((incident) => <IncidentCard key={incident.id} incident={incident} canManage={canManage} onEdit={setEditor} onClose={closeIncident} onDelete={deleteIncident} busy={busyId === incident.id} />)}
-    {resolved.length > 0 && <section className="resolved-incidents">
-      <h2>Resolved</h2>
-      {resolved.map((incident) => <IncidentCard key={incident.id} incident={incident} canManage={canManage} onEdit={setEditor} onDelete={deleteIncident} busy={busyId === incident.id} />)}
-    </section>}
-    {deleted.length > 0 && <section className="resolved-incidents">
-      <h2>Deleted from active incidents</h2>
-      <p>These incidents remain in history until removed by the retention limits.</p>
-      {deleted.map((incident) => <IncidentCard key={incident.id} incident={incident} />)}
-    </section>}
+    {active.length > 0 && <IncidentTimeline title="Active incidents" incidents={active} {...rowProps} />}
+    {history.length > 0 && <IncidentTimeline title="Incident history" incidents={history} expandFirst={active.length === 0} {...rowProps} />}
     {editor && <IncidentEditor incident={editor.id ? editor : null} csrfToken={csrfToken} request={request} onChange={onChange} onClose={() => setEditor(null)} />}
   </>;
 }
