@@ -5,7 +5,7 @@ items:
   kind: ConfigMap
   metadata:
     namespace: hackspace-ashwin
-    name: art-health-postgres-config
+    name: art-pipelines-cache-config
   data:
     health.conf: 'max_wal_size = ''128MB''
 
@@ -38,28 +38,28 @@ items:
   kind: Service
   metadata:
     namespace: hackspace-ashwin
-    name: art-health-db
+    name: art-pipelines-cache
   spec:
     clusterIP: None
     selector:
-      app: art-health-db
+      app: art-pipelines-cache
     ports:
     - port: 5432
 - apiVersion: apps/v1
   kind: StatefulSet
   metadata:
     namespace: hackspace-ashwin
-    name: art-health-db
+    name: art-pipelines-cache
   spec:
-    serviceName: art-health-db
+    serviceName: art-pipelines-cache
     replicas: 1
     selector:
       matchLabels:
-        app: art-health-db
+        app: art-pipelines-cache
     template:
       metadata:
         labels:
-          app: art-health-db
+          app: art-pipelines-cache
       spec:
         automountServiceAccountToken: false
         containers:
@@ -75,7 +75,7 @@ items:
           - name: POSTGRESQL_PASSWORD
             valueFrom:
               secretKeyRef:
-                name: art-health-db
+                name: art-pipelines-cache
                 key: password
           - name: POSTGRESQL_MAX_CONNECTIONS
             value: '24'
@@ -113,7 +113,7 @@ items:
         volumes:
         - name: config
           configMap:
-            name: art-health-postgres-config
+            name: art-pipelines-cache-config
     volumeClaimTemplates:
     - metadata:
         name: data
@@ -128,11 +128,11 @@ items:
   kind: NetworkPolicy
   metadata:
     namespace: hackspace-ashwin
-    name: art-health-db
+    name: art-pipelines-cache
   spec:
     podSelector:
       matchLabels:
-        app: art-health-db
+        app: art-pipelines-cache
     policyTypes:
     - Ingress
     ingress:
@@ -142,7 +142,7 @@ items:
             app: art-pipelines-ui
       - podSelector:
           matchLabels:
-            app: art-health-collector
+            app: art-pipelines-cache-collector
       ports:
       - port: 5432
         protocol: TCP

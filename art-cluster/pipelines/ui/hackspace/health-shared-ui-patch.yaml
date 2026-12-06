@@ -14,8 +14,8 @@ spec:
         - name: HEALTH_CACHE_DATABASE_URL
           valueFrom:
             secretKeyRef:
-              name: art-health-db
+              name: art-pipelines-cache
               key: url
         volumeMounts:
-        - name: health-cache-token
+        - mountPath: /var/run/health-cache
           $patch: delete
