@@ -19,9 +19,8 @@ def health_run(run: dict, summary: dict) -> dict:
     annotations = metadata.get("annotations") or {}
     params = {param["name"]: param.get("value") for param in run.get("spec", {}).get("params", [])}
     operator_nvrs = params.get("operator-nvrs")
-    condition = next(
-        (item for item in run.get("status", {}).get("conditions", []) if item.get("type") == "Succeeded"), {}
-    )
+    conditions = (run.get("status") or {}).get("conditions") or []
+    condition = next((item for item in conditions if item.get("type") == "Succeeded"), {})
     outcome = {"True": "Succeeded", "Unknown": "Running", "False": "Failed"}.get(condition.get("status"), "Unknown")
     if outcome == "Failed" and "cancel" in (condition.get("reason") or "").lower():
         outcome = "Cancelled"

@@ -198,7 +198,7 @@ def check_csrf(request: Request) -> None:
 
 def run_summary(run: dict, source: str) -> dict:
     metadata = run.get("metadata", {})
-    status = run.get("status", {})
+    status = run.get("status") or {}
     condition = (status.get("conditions") or [{}])[0]
     reason = condition.get("reason") or "Unknown"
     if condition.get("status") == "Unknown":

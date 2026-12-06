@@ -647,6 +647,35 @@ class HealthApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["errors"][0]["source"], "archive")
         self.assertEqual(response.headers["cache-control"], "no-store")
 
+    async def test_archived_runs_with_null_status_or_conditions_do_not_break_health(self):
+        scan = {
+            "metadata": {
+                "namespace": "art-acm-tenant",
+                "name": "scan",
+                "uid": "uid-scan",
+                "creationTimestamp": "2026-10-08T10:00:00Z",
+            },
+            "spec": {"pipelineRef": {"name": PIPELINES[0]}, "params": [{"name": "group", "value": "acm-2.15"}]},
+        }
+        images = deepcopy(scan)
+        images["metadata"].update(
+            name="images", uid="uid-images", labels={"art.openshift.io/parent-pipelinerun": "scan"}
+        )
+        images["spec"]["pipelineRef"]["name"] = PIPELINES[1]
+
+        for status in (None, {"conditions": None}):
+            with self.subTest(status=status):
+                scan["status"] = images["status"] = status
+                self.gateway.list_records.side_effect = lambda *_args, **_kwargs: items(((None, scan), (None, images)))
+                response = await self.client.get("/api/pipeline-health")
+                self.assertEqual(response.status_code, 200)
+                data = response.json()
+                self.assertEqual(data["errors"], [])
+                item = data["items"][0]
+                self.assertEqual(item["health"], "Unknown")
+                self.assertEqual(item["latestScan"]["status"], "Unknown")
+                self.assertEqual(item["currentChain"]["stages"][1]["runs"][0]["status"], "Unknown")
+
     async def test_all_tenants_view_reports_one_source_permission_failure(self):
         raw = {
             "metadata": {"namespace": "art-acm-tenant", "name": "scan", "uid": "uid-scan"},
