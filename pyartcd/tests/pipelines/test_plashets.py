@@ -174,6 +174,35 @@ class TestComposeFreezeOption(unittest.TestCase):
                     loop.close()
                     asyncio.set_event_loop(None)
 
+    def test_cli_forwards_override_nvrs(self):
+        async def run_locked(coro, **kwargs):
+            await coro
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            with (
+                patch('pyartcd.pipelines.build_plashets.BuildPlashetsPipeline') as pipeline_class,
+                patch('pyartcd.pipelines.build_plashets.jenkins.get_build_path_or_random', return_value='test-run'),
+                patch(
+                    'pyartcd.pipelines.build_plashets.locks.run_with_lock',
+                    new_callable=AsyncMock,
+                    side_effect=run_locked,
+                ),
+            ):
+                pipeline_class.return_value.run = AsyncMock()
+                args = ['--group', 'golang', '--assembly', 'stream', '--release', 'test', '--version', '4.22']
+                args += ['--override-nvr', 'golang-1.25.14-4.el8_10', '--override-nvr', 'golang-1.25.14-4.el9_6']
+                result = CliRunner().invoke(build_plashets_cli, args, obj=MagicMock(spec=Runtime))
+                self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
+                self.assertEqual(
+                    pipeline_class.call_args.kwargs['override_nvrs'],
+                    ['golang-1.25.14-4.el8_10', 'golang-1.25.14-4.el9_6'],
+                )
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+
 
 class TestComposeBuildPermitted(unittest.IsolatedAsyncioTestCase):
     @staticmethod

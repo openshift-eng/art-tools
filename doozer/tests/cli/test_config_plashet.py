@@ -1,11 +1,13 @@
 import logging
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from artcommonlib.rpm_utils import parse_nvr
-from doozerlib.cli.config_plashet import are_signed, compare_nvr_openshift_aware, from_tags
+from doozerlib.cli.config_plashet import _assemble_repo, are_signed, compare_nvr_openshift_aware, from_tags
+from doozerlib.exceptions import DoozerFatalError
 
 
 class TestCompareNvrOpenshiftAware(unittest.TestCase):
@@ -590,8 +592,18 @@ class TestPublicPlashetEmbargo(unittest.TestCase):
             'epoch': epoch,
         }
 
-    def select_builds(self, candidates, released, *, include_previous=False, embargoed=()):
-        config = SimpleNamespace(runtime=MagicMock(), include_package=(), exclude_package=())
+    def select_builds(
+        self,
+        candidates,
+        released,
+        *,
+        include_previous=False,
+        embargoed=(),
+        replace=(),
+        replace_builds=(),
+        exclude_package=(),
+    ):
+        config = SimpleNamespace(runtime=MagicMock(), include_package=(), exclude_package=exclude_package)
         config.runtime.group = 'openshift-4.22'
         config.runtime.get_major_minor_fields.return_value = (4, 22)
         config.runtime.assembly = 'stream'
@@ -611,6 +623,8 @@ class TestPublicPlashetEmbargo(unittest.TestCase):
             return candidates
 
         koji.listTagged.side_effect = list_tagged
+        replace_builds_by_nvr = {build['nvr']: build for build in replace_builds}
+        koji.getBuild.side_effect = lambda nvr, strict=True: replace_builds_by_nvr[nvr]
         module = 'doozerlib.cli.config_plashet'
         with (
             patch(f'{module}.logger', logging.getLogger(__name__)),
@@ -633,6 +647,7 @@ class TestPublicPlashetEmbargo(unittest.TestCase):
                 include_previous=include_previous,
                 include_embargoed=False,
                 inherit=True,
+                replace=replace,
             )
         return assemble.call_args.args[1]
 
@@ -663,3 +678,134 @@ class TestPublicPlashetEmbargo(unittest.TestCase):
         public = self.build(1, '1.p2.assembly.stream.el9')
         private = self.build(2, '2.p2.assembly.stream.el9', epoch=1)
         self.assertEqual(self.select_builds([private, public], [], embargoed=[private]), {public['nvr']})
+
+    def test_conflicting_replace_nvrs_for_same_package_raises(self):
+        public = self.build(1, '1.p2.assembly.stream.el9')
+        replace_a = {'id': 10, 'package_name': 'other-pkg', 'nvr': 'other-pkg-1.0-1.el9', 'release': '1.el9'}
+        replace_b = {'id': 11, 'package_name': 'other-pkg', 'nvr': 'other-pkg-1.0-2.el9', 'release': '2.el9'}
+        with self.assertRaises(DoozerFatalError) as cm:
+            self.select_builds(
+                [public],
+                [],
+                replace=('other-pkg-1.0-1.el9', 'other-pkg-1.0-2.el9'),
+                replace_builds=(replace_a, replace_b),
+            )
+        self.assertIn('other-pkg-1.0-1.el9', str(cm.exception))
+        self.assertIn('other-pkg-1.0-2.el9', str(cm.exception))
+
+    def test_duplicate_identical_replace_nvr_is_a_noop(self):
+        public = self.build(1, '1.p2.assembly.stream.el9')
+        replace_a = {'id': 10, 'package_name': 'other-pkg', 'nvr': 'other-pkg-1.0-1.el9', 'release': '1.el9'}
+        # Passing the same NVR twice must not be treated as a conflict.
+        result = self.select_builds(
+            [public],
+            [],
+            replace=('other-pkg-1.0-1.el9', 'other-pkg-1.0-1.el9'),
+            replace_builds=(replace_a,),
+        )
+        self.assertEqual(result, {public['nvr'], replace_a['nvr']})
+
+    def test_replace_build_dropped_by_exclude_package_raises(self):
+        public = self.build(1, '1.p2.assembly.stream.el9')
+        replace_build = {'id': 99, 'package_name': 'openshift', 'nvr': 'openshift-4.22.0-99.el9', 'release': '99.el9'}
+        with self.assertRaises(IOError) as cm:
+            self.select_builds(
+                [public],
+                [],
+                replace=(replace_build['nvr'],),
+                replace_builds=(replace_build,),
+                exclude_package=('openshift',),
+            )
+        self.assertIn(replace_build['nvr'], str(cm.exception))
+
+    def test_applied_replace_nvre_is_required_on_assemble(self):
+        # A --replace NVR that actually lands in desired_nvres must be passed through to
+        # assemble_repo as required, so a later missing-on-disk content is a hard failure
+        # instead of a silent drop.
+        public = self.build(1, '1.p2.assembly.stream.el9')
+        replace_build = {'id': 99, 'package_name': 'openshift', 'nvr': 'openshift-4.22.0-99.el9', 'release': '99.el9'}
+        config = SimpleNamespace(runtime=MagicMock(), include_package=(), exclude_package=())
+        config.runtime.group = 'openshift-4.22'
+        config.runtime.get_major_minor_fields.return_value = (4, 22)
+        config.runtime.assembly = 'stream'
+        config.runtime.assembly_basis_event = None
+        config.runtime.build_system = 'brew'
+        koji_proxy = config.runtime.build_retrying_koji_client.return_value
+        candidate_tag = 'rhaos-4.22-rhel-9-candidate'
+
+        def list_tagged(tag, **kwargs):
+            if tag == candidate_tag:
+                return [public]
+            return []
+
+        koji_proxy.listTagged.side_effect = list_tagged
+        koji_proxy.getBuild.side_effect = lambda nvr, strict=True: {'openshift-4.22.0-99.el9': replace_build}[nvr]
+        module = 'doozerlib.cli.config_plashet'
+        with (
+            patch(f'{module}.logger', logging.getLogger(__name__)),
+            patch(f'{module}.PlashetBuilder') as builder,
+            patch(f'{module}.signed_desired', return_value=False),
+            patch(f'{module}.assemble_repo') as assemble,
+        ):
+            builder.return_value.from_tag.return_value = {'openshift': public}
+            builder.return_value.from_pinned_by_is.return_value = {}
+            builder.return_value.from_group_deps.return_value = {}
+            from_tags.callback.__wrapped__(
+                config,
+                brew_tag=((candidate_tag, 'OSE-4.22-RHEL-9'),),
+                embargoed_brew_tag=(),
+                embargoed_nvr=(),
+                signing_advisory_id=None,
+                signing_advisory_mode='clean',
+                poll_for=0,
+                include_previous_for=(),
+                include_previous=False,
+                include_embargoed=False,
+                inherit=True,
+                replace=(replace_build['nvr'],),
+            )
+        self.assertEqual(assemble.call_args.kwargs['required_nvres'], {replace_build['nvr']})
+
+
+class TestAssembleRepoRequiredNvres(unittest.TestCase):
+    """Tests for the required-nvres guard in _assemble_repo (issue: a --replace NVR with no
+    content on disk must fail loudly instead of being silently dropped from the plashet)."""
+
+    def setUp(self):
+        import doozerlib.cli.config_plashet as _mod
+
+        self._orig_logger = _mod.logger
+        _mod.logger = MagicMock()
+
+    def tearDown(self):
+        import doozerlib.cli.config_plashet as _mod
+
+        _mod.logger = self._orig_logger
+
+    def _make_config(self, dest_dir):
+        return SimpleNamespace(
+            dest_dir=dest_dir,
+            repo_subdir=None,
+            arch=[("x86_64", "unsigned")],
+            exclude_package=(),
+        )
+
+    @patch("doozerlib.cli.config_plashet.get_brewroot_base_path", return_value=None)
+    def test_required_nvre_missing_from_brewroot_raises(self, _mock_get_base):
+        with tempfile.TemporaryDirectory() as dest_dir:
+            config = self._make_config(dest_dir)
+            with self.assertRaises(IOError) as cm:
+                _assemble_repo(
+                    config,
+                    ["golang-1.25.14-4.el9_6"],
+                    required_nvres={"golang-1.25.14-4.el9_6"},
+                )
+            self.assertIn("golang-1.25.14-4.el9_6", str(cm.exception))
+
+    @patch("doozerlib.cli.config_plashet.exectools.cmd_assert")
+    @patch("doozerlib.cli.config_plashet.get_brewroot_base_path", return_value=None)
+    def test_non_required_nvre_missing_from_brewroot_is_skipped(self, _mock_get_base, _mock_cmd_assert):
+        with tempfile.TemporaryDirectory() as dest_dir:
+            config = self._make_config(dest_dir)
+            # No exception: a non-required NVR missing on disk is still just skipped.
+            _assemble_repo(config, ["golang-1.25.14-4.el9_6"], required_nvres=set())
