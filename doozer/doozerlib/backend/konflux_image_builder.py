@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, cast
 
-from artcommonlib import bigquery, exectools
+from artcommonlib import bigquery, exectools, firestore
 from artcommonlib import constants as artlib_constants
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
@@ -1499,12 +1499,17 @@ class KonfluxImageBuilder:
     def _insert_taskrun_rows(rows: List[Dict]) -> None:
         taskrun_db_client = bigquery.BigQueryClient()
         taskrun_db_client.bind(artlib_constants.TASKRUN_TABLE_ID)
-        taskrun_db_client.client.insert_rows_json(
+        errors = taskrun_db_client.client.insert_rows_json(
             taskrun_db_client.table_ref,
             rows,
             retry=DEFAULT_RETRY.with_timeout(TASKRUN_INSERT_TIMEOUT_SECONDS),
             timeout=TASKRUN_INSERT_TIMEOUT_SECONDS,
         )
+        if errors:
+            failed_indices = {error['index'] for error in errors}
+            LOGGER.warning('BigQuery rejected %s TaskRun rows; skipping their Firestore copies', len(failed_indices))
+            rows = [row for index, row in enumerate(rows) if index not in failed_indices]
+        firestore.mirror_records(artlib_constants.TASKRUN_TABLE_ID, rows)
 
     @staticmethod
     def build_taskrun_records(

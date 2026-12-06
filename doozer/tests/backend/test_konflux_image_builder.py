@@ -1,4 +1,5 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,14 @@ from parameterized import parameterized
 
 class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        firestore_patcher = patch('artcommonlib.firestore._get_client')
+        self.firestore_client = firestore_patcher.start().return_value
+        self.addCleanup(firestore_patcher.stop)
+
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 
@@ -3391,3 +3400,54 @@ class TestResolveSourcePackageNvrs(unittest.TestCase):
         self.assertIn("bash-5.1.8-9.el9", result)
         self.assertIn("kernel-4.18.0-372.el8", result)
         self.assertNotIn("kernel-core-4.18.0-372.el8", result)
+
+
+class TestTaskRunFirestore(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        bq_patcher = patch('doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient')
+        self.bq = bq_patcher.start().return_value.client.insert_rows_json
+        self.addCleanup(bq_patcher.stop)
+        client_patcher = patch('artcommonlib.firestore._get_client')
+        self.client = client_patcher.start().return_value
+        self.addCleanup(client_patcher.stop)
+        self.insert = self.client['art-builds-firestore']['taskruns'].insert_many
+        self.rows = [
+            {'record_id': 'parent', 'task_run_uid': name, 'capture_time': '2026-12-04T10:00:00Z'}
+            for name in ('task-1', 'task-2')
+        ]
+
+    def test_mirrors_only_after_bigquery_accepts_rows(self):
+        events = []
+        self.bq.side_effect = lambda *args, **kwargs: events.append('bigquery') or []
+        self.insert.side_effect = lambda *args, **kwargs: events.append('firestore')
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.assertEqual(events, ['bigquery', 'firestore'])
+        self.assertEqual(len(self.insert.call_args.args[0]), 2)
+
+    def test_bigquery_exception_prevents_firestore_write(self):
+        self.bq.side_effect = RuntimeError('BigQuery unavailable')
+        with self.assertRaises(RuntimeError):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_partial_bigquery_failure_only_mirrors_accepted_rows(self):
+        self.bq.return_value = [{'index': 1, 'errors': [{'reason': 'invalid'}]}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        docs = self.insert.call_args.args[0]
+        self.assertEqual([doc['task_run_uid'] for doc in docs], ['task-1'])
+
+    def test_no_firestore_write_when_bigquery_rejects_all_rows(self):
+        self.bq.return_value = [{'index': 0}, {'index': 1}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_firestore_failure_does_not_fail_taskrun_insert(self):
+        self.bq.return_value = []
+        self.insert.side_effect = TimeoutError('Firestore unavailable')
+        with self.assertLogs('artcommonlib.firestore', level='WARNING'):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.bq.assert_called_once()

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from artcommonlib import bigquery
+from artcommonlib import bigquery, firestore
 from artcommonlib.konflux import konflux_build_record
 from artcommonlib.konflux.konflux_build_record import ArtifactType, Engine, KonfluxBuildOutcome, KonfluxRecord
 from artcommonlib.util import extract_group_from_nvr
@@ -747,8 +747,10 @@ class KonfluxDb:
         build.schema_level = SCHEMA_LEVEL
 
         # Execute query
-        items = {k: f"{value_or_null(v)}" for k, v in build.to_dict().items()}
+        record = build.to_dict()
+        items = {k: f"{value_or_null(v)}" for k, v in record.items()}
         self.bq_client.insert(items)
+        firestore.mirror_records(self.record_cls.TABLE_ID, [record])
 
     async def add_builds(self, builds: typing.List[konflux_build_record.KonfluxBuildRecord]):
         """
