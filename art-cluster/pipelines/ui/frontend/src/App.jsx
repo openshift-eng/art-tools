@@ -197,10 +197,10 @@ function App() {
         <span className="brand-mark">ART</span><span>Pipelines</span><span className="beta-badge">Beta</span>
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
+        <a className={view.kind === 'cronjobs' || view.kind === 'cronjob' ? 'nav active' : 'nav'} href={viewHref({ kind: 'cronjobs', filterNamespace: namespace })}>CronJobs</a>
         <a className={view.kind === 'pipelines' || view.kind === 'pipeline' ? 'nav active' : 'nav'} href={viewHref({ kind: 'pipelines', filterNamespace: namespace })}>Pipelines</a>
         <a className={view.kind === 'runs' || view.kind === 'run' ? 'nav active' : 'nav'} href={viewHref({ kind: 'runs', filterNamespace: namespace })}>PipelineRuns</a>
-        <a className={view.kind === 'cronjobs' || view.kind === 'cronjob' ? 'nav active' : 'nav'} href={viewHref({ kind: 'cronjobs', filterNamespace: namespace })}>CronJobs</a>
-        <a className={view.kind === 'health' ? 'nav active' : 'nav'} href={viewHref({ kind: 'health', filterNamespace: namespace })}>PipelineHealth</a>
+        <a className={view.kind === 'health' ? 'nav active' : 'nav'} href={viewHref({ kind: 'health', filterNamespace: namespace })}>BuildStatus</a>
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
