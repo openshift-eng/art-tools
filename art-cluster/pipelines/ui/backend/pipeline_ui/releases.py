@@ -464,16 +464,15 @@ async def discover_shipments(reader, days, owners):
                     if isinstance(error, ShipmentReadError)
                     else sorted({record["group"] for record in records})
                 )
-                # A failed revision may have different files. Only report groups verified for this revision.
-                if groups:
-                    updated = summary.get("updated_at")
-                    issues.append(
-                        {
-                            "groups": groups,
-                            "state": summary.get("state"),
-                            "updated": updated if isinstance(updated, str) else None,
-                        }
-                    )
+                # Keep failures with unknown groups for the generic warning, without storing an MR identity.
+                updated = summary.get("updated_at")
+                issues.append(
+                    {
+                        "groups": groups,
+                        "state": summary.get("state"),
+                        "updated": updated if isinstance(updated, str) else None,
+                    }
+                )
                 reason = str(error) if isinstance(error, GitLabReadError) else type(error).__name__
                 logger.warning("Release evidence unavailable for MR !%s: %s", summary["iid"], reason)
                 return None
@@ -488,9 +487,10 @@ def scoped_releases(snapshot, owners, errors, *, cutoff=None):
     if "opened" in truncation or ("all" in truncation and (not cutoff or not oldest or oldest >= cutoff)):
         errors.append(DISCOVERY_LIMIT_WARNING)
     for issue in snapshot.get("issues", ()):
-        if cutoff and issue["state"] != "opened" and (issue["updated"] or "") < cutoff:
+        if cutoff and issue["state"] != "opened" and issue["updated"] and issue["updated"] < cutoff:
             continue
-        if all(len(owners.get(group, ())) == 1 for group in issue["groups"]):
+        # A generic warning needs access to the affected groups, even when row attribution is ambiguous.
+        if owners and all(owners.get(group) for group in issue["groups"]):
             errors.append("Some shipment merge requests could not be verified")
             break
     releases = []

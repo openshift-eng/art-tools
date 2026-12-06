@@ -88,6 +88,38 @@ class ReleaseCollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(releases.scoped_releases(gitlab, {"quay-3.18": {TENANTS[1]}}, quay_errors), [])
         self.assertEqual(quay_errors, ["Some shipment merge requests could not be verified"])
 
+    async def test_unreadable_mr_diff_marks_the_result_incomplete_without_revealing_the_mr(self):
+        mr = {"iid": 501, "state": "opened", "sha": "unreadable", "updated_at": "2026-11-01T12:00:00+00:00"}
+        self.reader.pages = AsyncMock(return_value=([mr], False))
+        self.reader.all = AsyncMock(side_effect=GitLabReadError("GitLab returned HTTP 503"))
+
+        with self.assertLogs("pipeline_ui.releases", level="WARNING"):
+            collected = await collect_release_health(TENANTS, (*TENANTS, GITLAB_KEY))
+
+        self.assertTrue(all(not entry["errors"] for entry in collected.values()))
+        snapshot = collected[GITLAB_KEY]["items"]
+        self.assertEqual(snapshot["issues"], [{"groups": [], "state": "opened", "updated": mr["updated_at"]}])
+        errors = []
+        rows = releases.scoped_releases(snapshot, {"acm-5.0": {TENANTS[0]}}, errors, cutoff="2026-12-01T00:00:00+00:00")
+        self.assertEqual(rows, [])
+        self.assertEqual(errors, ["Some shipment merge requests could not be verified"])
+
+    def test_warning_allows_shared_group_ownership_and_requires_access_to_every_group(self):
+        snapshot = {
+            "shipments": [],
+            "truncation": {},
+            "issues": [{"groups": ["acm-5.0", "quay-3.18"], "state": "opened", "updated": None}],
+        }
+        owners = {"acm-5.0": set(TENANTS), "quay-3.18": {TENANTS[1]}}
+        errors = []
+        self.assertEqual(releases.scoped_releases(snapshot, owners, errors), [])
+        self.assertEqual(errors, ["Some shipment merge requests could not be verified"])
+
+        del owners["quay-3.18"]
+        errors = []
+        self.assertEqual(releases.scoped_releases(snapshot, owners, errors), [])
+        self.assertEqual(errors, [])
+
     async def test_gitlab_source_failures_do_not_discard_preparation(self):
         for exception in (GitLabReadError("GitLab is temporarily unreachable"), RuntimeError("unexpected failure")):
             with self.subTest(error=type(exception).__name__):
