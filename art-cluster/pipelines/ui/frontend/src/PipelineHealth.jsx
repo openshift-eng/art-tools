@@ -100,9 +100,10 @@ export function ChainHistory({ item, request }) {
   </div>;
 }
 
-export function HealthFreshness({ cache, updated }) {
+export function HealthFreshness({ cache, updated, loading, onRefresh }) {
   if (cache?.warming) return <span className="count">Preparing health…</span>;
-  return <span className="health-freshness"><span className="count">{updated ? `${cache ? 'Data as of' : 'Updated'} ${new Date(updated).toLocaleTimeString()}` : 'Loading health…'}{cache?.refreshing && ' · Refreshing…'}</span><HealthCacheWarning cache={cache} updated={updated} /></span>;
+  const refreshing = Boolean(loading || cache?.refreshing);
+  return <span className="health-freshness"><span className="count">{updated ? `${cache ? 'Data as of' : 'Updated'} ${new Date(updated).toLocaleTimeString()}` : 'Loading health…'}</span><button type="button" className="health-refresh" disabled={refreshing} aria-busy={refreshing} onClick={onRefresh}>{refreshing ? 'Refreshing…' : 'Refresh'}</button><HealthCacheWarning cache={cache} updated={updated} /></span>;
 }
 
 export function HealthCacheWarning({ cache, updated }) {
@@ -158,8 +159,8 @@ export default function PipelineHealth({ namespace, request }) {
   const toggle = (key) => setExpanded((previous) => { const next = new Set(previous); next.has(key) ? next.delete(key) : next.add(key); return next; });
   const expand = (key) => setExpanded((previous) => new Set([...previous, key]));
   return <FilterNamespace.Provider value={namespace}>
-    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} /></div>
-    <div className="toolbar"><input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div><Button variant="secondary" isDisabled={loading || cache?.refreshing || cache?.warming} aria-busy={loading || cache?.refreshing || cache?.warming || false} onClick={() => setRefreshKey((value) => value + 1)}>{cache?.refreshing ? 'Refreshing…' : 'Refresh'}</Button></div>
+    <div className="page-heading"><div><div className="eyebrow">END-TO-END BUILD STATUS</div><Title headingLevel="h1" size="2xl">Pipeline health</Title><p>From source scan to every FBC target. See what passed and where work stopped.</p></div><HealthFreshness cache={cache} updated={updated} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} /></div>
+    <div className="toolbar"><input className="search-input" placeholder="Find a group…" aria-label="Search group health" value={search} onChange={(event) => setSearch(event.target.value)} /><div className="health-counts"><span>{items.length} groups</span><span>{items.filter((item) => item.health === 'Failed').length} failed</span><span>{items.filter((item) => item.currentChain?.active.length).length} running</span><span>{items.filter((item) => item.health === 'Succeeded').length} E2E green</span></div></div>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${[...new Set(warnings.map((item) => item.namespace))].join(', ')}). Health may be incomplete.`} className="notice" />}
     {(loading || cache?.warming) && !items.length ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No scan-rooted build groups match this view.</div> : <div className="table-wrap"><table className="data-table health-table"><thead><tr><th>Group</th><th>Last completed E2E</th><th>Latest build chain</th><th>Attention</th></tr></thead><tbody>{filtered.map((item) => {
