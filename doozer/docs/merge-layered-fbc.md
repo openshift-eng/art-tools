@@ -1,5 +1,9 @@
 # Build a unified layered-product FBC
 
+For bundle channel membership, package defaults, rewire/repair controls, and
+their current merger limitations, see
+[OLM catalog and channel policies](../../docs/olm-catalog-policies.md).
+
 Prepare each named Quay assembly with `prepare-release-lp --unified-fbc` first.
 That mode records successful per-operator FBCs in
 `releases.<assembly>.assembly.group.fbc_builds`, keyed by OCP target, and creates
