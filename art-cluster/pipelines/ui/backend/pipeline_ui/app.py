@@ -362,6 +362,7 @@ async def read_run_summaries(
 async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
     errors = []
     cached_names = []
+    snapshots = {}
 
     async def read(namespace):
         # Check current permissions with the viewer's credential on every request.
@@ -411,7 +412,11 @@ async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
                         "message": "Background health refresh failed. Showing the previous snapshot.",
                     }
                 )
-            return cache.entries.get(namespace, {}).get("rows", [])
+            snapshot = cache.entries.get(namespace)
+            if snapshot is not None:
+                snapshots[namespace] = snapshot
+                return snapshot["rows"]
+            return []
         items = await load_namespace_health(
             gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
         )
@@ -422,7 +427,7 @@ async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
     rows = sorted((row for group in groups for row in group), key=lambda row: row[0])
     visible = {row[0][2] for row in rows}
     errors = [error for error in errors if selected or error["status"] != 403 or error["namespace"] in visible]
-    metadata = cache.metadata(cached_names) if cached_names else None
+    metadata = cache.metadata(cached_names, snapshots=snapshots) if cached_names else None
     body = b'{"items":[' + b",".join(row[1] for row in rows) + b'],"errors":' + json.dumps(errors).encode()
     if metadata is not None:
         body += b',"cache":' + json.dumps(metadata).encode()

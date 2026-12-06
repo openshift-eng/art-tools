@@ -178,6 +178,22 @@ class CacheApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["items"], [])
         self.assertEqual(len(self.cache.entries), 2)
 
+    async def test_response_timestamp_matches_its_rows_when_a_refresh_publishes_mid_request(self):
+        self.cache.entries["tenant-a"]["updatedAt"] = "2000-01-01T00:00:00+00:00"
+        replacement = {**self.cache.entries["tenant-a"], "updatedAt": "2030-01-01T00:00:00+00:00"}
+
+        class PublishingEntries(dict):
+            def get(entries, namespace, default=None):
+                snapshot = super().get(namespace, default)
+                if namespace == "tenant-a":
+                    entries[namespace] = replacement
+                return snapshot
+
+        self.cache.entries = PublishingEntries(self.cache.entries)
+        response = await self.client.get("/api/pipeline-health")
+        self.assertEqual(response.json()["cache"]["updatedAt"], "2000-01-01T00:00:00+00:00")
+        self.assertEqual(self.cache.entries["tenant-a"]["updatedAt"], "2030-01-01T00:00:00+00:00")
+
     async def test_expired_token_and_authorization_errors_cannot_read_cached_health(self):
         self.gateway.kube_json.side_effect = UpstreamError(401, "Unauthorized")
         response = await self.client.get("/api/pipeline-health")

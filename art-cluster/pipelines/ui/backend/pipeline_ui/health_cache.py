@@ -106,13 +106,14 @@ class HealthCache:
             except TimeoutError:
                 pass
 
-    def metadata(self, namespaces):
+    def metadata(self, namespaces, *, snapshots=None):
         now = monotonic()
-        entries = [self.entries[namespace] for namespace in namespaces if namespace in self.entries]
+        snapshots = self.entries if snapshots is None else snapshots
+        entries = [snapshots[namespace] for namespace in namespaces if namespace in snapshots]
         return {
             "updatedAt": min((entry["updatedAt"] for entry in entries), default=None),
             "refreshing": any(namespace in self.refreshing or namespace in self.pending for namespace in namespaces),
-            "warming": any(namespace not in self.entries for namespace in namespaces),
+            "warming": any(namespace not in snapshots for namespace in namespaces),
             "stale": any(now - entry["observed"] >= 2 * self.refresh_seconds for entry in entries)
             or any(namespace in self.failures for namespace in namespaces),
             "refreshIntervalSeconds": self.refresh_seconds,
