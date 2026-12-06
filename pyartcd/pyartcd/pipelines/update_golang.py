@@ -301,6 +301,7 @@ class UpdateGolangPipeline:
         self.external_golang_rpms = external_golang_rpms
         self.network_mode = network_mode
         self.bump_go_latest = bump_go_latest
+        self._rpm_buildroot_major_minor: str | None = None
         if assembly not in GOLANG_ASSEMBLIES:
             raise ValueError(f"Unsupported golang assembly {assembly!r}; expected one of {GOLANG_ASSEMBLIES}")
         if assembly == "test" and build_system in ("brew", "both"):
@@ -440,6 +441,30 @@ class UpdateGolangPipeline:
         # Legacy branches have no GO_RPM_BUILDROOT: GO_LATEST is the buildroot, so
         # --bump-go-latest moves it along with the default builder.
         if self.bump_go_latest and version_var == "GO_LATEST":
+            go_extra_mm = allowed_major_minors.get("GO_EXTRA")
+            go_previous_mm = allowed_major_minors.get("GO_PREVIOUS")
+            matched_var = None
+            if build_major_minor == go_extra_mm:
+                matched_var = "GO_EXTRA"
+            elif build_major_minor == go_previous_mm:
+                matched_var = "GO_PREVIOUS"
+            if matched_var:
+                if self.tag_builds:
+                    raise ValueError(
+                        f"golang {build_major_minor} is {matched_var} on {branch}, not its RPM buildroot "
+                        f"(GO_LATEST {rpm_major_minor}). --bump-go-latest will not move {branch}'s RPM buildroot "
+                        f"to a version it already uses as an extra builder; change GO_LATEST in ocp-build-data first."
+                    )
+                return False
+
+            build_tuple = tuple(map(int, build_major_minor.split(".")))
+            rpm_tuple = tuple(map(int, rpm_major_minor.split(".")))
+            if build_tuple < rpm_tuple:
+                raise ValueError(
+                    f"--bump-go-latest cannot lower {branch}'s RPM buildroot from GO_LATEST ({rpm_major_minor}) "
+                    f"to golang {build_major_minor}."
+                )
+
             _LOGGER.info(
                 "--bump-go-latest is set: permitting golang build major.minor (%s) that does not match "
                 "%s group.yml GO_LATEST (%s); treating it as the new shared RPM buildroot",
@@ -468,6 +493,8 @@ class UpdateGolangPipeline:
         _LOGGER.info(f'NVRs by rhel version: {el_nvr_map}')
         branch, allowed_major_minors, build_major_minor = self.validate_go_version_matches_group_vars(go_version)
         process_rpm_builds = self._should_process_rpm_builds(branch, allowed_major_minors, build_major_minor)
+        if process_rpm_builds:
+            self._rpm_buildroot_major_minor = build_major_minor
         builder_versions = {
             version for var_name, version in allowed_major_minors.items() if var_name != "GO_RPM_BUILDROOT"
         }
@@ -729,6 +756,13 @@ class UpdateGolangPipeline:
             self.koji_session.gssapi_login()
 
     async def tag_build(self, el_v, nvr):
+        build_major_minor = extract_major_minor(parse_nvr(nvr)['version'], "golang build version")
+        if self._rpm_buildroot_major_minor is None or build_major_minor != self._rpm_buildroot_major_minor:
+            raise RuntimeError(
+                f"Refusing to tag {nvr} into rhaos-{self.ocp_version}-rhel-{el_v}-override: "
+                f"{build_major_minor} is not the validated RPM buildroot "
+                f"({self._rpm_buildroot_major_minor}) for openshift-{self.ocp_version}"
+            )
         build_tag = f'rhaos-{self.ocp_version}-rhel-{el_v}-override'
         self.brew_login()
         builds_to_tag = [nvr]
