@@ -35,8 +35,8 @@ test('incident page shows timestamps, references, and controls to admins', async
     status: 'investigating', started: '2026-10-14T08:00:00Z', updated: '2026-10-14T09:00:00Z',
     showOnBanner: true,
     history: [
-      { timestamp: '2026-10-14T08:00:00Z', note: 'Incident created.' },
       { timestamp: '2026-10-14T09:00:00Z', note: 'Kerberos renewal is still intermittent.', details: 'See https://issues.example/ART-2 for investigation details.' },
+      { timestamp: '2026-10-14T08:00:00Z', note: 'Incident created.' },
     ],
     description: 'Token renewal is intermittent.',
     links: [{ label: 'Slack thread', url: 'https://slack.example/thread/1' }],
@@ -57,12 +57,16 @@ test('incident page shows timestamps, references, and controls to admins', async
   assert.match(adminPage, /dateTime="2026-10-14T09:00:00Z"/);
   assert.match(adminPage, /Slack thread/);
   assert.match(adminPage, /rel="noopener noreferrer"/);
-  assert.match(adminPage, /<details class="incident-history">/);
-  assert.doesNotMatch(adminPage, /<details class="incident-history" open/);
-  assert.match(adminPage, /Incident history/);
+  assert.match(adminPage, /Active incidents/);
+  assert.match(adminPage, /<ol class="incident-timeline" role="list">/);
+  assert.match(adminPage, /aria-expanded="true"[^>]*><span class="incident-title">Kerberos issue/);
+  assert.match(adminPage, /aria-expanded="false"[^>]*><span class="incident-title">Older incident/);
+  assert.match(adminPage, /<div class="incident-details" id="[^"]+" hidden="">/);
+  assert.match(adminPage, /aria-label="Incident updates"/);
   assert.match(adminPage, /2 updates/);
   assert.match(adminPage, /Kerberos renewal is still intermittent/);
   assert.ok(adminPage.indexOf('Kerberos issue') < adminPage.indexOf('Older incident'));
+  assert.ok(adminPage.indexOf('Incident created.') < adminPage.indexOf('Kerberos renewal is still intermittent.'));
   assert.match(adminPage, /href="https:\/\/issues\.example\/ART-2"/);
   assert.match(adminPage, /See <a href="https:\/\/issues\.example\/ART-2"/);
 
@@ -155,7 +159,7 @@ test('resolved incidents display their close time and can be reopened by admins'
       resolvedAt: '2026-10-14T10:00:00Z', links: [],
     }, {
       id: 'deleted-1', title: 'Removed from active incidents', message: 'Kept for history', severity: 'warning',
-      status: 'deleted', started: '2026-10-14T08:00:00Z', updated: '2026-10-14T11:00:00Z',
+      status: 'deleted', started: '2026-10-14T08:00:00Z',
       deletedAt: '2026-10-14T11:00:00Z', links: [],
     }],
   }));
@@ -164,7 +168,13 @@ test('resolved incidents display their close time and can be reopened by admins'
   assert.match(markup, /Reopen incident/);
   assert.doesNotMatch(markup, /Close incident/);
   assert.match(markup, /Resolved issue/);
-  assert.match(markup, /Deleted from active incidents/);
+  assert.match(markup, /Incident history/);
+  assert.match(markup, /No active incidents/);
+  assert.match(markup, /<span>2h<\/span>/);
   assert.match(markup, /Deleted <time dateTime="2026-10-14T11:00:00Z">/);
   assert.match(markup, /Removed from active incidents/);
+  assert.match(markup, /aria-expanded="true"[^>]*><span class="incident-title">Removed from active incidents/);
+  assert.ok(markup.indexOf('Removed from active incidents') < markup.indexOf('Resolved issue'));
+  const deletedRow = markup.slice(0, markup.indexOf('Resolved issue'));
+  assert.doesNotMatch(deletedRow, /Reopen incident|Delete incident/);
 });
