@@ -1185,8 +1185,9 @@ class KonfluxImageBuilder:
             package_nvrs = set()
 
             for x in sbom_contents["packages"]:
+                # Contextualized SBOMs may include intermediate images without external references.
                 purl_string = next(
-                    (ref["referenceLocator"] for ref in x["externalRefs"] if ref["referenceType"] == "purl"), ""
+                    (ref["referenceLocator"] for ref in x.get("externalRefs", []) if ref["referenceType"] == "purl"), ""
                 )
 
                 # https://github.com/package-url/packageurl-python does not support purl schemes other than "pkg"

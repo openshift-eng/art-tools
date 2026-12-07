@@ -3173,6 +3173,53 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(package_nvrs, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
         self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
 
+    async def test_packages_without_purls_ignored(self):
+        """Contextualized SBOM entries without PURLs do not prevent RPM extraction."""
+        for references in (
+            {},
+            {"externalRefs": []},
+            {
+                "externalRefs": [
+                    {
+                        "referenceCategory": "SECURITY",
+                        "referenceType": "cpe23Type",
+                        "referenceLocator": "cpe:2.3:a:example:builder:1:*:*:*:*:*:*:*",
+                    }
+                ]
+            },
+        ):
+            with self.subTest(references=references):
+                sbom = self._make_spdx_sbom(
+                    [
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/libacl@2.3.1-4.el9?arch=x86_64&upstream=acl-2.3.1-4.el9.src.rpm",
+                            name="libacl",
+                        ),
+                        {
+                            "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                            "name": "golang-builder-intermediate",
+                            "downloadLocation": "NOASSERTION",
+                            "filesAnalyzed": False,
+                            **references,
+                        },
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/bash@5.1.8-9.el9?arch=x86_64&repository_id=baseos",
+                            name="bash",
+                        ),
+                    ]
+                )
+
+                with patch("doozerlib.backend.konflux_image_builder.exectools.cmd_gather_async") as mock_cmd:
+                    import json
+
+                    mock_cmd.return_value = (0, json.dumps(sbom), "")
+                    package_nvrs, source_rpms = await KonfluxImageBuilder.get_installed_packages(
+                        "quay.io/test/image@sha256:abc", ["x86_64"]
+                    )
+
+                self.assertEqual(package_nvrs, {"libacl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+                self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+
     async def test_gpg_pubkey_filtered_out(self):
         """gpg-pubkey pseudo-packages should be skipped."""
         sbom = self._make_spdx_sbom(
@@ -3229,6 +3276,10 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         """An SBOM with no RPMs should raise ChildProcessError."""
         sbom = self._make_spdx_sbom(
             [
+                {
+                    "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                    "name": "golang-builder-intermediate",
+                },
                 self._make_rpm_package(
                     "pkg:npm/%40npmcli/agent@2.2.2",
                     name="@npmcli/agent",
