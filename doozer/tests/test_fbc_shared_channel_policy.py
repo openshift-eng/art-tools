@@ -173,7 +173,7 @@ class TestSharedChannelLatestMinorOnly(unittest.IsolatedAsyncioTestCase):
                     AsyncMock(return_value={'config': {'config': {'Labels': labels}}}),
                 ),
                 patch.object(rebaser, '_fetch_olm_bundle_blob', AsyncMock(return_value=(new_name, package, blob))),
-                patch.object(rebaser, '_load_csv_from_bundle', AsyncMock(return_value={'metadata': {}})),
+                patch('doozerlib.backend.konflux_fbc.load_csv_from_bundle', AsyncMock(return_value={'metadata': {}})),
                 patch.object(rebaser, '_get_referenced_images', AsyncMock(return_value=[])),
                 patch.object(
                     rebaser,

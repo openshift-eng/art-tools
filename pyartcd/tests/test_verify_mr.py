@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from click.testing import CliRunner
+from pyartcd.constants import OCP_BUILD_DATA_URL
 from pyartcd.pipelines.verify_advisory_transition import verify_advisory_transition_cli
 from pyartcd.pipelines.verify_cdn_push import verify_cdn_push_cli
 from pyartcd.pipelines.verify_release import StepResult, StepStatus, VerifyReleaseResult, verify_release_cli
@@ -58,6 +59,9 @@ class TestVerifyMrReporting(unittest.TestCase):
         self.addCleanup(asyncio.set_event_loop, None)
         self.addCleanup(self.loop.close)
         self.runtime = Runtime({}, Path.cwd(), dry_run=False)
+        self.validate_build_data_branch = self.enterContext(
+            patch("pyartcd.pipelines.verify_cdn_push.validate_build_data_branch")
+        )
         self.enterContext(patch.dict("os.environ", {"BUILD_URL": self.build_url + "/"}))
         self.config = self.enterContext(
             patch(
@@ -81,10 +85,57 @@ class TestVerifyMrReporting(unittest.TestCase):
 
     def test_comment_identifies_worker_and_normalized_build_url(self):
         self.report()
-        self.config.assert_awaited_once_with(group="openshift-4.22", assembly="4.22.9")
+        self.config.assert_awaited_once_with(
+            group="openshift-4.22", assembly="4.22.9", doozer_data_path=OCP_BUILD_DATA_URL, doozer_data_gitref=""
+        )
         self.gitlab.assert_called_once_with(MR_URL, timeout=60)
         self.comment.assert_called_once_with(MR_URL, f"verify-release job: {self.build_url}")
         self.slack.assert_not_called()
+
+    def test_cdn_push_uses_selected_repo_and_ref_for_check_and_mr_comment(self):
+        repo = "https://github.com/openshift-priv/ocp-build-data.git"
+        branch = "4.22.9-assembly"
+        with tempfile.TemporaryDirectory() as workspace, patch.object(self.runtime, "working_dir", Path(workspace)):
+            with patch(
+                "pyartcd.pipelines.verify_cdn_push.exectools.cmd_gather_async",
+                new_callable=AsyncMock,
+                return_value=(0, '{"passed": true}', ""),
+            ) as run_elliott:
+                result = CliRunner().invoke(
+                    verify_cdn_push_cli,
+                    [
+                        "--version",
+                        "4.22",
+                        "--assembly",
+                        "4.22.9",
+                        "--report-to-mr",
+                        "--build-data-repo-url",
+                        f"{repo}@{branch}",
+                    ],
+                    obj=self.runtime,
+                )
+
+        self.assertEqual(result.exit_code, 0, result.exception)
+        self.validate_build_data_branch.assert_awaited_once_with(repo, branch)
+        self.assertIn(f"--data-path={repo}", run_elliott.await_args.args[0])
+        self.assertIn(f"--group=openshift-4.22@{branch}", run_elliott.await_args.args[0])
+        self.config.assert_awaited_once_with(
+            group="openshift-4.22", assembly="4.22.9", doozer_data_path=repo, doozer_data_gitref=branch
+        )
+        self.comment.assert_called_once_with(MR_URL, f"verify-cdn-push job: {self.build_url}")
+
+    @patch("pyartcd.pipelines.verify_cdn_push.VerifyCdnPushPipeline")
+    def test_cdn_push_rejects_an_ambiguous_branch_before_reporting_or_starting(self, pipeline):
+        self.validate_build_data_branch.side_effect = ValueError("Repository has both branch and tag")
+
+        result = self.invoke(verify_cdn_push_cli)
+
+        self.assertEqual(result.exit_code, 2, result.output)
+        self.assertIn("Repository has both branch and tag", result.output)
+        self.validate_build_data_branch.assert_awaited_once_with(OCP_BUILD_DATA_URL, "openshift-4.22")
+        self.config.assert_not_called()
+        self.comment.assert_not_called()
+        pipeline.assert_not_called()
 
     def test_each_retry_creates_a_new_comment(self):
         self.report()

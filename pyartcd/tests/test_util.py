@@ -24,6 +24,35 @@ from pyartcd import util
 
 
 class TestUtil(IsolatedAsyncioTestCase):
+    @patch("pyartcd.util.validate_git_branch")
+    @patch("pyartcd.util.gather_git_async")
+    async def test_validate_build_data_branch_requires_a_branch_without_a_matching_tag(self, gather_git, validate):
+        repo = "https://github.com/openshift-priv/ocp-build-data"
+        branch = "release/assembly"
+        branch_ref = f"refs/heads/{branch}"
+        tag_ref = f"refs/tags/{branch}"
+        commit = "a" * 40
+
+        for refs, error in (
+            ((branch_ref,), None),
+            ((branch_ref, tag_ref), "has both"),
+            ((tag_ref,), "missing branch"),
+            ((), "missing branch"),
+        ):
+            with self.subTest(refs=refs):
+                gather_git.reset_mock()
+                validate.reset_mock()
+                gather_git.return_value = (0, "".join(f"{commit}\t{ref}\n" for ref in refs), "")
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        await util.validate_build_data_branch(f"{repo}.git", branch)
+                else:
+                    await util.validate_build_data_branch(f"{repo}.git", branch)
+                validate.assert_called_once_with(branch)
+                gather_git.assert_awaited_once_with(
+                    ["ls-remote", "--refs", "--", repo, branch_ref, tag_ref], github_url=repo
+                )
+
     @patch.dict(os.environ, {'TASKRUN_NAME': 'task', 'TEKTON_PIPELINERUN_NAME': 'build'}, clear=True)
     def test_run_reporting_can_log_without_annotations_in_tekton(self):
         with (
