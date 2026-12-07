@@ -23,6 +23,7 @@ class ProductId(Enum):
     EXTERNAL_SECRETS = "external-secrets-operator"
     KUEUE = "kueue"
     MCE = "multicluster-engine"
+    GLO = "multicluster-globalhub"
     LOGGING = "openshift-logging"
     MTA = "mta"
     QUAY = "quay"

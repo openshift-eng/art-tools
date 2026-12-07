@@ -166,6 +166,22 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         cpe_product_name="multicluster_engine",
     ),
     ProductConfig(
+        product_id=ProductId.GLO,
+        build_data_group_prefix="glo",
+        namespace="art-acm-tenant",
+        kubeconfig_env="ACM_KONFLUX_SA_KUBECONFIG",
+        base_image_release=ReleaseTarget(
+            release_plan="acm-images-base-silent",
+            application="acm-images-base",
+        ),
+        conforma_stage_policies=ConformaPolicies(
+            image_policy="rhtap-releng-tenant/registry-art-acm-stage",
+            fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+        ),
+        fbc_stage_release_plans={(1, 7): "glo-advisory-stage-auto-1-7"},
+        cpe_product_name="multicluster_globalhub",
+    ),
+    ProductConfig(
         aliases=("logging",),
         product_id=ProductId.LOGGING,
         build_data_group_prefix="logging",
