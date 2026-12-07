@@ -447,9 +447,11 @@ button { cursor: pointer; }
 
 /* User preferences remain available even when the header wraps on narrow screens. */
 .user-menu { position: relative; flex-shrink: 0; }
+.user-menu .user-preferences-action { width: 100%; margin-top: 16px; text-align: left; background: transparent; color: var(--ui-text); }
 .user-menu-trigger { display: flex; align-items: center; gap: 8px; max-width: 150px; color: #fff; background: transparent; border: 1px solid var(--ui-control); border-radius: 4px; padding: 8px 10px; font: inherit; font-size: 14px; cursor: pointer; }
 .user-menu-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.user-menu-trigger:focus-visible, .user-menu-options button:focus-visible { outline: 2px solid var(--ui-link); outline-offset: 2px; }
+.user-menu-trigger:focus-visible { outline: 2px solid #91c9ff; outline-offset: 2px; }
+.user-menu-options button:focus-visible { outline: 2px solid var(--ui-link); outline-offset: 2px; }
 .user-menu-options { position: absolute; right: 0; top: calc(100% + 6px); min-width: 170px; z-index: 20; border: 1px solid var(--ui-line); background: var(--ui-surface); color: var(--ui-text); padding: 5px; }
 .user-menu-options button { display: block; width: 100%; border: 0; background: transparent; color: inherit; text-align: left; padding: 12px; font: inherit; font-size: 15px; cursor: pointer; }
 .user-menu-options button:hover, .user-menu-options button:focus { background: var(--ui-hover); }

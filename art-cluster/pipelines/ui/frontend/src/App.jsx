@@ -10,7 +10,7 @@ import Components from './Components';
 import Incidents from './Incidents';
 import IncidentBanner from './IncidentBanner';
 import UserMenu, { ImpersonationBanner } from './Impersonation.jsx';
-import { watchImpersonation } from './impersonation';
+import { loadWorkspaceSession, watchImpersonation } from './impersonation';
 import { CronJobDetail, CronJobs } from './CronJobs';
 import { isPlainClick, navigateRow, hasReleaseStatus, openshiftResourceHref, parseHash, pipelineTabs, runTabs, viewHref } from './navigation';
 
@@ -144,6 +144,7 @@ function App() {
   const [view, setView] = useState(parseHash);
   const [namespaces, setNamespaces] = useState([]);
   const [initialized, setInitialized] = useState(() => !isDefaultLanding(window.location.hash));
+  const [startupAttempt, setStartupAttempt] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [defaultTenant, setDefaultTenant] = useState('');
   const [preferenceNotice, setPreferenceNotice] = useState('');
@@ -195,29 +196,31 @@ function App() {
     let active = true;
     let identity = null;
     const stopWatching = watchImpersonation(request, () => identity);
+    setError('');
     const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
     const onHashChange = () => {
       setView(parseHash());
       if (!isDefaultLanding(window.location.hash)) setInitialized(true);
     };
     window.addEventListener('hashchange', onHashChange);
-    Promise.all([request('/api/session'), request('/api/namespaces')])
-      .then(([nextIdentity, result]) => {
-        if (!active) return;
-        identity = nextIdentity;
-        let preferred = '';
-        try { preferred = readDefaultTenant(window.localStorage, identity.user, CLUSTER_NAME); } catch { /* Storage may be unavailable. */ }
-        const resolved = initialTenantView(window.location.hash, preferred, result.namespaces);
-        setSession(identity);
-        setNamespaces(result.namespaces);
-        setDefaultTenant(result.namespaces.includes(preferred) ? preferred : '');
-        if (resolved.unavailable) setPreferenceNotice('Your saved default tenant is no longer accessible. Choose another in Preferences.');
-        setView(resolved.view);
-        setInitialized(true);
-      })
-      .catch((cause) => { if (active) setError(cause.message); });
+    let availableNamespaces = null;
+    const initialize = () => {
+      if (!active || !identity || !availableNamespaces) return;
+      let preferred = '';
+      try { preferred = readDefaultTenant(window.localStorage, identity.user, CLUSTER_NAME); } catch { /* Storage may be unavailable. */ }
+      const resolved = initialTenantView(window.location.hash, preferred, availableNamespaces);
+      setDefaultTenant(availableNamespaces.includes(preferred) ? preferred : '');
+      if (resolved.unavailable) setPreferenceNotice('Your saved default tenant is no longer accessible. Choose another in Preferences.');
+      setView(resolved.view);
+      setInitialized(true);
+    };
+    loadWorkspaceSession(request, {
+      onSession: (next) => { if (active) { identity = next; setSession(next); initialize(); } },
+      onNamespaces: (next) => { if (active) { availableNamespaces = next; setNamespaces(next); initialize(); } },
+      onError: (cause) => { if (active) setError(cause.message); },
+    });
     return () => { active = false; unsubscribe(); stopWatching(); window.removeEventListener('hashchange', onHashChange); };
-  }, []);
+  }, [startupAttempt]);
 
   return <div className="app-shell">
     <IncidentBanner incidents={incidentFeed.incidents} error={incidentFeed.error} />
@@ -260,8 +263,8 @@ function App() {
       {authenticationError ? (
         <Alert variant="danger" title={authenticationError.message} className="notice" actionLinks={<Button variant="link" onClick={api.signIn}>Sign in again</Button>} />
       ) : <>
-        {error && <Alert variant="danger" title={error} className="notice" />}
-        {preferenceNotice && <Alert variant="info" title={preferenceNotice} className="notice" />}
+        {error && <Alert variant="danger" title={error} className="notice" actionLinks={!initialized ? <Button variant="link" onClick={() => setStartupAttempt((attempt) => attempt + 1)}>Retry</Button> : undefined} />}
+        {preferenceNotice && <Alert variant="info" title={preferenceNotice} className="notice" /> }
         {!initialized ? (!error && <div className="loading"><Spinner size="lg" /></div>) : <>
         {view.kind === 'pipelines' && <Pipelines namespace={namespace} />}
         {view.kind === 'runs' && <Runs namespace={namespace} />}

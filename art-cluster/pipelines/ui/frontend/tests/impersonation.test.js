@@ -18,6 +18,8 @@ test('impersonation controls exist only for authorized ART sessions', async () =
   const render = (Component, identity) => renderToStaticMarkup(createElement(Component, { session: identity, request: async () => ({}) }));
   assert.match(render(UserMenu, session), /Impersonate tenant group/);
   assert.match(render(UserMenu, session), /Start impersonating/);
+  assert.match(render(UserMenu, session), /Preferences/);
+  assert.match(render(UserMenu, { ...session, canImpersonate: false }), /User menu for alice/);
   for (const identity of [null, { ...session, canImpersonate: false, impersonatingGroup: 'art-acm-team-members' }]) {
     assert.doesNotMatch(render(UserMenu, identity), /Impersonate|<details|<select|art-acm-team-members/);
     assert.equal(render(ImpersonationBanner, identity), '');
