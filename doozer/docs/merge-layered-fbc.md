@@ -1,10 +1,34 @@
 # Build a unified layered-product FBC
 
-Prepare each named Quay assembly with `prepare-release-lp --unified-fbc` first.
-That mode records successful per-operator FBCs in
-`releases.<assembly>.assembly.group.fbc_builds`, keyed by OCP target, and creates
-only the operand/bundle image shipment. FBC records include immutable pullspecs
+Prepare each named assembly using either normal layered-product release job or
+the existing `prepare-release-lp --unified-fbc` input-preparation mode.
+Both normal producers preserve successful per-operator FBCs in
+`releases.<assembly>.assembly.group.fbc_builds`, keyed by OCP target, and create
+the corresponding release shipments. The explicit `--unified-fbc` mode still
+creates only the operand/bundle image shipment. FBC records include immutable pullspecs
 and the effective operand pins used during preparation.
+
+Unified consumption requires target-specific FBC records and nonempty image
+pins. Legacy individual catalogs without an OCP target still produce shipments,
+but are not usable unified inputs. Normal FBC-only releases can retain catalogs
+with empty operand pins; prepare their image pins and image shipment before
+including those assemblies in a unified shipment.
+
+Combination requires the successful build's recorded catalog repository.
+Digest-identical mirrors are rejected during preflight; supply the recorded
+repository and digest instead.
+
+Normal multi-operator preparation places the combined digest in
+`basis.fbc_pullspecs` and retains the original operator records separately.
+Single-operator and multi-operator streams can participate in the same unified
+run: the consumer reads each assembly's original operator records, not its
+combined basis catalog. Reruns retain the same source identities and validation
+of assembly pins and image-shipment associations.
+
+For inherited assemblies, normal preparation writes `fbc_pullspecs!` and
+`fbc_builds!` to replace the parent catalog maps completely. The consumer reads
+those replacement records with the same provenance and pin checks as plain
+`fbc_builds`. The explicit `--unified-fbc` preparation format is unchanged.
 
 The unified job accepts full assembly versions and discovers their OCP targets:
 
@@ -70,6 +94,14 @@ artcd --working-dir=/tmp/artcd lp-unified-fbc \
 
 Repeat `--fbc-build` for every operator and source version to include. Each value can
 be an FBC NVR or image pullspec. Pullspecs must match the successful build record.
+Combined catalog inputs are supported by this ARTCD command: their immutable
+source provenance is expanded to the original successful per-operator inputs.
+Their recorded source-group revisions and assembly contexts are retained,
+so assembly-only targets continue to work. Invalid provenance or conflicting
+contexts fail before a build. Expansion does not change explicit-input mode
+into a multi-assembly shipment request; use `--assembly` for that workflow.
+Direct Doozer callers must provide per-operator inputs; use ARTCD to expand
+combined `--fbc-build` inputs.
 All source groups must belong to the same product and support the target in their
 existing `OCP_TARGET_VERSIONS`. ARTCD selects the first source group in sorted
 order for internal Doozer configuration. Optional `--product` restricts inputs to

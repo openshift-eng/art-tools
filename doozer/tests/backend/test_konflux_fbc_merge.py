@@ -399,6 +399,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.runtime = SimpleNamespace(
             product='quay',
             group='quay-3.18',
+            group_commitish='quay-3.18',
             assembly='stream',
             working_dir=self.temp.name,
             data_path='https://github.com/openshift-eng/ocp-build-data',
@@ -1225,6 +1226,46 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'not a successful FBC for OCP 4.20'):
             await self._prepare_inputs(selected)
 
+    async def test_explicit_execution_group_ref_uses_resolved_revision(self):
+        selected = self.merger.inputs[0]
+        selected.catalog = [
+            package(default=selected.channels[0]),
+            channel(selected.channels[0], [{'name': selected.csv_name}]),
+            bundle(selected.csv_name),
+        ]
+        self.runtime.group_commitish = 'custom-build-data'
+        self.runtime.gitdata = SimpleNamespace(commit_hash='d' * 40)
+        await self._prepare_inputs([selected])
+        self.merger._load_group.assert_called_once_with('quay-3.18', revision='d' * 40)
+
+    async def test_named_execution_assembly_is_used_for_source_validation(self):
+        selected = self.merger.inputs[0]
+        selected.catalog = [
+            package(default=selected.channels[0]),
+            channel(selected.channels[0], [{'name': selected.csv_name}]),
+            bundle(selected.csv_name),
+        ]
+        self.runtime.assembly = '3.18.5'
+        self.runtime.gitdata = SimpleNamespace(commit_hash='d' * 40)
+        await self._prepare_inputs([selected])
+        self.merger._load_group.assert_called_once_with('quay-3.18', revision='d' * 40, assembly='3.18.5')
+
+    async def test_source_group_accepts_target_enabled_only_in_named_assembly(self):
+        def effective_config(*, assembly, **kwargs):
+            return {'product': 'quay', 'OCP_TARGET_VERSIONS': ['4.20'] if assembly == '3.18.5' else ['4.19']}
+
+        with (
+            patch('doozerlib.backend.konflux_fbc_merge.GitData') as gitdata,
+            patch('doozerlib.backend.konflux_fbc_merge.BuildDataLoader') as loader,
+        ):
+            gitdata.return_value.commit_hash = 'd' * 40
+            loader.return_value.load_group_config.side_effect = effective_config
+            config, revision = self.merger._load_group('quay-3.18', revision='d' * 40, assembly='3.18.5')
+            self.assertIn('4.20', config['OCP_TARGET_VERSIONS'])
+            self.assertEqual(revision, 'd' * 40)
+            with self.assertRaisesRegex(ValueError, 'does not support'):
+                self.merger._load_group('quay-3.18', revision='d' * 40)
+
     async def _prepare_inputs(self, selected, assembly_inputs=None):
         async def search(**kwargs):
             yield next(item.record for item in selected if item.record.nvr == kwargs['where']['nvr'])
@@ -1451,3 +1492,15 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         }
         with self.assertRaisesRegex(ValueError, 'Resolved source group revision'):
             await self._prepare_inputs([selected], assembly_inputs=inputs)
+
+    async def test_invalid_combined_source_contexts_fail_before_build_or_render(self):
+        for contexts in (
+            [],
+            {'quay-3.18': {'assembly': '3.18.5', 'revision': 'not-a-sha'}},
+            {'quay-3.18': {'assembly': '../bad', 'revision': 'a' * 40}},
+        ):
+            with self.subTest(contexts=contexts):
+                self.arch_lookup.reset_mock()
+                with self.assertRaises(ValueError):
+                    await self.merger.prepare(('source-nvr',), source_contexts=contexts)
+                self.arch_lookup.assert_not_awaited()

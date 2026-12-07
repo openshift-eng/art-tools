@@ -23,6 +23,7 @@ from doozerlib.runtime import Runtime
     help='Source FBC NVR or pullspec. Repeat for each source version; optional when --fbc-branch is set.',
 )
 @click.option('--assembly-inputs-file', type=click.Path(exists=True, dir_okay=False), hidden=True)
+@click.option('--source-contexts-file', type=click.Path(exists=True, dir_okay=False), hidden=True)
 @click.option('--major-minor', required=True, help='Target OCP MAJOR.MINOR version, e.g. 4.20 or 5.0.')
 @click.option('--fbc-repo', default=constants.ART_FBC_GIT_REPO, show_default=True)
 @click.option('--fbc-branch', help='Build this existing FBC source branch directly; implies --skip-rebase.')
@@ -47,6 +48,7 @@ async def fbc_merge_layered(
     runtime: Runtime,
     builds: tuple[str, ...],
     assembly_inputs_file: str | None,
+    source_contexts_file: str | None,
     major_minor: str,
     fbc_repo: str,
     fbc_branch: str | None,
@@ -68,7 +70,12 @@ async def fbc_merge_layered(
         raise click.ClickException('At least one FBC build is required unless --fbc-branch is set')
     if assembly_inputs_file and (skip_rebase or fbc_branch):
         raise click.ClickException('Assembly inputs cannot be used when skipping rebase')
+    if source_contexts_file and (assembly_inputs_file or skip_rebase or fbc_branch):
+        raise click.ClickException('Source contexts require normal explicit-input catalog preparation')
     runtime.initialize(build_system='konflux', config_only=True)
+    if runtime.product == 'ocp' and not runtime.group.startswith('openshift-') and not runtime.group_config.product:
+        runtime.product = runtime.group.split('-')[0]
+        runtime.group_config.product = runtime.product
     if runtime.product == 'ocp' or runtime.group.startswith('openshift-'):
         raise click.ClickException('Use beta:fbc:merge for OpenShift FBCs')
     namespace = resolve_konflux_namespace_by_product(runtime.product, konflux_namespace)
@@ -94,6 +101,9 @@ async def fbc_merge_layered(
         if assembly_inputs_file:
             inputs = json.loads(Path(assembly_inputs_file).read_text())
             await merger.prepare(builds, assembly_inputs=inputs)
+        elif source_contexts_file:
+            contexts = json.loads(Path(source_contexts_file).read_text())
+            await merger.prepare(builds, source_contexts=contexts)
         else:
             await merger.prepare(builds)
     result = await merger.merge(image_repo, skip_rebase=skip_rebase)

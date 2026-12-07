@@ -362,3 +362,38 @@ def test_concurrent_release_changes_fail_without_writes(tmp_path, field):
         )
     assert path.read_text() == before
     repo.commit_push.assert_not_awaited()
+
+
+def test_catalog_only_update_preserves_inherited_members_and_parent(tmp_path, monkeypatch):
+    original = releases({'basis': {'assembly': '1.5.7'}, 'group': {'shipment': {'mr': 'existing-mr'}}})
+    original['releases']['1.5.7'] = {
+        'assembly': {'members': {'images': [{'distgit_key': 'operator', 'metadata': {'is': {'nvr': PIN}}}]}}
+    }
+    definition = deepcopy(original['releases'][ASSEMBLY]['assembly'])
+    definition['basis']['fbc_pullspecs'] = {'4.22': 'quay.io/test/combined@sha256:' + 'a' * 64}
+    definition['group']['fbc_builds'] = {
+        '4.22': {
+            'operator': {
+                'nvr': 'operator-fbc-1.5.8-1.ocp4.22',
+                'pullspec': 'quay.io/test/source@sha256:' + 'b' * 64,
+                'operand_nvrs': [PIN],
+            }
+        }
+    }
+    path = tmp_path / 'releases.yml'
+    YAML.dump(original, path)
+    repo = MagicMock(_directory=tmp_path, fetch_switch_branch=AsyncMock())
+    merge = AsyncMock(return_value=True)
+    monkeypatch.setattr('pyartcd.lp_assembly.merge_assembly_pr', merge)
+    assert asyncio.run(
+        persist_direct_assembly(repo, 'oadp-1.5', ASSEMBLY, definition, original, 'existing-mr', repo_url=REPO_URL)
+    )
+    saved = YAML.load(path)
+    updated = saved['releases'][ASSEMBLY]['assembly']
+    assert 'members' not in updated and 'type' not in updated
+    assert updated['basis']['assembly'] == '1.5.7'
+    assert updated['basis']['fbc_pullspecs'] == definition['basis']['fbc_pullspecs']
+    assert updated['group']['fbc_builds'] == definition['group']['fbc_builds']
+    assert saved['releases']['1.5.7'] == original['releases']['1.5.7']
+    assert assembly_image_pins(Model(saved), ASSEMBLY) == {'operator': PIN}
+    merge.assert_awaited_once()

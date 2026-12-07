@@ -75,6 +75,44 @@ class TestMergeLayeredFbcPipeline(unittest.IsolatedAsyncioTestCase):
             await self.pipeline._build()
         self.assertIn('--skip-rebase', command.await_args.args[0])
 
+    async def test_explicit_data_ref_reaches_configuration_and_build(self):
+        self.pipeline.data_gitref = 'test-build-data'
+        self.pipeline._resolve_groups.return_value = ['quay-3.18']
+        self.pipeline._run_build = AsyncMock(return_value=self.result)
+        with patch(
+            'pyartcd.pipelines.merge_layered_fbc.load_group_config',
+            new=AsyncMock(return_value={'product': 'quay', 'OCP_TARGET_VERSIONS': ['5.0']}),
+        ) as config:
+            await self.pipeline.run()
+        for call in config.await_args_list:
+            self.assertEqual(call.args[-1], 'test-build-data')
+        with patch('pyartcd.pipelines.merge_layered_fbc.exectools.cmd_assert_async', new=AsyncMock()) as command:
+            await self.pipeline._build()
+        self.assertIn('--group=quay-3.18@test-build-data', command.await_args.args[0])
+
+    async def test_multi_group_override_without_source_contexts_fails_before_config_or_build(self):
+        self.pipeline.data_gitref = 'test-build-data'
+        self.pipeline._run_build = AsyncMock()
+        with patch('pyartcd.pipelines.merge_layered_fbc.load_group_config', new_callable=AsyncMock) as config:
+            with self.assertRaisesRegex(ValueError, 'per-group source contexts'):
+                await self.pipeline.run()
+        config.assert_not_awaited()
+        self.pipeline._run_build.assert_not_awaited()
+
+    async def test_source_contexts_take_precedence_over_multi_group_override(self):
+        self.pipeline.data_gitref = 'unused-override'
+        self.pipeline.source_contexts = {
+            'quay-3.18': {'revision': 'a' * 40, 'assembly': '3.18.5'},
+            'quay-3.19': {'revision': 'b' * 40, 'assembly': '3.19.1'},
+        }
+        self.pipeline._run_build = AsyncMock(return_value=self.result)
+        with patch(
+            'pyartcd.pipelines.merge_layered_fbc.load_group_config',
+            new=AsyncMock(return_value={'OCP_TARGET_VERSIONS': ['5.0']}),
+        ) as config:
+            await self.pipeline.run()
+        self.assertEqual([c.args[-1] for c in config.await_args_list], ['a' * 40, 'b' * 40])
+
     async def test_custom_branch_automatically_skips_rebase(self):
         branch = 'codex/art-quay-fbc-unified-prod-4-22'
         pipeline = MergeLayeredFbcPipeline(
@@ -132,7 +170,7 @@ class TestMergeLayeredFbcPipeline(unittest.IsolatedAsyncioTestCase):
                     'example/custom-fbc' if repository else 'openshift-priv/art-fbc'
                 )
                 repo.get_contents.assert_called_once_with('unified-provenance.json', ref='codex/production')
-                config.assert_awaited_once_with('quay-3.16', 'stream', None, pipeline.data_path)
+                config.assert_awaited_once_with('quay-3.16', 'stream', None, pipeline.data_path, None)
                 self.assertEqual(lock.await_count, 0 if dry_run else 1)
                 cmd = command.await_args.args[0]
                 self.assertIn('--group=quay-3.16', cmd)

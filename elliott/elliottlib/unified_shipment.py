@@ -32,7 +32,8 @@ def effective_inputs(releases: dict, assembly: str, target: str) -> dict:
         ValueError: If the contributing assembly or target records are absent.
     """
     definition = releases.get('releases', {}).get(assembly, {}).get('assembly', {})
-    records = definition.get('group', {}).get('fbc_builds', {}).get(target)
+    group = definition.get('group', {})
+    records = group.get('fbc_builds!', group.get('fbc_builds', {})).get(target)
     if not records:
         raise ValueError(f'{assembly} has no FBC records for OCP {target}')
     pins = sorted(set(assembly_image_pins(Model(releases), assembly).values()))
@@ -146,10 +147,9 @@ def validate_current_inputs(shipment, provenance: dict) -> None:
             releases = load(contributor.group, revision)
             group = safe_load(repo.get_contents('group.yml', ref=revision).decoded_content)
             effective = assembly_group_config(Model(releases), contributor.assembly, Model(group))
-            if (
-                effective.product != shipment.metadata.product
-                or catalog_target(shipment) not in effective.OCP_TARGET_VERSIONS
-            ):
+            if (effective.product or contributor.group.split('-')[0]) != shipment.metadata.product or catalog_target(
+                shipment
+            ) not in effective.OCP_TARGET_VERSIONS:
                 raise ValueError(f'{contributor.group} product or supported target coverage changed; reconcile inputs')
 
 

@@ -21,6 +21,7 @@ def assembly_fbc_records(
     *,
     ignore_patch_version: bool = False,
     skip_nvr_version_check: bool = False,
+    require_operand_pins: bool = True,
 ) -> dict:
     """Index a complete, validated build result by OCP target and operator.
 
@@ -31,6 +32,7 @@ def assembly_fbc_records(
         operand_nvrs: Effective assembly image pins.
         ignore_patch_version: Group policy allowing different patches on the same release train.
         skip_nvr_version_check: Whether the group uses automatic build versions.
+        require_operand_pins: Require image pins for explicit unified input preparation.
 
     Returns:
         FBC records grouped by OCP target and operator.
@@ -38,7 +40,7 @@ def assembly_fbc_records(
     Raises:
         ValueError: If build results are incomplete, inconsistent, or violate the version policy.
     """
-    if not nvrs or len(nvrs) != len(pullspecs) or not operand_nvrs:
+    if not nvrs or len(nvrs) != len(pullspecs) or (require_operand_pins and not operand_nvrs):
         raise ValueError('Recording FBCs requires complete NVRs, pullspecs, and operand pins')
     if not skip_nvr_version_check:
         validate_layered_product_fbc_nvrs(assembly, nvrs, ignore_patch_version=ignore_patch_version)
@@ -86,12 +88,15 @@ def recorded_assembly_fbcs(
     definition = releases.get('releases', {}).get(assembly)
     if not isinstance(definition, dict):
         raise ValueError(f'Assembly {assembly} is missing from releases.yml')
-    entries = definition.get('assembly', {}).get('group', {}).get('fbc_builds', {}).get(target)
+    group = definition.get('assembly', {}).get('group', {})
+    entries = group.get('fbc_builds!', group.get('fbc_builds', {})).get(target)
     if not isinstance(entries, dict) or not entries:
         raise ValueError(
             f'Assembly {assembly} has no recorded FBCs for OCP {target}; run prepare-release-lp --unified-fbc'
         )
     pins = sorted(set(assembly_image_pins(Model(releases), assembly).values()))
+    if not pins:
+        raise ValueError(f'Assembly {assembly} has no effective image pins; prepare images before unified consumption')
     nvrs, pullspecs = [], []
     for operator, record in entries.items():
         if not isinstance(record, dict) or record.get('operand_nvrs') != pins:
@@ -125,7 +130,11 @@ async def update_assembly_fbcs(
     if previous is None:
         raise ValueError(f'Assembly {assembly} must already exist before recording FBCs')
     expected_pins = assembly_image_pins(Model(expected), assembly)
-    expected_records = previous.get('assembly', {}).get('group', {}).get('fbc_builds')
+    record_keys = ('fbc_builds', 'fbc_builds!', 'fbc_builds?', 'fbc_builds-')
+    previous_group = previous.get('assembly', {}).get('group', {})
+    record_key = 'fbc_builds!' if 'fbc_builds!' in previous_group else 'fbc_builds'
+    expected_records = {key: previous_group[key] for key in record_keys if key in previous_group}
+    desired_records = {record_key: records}
 
     def validate_base(base: dict) -> None:
         current = base.get('releases', {}).get(assembly)
@@ -133,15 +142,18 @@ async def update_assembly_fbcs(
             raise ValueError(f'Assembly {assembly} must already exist before recording FBCs')
         if assembly_image_pins(Model(base), assembly) != expected_pins:
             raise RuntimeError(f'Assembly {assembly} operand pins changed while building FBCs; rerun preparation')
-        current_records = current.get('assembly', {}).get('group', {}).get('fbc_builds')
-        if current_records not in (expected_records, records):
+        current_group = current.get('assembly', {}).get('group', {})
+        current_records = {key: current_group[key] for key in record_keys if key in current_group}
+        if current_records not in (expected_records, desired_records):
             raise RuntimeError(f'Assembly {assembly} FBC records changed concurrently; rerun preparation')
 
     validate_base(releases)
     config = releases['releases'][assembly].setdefault('assembly', {}).setdefault('group', {})
-    if config.get('fbc_builds') == records:
+    if {key: config[key] for key in record_keys if key in config} == desired_records:
         return False
-    config['fbc_builds'] = records
+    for key in record_keys:
+        config.pop(key, None)
+    config[record_key] = records
     output = StringIO()
     yaml.dump(releases, output)
     await repo.write_file('releases.yml', output.getvalue())
