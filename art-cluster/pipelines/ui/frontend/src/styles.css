@@ -323,9 +323,32 @@ button { cursor: pointer; }
 .health-history summary { cursor: pointer; padding: 5px 0; }
 .health-show-more.pf-v6-c-button { margin-top: 12px; padding: 4px 10px; border-radius: 4px; font-size: 12px; line-height: 1.5; }
 .health-show-more .pf-v6-c-spinner { width: 12px; height: 12px; }
-.health-attempt { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; padding: 9px 0; }
+.health-recovery { container-type: inline-size; }
+.health-recovery-totals { display: flex; flex-wrap: wrap; gap: 5px 14px; margin: 8px 0 12px; color: var(--ui-muted); }
+.health-recovery-totals:empty { display: none; }
+.health-recovery-totals strong, .health-recovery-row strong { color: var(--ui-text); }
+.health-recovery-columns, .health-recovery-row > summary {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.35fr) minmax(0, .8fr) 12px;
+  align-items: center; gap: 5px 12px; padding: 9px 12px;
+}
+.health-recovery-columns { background: var(--ui-subtle); color: var(--ui-muted); border-radius: 5px 5px 0 0; font-size: 12.5px; font-weight: 600; }
+.health-recovery-row { border-bottom: 1px solid var(--ui-line); }
+.health-recovery-row > summary { list-style: none; }
+.health-recovery-row > summary::-webkit-details-marker { display: none; }
+.health-recovery-row[open], .health-recovery-row > summary:hover { background: var(--ui-subtle); }
+.health-recovery-row[open] > summary .health-chevron { transform: none; }
+.health-recovery-time { color: var(--ui-muted); font-size: 12.5px; }
+.health-recovery-count { color: var(--ui-link); }
+.health-recovery-attempts { list-style: none; margin: 0; padding: 0 12px 8px 24px; }
+.health-attempt { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; padding: 5px 0; }
 .health-attempt a { overflow-wrap: anywhere; }
-.health-attempt > span:last-child { color: var(--ui-muted); font-size: 12.5px; }
+@container (max-width: 560px) {
+  .health-recovery-columns { display: none; }
+  .health-recovery-row > summary { grid-template-columns: minmax(0, 1fr) auto 12px; }
+  .health-recovery-row > summary .health-recovery-time { grid-area: 2 / 1; }
+  .health-recovery-row > summary .health-recovery-count { grid-area: 2 / 2; }
+  .health-recovery-row > summary .health-chevron { grid-area: 1 / 3 / 3; }
+}
 .health-earlier-chain { margin-top: 18px; }
 .health-earlier-chain > .pf-v6-c-label { margin-bottom: 14px; }
 .health-scan-only { padding-top: 20px; font-size: 13.75px; color: var(--ui-body); }

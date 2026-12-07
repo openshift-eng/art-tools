@@ -90,6 +90,51 @@ test('failed bundle and FBC recoveries link to the retry and its requesting scan
   }
 });
 
+test('recovery history groups FBC attempts and prioritizes current failures and retries', async () => {
+  const { ChainDetails } = await healthComponents;
+  const time = '2026-12-06T22:00:00Z';
+  const run = (name, target, status, values = {}) => ({
+    namespace: 'art-acm-tenant', uid: 'uid-' + name, name, target, status,
+    pipeline: 'build-fbc', created: time, ...values,
+  });
+  const scan = run('scan', '', 'Succeeded', { pipeline: 'layered-products-scan' });
+  const first = run('original', '4.12', 'Failed');
+  const prior = run('prior-retry', '4.12', 'Failed', {
+    rebuiltFrom: first.uid, created: '2026-12-06T22:05:00Z',
+  });
+  const recovered = run('recovered', '4.12', 'Succeeded', {
+    rebuiltFrom: prior.uid, created: '2026-12-06T22:10:00Z',
+  });
+  const pending = run('pending', '4.13', 'Failed');
+  const retrying = run('retrying', '4.13', 'Running', { rebuiltFrom: pending.uid });
+  const failing = run('failing', '4.16', 'Failed');
+  const parallel = run('parallel', '4.16', 'Succeeded', { created: '2026-12-06T22:15:00Z' });
+  const historical = run('earlier-failure', '4.18', 'Failed');
+  const unlinked = run('unlinked-success', '4.18', 'Succeeded', { rebuiltFrom: historical.uid });
+  const chain = {
+    root: scan, recovered: true, issues: [], failures: [failing],
+    attempts: [scan, first, prior, recovered, pending, retrying, failing, parallel, historical, unlinked],
+    retrySources: { [recovered.uid]: [prior.uid], [prior.uid]: [first.uid], [retrying.uid]: [pending.uid] },
+    stages: [
+      { pipeline: scan.pipeline, runs: [scan] },
+      { pipeline: 'build-layered-products', runs: [] },
+      { pipeline: 'olm-bundle-konflux', runs: [] },
+      { pipeline: 'build-fbc', runs: [recovered, retrying, failing, parallel, unlinked] },
+    ],
+  };
+  const html = renderToStaticMarkup(createElement(ChainDetails, { chain }));
+  const rows = html.match(/<details class="health-recovery-row">.*?<\/details>/g) || [];
+  assert.equal(rows.length, 4);
+  assert.match(rows[0], /OCP 4.16.*Failed.*2 attempts/);
+  assert.match(rows[1], /OCP 4.13.*Retrying.*2 attempts/);
+  assert.match(rows[2], /OCP 4.12.*Recovered.*3 attempts/);
+  assert.match(rows[3], /OCP 4.18.*Succeeded.*2 attempts/);
+  assert.doesNotMatch(rows[3], /Recovered/);
+  assert.match(rows[2], /recovered\?uid=uid-recovered.*prior-retry\?uid=uid-prior-retry.*original\?uid=uid-original/);
+  assert.match(rows[1], /pending\?uid=uid-pending/);
+  assert.match(html, /4 FBC targets/);
+});
+
 test('a running manual rebuild is shown alongside the last completed failure', async () => {
   const { Attention } = await healthComponents;
   const previous = {

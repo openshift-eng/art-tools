@@ -99,6 +99,7 @@ def build_health(
     by_uid = {run["uid"]: run for run in runs}
     by_name = defaultdict(list)
     retries = defaultdict(list)
+    retry_sources = defaultdict(list)
     same_image_retry_sources = {}
     children = defaultdict(dict)
     issues = defaultdict(set)
@@ -136,6 +137,7 @@ def build_health(
                 )
             if valid:
                 retries[source["uid"]].append(run)
+                retry_sources[run["uid"]].append(source["uid"])
                 if (
                     run["pipeline"] == PIPELINES[1]
                     and run.get("imageList")
@@ -209,6 +211,7 @@ def build_health(
             source = sources[0]
             run["rebuiltFrom"] = source["uid"]
             retries[source["uid"]].append(run)
+            retry_sources[run["uid"]].append(source["uid"])
 
     family_cache = {}
 
@@ -353,6 +356,11 @@ def build_health(
             "failures": sorted(failed + cancelled, key=order),
             "active": sorted(active, key=order),
             "attempts": sorted(attempts.values(), key=order),
+            "retrySources": {
+                uid: sorted(source for source in retry_sources[uid] if source in attempts)
+                for uid in attempts
+                if uid in retry_sources
+            },
             "recovered": any(run["rebuiltFrom"] for run in attempts.values()),
             "issues": sorted(chain_issues),
         }

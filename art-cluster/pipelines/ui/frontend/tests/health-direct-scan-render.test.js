@@ -44,6 +44,7 @@ test('health shows direct scan branches and retains failed FBC attempts during r
   const chain = {
     root, recovered: true, issues: [], failures: [directBundle],
     attempts: [root, directBundle, originalFbc, retryFbc],
+    retrySources: { [retryFbc.uid]: [originalFbc.uid] },
     stages: [
       { pipeline: root.pipeline, runs: [root] },
       { pipeline: 'build-layered-products', runs: [] },
@@ -57,7 +58,9 @@ test('health shows direct scan branches and retains failed FBC attempts during r
   assert.match(html, /OCP 4.20 · Retry/);
   assert.match(html, /Not triggered by this scan/);
   assert.doesNotMatch(html, /Blocked by upstream failure/);
-  assert.match(html, /Recovery history · 4 scan, image, bundle, and FBC attempts/);
+  assert.match(html, /Recovery history<\/summary>/);
+  assert.match(html, /1 FBC target · 1 upstream stage/);
+  assert.match(html, /Retrying/);
   assert.match(html, /failed-fbc\?uid=uid-failed-fbc/);
   assert.match(html, /retry-fbc\?uid=uid-retry-fbc/);
   assert.match(html, /Running/);

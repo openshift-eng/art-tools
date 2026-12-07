@@ -37,6 +37,102 @@ function stageStatus(stage) {
   return 'Succeeded';
 }
 
+function restoredAttempt(run, attempts, retrySources) {
+  const pending = [...(retrySources[run.uid] || [])];
+  const visited = new Set();
+  while (pending.length) {
+    const uid = pending.pop();
+    const attempt = attempts.get(uid);
+    if (!attempt || attempt.dryRun || visited.has(uid)) continue;
+    visited.add(uid);
+    if (['Failed', 'Cancelled', 'Warning'].includes(attempt.status)) return true;
+    pending.push(...(retrySources[uid] || []));
+  }
+  return false;
+}
+
+const newestFirst = (a, b) => (b.created || '').localeCompare(a.created || '') || b.uid.localeCompare(a.uid);
+const recoveryOrder = ['Failed', 'Running', 'Cancelled', 'Warning', 'Unknown', 'Succeeded', 'History only'];
+
+function recoveryRows(chain) {
+  const retrySources = chain.retrySources || {};
+  const rows = chain.stages.flatMap((stage, index) => {
+    const fbc = stageNames[index] === 'FBC';
+    const groups = new Map();
+    const groupFor = (run) => {
+      const target = fbc ? run.target || '' : '';
+      if (!groups.has(target)) groups.set(target, { attempts: new Map(), effective: [] });
+      return groups.get(target);
+    };
+    for (const run of chain.attempts) {
+      if (run.pipeline === stage.pipeline) groupFor(run).attempts.set(run.uid, run);
+    }
+    for (const run of stage.runs) {
+      const group = groupFor(run);
+      group.effective.push(run);
+      group.attempts.set(run.uid, run);
+    }
+    return [...groups].flatMap(([target, { attempts, effective }]) => {
+      const status = effective.length ? stageStatus({ runs: effective }) : 'History only';
+      // One successful upstream attempt is already visible in the stage cards.
+      if (!fbc && status === 'Succeeded' && attempts.size === 1 && !effective[0].rebuiltFrom) return [];
+      const retrying = status === 'Running' && effective.some((run) => run.status === 'Running' &&
+        (chain.retrySources ? retrySources[run.uid]?.length : run.rebuiltFrom));
+      const recovered = status === 'Succeeded' && effective.some((run) =>
+        !run.dryRun && restoredAttempt(run, attempts, retrySources));
+      const history = [...attempts.values()].sort(newestFirst);
+      return [{
+        key: `${stage.pipeline}/${target}`,
+        label: fbc ? `OCP ${target || 'default'}` : stageNames[index],
+        index, target, fbc, status, attempts: history,
+        latest: history[0],
+        labelStatus: recovered ? 'Recovered' : retrying ? 'Retrying' : status,
+      }];
+    });
+  });
+  return rows.sort((a, b) => recoveryOrder.indexOf(a.status) - recoveryOrder.indexOf(b.status) ||
+    a.index - b.index || a.target.localeCompare(b.target, undefined, { numeric: true }));
+}
+
+function RecoveryHistory({ chain }) {
+  const rows = recoveryRows(chain);
+  const targetCount = rows.filter((row) => row.fbc).length;
+  const upstreamCount = rows.length - targetCount;
+  const scope = [
+    targetCount && `${targetCount} FBC ${targetCount === 1 ? 'target' : 'targets'}`,
+    upstreamCount && `${upstreamCount} upstream ${upstreamCount === 1 ? 'stage' : 'stages'}`,
+  ].filter(Boolean).join(' · ');
+  const counts = [['Failed', 'failed'], ['Retrying', 'retrying'], ['Recovered', 'recovered']]
+    .map(([status, label]) => ({ label, count: rows.filter((row) => row.labelStatus === status).length }))
+    .filter(({ count }) => count);
+  return <details className="health-history health-recovery">
+    <summary>Recovery history</summary>
+    <div className="health-recovery-totals">
+      {scope && <strong>{scope}</strong>}
+      {counts.map(({ label, count }) => <span key={label}>{count} {label}</span>)}
+    </div>
+    <div className="health-recovery-columns" aria-hidden="true">
+      <span>Stage or target</span><span>Current status</span><span>Latest attempt</span><span>History</span>
+    </div>
+    {rows.map((row) => <details className="health-recovery-row" key={row.key}>
+      <summary>
+        <strong>{row.label}</strong>
+        <span><HealthStatus status={row.status}>{row.labelStatus}</HealthStatus></span>
+        <span className="health-recovery-time">{date(row.latest.started || row.latest.created)}</span>
+        <span className="health-recovery-count">{row.attempts.length} {row.attempts.length === 1 ? 'attempt' : 'attempts'}</span>
+        <span className="health-chevron" aria-hidden="true">▾</span>
+      </summary>
+      <ul className="health-recovery-attempts">
+        {row.attempts.map((run) => <li className="health-attempt" key={run.uid}>
+          <HealthStatus status={run.status} />
+          <RunLink run={run} />
+          <span className="health-recovery-time">{run.rebuiltFrom ? 'Retry' : 'Original attempt'} · {date(run.started || run.created)}</span>
+        </li>)}
+      </ul>
+    </details>)}
+  </details>;
+}
+
 function ChainRail({ chain, onExpand }) {
   if (!chain) return <span className="health-subline">No downstream build chain observed</span>;
   return <div className="health-rail">{chain.stages.map((stage, index) => {
@@ -60,7 +156,7 @@ export function ChainDetails({ chain }) {
       <div className="health-step-number">STAGE {index + 1}</div><h3>{stageNames[index]}</h3>
       {stage.runs.length === 0 ? <span className="health-subline">{(index >= 2 && operatorStageLabels[chain.operatorStages]) || (chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started')}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}<RecoveryRequest run={run} /></div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span><RecoveryRequest run={run} /></div>)}
     </section>)}</div>
-    {chain.recovered && <details className="health-history"><summary>Recovery history · {chain.attempts.length} scan, image, bundle, and FBC attempts</summary><div>{chain.attempts.map((run) => <div className="health-attempt" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span>{run.rebuiltFrom ? 'Retry' : 'Original attempt'} · {date(run.created)}</span></div>)}</div></details>}
+    {chain.recovered && <RecoveryHistory chain={chain} />}
   </div>;
 }
 

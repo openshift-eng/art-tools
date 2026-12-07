@@ -412,6 +412,7 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(
             {item["uid"] for item in result["currentChain"]["stages"][3]["runs"]}, {"uid-fbc-419", retry["uid"]}
         )
+        self.assertEqual(result["currentChain"]["retrySources"], {retry["uid"]: [runs[-1]["uid"]]})
 
     def test_scan_triggered_fbc_recovery_preserves_original_chain(self):
         runs = complete_chain()
@@ -607,6 +608,7 @@ class HealthTests(unittest.TestCase):
         chain = result["currentChain"]
         self.assertEqual([item["name"] for item in chain["stages"][2]["runs"]], ["recovered-bundles"])
         self.assertTrue({"uid-bundle", "uid-other-bundle"}.issubset(item["uid"] for item in chain["attempts"]))
+        self.assertEqual(chain["retrySources"], {"uid-recovered-bundles": ["uid-bundle", "uid-other-bundle"]})
         self.assertEqual(runs, original)
 
     def test_batched_bundle_recovery_does_not_clear_uncovered_failures(self):
@@ -615,6 +617,7 @@ class HealthTests(unittest.TestCase):
         result = build_health(runs)[0]
         self.assertEqual(result["health"], "Failed")
         self.assertIn("uid-other-bundle", [item["uid"] for item in result["currentChain"]["failures"]])
+        self.assertEqual(result["currentChain"]["retrySources"], {"uid-recovered-bundles": ["uid-bundle"]})
 
     def test_batched_bundle_recovery_rejects_foreign_or_active_sources(self):
         for changes in (
