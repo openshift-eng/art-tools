@@ -847,3 +847,138 @@ def test_github_retry_after_falls_back_to_reset_time(mocker):
 def test_github_retry_after_defaults_to_one_minute_for_secondary_limits():
     response = Mock(headers={})
     assert checks._github_retry_after(response) == 60.0
+
+
+@pytest.mark.parametrize(
+    'group,image,expected',
+    [
+        ({'branch': 'rhaos-4.18-rhel-9'}, {'enabled_repos': ['rhel-8-baseos-rpms']}, True),
+        ({'branch': 'rhaos-4.18-rhel-9'}, {'enabled_repos': ['rhel-98-baseos-rpms']}, False),
+        ({'el_target': 9}, {'el_target': 8, 'enabled_repos': ['rhel-8-baseos-rpms']}, False),
+        (
+            {'branch': 'rhaos-4.18-rhel-9'},
+            {'distgit': {'branch': 'rhaos-4.18-rhel-8'}, 'enabled_repos': ['rhel-9-baseos-rpms']},
+            True,
+        ),
+        ({'branch': 'rhaos-4.18-rhel-9'}, {'enabled_repos': ['custom-repo']}, False),
+    ],
+)
+def test_enabled_repos_match_component_target(group, image, expected):
+    errors = checks.validate_enabled_repo_targets(image, group)
+    assert bool(errors) == expected
+    if expected:
+        assert 'enabled_repos' in errors[0]
+
+
+@pytest.mark.parametrize(
+    'group,rpm,expected',
+    [
+        (
+            {'branch': 'rhaos-4.9-rhel-8'},
+            {'targets': ['rhaos-4.9-rhel-9-candidate'], 'enabled_repos': ['rhel-9-baseos-rpms']},
+            False,
+        ),
+        (
+            {'branch': 'rhaos-4.9-rhel-8'},
+            {'targets': ['rhaos-4.9-rhel-9-candidate'], 'enabled_repos': ['rhel-8-baseos-rpms']},
+            True,
+        ),
+        (
+            {
+                'branch': 'rhaos-4.9-rhel-8',
+                'default_rpm_build_profile': 'default',
+                'build_profiles': {'rpm': {'default': {'targets': ['rhaos-4.9-rhel-9-candidate']}}},
+            },
+            {'enabled_repos': ['rhel-9-baseos-rpms']},
+            False,
+        ),
+        (
+            {'branch': 'rhaos-4.9-rhel-8'},
+            {
+                'targets': ['rhaos-4.9-rhel-8-candidate', 'rhaos-4.9-rhel-9-candidate'],
+                'enabled_repos': ['rhel-9-baseos-rpms'],
+            },
+            False,
+        ),
+        ({'branch': 'rhaos-4.9-rhel-8'}, {'enabled_repos': ['rhel-8-baseos-rpms']}, False),
+    ],
+)
+def test_rpm_enabled_repos_use_effective_build_targets(group, rpm, expected):
+    assert bool(checks.validate_enabled_repo_targets(rpm, group, rpm=True)) == expected
+
+
+@pytest.mark.parametrize('rpm', [False, True])
+@pytest.mark.parametrize('component_branch', [False, True])
+def test_enabled_repos_resolve_templated_branch(rpm, component_branch):
+    branch = 'rhaos-4.18-rhel-{EL}'
+    group = {'vars': {'EL': 9}, 'branch': 'rhaos-4.18-rhel-8' if component_branch else branch}
+    data = {'enabled_repos': ['rhel-8-baseos-rpms']}
+    if component_branch:
+        data['distgit'] = {'branch': branch}
+    errors = checks.validate_enabled_repo_targets(data, group, rpm=rpm)
+    assert any('RHEL 9' in error for error in errors)
+
+
+def test_enabled_repos_skip_unresolved_branch_target():
+    assert (
+        checks.validate_enabled_repo_targets(
+            {'enabled_repos': ['rhel-8-baseos-rpms']}, {'branch': 'rhaos-4.18-rhel-{UNKNOWN}'}, rpm=True
+        )
+        == []
+    )
+
+
+def test_rpm_profile_selector_resolves_group_variables():
+    group = {
+        'vars': {'PROFILE': 'el9'},
+        'default_rpm_build_profile': '{PROFILE}',
+        'build_profiles': {'rpm': {'el9': {'targets': ['rhaos-4.9-rhel-9-candidate']}}},
+        'branch': 'rhaos-4.9-rhel-8',
+    }
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-9-baseos-rpms']}, group, rpm=True) == []
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group, rpm=True)
+
+
+@pytest.mark.parametrize('rpm', [False, True])
+def test_enabled_repo_name_resolves_group_variables(rpm):
+    group = {'vars': {'REPO_EL': 8}, 'branch': 'rhaos-4.18-rhel-9'}
+    errors = checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-{REPO_EL}-baseos-rpms']}, group, rpm=rpm)
+    assert len(errors) == 1
+    assert 'rhel-8-baseos-rpms' in errors[0]
+
+
+def test_enabled_repo_name_with_unresolved_variable_is_skipped():
+    group = {'vars': {'EL': 8}, 'branch': 'rhaos-4.18-rhel-9'}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-{EL}-{UNKNOWN}']}, group) == []
+
+
+def test_unresolved_rpm_profile_does_not_assume_branch_target():
+    group = {'default_rpm_build_profile': '{UNKNOWN}', 'branch': 'rhaos-4.9-rhel-8'}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-9-baseos-rpms']}, group, rpm=True) == []
+
+
+@pytest.mark.parametrize('enabled', [0, False, 'false', 'NO'])
+def test_disabled_group_repos_are_not_checked_for_rhel_target(enabled):
+    group = {'branch': 'rhaos-4.18-rhel-9', 'repos': {'rhel-8-baseos-rpms': {'conf': {'enabled': enabled}}}}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group) == []
+
+
+@pytest.mark.parametrize('enabled', [1, True, 'true', 'yes', None])
+def test_enabled_group_repos_are_checked_for_rhel_target(enabled):
+    conf = {} if enabled is None else {'enabled': enabled}
+    group = {'branch': 'rhaos-4.18-rhel-9', 'repos': {'rhel-8-baseos-rpms': {'conf': conf}}}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group)
+
+
+def test_null_rpm_build_profiles_falls_back_to_branch():
+    group = {'branch': 'rhaos-4.18-rhel-9', 'default_rpm_build_profile': 'default', 'build_profiles': None}
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group, rpm=True)
+
+
+def test_templated_group_repo_key_disables_resolved_repo():
+    group = {
+        'vars': {'EL': 8},
+        'branch': 'rhaos-4.18-rhel-9',
+        'repos': {'rhel-{EL}-baseos-rpms': {'conf': {'enabled': 0}}},
+    }
+    assert checks.validate_enabled_repo_targets({'enabled_repos': ['rhel-8-baseos-rpms']}, group) == []

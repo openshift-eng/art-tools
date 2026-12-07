@@ -105,7 +105,17 @@ def active_build(run, now):
 @asynccontextmanager
 async def konflux_client(namespace):
     directory = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG_DIR", "")
-    path = Path(directory) / namespace if directory else None
+    path = None
+    if directory:
+        if not isinstance(namespace, str) or not re.fullmatch(r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?", namespace):
+            raise UpstreamError(503, "Invalid Konflux tenant namespace")
+        try:
+            root = Path(directory).resolve()
+            path = root / namespace
+            if not path.resolve().is_relative_to(root):
+                raise UpstreamError(503, "Konflux service credentials could not be loaded")
+        except (OSError, RuntimeError):
+            raise UpstreamError(503, "Konflux service credentials could not be loaded") from None
     if path is None or not path.is_file():
         configured = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG", "")
         path = Path(configured) if configured else None

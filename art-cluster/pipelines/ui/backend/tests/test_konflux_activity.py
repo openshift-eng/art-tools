@@ -857,6 +857,49 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CredentialsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_projected_kubeconfig_and_relative_token_remain_supported(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / '..data'
+            data.mkdir()
+            (root / 'token').write_text('test-secret')
+            (data / 'config').write_text(
+                yaml.safe_dump(
+                    {
+                        'current-context': 'monitor',
+                        'contexts': [{'name': 'monitor', 'context': {'cluster': 'konflux', 'user': 'reader'}}],
+                        'clusters': [{'name': 'konflux', 'cluster': {'server': activity.API_URL}}],
+                        'users': [{'name': 'reader', 'user': {'tokenFile': 'token'}}],
+                    }
+                )
+            )
+            (root / 'art-acm-tenant').symlink_to(data / 'config')
+            with (
+                patch.dict(
+                    'os.environ', {'KONFLUX_ACTIVITY_KUBECONFIG_DIR': str(root), 'KONFLUX_ACTIVITY_CA_FILE': ''}
+                ),
+                patch.object(activity.httpx, 'AsyncClient') as client,
+            ):
+                async with activity.konflux_client('art-acm-tenant'):
+                    pass
+            self.assertEqual(client.call_args.kwargs['headers']['Authorization'], 'Bearer test-secret')
+
+    async def test_kubeconfig_path_rejects_traversal_and_escaping_symlinks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / 'credentials'
+            root.mkdir()
+            outside = Path(directory) / 'outside'
+            outside.write_text('sensitive')
+            (root / 'art-acm-tenant').symlink_to(outside)
+            with (
+                patch.dict('os.environ', {'KONFLUX_ACTIVITY_KUBECONFIG_DIR': str(root)}),
+                patch.object(Path, 'read_text', side_effect=AssertionError('read outside credentials directory')),
+            ):
+                for namespace in ('../outside', str(outside), 'art-acm-tenant'):
+                    with self.subTest(namespace=namespace), self.assertRaises(UpstreamError):
+                        async with activity.konflux_client(namespace):
+                            self.fail('Path outside the credentials directory was accepted')
+
     async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config"
