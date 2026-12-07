@@ -1531,7 +1531,15 @@ class PrepareReleaseKonfluxPipeline:
         Mark the shipment MR as ready by removing the Draft prefix from the title.
         This should be called at the end of the pipeline when all work is complete.
         """
-        mr = await self._gitlab.set_mr_ready(self.shipment_mr_url)
+        try:
+            mr = await self._gitlab.set_mr_ready(self.shipment_mr_url)
+        except Exception as exc:
+            self.logger.warning(
+                'Failed to mark shipment MR %s as ready: %s. Check the MR and mark it ready manually before starting CI.',
+                self.shipment_mr_url,
+                exc,
+            )
+            return
 
         if mr and not self.dry_run:
             await self._slack_client.say_in_thread(f"Shipment MR marked as ready: {self.shipment_mr_url}")

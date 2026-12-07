@@ -130,7 +130,7 @@ def test_missing_build_metadata_prevents_mr_creation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    'failure', [None, 'provenance', 'rpa', 'overlap', 'escape', 'ready-missing', 'trigger', 'trigger-empty']
+    'failure', [None, 'provenance', 'rpa', 'overlap', 'escape', 'ready', 'ready-missing', 'trigger', 'trigger-empty']
 )
 def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeypatch):
     monkeypatch.setenv('GITLAB_TOKEN', 'test-token')
@@ -215,6 +215,8 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         assert url == 'newMR'
         assert trace == ['locked', 'created', 'unlocked']
         trace.append('ready')
+        if failure == 'ready':
+            raise TimeoutError('GitLab unavailable')
         return None if failure == 'ready-missing' else ready_mr
 
     async def wait(seconds):
@@ -294,10 +296,17 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
                 'fbc': True,
             }
             client.set_mr_ready.assert_awaited_once_with('newMR')
-            if failure == 'ready-missing':
+            if failure in ('ready', 'ready-missing'):
                 sleep.assert_not_awaited()
                 client.trigger_ci_pipeline.assert_not_awaited()
                 assert trace == ['locked', 'created', 'unlocked', 'ready']
+                if failure == 'ready':
+                    runtime.logger.warning.assert_called_once()
+                    message, url, error = runtime.logger.warning.call_args.args
+                    assert 'Failed to mark shipment MR %s as ready' in message
+                    assert 'manually before starting CI' in message
+                    assert url == 'newMR'
+                    assert str(error) == 'GitLab unavailable'
             else:
                 sleep.assert_awaited_once_with(30)
                 client.trigger_ci_pipeline.assert_awaited_once_with(ready_mr)

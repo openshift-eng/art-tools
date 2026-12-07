@@ -106,7 +106,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         outcomes: Successful immutable build results in matching plan order.
 
     Returns:
-        URL of the newly created shipment MR, marked ready for staging.
+        URL of the newly created shipment MR. Readiness and CI failures are logged as warnings.
 
     Raises:
         ValueError: If any target metadata, provenance or release mapping is invalid.
@@ -255,7 +255,15 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
     if not url:
         raise RuntimeError('Unified shipment MR creation did not complete')
     runtime.logger.info('Unified shipment MR: %s', url)
-    mr = await client.set_mr_ready(url)
+    try:
+        mr = await client.set_mr_ready(url)
+    except Exception as exc:
+        runtime.logger.warning(
+            'Failed to mark shipment MR %s as ready: %s. Check the MR and mark it ready manually before starting CI.',
+            url,
+            exc,
+        )
+        return url
     if mr:
         runtime.logger.info('Shipment MR marked as ready: %s', url)
         runtime.logger.info('Waiting 30 seconds for MR update...')
