@@ -95,6 +95,73 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         report.finish_checks.assert_awaited_once()
         self.assertTrue(metadata.build_event.is_set())
 
+    @parameterized.expand([('base', True, False), ('embargoed_base', True, True), ('ordinary', False, False)])
+    async def test_declares_required_release_before_building(self, _name, base, embargoed):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = base
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+            patch.object(self.builder, '_parse_dockerfile', return_value=('uuid', 'image', '1.0', 'release')),
+            patch('doozerlib.backend.konflux_image_builder.is_release_embargoed', return_value=embargoed),
+            patch.object(
+                self.builder, '_get_successful_image_build_by_nvr', side_effect=ValueError('stop preparation')
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, 'stop preparation'):
+                await self.builder.build(metadata)
+        effective = report.configure_checks.await_args.args[0]
+        self.assertEqual(report.configure_checks.await_args_list[0].kwargs['release_required'], None if base else False)
+        self.assertEqual(any(check['kind'] == 'release' for check in effective), base and not embargoed)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], base and not embargoed)
+        report.observe.assert_not_awaited()
+
+    @parameterized.expand([('public', '1.p2', True), ('embargoed', '1.p3', False)])
+    async def test_release_applicability_survives_missing_uuid_tag(self, _name, release, required):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        (dest_dir / 'Dockerfile').write_text(f'FROM scratch\nLABEL release="{release}"\n')
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+        ):
+            with self.assertRaisesRegex(ValueError, '__doozer_uuid_tag'):
+                await self.builder.build(metadata)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], required)
+        self.assertEqual(
+            any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]), required
+        )
+
+    async def test_source_failure_leaves_release_requirement_unknown(self):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch(
+                'doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir',
+                new=AsyncMock(side_effect=IOError('source unavailable')),
+            ),
+        ):
+            with self.assertRaisesRegex(IOError, 'source unavailable'):
+                await self.builder.build(metadata)
+        self.assertIsNone(report.configure_checks.await_args.kwargs['release_required'])
+        self.assertFalse(any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]))
+
     @patch.dict("os.environ", {"RHCOS_QUAY_AUTH_FILE": "/tmp/rhcos-auth.json"}, clear=False)
     def test_registry_auth_file_for_image_uses_rhcos_credentials_only_for_rhcos_repo(self):
         self.builder._config.registry_auth_file = "/tmp/merged-auth.json"

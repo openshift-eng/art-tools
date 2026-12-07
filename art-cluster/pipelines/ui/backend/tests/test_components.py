@@ -26,6 +26,47 @@ def run_with(status='Succeeded', *, terminal=False, builds=None, marker=None, **
 
 
 class ComponentTests(unittest.TestCase):
+    def test_release_applicability_is_optional_and_stays_with_its_own_attempt(self):
+        builds = [
+            {'name': 'embargoed', 'attempt': 1, 'releaseRequired': False},
+            {'name': 'public', 'attempt': 2, 'releaseRequired': True},
+            {'name': 'legacy', 'attempt': 3},
+        ]
+        component = component_details(run_with(releaseRequired=True, builds=builds))['components'][0]
+        self.assertTrue(component['releaseRequired'])
+        self.assertEqual([build['releaseRequired'] for build in component['pipelineRuns']], [False, True, None])
+        self.assertIsNone(component_details(run_with(releaseRequired='false'))['components'][0]['releaseRequired'])
+
+    def test_current_attempt_distinguishes_new_preparation_failure_from_history(self):
+        builds = [{'name': 'old-build', 'status': 'Succeeded', 'attempt': 0}]
+        component = component_details(run_with('Failed', builds=builds, currentAttempt=None))['components'][0]
+        self.assertTrue(component['currentAttemptRecorded'])
+        self.assertIsNone(component['currentAttempt'])
+        self.assertEqual(component['pipelineRuns'][0]['status'], 'Succeeded')
+        current = component_details(run_with(builds=builds, currentAttempt=0))['components'][0]
+        self.assertEqual(current['currentAttempt'], 0)
+        self.assertFalse(component_details(run_with(builds=builds))['components'][0]['currentAttemptRecorded'])
+
+    def test_invalid_current_attempt_is_incomplete_without_discarding_history(self):
+        for attempt in ('1', True, 4):
+            result = component_details(run_with(currentAttempt=attempt, builds=[{'name': 'build', 'attempt': 1}]))
+            self.assertTrue(result['componentReporting']['partial'])
+            self.assertFalse(result['components'][0]['currentAttemptRecorded'])
+            self.assertEqual(len(result['components'][0]['pipelineRuns']), 1)
+
+    def test_blocked_parents_use_explicit_metadata_or_the_older_recorded_reason(self):
+        reason = "Couldn't build operator because the following parent images failed to build: base-rhel9, base-rhel10"
+        for fields in ({'blockedBy': ['base-rhel9', 'base-rhel10', None]}, {'reason': reason}):
+            component = component_details(run_with('Failed', **fields))['components'][0]
+            self.assertEqual(component['blockedBy'], ['base-rhel9', 'base-rhel10'])
+        self.assertEqual(component_details(run_with(reason='Unrelated failure'))['components'][0]['blockedBy'], [])
+
+    def test_attempt_check_reporting_is_not_inferred_from_the_current_report(self):
+        builds = [{'name': 'legacy', 'attempt': 1}, {'name': 'current', 'attempt': 2, 'checks': []}]
+        component = component_details(run_with(checks=[], builds=builds))['components'][0]
+        self.assertTrue(component['checksRecorded'])
+        self.assertEqual([build['checksRecorded'] for build in component['pipelineRuns']], [False, True])
+
     def test_conforma_failure_preserves_native_success(self):
         checks = [
             {

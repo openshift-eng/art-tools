@@ -212,7 +212,9 @@ class KonfluxImageBuilder:
                     }
                     for name in self._config.integration_test_scenarios
                 )
-            await report.configure_checks(checks)
+            release_candidate = metadata.should_trigger_base_image_release()
+            release_required = None if release_candidate else False
+            await report.configure_checks(checks, release_required=release_required)
             if dest_dir.exists():
                 # Load exiting build source repository
                 build_repo = await BuildRepo.from_local_dir(dest_dir, logger)
@@ -240,9 +242,26 @@ class KonfluxImageBuilder:
                 build_repo = BuildRepo(url=source.url, branch=dest_branch, local_dir=dest_dir, logger=logger)
                 await build_repo.ensure_source()
 
+            # Resolve release applicability before validating other required Dockerfile fields.
+            release_label = (
+                DockerfileParser(str(df_path)).labels.get('release')
+                if release_candidate and df_path.is_file()
+                else None
+            )
+            if release_label:
+                release_required = not is_release_embargoed(release_label, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
+
             # Parse Dockerfile
             uuid_tag, component_name, version, release = self._parse_dockerfile(metadata.distgit_key, df_path)
             nvr = f"{component_name}-{version}-{release}"
+            if release_candidate and release_required is None:
+                release_required = not is_release_embargoed(release, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
 
             # get_latest_build() is assembly-aware and, for assemblies with a basis event,
             # intentionally resolves to the stream build at the basis event. That behavior is
@@ -331,9 +350,9 @@ class KonfluxImageBuilder:
                 if parent_member is not None and not parent_member.build_status
             ]
             if failed_parents:
-                raise IOError(
-                    f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
-                )
+                reason = f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
+                await report.set_status('Failed', reason=reason, blocked_by=failed_parents)
+                raise IOError(reason)
 
             # Start the build
             logger.info("Starting Konflux image build for %s...", metadata.distgit_key)
