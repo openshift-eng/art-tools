@@ -187,3 +187,25 @@ The backend uses refreshable Google Application Default Credentials with MongoDB
 Firestore contains only mirrored events within its retention window. A missing mirror record appears as unavailable; the page never queries BigQuery to fill gaps. Deployment configuration remains in GitLab art-config, whose `art-pipelines-ui` BuildConfig uses `openshift-eng/art-tools:main` and `art-cluster/pipelines/ui`.
 
 Acceptance: select ACM and verify that only its configured ACM/MCE groups appear, then switch to Logging and confirm the filters and results reset. Fetch image, bundle, and FBC builds; filter by group, name, assembly, outcome, and build time. Verify requests default to Konflux and hermetic builds and removed filters from older URLs do not remain active. Compare build details with the recorded pipeline and verify that Logs opens the ART pipeline logs. Confirm terminal outcomes supersede Pending, package filtering and JSON downloads work, and URLs reopen the same search or build-detail view. Legacy links with `logs=true` open build details. Check sorting, column selection, pagination, empty/error/truncation states, and both themes. Repeat with a viewer denied tenant access, a foreign group/record ID, missing Google credentials, and unavailable Firestore.
+
+## Default tenant preference
+
+Open the username menu and select **Preferences** to choose a default tenant or
+**All accessible tenants**. Save stores the choice for that signed-in user and
+cluster in this browser. It affects future visits without a tenant selection;
+it does not change the current view. The header tenant selector remains temporary
+and does not overwrite the saved default. Other browsers/devices need their own
+setting. Storage failures are reported in the dialog instead of claiming success.
+
+Startup resolves the signed-in identity, accessible tenants, and preference before
+fetching tenant-specific page data. Explicit URL tenant selections, including an
+empty `namespace=` for all accessible tenants, take priority. Resource links retain
+their namespace, run UID, and tab. A saved tenant that is no longer accessible falls
+back with a notice. This is a view preference; backend authorization is unchanged.
+
+Acceptance: save a default, open the bare landing URL, and verify the tenant; switch
+temporarily to all accessible tenants and reload without changing the saved default.
+Open a resource link for a different tenant, cancel an edited preference, and verify
+that neither rewrites the saved setting. Also test a different account, revoked
+access, blocked browser storage, keyboard menu navigation, Escape, dialog focus,
+and narrow/dark layouts. Local fixture previews never submit real PipelineRuns.

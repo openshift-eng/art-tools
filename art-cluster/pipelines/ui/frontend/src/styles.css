@@ -444,3 +444,21 @@ button { cursor: pointer; }
 .component-build-links { list-style: none; margin: 0; padding: 0; }
 .component-build-links li { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-bottom: 0.5rem; }
 .component-build-links a, .component-reason { overflow-wrap: anywhere; white-space: normal; }
+
+/* User preferences remain available even when the header wraps on narrow screens. */
+.user-menu { position: relative; flex-shrink: 0; }
+.user-menu-trigger { display: flex; align-items: center; gap: 8px; max-width: 150px; color: #fff; background: transparent; border: 1px solid var(--ui-control); border-radius: 4px; padding: 8px 10px; font: inherit; font-size: 14px; cursor: pointer; }
+.user-menu-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.user-menu-trigger:focus-visible, .user-menu-options button:focus-visible { outline: 2px solid var(--ui-link); outline-offset: 2px; }
+.user-menu-options { position: absolute; right: 0; top: calc(100% + 6px); min-width: 170px; z-index: 20; border: 1px solid var(--ui-line); background: var(--ui-surface); color: var(--ui-text); padding: 5px; }
+.user-menu-options button { display: block; width: 100%; border: 0; background: transparent; color: inherit; text-align: left; padding: 12px; font: inherit; font-size: 15px; cursor: pointer; }
+.user-menu-options button:hover, .user-menu-options button:focus { background: var(--ui-hover); }
+.preferences-dialog { padding: 0; margin: auto; }
+.preferences-dialog:not([open]) { display: none; }
+.preferences-dialog::backdrop { background: #07121cb8; }
+.preferences-storage { font-size: 14px; line-height: 1.5; }
+.preferences-error { color: var(--ui-red); }
+
+.preferences-note { background: var(--ui-blue-bg); border: 1px solid var(--ui-line); border-left: 4px solid var(--ui-link); padding: 16px; margin: 16px 0; }
+.preferences-note h3 { font-weight: 600; font-size: 18px; margin: 0 0 8px; }
+.preferences-note p { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
