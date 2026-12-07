@@ -5,9 +5,12 @@ import json
 import os
 import re
 import subprocess
+from io import StringIO
 from pathlib import Path
 
+from artcommonlib.config import _IncludeConstructor
 from artcommonlib.image_version import get_image_build_ordering, resolve_build_version
+from artcommonlib.util import deep_merge
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 from schema import SchemaError
@@ -61,9 +64,15 @@ def select_files(root: Path, base: str | None = None) -> list[Path]:
         capture_output=True,
         check=True,
     )
-    changed = [Path(path) for path in result.stdout.decode().split('\0') if path and metadata_file(Path(path))]
+    changed = [
+        Path(path)
+        for path in result.stdout.decode().split('\0')
+        if path and (path == 'group.ext.yml' or metadata_file(Path(path)))
+    ]
     if any(
-        str(path) in {'group.yml', 'streams.yml'} or path.parts[0] == 'repos' or not (root / path).is_file()
+        str(path) in {'group.yml', 'group.ext.yml', 'streams.yml'}
+        or path.parts[0] == 'repos'
+        or not (root / path).is_file()
         for path in changed
     ):
         return all_files(root)
@@ -181,6 +190,26 @@ def validate(
     if not selected:
         return errors
     group = read_metadata(root, Path('group.yml'))
+    ext_file = root / 'group.ext.yml'
+    if ext_file.exists():
+        try:
+            variables = group.get('vars') or {}
+            content = ext_file.read_text()
+            if variables:
+                content = content.format(**variables)
+            source = StringIO(content)
+            source.name = str(ext_file)
+            yaml = YAML(typ='safe')
+            yaml.constructor.add_constructor('!include', _IncludeConstructor(base_dir=root, replace_vars=variables))
+            extension = yaml.load(source) or {}
+            if not isinstance(extension, dict):
+                raise ValueError('group extension must be a mapping')
+            if 'all_repos' in extension:
+                if not isinstance(extension['all_repos'], list):
+                    raise ValueError('all_repos must be a list')
+            group = deep_merge(group, extension)
+        except (ValueError, KeyError, TypeError, OSError, YAMLError) as error:
+            errors.append(f'group.ext.yml: {error}')
     streams = read_metadata(root, Path('streams.yml')) if (root / 'streams.yml').exists() else {}
     images = {}
     # A whole-repository reference graph catches references broken by edits/deletions.
@@ -230,9 +259,12 @@ def validate(
                     file_errors.append(semantic_error)
             if relative.parts[0] == 'images':
                 semantic_errors = checks.validate_image(data)
+                semantic_errors.extend(checks.validate_enabled_repo_targets(data, group))
                 file_errors.extend(semantic_errors)
                 if not semantic_errors:
                     valid_images[relative.stem] = data
+            elif relative.parts[0] == 'rpms':
+                file_errors.extend(checks.validate_enabled_repo_targets(data, group, rpm=True))
             if (
                 not schema_only
                 and relative.parts[0] in {'images', 'rpms'}
