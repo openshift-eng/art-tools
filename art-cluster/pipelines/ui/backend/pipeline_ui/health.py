@@ -23,11 +23,7 @@ def completed_order(chain):
 
 def activity_order(chain):
     root = chain["root"]
-    latest = max(
-        [chain["completed"] or "", root["created"] or ""]
-        + [run["created"] or "" for stage in chain["stages"][1:] for run in stage["runs"]]
-    )
-    return bool(chain["active"]), latest, root["created"] or "", root["uid"]
+    return bool(chain["active"]), chain["lastActivity"], root["created"] or "", root["uid"]
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -330,6 +326,19 @@ def build_health(
                     break
                 if scan["status"] == "Succeeded" and (not scan_completion or completed_at < scan_completion):
                     scan_completion = completed_at
+        downstream = [run for run in effective_runs if run["pipeline"] != PIPELINES[0]]
+        last_finished = max(
+            [run["completed"] for run in downstream if run["completed"]]
+            + ([scan_completion] if scan_completion else []),
+            default=None,
+        )
+        outcome_runs = {"Failed": failed, "Cancelled": cancelled, "Warning": warnings}.get(status)
+        # A sibling's success can advance activity while the failure time stays fixed.
+        completed = (
+            max((run["completed"] for run in outcome_runs if run["completed"]), default=None)
+            if outcome_runs is not None
+            else last_finished
+        )
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
@@ -344,10 +353,9 @@ def build_health(
             "root": root,
             "status": status,
             "operatorStages": operator_stages,
-            "completed": max(
-                [run["completed"] for run in effective_runs if run["pipeline"] != PIPELINES[0] and run["completed"]]
-                + ([scan_completion] if scan_completion else []),
-                default=None,
+            "completed": completed,
+            "lastActivity": max(
+                [last_finished or "", root["created"] or ""] + [run["created"] or "" for run in downstream]
             ),
             "stages": [
                 {"pipeline": name, "runs": sorted(stages[name].values(), key=lambda run: (run["target"], order(run)))}

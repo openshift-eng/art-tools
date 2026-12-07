@@ -291,7 +291,8 @@ button { cursor: pointer; }
 .health-chevron.expanded { transform: rotate(0); }
 .health-subline { display: block; margin-top: 7px; color: var(--ui-muted); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .health-symbol { display: inline-block; margin-right: 5px; font-size: .85em; }
-.health-rail { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.health-rail { display: flex; align-items: center; gap: 0 14px; flex-wrap: wrap; }
+.health-chain-origin { margin-top: 0; }
 .health-rail-node { display: inline-flex; align-items: center; white-space: nowrap; background: transparent; border: 0; padding: 5px 0; color: var(--ui-muted); font-size: 13.75px; }
 .health-rail-node.health-succeeded { color: #216e43; }
 .health-rail-node.health-failed, .health-table a.health-failure-link { color: #b42318; }
@@ -300,7 +301,7 @@ button { cursor: pointer; }
 :root[data-theme="dark"] .health-rail-node.health-succeeded { color: #8bd9ab; }
 :root[data-theme="dark"] .health-rail-node.health-failed, :root[data-theme="dark"] .health-table a.health-failure-link { color: #ffaaa3; }
 :root[data-theme="dark"] .health-rail-node.health-cancelled, :root[data-theme="dark"] .health-rail-node.health-warning { color: #f0cc85; }
-.health-arrow { color: var(--ui-control); }
+.health-rail-work { margin-inline-start: 5px; color: var(--ui-muted); font-size: 12px; }
 .health-rail-node:is(a, button):hover { text-decoration: underline; }
 .health-attention { display: flex; flex-direction: column; gap: 6px; }
 .health-text-button { border: 0; background: transparent; padding: 0; color: var(--ui-link); text-align: left; font-size: 13.75px; }

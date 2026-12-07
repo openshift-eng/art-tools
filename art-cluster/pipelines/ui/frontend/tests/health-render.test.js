@@ -28,7 +28,7 @@ const healthComponents = (async () => {
         `;
       },
       transform(code, id) {
-        if (id === entry) return code + '\nexport { HealthStatus, ChainRail, Attention };';
+        if (id === entry) return code + '\nexport { HealthStatus, ChainRail, ChainSummary, E2EResult, Attention };';
       },
     }],
     build: { ssr: entry, write: false },
@@ -70,6 +70,39 @@ test('LP rebase warnings render orange and link to the affected image run', asyn
   const refreshing = renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: true, refreshing: true } }));
   assert.match(refreshing, /Refreshing in the background/);
   assert.equal(renderToStaticMarkup(createElement(HealthCacheWarning, { updated, cache: { stale: false } })), '');
+});
+
+test('the build chain links its root and the latest scan and labels recovery stages', async () => {
+  const { ChainSummary } = await healthComponents;
+  const root = { name: 'morning-scan', uid: 'morning-uid', namespace: 'art-logging-tenant', status: 'Succeeded' };
+  const latestScan = { ...root, name: 'evening-scan', uid: 'evening-uid' };
+  const bundle = { ...root, name: 'bundle', uid: 'bundle-uid', recoveryScan: 'bundle-scan' };
+  const fbc = { ...root, name: 'fbc', uid: 'fbc-uid', recoveryScan: latestScan.name };
+  const fbcFailed = { ...fbc, name: 'failed-fbc', uid: 'failed-fbc-uid', status: 'Failed' };
+  const chain = { root, stages: [
+    { pipeline: 'layered-products-scan', runs: [root] },
+    { pipeline: 'build-layered-products', runs: [] },
+    { pipeline: 'olm-bundle-konflux', runs: [bundle] },
+    { pipeline: 'build-fbc', runs: [fbc, fbcFailed] },
+  ] };
+  const html = renderToStaticMarkup(createElement(ChainSummary, { chain, latestScan }));
+  assert.match(html, /Chain scan <a[^>]*morning-scan\?uid=morning-uid/);
+  assert.match(html, /Latest scan <a[^>]*evening-scan\?uid=evening-uid/);
+  assert.match(html, /Bundle<span class="health-rail-work">· Recovery/);
+  assert.match(html, /FBC 1\/2<span class="health-rail-work">· 2 recovery runs/);
+  assert.doesNotMatch(html, /→/);
+  const sameScan = renderToStaticMarkup(createElement(ChainSummary, { chain, latestScan: root }));
+  assert.doesNotMatch(sameScan, /Latest scan/);
+});
+
+test('the E2E result labels an outcome timestamp and handles missing completion times', async () => {
+  const { E2EResult } = await healthComponents;
+  const failedAt = '2026-12-07T00:16:43Z';
+  const item = { health: 'Failed', lastCompletedChain: { status: 'Failed', completed: failedAt } };
+  const html = renderToStaticMarkup(createElement(E2EResult, { item }));
+  assert.ok(html.includes('Failure at ' + new Date(failedAt).toLocaleString()));
+  item.lastCompletedChain.completed = null;
+  assert.match(renderToStaticMarkup(createElement(E2EResult, { item })), /Result time unavailable/);
 });
 
 test('failed bundle and FBC recoveries link to the retry and its requesting scan', async () => {
