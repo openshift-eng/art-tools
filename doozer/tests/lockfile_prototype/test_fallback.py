@@ -16,6 +16,48 @@ from doozerlib.lockfile_prototype.fallback import (
 
 
 class TestFindVersionlockedStages(unittest.TestCase):
+    def test_injected_go_cache_cleanup_preserves_inherited_rpms(self):
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            dockerfile = root / "Dockerfile"
+            dockerfile.write_text(
+                "FROM example.com/base AS build\n"
+                "RUN go clean -cache || true\n"
+                "RUN dnf versionlock add '*' && dnf install openshift-kubelet\n"
+                "FROM build AS metadata\n"
+                "RUN go clean -cache || true\n"
+                "RUN /run/src/scripts/generate-metadata\n"
+                "FROM build\n"
+                "RUN go clean -cache || true\n"
+                "COPY --from=metadata /usr/share/buildinfo /usr/share/buildinfo\n"
+                "COPY --from=metadata /usr/share/openshift /usr/share/openshift\n"
+            )
+
+            locked, unchanged = find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)
+
+            self.assertEqual(locked, {0})
+            self.assertEqual(unchanged, {2: 0})
+
+    def test_go_cache_cleanup_with_other_commands_does_not_preserve_inherited_rpms(self):
+        for command in (
+            "go clean -cache || true; dnf upgrade -y",
+            "go clean -cache || true && rm -rf /usr/share/rpm",
+        ):
+            with self.subTest(command=command), TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                dockerfile = root / "Dockerfile"
+                dockerfile.write_text(
+                    "FROM example.com/base AS build\n"
+                    "RUN dnf versionlock add '*' && dnf install openshift-kubelet\n"
+                    "FROM build\n"
+                    f"RUN {command}\n"
+                )
+
+                locked, unchanged = find_versionlocked_stages(root, DockerfileParser(str(dockerfile)).structure)
+
+                self.assertEqual(locked, {0})
+                self.assertEqual(unchanged, {})
+
     def test_add_to_known_workdir_preserves_rpmdb(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

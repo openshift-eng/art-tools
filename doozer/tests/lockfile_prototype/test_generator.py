@@ -1383,9 +1383,11 @@ class TestCrossArchReconciliation(unittest.IsolatedAsyncioTestCase):
             node_dir.mkdir()
             (node_dir / "Dockerfile").write_text(
                 f"FROM {base} AS build\n"
+                "RUN go clean -cache || true\n"
                 "COPY build-node-image.sh /tmp/art-build-node-image.sh\n"
                 "RUN bash /tmp/art-build-node-image.sh\n"
                 "FROM build\n"
+                "RUN go clean -cache || true\n"
                 "COPY --from=build /usr/share/buildinfo /usr/share/buildinfo\n"
             )
             (node_dir / "build-node-image.sh").write_text(
