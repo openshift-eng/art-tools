@@ -124,6 +124,10 @@ def component_details(run):
                     "attempt": build.get("attempt") if type(build.get("attempt")) is int else None,
                     "reason": status_message(build.get("reason")),
                     "checks": checks,
+                    "checksRecorded": 'checks' in build,
+                    "releaseRequired": build.get('releaseRequired')
+                    if type(build.get('releaseRequired')) is bool
+                    else None,
                 }
             )
         outcome = _status(entry.get("status"), terminal)
@@ -133,6 +137,19 @@ def component_details(run):
         if blocking_incomplete and result_status in {'Succeeded', 'Running'}:
             result_status = 'Unknown'
         reason = status_message(entry.get("reason"))
+        blocked_by = entry.get('blockedBy')
+        if not isinstance(blocked_by, list):
+            prefix = f"Couldn't build {entry['name']} because the following parent images failed to build: "
+            blocked_by = reason.removeprefix(prefix).split(', ') if reason.startswith(prefix) else []
+        blocked_by = [name for name in blocked_by if isinstance(name, str) and name]
+        current_attempt = entry.get('currentAttempt')
+        current_attempt_recorded = 'currentAttempt' in entry
+        if current_attempt is not None and (
+            type(current_attempt) is not int or not any(build['attempt'] == current_attempt for build in builds)
+        ):
+            partial = True
+            current_attempt_recorded = False
+            current_attempt = None
         if terminal and outcome == "Unknown":
             partial = True
             reason = reason or "ART run ended before a final build result was recorded"
@@ -147,6 +164,10 @@ def component_details(run):
                 "checks": checks,
                 "checksRecorded": 'checks' in entry,
                 "reason": reason,
+                "blockedBy": blocked_by,
+                "currentAttempt": current_attempt,
+                "currentAttemptRecorded": current_attempt_recorded,
+                "releaseRequired": entry.get('releaseRequired') if type(entry.get('releaseRequired')) is bool else None,
                 "pipelineRuns": sorted(builds, key=lambda b: b["attempt"] or 0),
             }
         )

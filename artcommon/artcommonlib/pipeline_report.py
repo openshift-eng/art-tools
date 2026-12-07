@@ -248,15 +248,20 @@ class ComponentReport:
         self.dry_run = dry_run
         self._previous_runs = None
         self._check_definitions = []
+        self._release_required = None
         self._current_run = None
 
     @best_effort
-    async def configure_checks(self, checks):
+    async def configure_checks(self, checks, *, release_required=None):
         """Declare enabled checks before building; keep results with their build attempt."""
         self._check_definitions = [
             {**check, 'status': 'DryRun' if self.dry_run else 'Pending', 'reason': '', 'url': ''} for check in checks
         ]
-        await self.reporter.update(self, lambda entry: entry.update(checks=copy.deepcopy(self._check_definitions)))
+        self._release_required = release_required
+        await self.reporter.update(
+            self,
+            lambda entry: entry.update(checks=copy.deepcopy(self._check_definitions), releaseRequired=release_required),
+        )
 
     def check_callback(self, kind, *, blocking=None):
         """Bind updates to this attempt. Pass blocking to allow adding a check after the build starts."""
@@ -301,12 +306,19 @@ class ComponentReport:
 
         await self.reporter.update(self, mutate)
 
-    async def set_status(self, status, *, reason=''):
+    async def set_status(self, status, *, reason='', blocked_by=None):
         """Set an operation result, capturing earlier runs when starting work."""
 
         def mutate(entry):
             if status == 'Pending':
                 self._previous_runs = {(run['namespace'], run['name']) for run in entry['pipelineRuns']}
+            if status in ('Pending', 'Reused', 'Skipped', 'DryRun'):
+                entry['currentAttempt'] = None
+                entry.pop('blockedBy', None)
+                entry.pop('checks', None)
+                entry.pop('releaseRequired', None)
+            if blocked_by is not None:
+                entry['blockedBy'] = list(blocked_by)
             entry['status'] = 'DryRun' if self.dry_run else status
             entry['reason'] = str(reason)[:500]
 
@@ -374,6 +386,7 @@ class ComponentReport:
             else:
                 item['attempt'] = max(attempt, max((run['attempt'] for run in runs), default=0) + 1)
                 item['checks'] = copy.deepcopy(self._check_definitions)
+                item['releaseRequired'] = self._release_required
                 runs.append(item)
             if item['status'] in ('Failed', 'Cancelled'):
                 for run in runs:
@@ -382,6 +395,8 @@ class ComponentReport:
                             if check['status'] == 'Pending':
                                 check.update(status='Skipped', reason='Not run because the build failed')
             latest = max(runs, key=lambda run: run['attempt'])
+            entry['currentAttempt'] = latest['attempt']
+            entry['releaseRequired'] = latest.get('releaseRequired')
             entry['status'] = latest['status']
             entry['reason'] = latest['reason']
             if 'checks' in latest:

@@ -1,0 +1,60 @@
+.component-results-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.component-results-heading h2 { margin: 0; }
+.component-results-heading .component-counts { margin: 0; }
+.components-panel .toolbar input { width: min(320px, 100%); }
+.component-stage-grid { display: grid; grid-template-columns: minmax(200px, 1.35fr) repeat(var(--component-stage-count), minmax(0, 1fr)); gap: 18px; align-items: start; }
+.component-column-head { padding: 12px 16px; background: var(--ui-subtle); color: var(--ui-muted); border-block: 1px solid var(--ui-line); font-size: 12.5px; font-weight: 600; }
+.component-card { border-bottom: 1px solid var(--ui-line); }
+.component-main-row { padding: 18px 16px; }
+.component-name { display: block; color: var(--ui-text); font-size: 14px; overflow-wrap: anywhere; }
+.component-name:focus-visible { outline: 2px solid var(--ui-link); outline-offset: 4px; }
+.component-identity > small { display: block; margin-top: 5px; color: var(--ui-muted); font-size: 12px; }
+.component-state-icon { width: 19px; height: 19px; flex: 0 0 19px; }
+.component-outcome, .component-stage-state { display: flex; align-items: center; gap: 7px; font-size: 13px; overflow-wrap: anywhere; }
+.component-outcome { margin-top: 8px; font-weight: 600; }
+.component-state-succeeded { color: #3b7729; }
+.component-state-failed { color: #b7272e; }
+.component-state-running, .component-state-pending, .component-state-waiting { color: var(--ui-blue-text); }
+.component-state-unknown, .component-state-cancelled { color: #875500; }
+.component-state-not-run, .component-state-not-started, .component-state-not-enabled, .component-state-not-recorded, .component-state-not-applicable, .component-state-not-rerun, .component-state-reused, .component-state-skipped, .component-state-dryrun, .component-state-blocked { color: var(--ui-muted); }
+:root[data-theme="dark"] .components-panel .component-state-succeeded { color: #a9d989; }
+:root[data-theme="dark"] .components-panel .component-state-failed { color: #ffacb1; }
+:root[data-theme="dark"] .components-panel .component-state-unknown, :root[data-theme="dark"] .components-panel .component-state-cancelled { color: #f3c46a; }
+.component-stage { min-width: 0; padding-top: 3px; }
+.component-stage-label { display: none; }
+.component-stage-state a { color: inherit; text-decoration: none; }
+.component-stage-state a:hover { text-decoration: underline; }
+.component-stage-reason { display: block; margin-top: 6px; color: var(--ui-muted); font-size: 12px; overflow-wrap: anywhere; }
+.component-parent-link { padding: 0; border: 0; background: transparent; color: var(--ui-link); font-size: inherit; text-align: left; overflow-wrap: anywhere; }
+.component-parent-link:hover { text-decoration: underline; }
+.component-result-reason { margin: -4px 16px 15px; padding-left: 10px; border-left: 2px solid var(--ui-line); color: var(--ui-muted); font-size: 13px; overflow-wrap: anywhere; }
+.component-failure-reason { border-left-color: var(--ui-red); }
+.component-attempts { margin: 0 16px 16px; font-size: 13px; }
+.component-attempts > summary { width: fit-content; padding: 4px 0; color: var(--ui-link); cursor: pointer; }
+.component-attempt-list { padding: 0 12px; margin-top: 10px; background: var(--ui-page); border-radius: 5px; }
+.component-attempt { padding: 14px 0; border-bottom: 1px solid var(--ui-line); }
+.component-attempt:last-child { border-bottom: 0; }
+.component-attempt-identity { min-width: 0; font-size: 13px; }
+.component-attempt-identity > small { margin-left: 6px; color: var(--ui-muted); font-size: 12px; }
+.component-attempt-identity > a, .component-attempt-identity > span { display: block; margin-top: 5px; font-size: 12px; overflow-wrap: anywhere; }
+.component-attempt-identity > a { color: var(--ui-link); }
+.component-attempt .component-stage-state { font-size: 12px; }
+.component-no-build { margin: 0 16px 16px; font-size: 12px; }
+.component-visible-count { margin: 12px 16px 0; font-size: 12px; }
+.components-panel a:focus-visible, .component-parent-link:focus-visible, .component-attempts > summary:focus-visible { outline: 2px solid var(--ui-link); outline-offset: 3px; }
+@media (max-width: 900px) {
+  .component-stage-grid { grid-template-columns: minmax(165px, 1.25fr) repeat(var(--component-stage-count), minmax(0, 1fr)); gap: 12px; }
+}
+@media (max-width: 680px) {
+  .component-stage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 12px; }
+  .component-column-head { display: none; }
+  .component-main-row > .component-identity, .component-attempt > .component-attempt-identity { grid-column: 1 / -1; }
+  .component-stage-label { display: block; color: var(--ui-muted); font-size: 12px; margin-bottom: 7px; }
+  .component-main-row { padding: 16px 8px; }
+  .component-attempts { margin-left: 8px; margin-right: 8px; }
+  .components-panel .toolbar { flex-direction: column; align-items: stretch; }
+  .components-panel .toolbar input, .components-panel .toolbar select { width: 100%; min-width: 0; font-size: 16px; }
+}
+@media (pointer: coarse) {
+  .component-attempts > summary { min-height: 44px; padding-block: 12px; }
+}
