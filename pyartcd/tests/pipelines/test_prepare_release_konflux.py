@@ -58,6 +58,34 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.gitlab_token = "gl_token"
         self.job_url = "http://jenkins/job/test-job/1"
 
+    @patch('pyartcd.pipelines.prepare_release_konflux.asyncio.sleep', new_callable=AsyncMock)
+    async def test_set_shipment_mr_ready_failure_warns_and_skips_ci(self, sleep):
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+        )
+        pipeline.shipment_mr_url = 'https://gitlab.example.com/user3/repo3/-/merge_requests/1'
+        error = TimeoutError('GitLab unavailable')
+        pipeline._gitlab = Mock()
+        pipeline._gitlab.set_mr_ready = AsyncMock(side_effect=error)
+        pipeline._gitlab.trigger_ci_pipeline = AsyncMock()
+        pipeline.logger = Mock()
+
+        await pipeline.set_shipment_mr_ready()
+
+        pipeline._gitlab.set_mr_ready.assert_awaited_once_with(pipeline.shipment_mr_url)
+        pipeline.logger.warning.assert_called_once_with(
+            'Failed to mark shipment MR %s as ready: %s. Check the MR and mark it ready manually before starting CI.',
+            pipeline.shipment_mr_url,
+            error,
+        )
+        sleep.assert_not_awaited()
+        pipeline._gitlab.trigger_ci_pipeline.assert_not_awaited()
+        self.mock_slack_client.say_in_thread.assert_not_awaited()
+        self.assertEqual(pipeline.shipment_mr_url, 'https://gitlab.example.com/user3/repo3/-/merge_requests/1')
+
     @patch("pyartcd.jenkins.start_build")
     @patch.dict(os.environ, {"BUILD_URL": "https://jenkins.example.com/job/build%252Fprepare-release-konflux/1550/"})
     def test_trigger_verify_cdn_push_enables_reporting_and_records_parent(self, start_build):

@@ -89,9 +89,10 @@ def test_target_failure_never_calls_generator(tmp_path):
     assert all(w._run_build.await_count == 1 for w in workers)
 
 
-def test_successful_targets_are_all_passed_to_generator(tmp_path):
-    runtime = Mock(working_dir=tmp_path, dry_run=False)
-    p = MergeLayeredFbcPipeline(runtime, assemblies=('8.2.3',), product='mta', create_mr=True)
+@pytest.mark.parametrize('dry_run,create_mr', [(False, True), (True, True), (False, False)])
+def test_successful_targets_only_generate_shipment_when_requested(tmp_path, dry_run, create_mr):
+    runtime = Mock(working_dir=tmp_path, dry_run=dry_run)
+    p = MergeLayeredFbcPipeline(runtime, assemblies=('8.2.3',), product='mta', create_mr=create_mr)
     plans = [FbcTargetPlan('4.18', {'input': {'group': 'mta-8.2', 'assembly': '8.2.3'}})]
     worker = Mock(target='4.18', assembly_inputs=plans[0].inputs)
     worker.runtime.working_dir = tmp_path / 'target'
@@ -103,9 +104,13 @@ def test_successful_targets_are_all_passed_to_generator(tmp_path):
         'pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock, return_value='newMR'
     ) as generate:
         result = asyncio.run(p._run_assembly_targets())
-    assert result['shipment_mr'] == 'newMR'
-    assert generate.await_args.args[1] == plans
-    assert generate.await_args.args[2][0]['status'] == 'Succeeded'
+    if create_mr and not dry_run:
+        assert result['shipment_mr'] == 'newMR'
+        assert generate.await_args.args[1] == plans
+        assert generate.await_args.args[2][0]['status'] == 'Succeeded'
+    else:
+        generate.assert_not_awaited()
+        assert 'shipment_mr' not in result
 
 
 def test_missing_build_metadata_prevents_mr_creation(tmp_path, monkeypatch):
@@ -124,7 +129,9 @@ def test_missing_build_metadata_prevents_mr_creation(tmp_path, monkeypatch):
     repo.commit_push.assert_not_called()
 
 
-@pytest.mark.parametrize('failure', [None, 'provenance', 'rpa', 'overlap', 'escape'])
+@pytest.mark.parametrize(
+    'failure', [None, 'provenance', 'rpa', 'overlap', 'escape', 'ready', 'ready-missing', 'trigger', 'trigger-empty']
+)
 def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeypatch):
     monkeypatch.setenv('GITLAB_TOKEN', 'test-token')
     revision = 'b' * 40
@@ -171,6 +178,8 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
     for name in ('setup', 'fetch_switch_branch', 'create_branch', 'commit_push'):
         setattr(repo, name, AsyncMock())
     client = Mock()
+    client.set_mr_ready = AsyncMock()
+    client.trigger_ci_pipeline = AsyncMock()
     project = Mock(id=11)
     client.get_project.return_value = project
     build_data = Mock(html_url='https://github.com/example/ocp-build-data')
@@ -197,7 +206,34 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
 
     async def create(*args):
         assert trace == ['locked']
+        trace.append('created')
         return SimpleNamespace(web_url='newMR')
+
+    ready_mr = SimpleNamespace(web_url='newMR', source_branch='unified-fbc-mta-123')
+
+    async def ready(url):
+        assert url == 'newMR'
+        assert trace == ['locked', 'created', 'unlocked']
+        trace.append('ready')
+        if failure == 'ready':
+            raise TimeoutError('GitLab unavailable')
+        return None if failure == 'ready-missing' else ready_mr
+
+    async def wait(seconds):
+        assert seconds == 30
+        assert trace[-1] == 'ready'
+        trace.append('waited')
+
+    async def trigger(mr):
+        assert mr is ready_mr
+        assert trace[-1] == 'waited'
+        trace.append('triggered')
+        if failure == 'trigger':
+            raise RuntimeError('GitLab unavailable')
+        return None if failure == 'trigger-empty' else 'pipelineURL'
+
+    client.set_mr_ready.side_effect = ready
+    client.trigger_ci_pipeline.side_effect = trigger
 
     with (
         patch('pyartcd.unified_shipment.GitRepository', return_value=repo),
@@ -218,13 +254,17 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         patch('pyartcd.unified_shipment.exectools.to_thread', side_effect=inline),
         patch('pyartcd.locks.run_with_lock', side_effect=locked),
         patch('pyartcd.unified_shipment.create_shipment_mr_with_retry', side_effect=create) as mr,
+        patch('pyartcd.unified_shipment.asyncio.sleep', side_effect=wait) as sleep,
     ):
         github.return_value.get_repo.return_value = build_data
-        if failure:
+        if failure in ('provenance', 'rpa', 'overlap', 'escape'):
             with pytest.raises((ValueError, RuntimeError)):
                 asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
             mr.assert_not_called()
             repo.commit_push.assert_not_awaited()
+            client.set_mr_ready.assert_not_awaited()
+            sleep.assert_not_awaited()
+            client.trigger_ci_pipeline.assert_not_awaited()
         else:
             assert asyncio.run(create_unified_shipment(pipeline, [plan], [outcome])) == 'newMR'
             gitlab.assert_called_once_with(repo.setup.await_args.args[0], gitlab_token='test-token')
@@ -255,7 +295,27 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
                 'unified': True,
                 'fbc': True,
             }
-            assert trace == ['locked', 'unlocked']
+            client.set_mr_ready.assert_awaited_once_with('newMR')
+            if failure in ('ready', 'ready-missing'):
+                sleep.assert_not_awaited()
+                client.trigger_ci_pipeline.assert_not_awaited()
+                assert trace == ['locked', 'created', 'unlocked', 'ready']
+                if failure == 'ready':
+                    runtime.logger.warning.assert_called_once()
+                    message, url, error = runtime.logger.warning.call_args.args
+                    assert 'Failed to mark shipment MR %s as ready' in message
+                    assert 'manually before starting CI' in message
+                    assert url == 'newMR'
+                    assert str(error) == 'GitLab unavailable'
+            else:
+                sleep.assert_awaited_once_with(30)
+                client.trigger_ci_pipeline.assert_awaited_once_with(ready_mr)
+                assert trace == ['locked', 'created', 'unlocked', 'ready', 'waited', 'triggered']
+                if failure in ('trigger', 'trigger-empty'):
+                    runtime.logger.warning.assert_called_once()
+                    assert 'Failed to trigger CI pipeline' in runtime.logger.warning.call_args.args[0]
+                else:
+                    runtime.logger.info.assert_any_call('CI pipeline triggered: %s', 'pipelineURL')
 
 
 def test_cli_defaults_to_generation_and_supports_build_only():

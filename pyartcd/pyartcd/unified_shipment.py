@@ -1,5 +1,6 @@
 """Generate fresh complete unified shipment MRs; never reuse MRs or build artifacts."""
 
+import asyncio
 import os
 import re
 from datetime import datetime, timezone
@@ -105,7 +106,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         outcomes: Successful immutable build results in matching plan order.
 
     Returns:
-        URL of the newly created draft MR. Nothing is auto-released.
+        URL of the newly created shipment MR. Readiness and CI failures are logged as warnings.
 
     Raises:
         ValueError: If any target metadata, provenance or release mapping is invalid.
@@ -253,4 +254,26 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
     )
     if not url:
         raise RuntimeError('Unified shipment MR creation did not complete')
+    runtime.logger.info('Unified shipment MR: %s', url)
+    try:
+        mr = await client.set_mr_ready(url)
+    except Exception as exc:
+        runtime.logger.warning(
+            'Failed to mark shipment MR %s as ready: %s. Check the MR and mark it ready manually before starting CI.',
+            url,
+            exc,
+        )
+        return url
+    if mr:
+        runtime.logger.info('Shipment MR marked as ready: %s', url)
+        runtime.logger.info('Waiting 30 seconds for MR update...')
+        await asyncio.sleep(30)
+        try:
+            pipeline_url = await client.trigger_ci_pipeline(mr)
+            if pipeline_url:
+                runtime.logger.info('CI pipeline triggered: %s', pipeline_url)
+            else:
+                runtime.logger.warning('Failed to trigger CI pipeline for shipment MR: %s', url)
+        except Exception as exc:
+            runtime.logger.warning('Failed to trigger CI pipeline for shipment MR %s: %s', url, exc)
     return url
