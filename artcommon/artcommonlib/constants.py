@@ -57,6 +57,8 @@ BUILDS_TABLE_ID = 'builds'
 BUNDLES_TABLE_ID = 'bundles'
 FBCS_TABLE_ID = 'fbcs'
 TASKRUN_TABLE_ID = 'taskruns'
+FIRESTORE_DATABASE_ID = 'art-builds-firestore'
+FIRESTORE_HOST = '6383da49-f36d-4f96-8ad3-3f6ace53a25a.nam5.firestore.goog'
 
 REDHAT_GITLAB_URL = "https://gitlab.cee.redhat.com"
 SHIPMENT_DATA_URL_TEMPLATE = "https://gitlab.cee.redhat.com/hybrid-platforms/art/ocp-shipment-data"

@@ -13,3 +13,30 @@ The optional `currentAttempt` is reset to null when an invocation starts or a di
 Parallel components patch separate annotation keys. `art.openshift.io/component-report` records schema version, partial reporting, and reasons for skips or capacity limits. Reports reserve annotation space and stop publishing oversized updates while retaining earlier links. The UI treats unfinished build results as Unknown after ART completion.
 
 Testing plan: run the shared reporter and affected Doozer/pyartcd suites plus the UI suites in its separate PR. After deployment, inspect fresh successful and failed image, bundle, and FBC builds, all retry links across repeated invocations, preparation failures after earlier successful builds, marker preservation and safe reporting warnings, reused/skipped builds, dry runs, archived runs, rebuild isolation, and reporting/capacity failures. Confirm post-build EC, ITS, or release failures leave a successful native build result intact. Existing runs are not backfilled.
+
+
+## Firestore event copies
+
+ART writes build, bundle, FBC, and TaskRun records to BigQuery first, then attempts
+an insert into the matching collection in `openshift-art/art-builds-firestore`
+(Enterprise MongoDB API, `nam5`). BigQuery remains the authoritative ledger.
+TaskRun rows rejected by BigQuery are not copied. Reads still use BigQuery.
+
+The writer uses the existing Application Default Credentials, including
+`GOOGLE_APPLICATION_CREDENTIALS`, through a refreshable MongoDB OIDC callback.
+Firestore errors are warnings and do not fail the pipeline. Requests have a
+five-second client budget; there is no application retry or durable delivery queue.
+Failed copies may need backfilling from BigQuery. Set `ART_FIRESTORE_ENABLED=false`
+to disable copies without changing BigQuery writes.
+
+Timestamps are stored as BSON Dates. The existing 180-day TTL policies use
+`ingestion_time` for builds/bundles/FBCs and `capture_time` for TaskRuns. Event
+`record_id` values identify build documents; TaskRun IDs hash the snapshot so tasks
+sharing a build ID do not overwrite one another. Duplicate deliveries are ignored.
+No external team API is enabled by this change.
+
+After deployment, verify new records from each collection using ART's Jenkins
+service account, including pending/final events and nested TaskRun containers.
+Confirm an unavailable Firestore endpoint produces warnings while BigQuery writes
+and the pipeline still succeed. Unit tests mock both services and cover ordering,
+partial BigQuery rejection, authentication refresh, BSON types, and failure isolation.
