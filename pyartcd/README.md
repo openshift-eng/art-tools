@@ -1,5 +1,8 @@
 # Pyartcd
 
+Bundle membership, package defaults, and FBC update/repair controls are
+documented in [OLM catalog and channel policies](../docs/olm-catalog-policies.md).
+
 ## Direct layered-product release assemblies
 
 Layered-product `release-from-fbc` inputs must use
