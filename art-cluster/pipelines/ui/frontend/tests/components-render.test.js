@@ -98,7 +98,10 @@ test('a failed base release appears alongside the successful build and links to 
   assert.match(html, /<th>Build result<\/th><th>Release<\/th>/);
   assert.match(html, /<td><span>Failed<\/span><\/td><td><span>Succeeded<\/span><\/td>/);
   assert.match(html, /Managed release pipeline failed/);
-  assert.match(html, /href="https:\/\/konflux.example\/releases\/base"[^>]*>View failed release<\/a>/);
+  assert.match(html, /href="https:\/\/konflux.example\/releases\/base"[^>]*>View in Konflux<\/a>/);
+  const snapshot = { ...release, reason: 'Failed to create the Konflux release', url: 'https://konflux.example/snapshots/base' };
+  assert.match(render([{ ...base, checks: [snapshot] }]),
+    /href="https:\/\/konflux.example\/snapshots\/base"[^>]*>View in Konflux<\/a>/);
   assert.match(html, /<td><span class="muted">—<\/span><\/td>/);
   assert.match(html, /<summary>Checks<\/summary>/);
   assert.doesNotMatch(render([dependent]), /<th>Release<\/th>/);

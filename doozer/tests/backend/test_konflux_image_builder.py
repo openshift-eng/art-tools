@@ -1536,8 +1536,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure_kw.get("release_pipeline", ""), "")
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
 
-    async def test_trigger_base_image_release_failure_preserves_pipeline_url(self):
-        """Test base image release failure preserves release_pipeline URL when available."""
+    @parameterized.expand(
+        [
+            ("failed_release", "failed-release", "releases/failed-release", "Managed release pipeline failed"),
+            ("snapshot_fallback", "", "snapshots/test-snapshot", "Failed to create the Konflux release"),
+        ]
+    )
+    async def test_trigger_base_image_release_failure_preserves_tracking_url(
+        self, _case, release_name, tracking_path, failure_reason
+    ):
+        """Keep the release or snapshot tracking URL in the build record and component report."""
         metadata = self._metadata()
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
@@ -1569,13 +1577,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         # Create a failed release result with release_pipeline but no released_pullspec
         from doozerlib.backend.base_image_handler import BaseImageReleaseResult
 
+        tracking_url = f"https://example.com/{tracking_path}"
         failed_result = BaseImageReleaseResult(
-            release_name="failed-release",
+            release_name=release_name,
             snapshot_name="test-snapshot",
             nvr="test-nvr",
-            release_pipeline="https://example.com/failed-release",
+            release_pipeline=tracking_url,
             released_pullspec="",  # Empty indicates failure
-            failure_reason="Managed release pipeline failed",
+            failure_reason=failure_reason,
         )
         report = create_autospec(ComponentReport, instance=True)
         report_release = AsyncMock()
@@ -1621,19 +1630,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         failure_call_args = mock_update_db.await_args_list[1][0]
         self.assertEqual(failure_call_args[3], KonfluxBuildOutcome.RELEASE_ERROR)
         failure_kw = mock_update_db.await_args_list[1].kwargs
-        self.assertEqual(failure_kw.get("release_pipeline"), "https://example.com/failed-release")
+        self.assertEqual(failure_kw.get("release_pipeline"), tracking_url)
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
         report.check_callback.assert_any_call('release', blocking=True)
         self.assertEqual(
             report_release.await_args_list,
             [
                 call('Release', 'Running'),
-                call(
-                    'Release',
-                    'Failed',
-                    url="https://example.com/failed-release",
-                    reason="Managed release pipeline failed",
-                ),
+                call('Release', 'Failed', url=tracking_url, reason=failure_reason),
             ],
         )
 

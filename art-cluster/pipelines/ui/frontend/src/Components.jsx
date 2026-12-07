@@ -16,9 +16,7 @@ function ReleaseResult({ check, Status }) {
   return <>
     <Status value={check.status === 'Skipped' ? 'Not run' : check.status} />
     {check.reason && <small className="component-reason">{check.reason}</small>}
-    {check.url && <a href={check.url} target="_blank" rel="noopener noreferrer">
-      {check.status === 'Failed' ? 'View failed release' : 'View release'}
-    </a>}
+    {check.url && <a href={check.url} target="_blank" rel="noopener noreferrer">View in Konflux</a>}
   </>;
 }
 

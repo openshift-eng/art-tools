@@ -561,9 +561,7 @@ class KonfluxImageBuilder:
                             await report_release(
                                 'Release',
                                 'Failed',
-                                url=release_result.release_pipeline
-                                if release_result and release_result.release_name
-                                else '',
+                                url=release_result.release_pipeline if release_result else '',
                                 reason=(release_result.failure_reason if release_result else '')
                                 or 'Base image release did not complete',
                             )
