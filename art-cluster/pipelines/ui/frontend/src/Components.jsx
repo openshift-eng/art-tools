@@ -11,6 +11,17 @@ function CheckResults({ checks, Status }) {
   </li>)}</ul>;
 }
 
+function ReleaseResult({ check, Status }) {
+  if (!check) return <span className="muted">—</span>;
+  return <>
+    <Status value={check.status === 'Skipped' ? 'Not run' : check.status} />
+    {check.reason && <small className="component-reason">{check.reason}</small>}
+    {check.url && <a href={check.url} target="_blank" rel="noopener noreferrer">
+      {check.status === 'Failed' ? 'View failed release' : 'View release'}
+    </a>}
+  </>;
+}
+
 export default function Components({ run, Status }) {
   const [search, setSearch] = useState('');
   const [result, setResult] = useState('');
@@ -40,6 +51,7 @@ export default function Components({ run, Status }) {
             <td><Status value={component.status} />{component.reason && component.status !== 'Succeeded' && <small className="component-reason">{component.reason}</small>}</td>
             {columns.map(({ kind }) => {
               const checks = (component.checks || []).filter((check) => check.kind === kind);
+              if (kind === 'release') return <td key={kind}><ReleaseResult check={checks[0]} Status={Status} /></td>;
               return <td key={kind}>{checks.length ? <CheckResults checks={checks} Status={Status} />
                 : <span className="muted">{component.checksRecorded ? 'Not enabled' : 'Not recorded'}</span>}</td>;
             })}

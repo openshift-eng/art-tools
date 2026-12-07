@@ -546,15 +546,27 @@ class KonfluxImageBuilder:
                         and not is_release_embargoed(release, 'konflux')
                         and definitive_image_pullspec is not None
                     ):
+                        report_release = report.check_callback('release', blocking=True)
+                        await report_release('Release', 'Running')
                         release_result = await self._trigger_base_image_release(
                             metadata, nvr, definitive_image_pullspec, build_repo
                         )
                         # Success is indicated by having a released_pullspec (empty on failure)
                         release_succeeded = release_result and release_result.released_pullspec
                         if release_succeeded:
+                            await report_release('Release', 'Succeeded', url=release_result.release_pipeline)
                             logger.info("Base image release succeeded for %s, persisting build record", nvr)
                             record["release_pipeline"] = release_result.release_pipeline
                         else:
+                            await report_release(
+                                'Release',
+                                'Failed',
+                                url=release_result.release_pipeline
+                                if release_result and release_result.release_name
+                                else '',
+                                reason=(release_result.failure_reason if release_result else '')
+                                or 'Base image release did not complete',
+                            )
                             logger.error(
                                 "Base image release failed for %s, persisting build record as %s",
                                 nvr,

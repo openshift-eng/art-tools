@@ -51,6 +51,38 @@ class ComponentTests(unittest.TestCase):
             component = component_details(run_with(checks=checks))['components'][0]
             self.assertEqual(component['resultStatus'], expected)
 
+    def test_release_failure_and_recovery_preserve_successful_build_attempts(self):
+        failed_release = {
+            'kind': 'release',
+            'name': 'Release',
+            'blocking': True,
+            'status': 'Failed',
+            'reason': 'Managed release pipeline failed',
+            'url': 'https://konflux.example/releases/first',
+        }
+        successful_release = {
+            **failed_release,
+            'status': 'Succeeded',
+            'reason': '',
+            'url': 'https://konflux.example/releases/retry',
+        }
+        attempts = [
+            {'name': 'first', 'status': 'Succeeded', 'attempt': 1, 'checks': [failed_release]},
+            {'name': 'retry', 'status': 'Succeeded', 'attempt': 2, 'checks': [successful_release]},
+        ]
+        for attempt_count, expected in ((1, 'Failed'), (2, 'Succeeded')):
+            with self.subTest(expected=expected):
+                latest_checks = attempts[attempt_count - 1]['checks']
+                result = component_details(
+                    run_with(type='image', checks=latest_checks, builds=attempts[:attempt_count], terminal=True)
+                )
+                component = result['components'][0]
+                self.assertEqual(component['status'], 'Succeeded')
+                self.assertEqual(component['resultStatus'], expected)
+                self.assertEqual(component['checks'], latest_checks)
+                self.assertEqual(component['pipelineRuns'][0]['checks'], [failed_release])
+                self.assertFalse(result['componentReporting']['partial'])
+
     def test_incomplete_optional_check_preserves_success(self):
         for terminal in (False, True):
             for status in ('Pending', 'Running', 'Unknown', 'invalid'):
@@ -225,7 +257,7 @@ class ComponentTests(unittest.TestCase):
         self.assertTrue(result['componentReporting']['partial'])
         self.assertEqual(result['componentReporting']['reason'], 'Annotation capacity exceeded')
 
-    def test_no_check_or_release_data_returned(self):
+    def test_ignores_unrecognized_stage_and_resource_data(self):
         component = component_details(
             run_with(stages={'release': {'status': 'Failed'}}, resources=[{'role': 'ITS', 'name': 'test'}])
         )['components'][0]

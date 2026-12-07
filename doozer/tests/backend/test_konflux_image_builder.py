@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import RHCOS_IMAGE_REPO
@@ -1575,9 +1575,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             nvr="test-nvr",
             release_pipeline="https://example.com/failed-release",
             released_pullspec="",  # Empty indicates failure
+            failure_reason="Managed release pipeline failed",
         )
+        report = create_autospec(ComponentReport, instance=True)
+        report_release = AsyncMock()
+        report.check_callback.return_value = report_release
+        reporter = MagicMock()
+        reporter.component.return_value = report
 
         with (
+            patch("doozerlib.backend.konflux_image_builder.get_reporter", return_value=reporter),
             patch(
                 "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
                 new=AsyncMock(return_value=build_repo),
@@ -1616,6 +1623,19 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         failure_kw = mock_update_db.await_args_list[1].kwargs
         self.assertEqual(failure_kw.get("release_pipeline"), "https://example.com/failed-release")
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
+        report.check_callback.assert_any_call('release', blocking=True)
+        self.assertEqual(
+            report_release.await_args_list,
+            [
+                call('Release', 'Running'),
+                call(
+                    'Release',
+                    'Failed',
+                    url="https://example.com/failed-release",
+                    reason="Managed release pipeline failed",
+                ),
+            ],
+        )
 
     async def test_non_base_image_skips_release_trigger(self):
         """Test that non-base images skip the release trigger logic entirely."""

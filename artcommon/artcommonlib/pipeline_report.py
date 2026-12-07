@@ -258,12 +258,12 @@ class ComponentReport:
         ]
         await self.reporter.update(self, lambda entry: entry.update(checks=copy.deepcopy(self._check_definitions)))
 
-    def check_callback(self, kind):
-        """Bind updates to this attempt, including while a later retry is running."""
-        return partial(self._update_check, self._current_run, kind)
+    def check_callback(self, kind, *, blocking=None):
+        """Bind updates to this attempt. Pass blocking to allow adding a check after the build starts."""
+        return partial(self._update_check, self._current_run, kind, blocking=blocking)
 
     @best_effort
-    async def _update_check(self, identity, kind, name, status, *, url='', reason=''):
+    async def _update_check(self, identity, kind, name, status, *, blocking=None, url='', reason=''):
         if self.dry_run:
             return
 
@@ -271,7 +271,13 @@ class ComponentReport:
             run = next((run for run in entry['pipelineRuns'] if (run['namespace'], run['name']) == identity), None)
             if run is None:
                 raise ValueError('Check result has no recorded build attempt')
-            check = next(check for check in run['checks'] if check['kind'] == kind and check['name'] == name)
+            checks = run.setdefault('checks', [])
+            check = next((check for check in checks if check['kind'] == kind and check['name'] == name), None)
+            if check is None:
+                if blocking is None:
+                    raise ValueError('Check was not configured for this build attempt')
+                check = {'kind': kind, 'name': name, 'blocking': blocking}
+                checks.append(check)
             check.update(status=status, url=str(url or ''), reason=str(reason or '')[:500])
             if run is max(entry['pipelineRuns'], key=lambda run: run['attempt']):
                 entry['checks'] = copy.deepcopy(run['checks'])
