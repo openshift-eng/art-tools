@@ -715,6 +715,31 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             lines.append(f'image_build_konflux|name={name}|has_olm_bundle=1|status=0|nvrs={nvr}\n')
         record_log_path.write_text(''.join(lines))
 
+    def test_records_operand_only_build_when_every_requested_image_is_accounted_for(self):
+        self.pipeline.skip_bundle_build = False
+        self.pipeline.image_list = 'operand-a,operand-b'
+        operand = {'name': 'operand-a', 'has_olm_bundle': '0', 'status': '0', 'nvrs': 'operand-a-1-1'}
+        other_operand = dict(operand, name='operand-b', nvrs='operand-b-1-1')
+        with (
+            patch.object(self.pipeline, 'parse_record_log') as parse,
+            patch('pyartcd.tekton.is_tekton_context', return_value=True),
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            patch('pyartcd.tekton.start_pipeline_run') as start,
+        ):
+            for records in ([], [operand], [operand, dict(other_operand, status='-1')]):
+                with self.subTest(records=records):
+                    parse.return_value = {'image_build_konflux': records}
+                    self.pipeline.trigger_bundle_build()
+                    annotate.assert_not_called()
+            parse.return_value = {'image_build_konflux': [operand, other_operand]}
+            self.pipeline.trigger_bundle_build()
+            annotate.assert_called_once_with({'art.openshift.io/has-olm-operators': 'false'})
+            self.pipeline.skip_bundle_build = True
+            annotate.reset_mock()
+            self.pipeline.trigger_bundle_build()
+            annotate.assert_not_called()
+        start.assert_not_called()
+
     def test_tekton_bundle_trigger_uses_generic_olm_pipeline(self):
         self.pipeline.group = 'quay-3.16'
         self.pipeline.skip_bundle_build = False

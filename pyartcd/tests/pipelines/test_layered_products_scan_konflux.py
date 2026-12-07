@@ -319,6 +319,33 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.operators_without_bundles, [])
         self.assertEqual(pipeline.operators_without_fbcs, [])
 
+    async def test_records_operator_applicability_on_tekton_scans(self):
+        self.runtime.dry_run = False
+        for names, expected in ((set(), 'false'), ({'oadp-operator'}, 'true')):
+            pipeline = self._make_pipeline()
+            with (
+                self.subTest(names=names),
+                patch.object(pipeline, 'load_operator_names', new_callable=AsyncMock, return_value=names),
+                patch.object(pipeline, '_init_stage_release_check', new_callable=AsyncMock),
+                patch.object(pipeline, 'get_latest_operator_builds', new_callable=AsyncMock, return_value=[]),
+                patch('pyartcd.tekton.is_tekton_context', return_value=True),
+                patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            ):
+                await pipeline.scan_for_missing_bundles_fbcs()
+                annotate.assert_called_once_with({'art.openshift.io/has-olm-operators': expected})
+
+    async def test_failed_operator_discovery_leaves_applicability_unset(self):
+        self.runtime.dry_run = False
+        pipeline = self._make_pipeline()
+        with (
+            patch.object(pipeline, 'load_operator_names', new_callable=AsyncMock, side_effect=RuntimeError('doozer')),
+            patch('pyartcd.tekton.is_tekton_context', return_value=True),
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            self.assertRaisesRegex(RuntimeError, 'doozer'),
+        ):
+            await pipeline.scan_for_missing_bundles_fbcs()
+        annotate.assert_not_called()
+
     async def test_no_successful_builds_found(self):
         """When operators exist but none have successful builds, nothing is triggered."""
         pipeline = self._make_pipeline()

@@ -35,6 +35,7 @@ def health_run(run: dict, summary: dict) -> dict:
     labels = metadata.get("labels") or {}
     annotations = metadata.get("annotations") or {}
     params = {param["name"]: param.get("value") for param in run.get("spec", {}).get("params", [])}
+    image_list = params.get("image-list")
     operator_nvrs = params.get("operator-nvrs")
     conditions = (run.get("status") or {}).get("conditions") or []
     condition = next((item for item in conditions if item.get("type") == "Succeeded"), {})
@@ -59,6 +60,12 @@ def health_run(run: dict, summary: dict) -> dict:
         "rebuiltFrom": annotations.get(f"{LABEL_PREFIX}rebuilt-from"),
         "rebuiltFromUids": list(dict.fromkeys(retry_sources)),
         "recoveryScan": annotations.get(f"{LABEL_PREFIX}recovery-scan"),
+        "hasOlmOperators": {"true": True, "false": False}.get(annotations.get(f"{LABEL_PREFIX}has-olm-operators")),
+        "imageList": (
+            sorted({name.strip() for name in image_list.split(",") if name.strip()})
+            if isinstance(image_list, str) and params.get("image-build-strategy", "only") == "only"
+            else []
+        ),
         "operatorNvrs": (
             sorted({nvr.strip() for nvr in operator_nvrs.split(",") if nvr.strip()})
             if isinstance(operator_nvrs, str)
@@ -92,6 +99,7 @@ def build_health(
     by_uid = {run["uid"]: run for run in runs}
     by_name = defaultdict(list)
     retries = defaultdict(list)
+    same_image_retry_sources = {}
     children = defaultdict(dict)
     issues = defaultdict(set)
 
@@ -128,6 +136,15 @@ def build_health(
                 )
             if valid:
                 retries[source["uid"]].append(run)
+                if (
+                    run["pipeline"] == PIPELINES[1]
+                    and run.get("imageList")
+                    and run["imageList"] == source.get("imageList")
+                    and source.get("hasOlmOperators") is not True
+                    and not source["dryRun"]
+                    and not run["dryRun"]
+                ):
+                    same_image_retry_sources[run["uid"]] = uid
             else:
                 issues[run["uid"]].add("Retry source is missing or does not match the recovery workload")
         if run["parent"] and run["pipeline"] != PIPELINES[0]:
@@ -215,6 +232,7 @@ def build_health(
         scan_completion = None
         previous_scan = None
         scan_attempts = []
+        scan_has_operators = None
         pending = [root]
         visited = set()
         while pending:
@@ -241,6 +259,7 @@ def build_health(
                 chain_issues.add("Dry-run execution does not establish E2E health")
             stages[effective["pipeline"]][effective["uid"]] = effective
             if effective["pipeline"] == PIPELINES[0]:
+                scan_has_operators = downstream_parent.get("hasOlmOperators")
                 scan_completion = effective["completed"]
                 if downstream_parent["uid"] != effective["uid"]:
                     previous_scan = downstream_parent
@@ -261,7 +280,20 @@ def build_health(
         cancelled = [run for run in effective_runs if run["status"] == "Cancelled"]
         active = [run for run in effective_runs if run["status"] == "Running"]
         warnings = [run for run in effective_runs if run["status"] == "Warning"]
-        complete = all(stages.values()) and all(run["status"] == "Succeeded" for run in effective_runs)
+        images = stages[PIPELINES[1]].values()
+        operator_stages = "unknown"
+        if any(stages[name] for name in PIPELINES[2:]) or any(run.get("hasOlmOperators") is True for run in images):
+            operator_stages = "required"
+        elif scan_has_operators is False:
+            operator_stages = "not-applicable"
+        elif scan_has_operators is True:
+            operator_stages = (
+                "not-required" if images and all(run.get("hasOlmOperators") is False for run in images) else "required"
+            )
+        required = PIPELINES[:2] if operator_stages in ("not-applicable", "not-required") else PIPELINES
+        complete = all(stages[name] for name in required) and all(
+            run["status"] == "Succeeded" for run in effective_runs
+        )
         if failed:
             status = "Failed"
         elif cancelled:
@@ -308,6 +340,7 @@ def build_health(
         return {
             "root": root,
             "status": status,
+            "operatorStages": operator_stages,
             "completed": max(
                 [run["completed"] for run in effective_runs if run["pipeline"] != PIPELINES[0] and run["completed"]]
                 + ([scan_completion] if scan_completion else []),
@@ -347,6 +380,7 @@ def build_health(
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
+            repaired_images = set()
             for timestamp in (None, *retry_times):
                 if (
                     timestamp
@@ -357,6 +391,17 @@ def build_health(
                     # A historical version can only contain completions strictly before its cutoff.
                     break
                 version = chain(root, before=timestamp) if timestamp else item
+                # An operand-only success can retire failures it repaired without establishing full E2E health.
+                if version["status"] == "Succeeded" and version["operatorStages"] == "not-required":
+                    for image in version["stages"][1]["runs"]:
+                        uid = image["uid"]
+                        while (uid := same_image_retry_sources.get(uid)) and uid not in repaired_images:
+                            repaired_images.add(uid)
+                    continue
+                if version["status"] in ("Failed", "Cancelled") and all(
+                    run["uid"] in repaired_images for run in version["failures"]
+                ):
+                    continue
                 if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning") and (
                     last_completed is None or completed_order(version) > completed_order(last_completed)
                 ):

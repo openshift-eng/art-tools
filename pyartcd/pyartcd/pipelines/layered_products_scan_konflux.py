@@ -225,6 +225,17 @@ class LayeredProductsScanPipeline:
             self.logger.info('Could not determine version for group %s; skipping bundle/FBC scan', self.group)
             return
 
+        operator_names = await self.load_operator_names()
+        self.logger.info('Found %d operators in group %s', len(operator_names), self.group)
+        if not self.runtime.dry_run and tekton.is_tekton_context():
+            tekton.annotate_current_pipelinerun(
+                {"art.openshift.io/has-olm-operators": "true" if operator_names else "false"}
+            )
+
+        if not operator_names:
+            self.logger.info('No operators found in group %s; skipping bundle/FBC scan', self.group)
+            return
+
         # Initialize Konflux DB clients
         operator_db = KonfluxDb()
         operator_db.bind(KonfluxBuildRecord)
@@ -234,13 +245,6 @@ class LayeredProductsScanPipeline:
 
         fbc_db = KonfluxDb()
         fbc_db.bind(KonfluxFbcBuildRecord)
-
-        operator_names = await self.load_operator_names()
-        self.logger.info('Found %d operators in group %s', len(operator_names), self.group)
-
-        if not operator_names:
-            self.logger.info('No operators found in group %s; skipping bundle/FBC scan', self.group)
-            return
 
         # FBCs must only reference bundles that already reached the stage registry
         await self._init_stage_release_check()

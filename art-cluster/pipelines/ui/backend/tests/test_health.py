@@ -44,6 +44,111 @@ def complete_chain(prefix="", **values):
 
 
 class HealthTests(unittest.TestCase):
+    def test_scan_operator_applicability_survives_live_and_archive_normalization(self):
+        raw = {
+            "metadata": {
+                "annotations": {"art.openshift.io/has-olm-operators": "false"},
+                "labels": {"art.openshift.io/group": "installer-ove-ui-4.22"},
+            },
+            "status": {"conditions": [{"type": "Succeeded", "status": "True"}]},
+        }
+        values = {"group": "installer-ove-ui-4.22"}
+        for source in ("live", "archive"):
+            with self.subTest(source=source):
+                scan = health_run(raw, run("scan", PIPELINES[0], source=source, **values))
+                images = run("images", PIPELINES[1], parent="scan", source=source, **values)
+                result = build_health([scan, images])[0]
+                self.assertEqual(result["health"], "Succeeded")
+                self.assertEqual(result["lastCompletedChain"]["operatorStages"], "not-applicable")
+                self.assertEqual(build_health([scan])[0]["health"], "Unknown")
+
+    def test_confirmed_operand_only_chain_keeps_last_full_e2e_result(self):
+        previous = complete_chain("prior-")
+        recent = [
+            run("scan", PIPELINES[0], created="2026-10-09T10:00:00Z", hasOlmOperators=True),
+            run("images", PIPELINES[1], parent="scan", created="2026-10-09T10:01:00Z", hasOlmOperators=False),
+        ]
+        result = build_health(previous + recent)[0]
+        self.assertEqual(result["currentChain"]["status"], "Succeeded")
+        self.assertEqual(result["currentChain"]["operatorStages"], "not-required")
+        self.assertEqual(result["lastCompletedChain"]["root"]["name"], "prior-scan")
+        self.assertEqual(build_health(recent)[0]["health"], "Unknown")
+
+    def test_health_run_normalizes_only_explicit_image_selections(self):
+        params = [{"name": "image-list", "value": "operand-b, operand-a,operand-b"}]
+        raw = {"spec": {"params": params}}
+        self.assertEqual(health_run(raw, {})["imageList"], ["operand-a", "operand-b"])
+        params.append({"name": "image-build-strategy", "value": "all"})
+        self.assertEqual(health_run(raw, {})["imageList"], [])
+
+    def test_operand_only_image_retry_retires_failure_after_it_succeeds(self):
+        previous = complete_chain("prior-")
+        scan = run("scan", PIPELINES[0], created="2026-10-09T10:00:00Z", hasOlmOperators=True)
+        failed = run(
+            "images",
+            PIPELINES[1],
+            parent=scan["name"],
+            created="2026-10-09T10:01:00Z",
+            status="Failed",
+            imageList=["operand"],
+        )
+        retry = run(
+            "retry-images",
+            PIPELINES[1],
+            status="Running",
+            created="2026-10-09T11:00:00Z",
+            rebuiltFrom=failed["uid"],
+            imageList=["operand"],
+        )
+        runs = previous + [scan, failed, retry]
+
+        running = build_health(runs)[0]
+        self.assertEqual(running["health"], "Failed")
+        self.assertEqual(running["lastCompletedChain"]["failures"], [failed])
+        self.assertEqual(running["currentChain"]["active"], [retry])
+
+        retry.update(status="Succeeded", completed="2026-10-09T11:01:00Z", hasOlmOperators=False)
+        recovered = build_health(runs)[0]
+        self.assertEqual(recovered["health"], "Succeeded")
+        self.assertEqual(recovered["lastCompletedChain"]["root"], previous[0])
+        self.assertEqual(recovered["currentChain"]["status"], "Succeeded")
+        self.assertEqual(recovered["currentChain"]["operatorStages"], "not-required")
+        self.assertIn(failed, recovered["currentChain"]["attempts"])
+
+        unrelated = complete_chain("unrelated-", created="2026-10-08T11:00:00Z")
+        unrelated[-1]["status"] = "Failed"
+        self.assertEqual(build_health(runs + unrelated)[0]["lastCompletedChain"]["failures"], [unrelated[-1]])
+
+        retry["imageList"] = ["different-operand"]
+        self.assertEqual(build_health(runs)[0]["lastCompletedChain"]["failures"], [failed])
+
+    def test_required_or_unknown_operator_stages_cannot_be_waived_without_evidence(self):
+        for scan_flag, image_flag, expected in (
+            (None, None, "unknown"),
+            (True, None, "required"),
+            (False, True, "required"),
+        ):
+            with self.subTest(scan_flag=scan_flag, image_flag=image_flag):
+                runs = [
+                    run("scan", PIPELINES[0], hasOlmOperators=scan_flag),
+                    run("images", PIPELINES[1], parent="scan", hasOlmOperators=image_flag),
+                ]
+                result = build_health(runs)[0]
+                self.assertEqual(result["currentChain"]["operatorStages"], expected)
+                self.assertEqual(result["currentChain"]["status"], "Incomplete")
+                self.assertEqual(result["health"], "Unknown")
+
+    def test_operator_stage_evidence_preserves_missing_and_failed_downstream_runs(self):
+        runs = [
+            run("scan", PIPELINES[0], hasOlmOperators=True),
+            run("images", PIPELINES[1], parent="scan", hasOlmOperators=False, triggered=["bundle"]),
+        ]
+        self.assertEqual(build_health(runs)[0]["currentChain"]["status"], "Incomplete")
+        runs.append(run("bundle", PIPELINES[2], parent="images", status="Failed"))
+        result = build_health(runs)[0]
+        self.assertEqual(result["currentChain"]["operatorStages"], "required")
+        self.assertEqual(result["health"], "Failed")
+
     def test_partial_lp_failure_makes_completed_chain_warning(self):
         runs = complete_chain()
         runs[1]['status'] = 'Warning'
