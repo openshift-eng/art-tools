@@ -224,7 +224,29 @@ def build_health(
             family_cache[run["uid"]] = sorted(found.values(), key=order, reverse=True)
         return family_cache[run["uid"]]
 
-    def chain(root, before=None):
+    def note_successful_retries(version, repaired):
+        sources = version["retrySources"]
+        if not sources:
+            return
+        for stage in version["stages"]:
+            operand_only = stage["pipeline"] == PIPELINES[1] and version["operatorStages"] == "not-required"
+            for run in stage["runs"]:
+                if run["status"] != "Succeeded" or run["dryRun"] or not run["completed"]:
+                    continue
+                pending = [run["uid"]]
+                while pending:
+                    uid = pending.pop()
+                    for source in sources.get(uid, ()):
+                        if (
+                            source in repaired
+                            or by_uid[source]["target"] != by_uid[uid]["target"]
+                            or (operand_only and same_image_retry_sources.get(uid) != source)
+                        ):
+                            continue
+                        repaired.add(source)
+                        pending.append(source)
+
+    def chain(root, before=None, *, repaired=frozenset()):
         stages = {name: {} for name in PIPELINES}
         attempts = {}
         chain_issues = set()
@@ -275,10 +297,11 @@ def build_health(
                 else:
                     chain_issues.add("Unexpected pipeline order in the build chain")
         effective_runs = [run for stage in stages.values() for run in stage.values()]
-        failed = [run for run in effective_runs if run["status"] == "Failed"]
-        cancelled = [run for run in effective_runs if run["status"] == "Cancelled"]
+        unresolved = [run for run in effective_runs if run["uid"] not in repaired] if repaired else effective_runs
+        failed = [run for run in unresolved if run["status"] == "Failed"]
+        cancelled = [run for run in unresolved if run["status"] == "Cancelled"]
         active = [run for run in effective_runs if run["status"] == "Running"]
-        warnings = [run for run in effective_runs if run["status"] == "Warning"]
+        warnings = [run for run in unresolved if run["status"] == "Warning"]
         images = stages[PIPELINES[1]].values()
         operator_stages = "unknown"
         if any(stages[name] for name in PIPELINES[2:]) or any(run.get("hasOlmOperators") is True for run in images):
@@ -396,7 +419,7 @@ def build_health(
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            repaired_images = set()
+            repaired = set()
             for timestamp in (None, *retry_times):
                 if (
                     timestamp
@@ -406,17 +429,12 @@ def build_health(
                 ):
                     # A historical version can only contain completions strictly before its cutoff.
                     break
-                version = chain(root, before=timestamp) if timestamp else item
-                # An operand-only success can retire failures it repaired without establishing full E2E health.
+                # Historical snapshots can retain an outcome while its retry is active.
+                # A completed successful retry retires only its own source attempts.
+                version = chain(root, before=timestamp, repaired=repaired) if timestamp else item
+                note_successful_retries(version, repaired)
+                # An operand-only success still does not establish full E2E health.
                 if version["status"] == "Succeeded" and version["operatorStages"] == "not-required":
-                    for image in version["stages"][1]["runs"]:
-                        uid = image["uid"]
-                        while (uid := same_image_retry_sources.get(uid)) and uid not in repaired_images:
-                            repaired_images.add(uid)
-                    continue
-                if version["status"] in ("Failed", "Cancelled") and all(
-                    run["uid"] in repaired_images for run in version["failures"]
-                ):
                     continue
                 if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning") and (
                     last_completed is None or completed_order(version) > completed_order(last_completed)
