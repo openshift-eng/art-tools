@@ -1,8 +1,16 @@
 export const componentResult = (component) => component.resultStatus || component.status;
 
 export function checkColumns(components) {
-  return [{ kind: 'conforma', label: 'Conforma' }, { kind: 'custom', label: 'Custom ITS' }]
-    .filter(({ kind }) => components.some((component) => (component.checks || []).some((check) => check.kind === kind)));
+  const columns = [
+    { kind: 'release', label: 'Release' },
+    { kind: 'conforma', label: 'Conforma' },
+    { kind: 'custom', label: 'Custom ITS' },
+  ];
+  const hasCheck = (checks, kind) => (checks || []).some((check) => check.kind === kind);
+  return columns.filter(({ kind }) => components.some((component) =>
+    hasCheck(component.checks, kind) ||
+    (kind === 'release' && (component.pipelineRuns || []).some((build) => hasCheck(build.checks, kind)))
+  ));
 }
 
 const failedCheck = (checks) => (checks || []).some((check) => ['Failed', 'Cancelled'].includes(check.status));

@@ -44,7 +44,7 @@ def _checks(value, terminal):
     for check in value:
         if (
             not isinstance(check, dict)
-            or check.get('kind') not in ('conforma', 'custom')
+            or check.get('kind') not in ('conforma', 'custom', 'release')
             or not isinstance(check.get('name'), str)
             or type(check.get('blocking')) is not bool
         ):

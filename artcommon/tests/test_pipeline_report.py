@@ -78,6 +78,29 @@ class PipelineReportTests(IsolatedAsyncioTestCase):
         self.assertEqual(reporter.entry()['checks'][0]['status'], 'Running')
         self.assertEqual(reporter.entry()['status'], 'Succeeded')
 
+    async def test_release_checks_added_after_build_are_bound_to_their_attempt(self):
+        reporter = MemoryReporter()
+        report = reporter.component('image', 'operator')
+        await report.observe(build(status='True'), Client(), attempt=1)
+        first = report.check_callback('release', blocking=True)
+        await first('Release', 'Running')
+        await first('Release', 'Failed', url='https://konflux.example/release-1', reason='Release failed')
+        await report.observe(build('retry', 'True'), Client(), attempt=2)
+        await report.check_callback('release', blocking=True)(
+            'Release', 'Succeeded', url='https://konflux.example/release-2'
+        )
+        await first('Release', 'Failed', url='https://konflux.example/release-1', reason='Late failure detail')
+
+        entry = reporter.entry()
+        self.assertEqual(entry['status'], 'Succeeded')
+        self.assertEqual(entry['checks'][0]['status'], 'Succeeded')
+        self.assertEqual(entry['checks'][0]['url'], 'https://konflux.example/release-2')
+        first_attempt, second_attempt = entry['pipelineRuns']
+        self.assertEqual([first_attempt['status'], second_attempt['status']], ['Succeeded', 'Succeeded'])
+        self.assertEqual(first_attempt['checks'][0]['status'], 'Failed')
+        self.assertEqual(first_attempt['checks'][0]['reason'], 'Late failure detail')
+        self.assertTrue(first_attempt['checks'][0]['blocking'])
+
     async def test_failed_build_skips_checks_and_retry_starts_fresh(self):
         reporter = MemoryReporter()
         report = reporter.component('image', 'operator')

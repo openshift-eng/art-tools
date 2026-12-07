@@ -78,3 +78,32 @@ test('conditional check columns show blocking failures, optional checks, and dis
   assert.match(legacy, /Check results were not recorded/);
   assert.doesNotMatch(legacy, /<th>Conforma<\/th>|<th>Custom ITS<\/th>/);
 });
+
+test('a failed base release appears alongside the successful build and links to Konflux', async () => {
+  const Components = await loaded;
+  const release = {
+    kind: 'release', name: 'Release', status: 'Failed', blocking: true,
+    reason: 'Managed release pipeline failed', url: 'https://konflux.example/releases/base',
+  };
+  const build = { name: 'build', status: 'Succeeded', attempt: 1, checks: [release] };
+  const base = { id: 'base', name: 'base-rhel9', status: 'Succeeded', resultStatus: 'Failed',
+    checksRecorded: true, checks: [release], pipelineRuns: [build] };
+  const dependent = { id: 'dependent', name: 'alertmanager', status: 'Failed', checksRecorded: true,
+    checks: [], pipelineRuns: [] };
+  const Status = ({ value }) => createElement('span', null, value);
+  const render = (components) => renderToStaticMarkup(createElement(Components, {
+    Status, run: { componentReporting: { available: true }, components },
+  }));
+  const html = render([base, dependent]);
+  assert.match(html, /<th>Build result<\/th><th>Release<\/th>/);
+  assert.match(html, /<td><span>Failed<\/span><\/td><td><span>Succeeded<\/span><\/td>/);
+  assert.match(html, /Managed release pipeline failed/);
+  assert.match(html, /href="https:\/\/konflux.example\/releases\/base"[^>]*>View in Konflux<\/a>/);
+  const snapshot = { ...release, reason: 'Failed to create the Konflux release', url: 'https://konflux.example/snapshots/base' };
+  assert.match(render([{ ...base, checks: [snapshot] }]),
+    /href="https:\/\/konflux.example\/snapshots\/base"[^>]*>View in Konflux<\/a>/);
+  assert.match(html, /<td><span class="muted">—<\/span><\/td>/);
+  assert.match(html, /<summary>Checks<\/summary>/);
+  assert.doesNotMatch(render([dependent]), /<th>Release<\/th>/);
+  assert.match(render([{ ...base, checks: [] }]), /<th>Release<\/th>/);
+});
