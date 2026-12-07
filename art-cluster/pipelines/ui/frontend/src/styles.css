@@ -292,7 +292,6 @@ button { cursor: pointer; }
 .health-subline { display: block; margin-top: 7px; color: var(--ui-muted); font-size: 12.5px; line-height: 1.6; overflow-wrap: anywhere; }
 .health-symbol { display: inline-block; margin-right: 5px; font-size: .85em; }
 .health-rail { display: flex; align-items: center; gap: 0 14px; flex-wrap: wrap; }
-.health-chain-origin { margin-top: 0; }
 .health-rail-node { display: inline-flex; align-items: center; white-space: nowrap; background: transparent; border: 0; padding: 5px 0; color: var(--ui-muted); font-size: 13.75px; }
 .health-rail-node.health-succeeded { color: #216e43; }
 .health-rail-node.health-failed, .health-table a.health-failure-link { color: #b42318; }
