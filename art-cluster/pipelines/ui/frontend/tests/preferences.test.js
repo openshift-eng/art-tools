@@ -29,36 +29,37 @@ test('malformed, future-version and unavailable storage cannot break startup', (
   assert.throws(() => saveDefaultTenant(blocked, 'alice', 'cluster', 'tenant-a'), /Blocked/);
 });
 
-test('landing pages use a saved accessible default and preserve the requested page', () => {
-  for (const route of ['', '#/pipelines', '#/runs', '#/health']) {
-    const result = initialTenantView(route, 'tenant-a', ['tenant-a']);
-    assert.equal(result.view.filterNamespace, 'tenant-a');
-    assert.equal(result.view.kind, parseHash(route).kind);
-    assert.equal(result.unavailable, false);
+test('only the bare landing page uses the saved default', () => {
+  for (const hash of ['', '#', '#/']) {
+    assert.deepEqual(initialTenantView(hash, 'tenant-a', ['tenant-a']), {
+      view: { kind: 'pipelines', filterNamespace: 'tenant-a' }, unavailable: false,
+    });
   }
 });
 
-test('explicit tenant and explicit all-tenants links override the saved default', () => {
-  for (const filterNamespace of ['', 'tenant-b']) {
-    const hash = viewHref({ kind: 'pipelines', filterNamespace });
-    assert.ok(hash.includes('namespace='));
-    assert.equal(initialTenantView(hash, 'tenant-a', ['tenant-a', 'tenant-b']).view.filterNamespace, filterNamespace);
+test('all explicit routes retain existing navigation behavior with or without a tenant', () => {
+  for (const hash of [
+    '#/pipelines', '#/pipelines?namespace=', '#/pipelines?namespace=tenant-b',
+    '#/runs', '#/health', '#/cronjobs', '#/release-status', '#/incidents',
+    '#/run/tenant-b/old-run?uid=archived&tab=logs&custom=value',
+    '#/pipeline/tenant-b/build?tab=runs', '#/cronjob/tenant-b/job', '#/unknown',
+  ]) {
+    for (const preferred of ['tenant-a', 'removed-tenant']) {
+      assert.deepEqual(initialTenantView(hash, preferred, ['tenant-a', 'tenant-b']), {
+        view: parseHash(hash), unavailable: false,
+      });
+    }
   }
+  // Generated links remain exactly as they were before preferences were added.
+  assert.equal(viewHref({ kind: 'pipelines', filterNamespace: '' }), '#/pipelines');
+  assert.equal(viewHref({ kind: 'runs', filterNamespace: 'tenant-b' }), '#/runs?namespace=tenant-b');
 });
 
-test('resource links retain identity and take priority over defaults', () => {
-  const { view } = initialTenantView('#/run/tenant-b/old-run?uid=archived&tab=logs', 'tenant-a', ['tenant-a', 'tenant-b']);
-  assert.equal(view.namespace, 'tenant-b');
-  assert.equal(view.filterNamespace, 'tenant-b');
-  assert.equal(view.name, 'old-run');
-  assert.equal(view.uid, 'archived');
-  assert.equal(view.tab, 'logs');
-  assert.equal(initialTenantView('#/cronjob/tenant-b/job', 'tenant-a', []).view.namespace, 'tenant-b');
-});
-
-test('removed access falls back without rewriting explicit links', () => {
-  const result = initialTenantView('#/pipelines', 'removed-tenant', ['tenant-b']);
-  assert.equal(result.unavailable, true);
-  assert.equal(result.view.filterNamespace, '');
-  assert.equal(initialTenantView('#/pipelines?namespace=tenant-b', 'removed-tenant', ['tenant-b']).view.filterNamespace, 'tenant-b');
+test('removed access falls back only on the bare landing page', () => {
+  assert.deepEqual(initialTenantView('', 'removed-tenant', ['tenant-b']), {
+    view: { kind: 'pipelines', filterNamespace: '' }, unavailable: true,
+  });
+  assert.deepEqual(initialTenantView('#/runs', 'removed-tenant', ['tenant-b']), {
+    view: parseHash('#/runs'), unavailable: false,
+  });
 });

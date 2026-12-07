@@ -184,7 +184,7 @@ test('failed bundle and FBC recoveries link to the retry and its requesting scan
     const html = renderToStaticMarkup(createElement(Attention, { item }));
     assert.match(html, new RegExp(label));
     assert.match(html, /#\/run\/art-osus-tenant\/recovery-run\?uid=recovery-uid/);
-    assert.match(html, /Requested by scan <a[^>]* href="#\/run\/art-osus-tenant\/requesting-scan\?namespace="/);
+    assert.match(html, /Requested by scan <a[^>]* href="#\/run\/art-osus-tenant\/requesting-scan"/);
   }
 });
 

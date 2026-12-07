@@ -4,7 +4,7 @@ import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
 import BuildHistory from './BuildHistory';
 import { PreferencesDialog } from './UserPreferences';
-import { initialTenantView, readDefaultTenant } from './preferences';
+import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
 import Incidents from './Incidents';
@@ -143,7 +143,7 @@ function ThemeIcon({ theme }) {
 function App() {
   const [view, setView] = useState(parseHash);
   const [namespaces, setNamespaces] = useState([]);
-  const [initialized, setInitialized] = useState(false);
+  const [initialized, setInitialized] = useState(() => !isDefaultLanding(window.location.hash));
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [defaultTenant, setDefaultTenant] = useState('');
   const [preferenceNotice, setPreferenceNotice] = useState('');
@@ -196,7 +196,10 @@ function App() {
     let identity = null;
     const stopWatching = watchImpersonation(request, () => identity);
     const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
-    const onHashChange = () => setView(parseHash());
+    const onHashChange = () => {
+      setView(parseHash());
+      if (!isDefaultLanding(window.location.hash)) setInitialized(true);
+    };
     window.addEventListener('hashchange', onHashChange);
     Promise.all([request('/api/session'), request('/api/namespaces')])
       .then(([nextIdentity, result]) => {
@@ -207,9 +210,8 @@ function App() {
         const resolved = initialTenantView(window.location.hash, preferred, result.namespaces);
         setSession(identity);
         setNamespaces(result.namespaces);
-        setDefaultTenant(resolved.unavailable ? '' : preferred);
+        setDefaultTenant(result.namespaces.includes(preferred) ? preferred : '');
         if (resolved.unavailable) setPreferenceNotice('Your saved default tenant is no longer accessible. Choose another in Preferences.');
-        window.history.replaceState(null, '', viewHref(resolved.view));
         setView(resolved.view);
         setInitialized(true);
       })
@@ -245,14 +247,14 @@ function App() {
         <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
         {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
-        <UserMenu session={session} request={request} disabled={!initialized} onPreferences={() => setPreferencesOpen(true)} />
+        <UserMenu session={session} request={request} disabled={!session} onPreferences={() => setPreferencesOpen(true)} />
       </div>
     </header>
     <ImpersonationBanner session={session} request={request} />
     {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant) => {
       setDefaultTenant(tenant);
       setPreferencesOpen(false);
-      setPreferenceNotice('Preferences saved. Your default applies when opening the UI without a tenant selected.');
+      setPreferenceNotice('Preferences saved. Your default applies when opening the default landing page.');
     }} />}
     <main className="content">
       {authenticationError ? (

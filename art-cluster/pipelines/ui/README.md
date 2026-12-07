@@ -192,20 +192,22 @@ Acceptance: select ACM and verify that only its configured ACM/MCE groups appear
 
 Open the username menu and select **Preferences** to choose a default tenant or
 **All accessible tenants**. Save stores the choice for that signed-in user and
-cluster in this browser. It affects future visits without a tenant selection;
+cluster in this browser. It affects future visits to the bare landing page only;
 it does not change the current view. The header tenant selector remains temporary
 and does not overwrite the saved default. Other browsers/devices need their own
 setting. Storage failures are reported in the dialog instead of claiming success.
 
-Startup resolves the signed-in identity, accessible tenants, and preference before
-fetching tenant-specific page data. Explicit URL tenant selections, including an
-empty `namespace=` for all accessible tenants, take priority. Resource links retain
-their namespace, run UID, and tab. A saved tenant that is no longer accessible falls
-back with a notice. This is a view preference; backend authorization is unchanged.
+On the bare landing page (no hash route, `#`, or `#/`), startup resolves the user,
+accessible tenants, and preference before fetching tenant-specific page data.
+Preferences do not rewrite URLs or change link generation. Explicit routes such as
+`#/pipelines`, `#/runs`, and resource links retain their original filters, queries,
+tabs, and run UIDs, whether or not they select a tenant. Clicking navigation links
+uses existing behavior. A saved tenant that is no longer accessible falls back
+with a notice on the landing page. Backend authorization is unchanged.
 
-Acceptance: save a default, open the bare landing URL, and verify the tenant; switch
-temporarily to all accessible tenants and reload without changing the saved default.
-Open a resource link for a different tenant, cancel an edited preference, and verify
-that neither rewrites the saved setting. Also test a different account, revoked
-access, blocked browser storage, keyboard menu navigation, Escape, dialog focus,
-and narrow/dark layouts. Local fixture previews never submit real PipelineRuns.
+Acceptance: save a default and open the bare landing URL to verify the tenant.
+Switch temporarily to all accessible tenants and reload without changing the saved
+default. Open existing page/resource links with and without tenant filters; verify
+the URL is untouched and an unfiltered link stays unfiltered. Also test Cancel,
+a different account, revoked access, blocked browser storage, keyboard navigation,
+Escape, dialog focus, and narrow/dark layouts.

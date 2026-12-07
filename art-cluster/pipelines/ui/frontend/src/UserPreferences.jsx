@@ -41,7 +41,7 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
             <option value="">All accessible tenants</option>
             {namespaces.map((name) => <option key={name} value={name}>{name}</option>)}
           </select>
-          <span id="default-tenant-hint" className="field-hint">Used when opening the UI without a tenant selected.</span>
+          <span id="default-tenant-hint" className="field-hint">Used when opening the default landing page. Existing links are unaffected.</span>
         </label>
         <section className="preferences-note"><h3>Your links still take priority</h3><p>Links to a specific tenant or PipelineRun open the linked resource, even when your default is different.</p></section>
         <p className="muted preferences-storage">Saved for your account in this browser. Set it separately on other browsers or devices.</p>
