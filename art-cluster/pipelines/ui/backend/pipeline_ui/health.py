@@ -23,11 +23,7 @@ def completed_order(chain):
 
 def activity_order(chain):
     root = chain["root"]
-    latest = max(
-        [chain["completed"] or "", root["created"] or ""]
-        + [run["created"] or "" for stage in chain["stages"][1:] for run in stage["runs"]]
-    )
-    return bool(chain["active"]), latest, root["created"] or "", root["uid"]
+    return bool(chain["active"]), chain["lastActivity"], root["created"] or "", root["uid"]
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -99,6 +95,7 @@ def build_health(
     by_uid = {run["uid"]: run for run in runs}
     by_name = defaultdict(list)
     retries = defaultdict(list)
+    retry_sources = defaultdict(list)
     same_image_retry_sources = {}
     children = defaultdict(dict)
     issues = defaultdict(set)
@@ -136,6 +133,7 @@ def build_health(
                 )
             if valid:
                 retries[source["uid"]].append(run)
+                retry_sources[run["uid"]].append(source["uid"])
                 if (
                     run["pipeline"] == PIPELINES[1]
                     and run.get("imageList")
@@ -209,6 +207,7 @@ def build_health(
             source = sources[0]
             run["rebuiltFrom"] = source["uid"]
             retries[source["uid"]].append(run)
+            retry_sources[run["uid"]].append(source["uid"])
 
     family_cache = {}
 
@@ -225,7 +224,29 @@ def build_health(
             family_cache[run["uid"]] = sorted(found.values(), key=order, reverse=True)
         return family_cache[run["uid"]]
 
-    def chain(root, before=None):
+    def note_successful_retries(version, repaired):
+        sources = version["retrySources"]
+        if not sources:
+            return
+        for stage in version["stages"]:
+            operand_only = stage["pipeline"] == PIPELINES[1] and version["operatorStages"] == "not-required"
+            for run in stage["runs"]:
+                if run["status"] != "Succeeded" or run["dryRun"] or not run["completed"]:
+                    continue
+                pending = [run["uid"]]
+                while pending:
+                    uid = pending.pop()
+                    for source in sources.get(uid, ()):
+                        if (
+                            source in repaired
+                            or by_uid[source]["target"] != by_uid[uid]["target"]
+                            or (operand_only and same_image_retry_sources.get(uid) != source)
+                        ):
+                            continue
+                        repaired.add(source)
+                        pending.append(source)
+
+    def chain(root, before=None, *, repaired=frozenset()):
         stages = {name: {} for name in PIPELINES}
         attempts = {}
         chain_issues = set()
@@ -276,10 +297,11 @@ def build_health(
                 else:
                     chain_issues.add("Unexpected pipeline order in the build chain")
         effective_runs = [run for stage in stages.values() for run in stage.values()]
-        failed = [run for run in effective_runs if run["status"] == "Failed"]
-        cancelled = [run for run in effective_runs if run["status"] == "Cancelled"]
+        unresolved = [run for run in effective_runs if run["uid"] not in repaired] if repaired else effective_runs
+        failed = [run for run in unresolved if run["status"] == "Failed"]
+        cancelled = [run for run in unresolved if run["status"] == "Cancelled"]
         active = [run for run in effective_runs if run["status"] == "Running"]
-        warnings = [run for run in effective_runs if run["status"] == "Warning"]
+        warnings = [run for run in unresolved if run["status"] == "Warning"]
         images = stages[PIPELINES[1]].values()
         operator_stages = "unknown"
         if any(stages[name] for name in PIPELINES[2:]) or any(run.get("hasOlmOperators") is True for run in images):
@@ -327,6 +349,19 @@ def build_health(
                     break
                 if scan["status"] == "Succeeded" and (not scan_completion or completed_at < scan_completion):
                     scan_completion = completed_at
+        downstream = [run for run in effective_runs if run["pipeline"] != PIPELINES[0]]
+        last_finished = max(
+            [run["completed"] for run in downstream if run["completed"]]
+            + ([scan_completion] if scan_completion else []),
+            default=None,
+        )
+        outcome_runs = {"Failed": failed, "Cancelled": cancelled, "Warning": warnings}.get(status)
+        # A sibling's success can advance activity while the failure time stays fixed.
+        completed = (
+            max((run["completed"] for run in outcome_runs if run["completed"]), default=None)
+            if outcome_runs is not None
+            else last_finished
+        )
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
@@ -341,10 +376,9 @@ def build_health(
             "root": root,
             "status": status,
             "operatorStages": operator_stages,
-            "completed": max(
-                [run["completed"] for run in effective_runs if run["pipeline"] != PIPELINES[0] and run["completed"]]
-                + ([scan_completion] if scan_completion else []),
-                default=None,
+            "completed": completed,
+            "lastActivity": max(
+                [last_finished or "", root["created"] or ""] + [run["created"] or "" for run in downstream]
             ),
             "stages": [
                 {"pipeline": name, "runs": sorted(stages[name].values(), key=lambda run: (run["target"], order(run)))}
@@ -353,6 +387,11 @@ def build_health(
             "failures": sorted(failed + cancelled, key=order),
             "active": sorted(active, key=order),
             "attempts": sorted(attempts.values(), key=order),
+            "retrySources": {
+                uid: sorted(source for source in retry_sources[uid] if source in attempts)
+                for uid in attempts
+                if uid in retry_sources
+            },
             "recovered": any(run["rebuiltFrom"] for run in attempts.values()),
             "issues": sorted(chain_issues),
         }
@@ -380,7 +419,7 @@ def build_health(
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            repaired_images = set()
+            repaired = set()
             for timestamp in (None, *retry_times):
                 if (
                     timestamp
@@ -390,17 +429,12 @@ def build_health(
                 ):
                     # A historical version can only contain completions strictly before its cutoff.
                     break
-                version = chain(root, before=timestamp) if timestamp else item
-                # An operand-only success can retire failures it repaired without establishing full E2E health.
+                # Historical snapshots can retain an outcome while its retry is active.
+                # A completed successful retry retires only its own source attempts.
+                version = chain(root, before=timestamp, repaired=repaired) if timestamp else item
+                note_successful_retries(version, repaired)
+                # An operand-only success still does not establish full E2E health.
                 if version["status"] == "Succeeded" and version["operatorStages"] == "not-required":
-                    for image in version["stages"][1]["runs"]:
-                        uid = image["uid"]
-                        while (uid := same_image_retry_sources.get(uid)) and uid not in repaired_images:
-                            repaired_images.add(uid)
-                    continue
-                if version["status"] in ("Failed", "Cancelled") and all(
-                    run["uid"] in repaired_images for run in version["failures"]
-                ):
                     continue
                 if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning") and (
                     last_completed is None or completed_order(version) > completed_order(last_completed)
