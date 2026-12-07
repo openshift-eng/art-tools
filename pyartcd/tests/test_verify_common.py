@@ -55,6 +55,7 @@ class TestVerifySlack(unittest.TestCase):
         self.addCleanup(asyncio.set_event_loop, None)
         self.addCleanup(self.loop.close)
         self.runtime = Runtime({}, Path.cwd(), dry_run=False)
+        self.enterContext(patch("pyartcd.pipelines.verify_cdn_push.validate_build_data_branch"))
         self.enterContext(
             patch.dict(
                 "os.environ",

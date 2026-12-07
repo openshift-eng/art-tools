@@ -76,6 +76,7 @@ from pyartcd.util import (
     nightlies_with_pullspecs,
     select_package_owner,
     split_build_data_repo_url,
+    validate_build_data_branch,
 )
 
 yaml = new_roundtrip_yaml_handler()
@@ -205,6 +206,16 @@ class PrepareReleaseKonfluxPipeline:
             elif not self.dry_run:
                 raise ValueError(
                     "Live build-data overrides must use a GitHub repository in openshift-eng or openshift-priv"
+                )
+
+        if self.inject_build_data_repo:
+            repo_url = urlparse(build_data_repo_pull_url)
+            owner, _, repo = repo_url.path.strip("/").partition("/")
+            if repo_url.hostname != "github.com" or not owner or repo.removesuffix(".git").lower() != "ocp-build-data":
+                raise ValueError(
+                    f"--inject-build-data-repo cannot represent {repo_url.path!r} on "
+                    f"{repo_url.hostname or 'a local checkout'}. "
+                    f"Shipment CI reads https://github.com/{owner or '<owner>'}/ocp-build-data."
                 )
 
         return build_data_repo_pull_url, build_data_gitref or None, build_data_push_url
@@ -370,13 +381,16 @@ class PrepareReleaseKonfluxPipeline:
             shutil.rmtree(self.doozer_working_dir, ignore_errors=True)
 
     async def setup_repos(self):
+        branch = self.build_data_gitref or self.group
+        if not self.dry_run:
+            await validate_build_data_branch(self.build_data_repo_pull_url, branch)
+
         # setup build-data repo which should reside in GitHub
         # pushing is done via SSH
         await self.build_data_repo.setup(
             remote_url=convert_remote_git_to_ssh(self.build_data_push_url),
             upstream_remote_url=self.build_data_repo_pull_url,
         )
-        branch = self.build_data_gitref or self.group
         if self.dry_run:
             await self.build_data_repo.fetch_switch_branch(branch)
         else:

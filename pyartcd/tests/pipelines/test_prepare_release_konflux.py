@@ -217,8 +217,35 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 build_data_repo_url="https://github.com/example/ocp-build-data@assembly",
             )
 
+    def test_inject_build_data_repo_requires_shipment_compatible_repository(self):
+        for repo_name, inject, valid in (
+            ("ocp-build-data", True, True),
+            ("ocp-build-data.git", True, True),
+            ("custom-data.git", True, False),
+            ("custom-data.git", False, True),
+        ):
+            with self.subTest(repo_name=repo_name, inject=inject):
+                repo = f"https://github.com/openshift-priv/{repo_name}"
+                args = dict(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=self.assembly,
+                    build_data_repo_url=f"{repo}@release/assembly",
+                    inject_build_data_repo=inject,
+                )
+                if valid:
+                    pipeline = PrepareReleaseKonfluxPipeline(**args)
+                    self.assertEqual(pipeline.build_data_repo_pull_url, repo)
+                else:
+                    with self.assertRaisesRegex(
+                        ValueError, "cannot represent.*custom-data.*openshift-priv/ocp-build-data"
+                    ):
+                        PrepareReleaseKonfluxPipeline(**args)
+
+    @patch("pyartcd.pipelines.prepare_release_konflux.validate_build_data_branch")
     @patch('pyartcd.pipelines.prepare_release_konflux.GitRepository')
-    async def test_setup_repos(self, MockGitRepositoryClass):
+    async def test_setup_repos(self, MockGitRepositoryClass, validate_branch):
         # Mock file contents for YAML parsing
         file_contents = {"releases.yml": 'releases_key: releases_value', "group.yml": 'group_key: group_value'}
 
@@ -240,6 +267,8 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         pipeline.gitlab_token = self.gitlab_token
 
         await pipeline.setup_repos()
+
+        validate_branch.assert_awaited_once_with(pipeline.build_data_repo_pull_url, self.group)
 
         # Verify GitRepository instantiation
         self.assertEqual(MockGitRepositoryClass.call_count, 2)
@@ -267,26 +296,28 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.releases_config, {'releases_key': 'releases_value'})
         self.assertEqual(pipeline.group_config, {'group_key': 'group_value'})
 
-    async def test_live_override_requires_a_remote_branch_before_shipment_setup(self):
-        for ref in ("a" * 40, "release-tag"):
-            with self.subTest(ref=ref):
-                pipeline = PrepareReleaseKonfluxPipeline(
-                    slack_client=self.mock_slack_client,
-                    runtime=self.runtime,
-                    group=self.group,
-                    assembly=self.assembly,
-                    build_data_repo_url=f"https://github.com/openshift-priv/ocp-build-data@{ref}",
-                )
-                pipeline.build_data_repo = AsyncMock(spec=GitRepository)
-                pipeline.shipment_data_repo = AsyncMock(spec=GitRepository)
-                pipeline.build_data_repo.fetch_switch_branch.side_effect = ChildProcessError("missing branch ref")
+    @patch("pyartcd.pipelines.prepare_release_konflux.validate_build_data_branch")
+    async def test_live_override_rejects_a_missing_or_ambiguous_branch_before_repo_setup(self, validate_branch):
+        repo = "https://github.com/openshift-priv/ocp-build-data"
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client,
+            runtime=self.runtime,
+            group=self.group,
+            assembly=self.assembly,
+            build_data_repo_url=f"{repo}@release/assembly",
+        )
+        pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+        pipeline.shipment_data_repo = AsyncMock(spec=GitRepository)
 
-                with self.assertRaisesRegex(ChildProcessError, "missing branch ref"):
+        for error in ("missing branch", "has both branch and tag"):
+            with self.subTest(error=error):
+                validate_branch.reset_mock()
+                validate_branch.side_effect = ValueError(error)
+                with self.assertRaisesRegex(ValueError, error):
                     await pipeline.setup_repos()
 
-                pipeline.build_data_repo.fetch_switch_branch.assert_awaited_once_with(
-                    ref, upstream_ref=f"refs/heads/{ref}"
-                )
+                validate_branch.assert_awaited_once_with(repo, "release/assembly")
+                pipeline.build_data_repo.setup.assert_not_called()
                 pipeline.shipment_data_repo.setup.assert_not_called()
 
     @patch("pyartcd.pipelines.prepare_release_konflux.get_github_client_for_org")

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, Iterable, List, Optional, OrderedDict, Union, cast
+from urllib.parse import urlparse
 
 import aiohttp
 import artcommonlib
@@ -29,6 +30,8 @@ from artcommonlib.constants import (
     normalize_freeze_automation,
 )
 from artcommonlib.exectools import limit_concurrency
+from artcommonlib.git_helper import gather_git_async, validate_git_branch, validate_git_remote_url
+from artcommonlib.gitdata import SCHEMES
 from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.image_version import resolve_build_version as resolve_build_version
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome
@@ -40,7 +43,7 @@ from artcommonlib.release_util import (
 from artcommonlib.release_util import (
     isolate_el_version_in_release as _artcommon_isolate_el_version_in_release,
 )
-from artcommonlib.util import merge_objects, new_roundtrip_yaml_handler, split_git_url
+from artcommonlib.util import ensure_github_https_url, merge_objects, new_roundtrip_yaml_handler, split_git_url
 from doozerlib import util as doozerutil
 from doozerlib.constants import ART_BUILD_HISTORY_URL
 from errata_tool import ErrataConnector
@@ -133,6 +136,32 @@ def split_build_data_repo_url(repo_url: str) -> tuple[str, str]:
     if separator and not gitref:
         raise ValueError("Build-data URL is missing a ref after '@'")
     return url.rstrip("/"), gitref
+
+
+async def validate_build_data_branch(data_path: str, branch: str) -> None:
+    """Require an unambiguous branch for live reads from remote build data."""
+    validate_git_branch(branch)
+    validate_git_remote_url(data_path)
+    remote_url = ensure_github_https_url(data_path)
+    data_url = urlparse(remote_url)
+    if not (data_url.scheme in SCHEMES or (not data_url.scheme and ':' in data_url.path)):
+        return
+
+    branch_ref = f"refs/heads/{branch}"
+    tag_ref = f"refs/tags/{branch}"
+    _, refs, _ = await gather_git_async(
+        ["ls-remote", "--refs", "--", remote_url, branch_ref, tag_ref], github_url=remote_url
+    )
+    remote_refs = {line.partition("\t")[2] for line in refs.splitlines()}
+    if branch_ref not in remote_refs:
+        raise ValueError(
+            f"Build-data repository {remote_url} is missing branch {branch_ref}. Select an existing branch."
+        )
+    if tag_ref in remote_refs:
+        raise ValueError(
+            f"Build-data repository {remote_url} has both {branch_ref} and {tag_ref}. "
+            "Select a branch without a same-named tag."
+        )
 
 
 async def load_group_config(

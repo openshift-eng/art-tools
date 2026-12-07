@@ -4,12 +4,12 @@ import logging
 
 import click
 from artcommonlib import exectools
-from artcommonlib.git_helper import validate_git_branch, validate_git_remote_url
+from artcommonlib.git_helper import validate_git_remote_url
 
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
-from pyartcd.util import split_build_data_repo_url
+from pyartcd.util import split_build_data_repo_url, validate_build_data_branch
 from pyartcd.verify_common import notify_verify_result, report_verify_job_link
 
 LOGGER = logging.getLogger(__name__)
@@ -156,7 +156,10 @@ async def verify_cdn_push_cli(
         if any(char.isspace() for char in build_data_repo_url):
             raise click.BadParameter("Build-data URL must not contain whitespace", param_hint="--build-data-repo-url")
     data_path, data_gitref = split_build_data_repo_url(build_data_repo_url or constants.OCP_BUILD_DATA_URL)
-    validate_git_branch(data_gitref)
+    try:
+        await validate_build_data_branch(data_path, data_gitref or f"openshift-{version}")
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--build-data-repo-url") from exc
     if report_to_mr:
         await report_verify_job_link(
             runtime, version, assembly, job_name="verify-cdn-push", data_path=data_path, data_gitref=data_gitref
