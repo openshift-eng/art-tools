@@ -990,16 +990,60 @@ class TestCheckOperator(unittest.IsolatedAsyncioTestCase):
         pipeline = self._make_pipeline()
         operator = _make_operator()
         bundle = _make_bundle()
+        bundle_db = MagicMock(name='bundle_db')
+        fbc_db = MagicMock(name='fbc_db')
 
         with (
-            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle),
-            patch.object(pipeline, 'check_fbc_exists', new_callable=AsyncMock, return_value=None),
+            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle) as mock_bundle,
+            patch.object(pipeline, 'check_fbc_exists', new_callable=AsyncMock, return_value=None) as mock_fbc,
         ):
-            await pipeline.check_operator(MagicMock(), MagicMock(), operator)
+            await pipeline.check_operator(bundle_db, fbc_db, operator)
 
         self.assertNotIn(operator, pipeline.operators_without_bundles)
         self.assertIn(operator, pipeline.operators_without_fbcs)
         self.assertIs(pipeline.bundles_by_operator[operator.nvr], bundle)
+        mock_bundle.assert_awaited_once_with(bundle_db, operator)
+        # The FBC existence check must receive the FBC DB, the operator, and the successful bundle.
+        mock_fbc.assert_awaited_once_with(fbc_db, operator, bundle)
+
+    async def test_check_operator_flags_operator_when_fbc_check_raises_with_confirmed_targets(self):
+        """If the FBC check raises after confirming targets, the operator is still queued."""
+        pipeline = self._make_pipeline()
+        operator = _make_operator()
+        bundle = _make_bundle()
+        # Simulate _check_fbc_per_version having confirmed a target before raising.
+        pipeline.fbc_rebuild_targets_by_operator = {operator.nvr: {'4.14'}}
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError('db boom')
+
+        with (
+            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle),
+            patch.object(pipeline, 'check_fbc_exists', side_effect=boom),
+        ):
+            with self.assertRaises(RuntimeError):
+                await pipeline.check_operator(MagicMock(), MagicMock(), operator)
+
+        # Confirmed rebuild work is preserved and the error still propagates.
+        self.assertIn(operator, pipeline.operators_without_fbcs)
+
+    async def test_check_operator_reraises_without_flagging_when_no_confirmed_targets(self):
+        """A single-check FBC error with no recorded targets propagates without queuing."""
+        pipeline = self._make_pipeline()
+        operator = _make_operator()
+        bundle = _make_bundle()
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError('db boom')
+
+        with (
+            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle),
+            patch.object(pipeline, 'check_fbc_exists', side_effect=boom),
+        ):
+            with self.assertRaises(RuntimeError):
+                await pipeline.check_operator(MagicMock(), MagicMock(), operator)
+
+        self.assertNotIn(operator, pipeline.operators_without_fbcs)
 
     async def test_check_operator_success_bundle_and_fbc(self):
         """Operator with both bundle and FBC should not be tracked."""
@@ -1007,15 +1051,20 @@ class TestCheckOperator(unittest.IsolatedAsyncioTestCase):
         operator = _make_operator()
         bundle = _make_bundle()
         fbc = _make_fbc()
+        bundle_db = MagicMock(name='bundle_db')
+        fbc_db = MagicMock(name='fbc_db')
 
         with (
-            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle),
-            patch.object(pipeline, 'check_fbc_exists', new_callable=AsyncMock, return_value=fbc),
+            patch.object(pipeline, 'check_bundle_exists', new_callable=AsyncMock, return_value=bundle) as mock_bundle,
+            patch.object(pipeline, 'check_fbc_exists', new_callable=AsyncMock, return_value=fbc) as mock_fbc,
         ):
-            await pipeline.check_operator(MagicMock(), MagicMock(), operator)
+            await pipeline.check_operator(bundle_db, fbc_db, operator)
 
         self.assertNotIn(operator, pipeline.operators_without_bundles)
         self.assertNotIn(operator, pipeline.operators_without_fbcs)
+        mock_bundle.assert_awaited_once_with(bundle_db, operator)
+        # The FBC existence check must receive the FBC DB, the operator, and the successful bundle.
+        mock_fbc.assert_awaited_once_with(fbc_db, operator, bundle)
 
     async def test_check_operator_pending_bundle_skipped(self):
         """Operator with pending bundle should not trigger any action."""
@@ -1134,6 +1183,7 @@ class TestTriggerBuilds(unittest.TestCase):
         pipeline = self._make_pipeline()
         pipeline.ocp_target_versions = ['4.14', '4.15', '4.16']
         operators = [_make_operator(nvr='op-1')]
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.14', '4.15', '4.16'}}
 
         mock_start.side_effect = [
             'build-fbc-oadp-1-5-v414',
@@ -1167,6 +1217,7 @@ class TestTriggerBuilds(unittest.TestCase):
         pipeline.version = '1.5.8'
         pipeline.ocp_target_versions = ['4.14']
         operators = [_make_operator(nvr='op-1')]
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.14'}}
 
         pipeline.trigger_fbc_builds(operators)
 
@@ -1205,6 +1256,7 @@ class TestTriggerBuilds(unittest.TestCase):
         pipeline = self._make_pipeline()
         pipeline.ocp_target_versions = ['4.14', '4.15']
         operators = [_make_operator(nvr='op-1')]
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.14', '4.15'}}
 
         pipeline.trigger_fbc_builds(operators)
 
@@ -1245,6 +1297,250 @@ class TestTriggerBuilds(unittest.TestCase):
         with patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run') as mock_start:
             pipeline.trigger_fbc_builds(operators)
             mock_start.assert_not_called()
+
+
+class TestFbcRebuildTargetScoping(unittest.TestCase):
+    """trigger_fbc_builds must rebuild ONLY the missing/failed targets per operator.
+
+    Regression coverage for ART-27001: a healthy target with a current FBC must
+    not be force-rebuilt just because a different target failed for the operator.
+    """
+
+    def setUp(self):
+        self.runtime = MagicMock(spec=Runtime)
+        self.runtime.dry_run = False
+        self.runtime.working_dir = MagicMock()
+        self.runtime.working_dir.__truediv__ = lambda self, x: MagicMock()
+
+        patcher = patch('pyartcd.pipelines.layered_products_scan_konflux.KonfluxDb')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _make_pipeline(self):
+        return LayeredProductsScanPipeline(
+            runtime=self.runtime,
+            group='oadp-1.5',
+            data_path='https://github.com/openshift-eng/ocp-build-data',
+            assembly='stream',
+            data_gitref='',
+            image_list='',
+        )
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    def test_only_failed_or_missing_target_rebuilt_tekton(self, _mock_ctx, mock_start, _mock_annotate):
+        """Target A success + target B failed/missing => only B is rebuilt (A is NOT triggered)."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+        operator = _make_operator(nvr='op-1')
+        # 4.14 is healthy; only 4.15 needs a rebuild.
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.15'}}
+
+        pipeline.trigger_fbc_builds([operator])
+
+        # Exactly one build-fbc, and only for the failing/missing target version.
+        mock_start.assert_called_once()
+        params = mock_start.call_args.kwargs['params']
+        self.assertEqual(params['ocp-target-version'], '4.15')
+        self.assertEqual(params['operator-nvrs'], 'op-1')
+        self.assertEqual(params['force'], 'true')
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.jenkins.start_build_fbc')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=False)
+    def test_only_failed_or_missing_target_rebuilt_jenkins(self, _mock_ctx, mock_jenkins_start):
+        """Jenkins branch is scoped the same way: only the failing/missing target is rebuilt."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+        operator = _make_operator(nvr='op-1')
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.15'}}
+
+        pipeline.trigger_fbc_builds([operator])
+
+        mock_jenkins_start.assert_called_once_with(
+            version='1.5',
+            assembly='stream',
+            operator_nvrs=['op-1'],
+            dry_run=False,
+            group='oadp-1.5',
+            ocp_target_version='4.15',
+            force_build=True,
+        )
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    def test_all_targets_missing_triggers_all(self, _mock_ctx, mock_start, _mock_annotate):
+        """Operator with all targets missing => all targets triggered."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+        operator = _make_operator(nvr='op-1')
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': {'4.14', '4.15'}}
+
+        pipeline.trigger_fbc_builds([operator])
+
+        self.assertEqual(mock_start.call_count, 2)
+        triggered_versions = {call.kwargs['params']['ocp-target-version'] for call in mock_start.call_args_list}
+        self.assertEqual(triggered_versions, {'4.14', '4.15'})
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    def test_all_targets_present_triggers_none(self, _mock_ctx, mock_start, _mock_annotate):
+        """Operator with all targets present/pending (empty rebuild set) => no FBC trigger."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+        operator = _make_operator(nvr='op-1')
+        pipeline.fbc_rebuild_targets_by_operator = {'op-1': set()}
+
+        pipeline.trigger_fbc_builds([operator])
+
+        mock_start.assert_not_called()
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    def test_per_operator_scoping_across_multiple_operators(self, _mock_ctx, mock_start, _mock_annotate):
+        """Each target rebuilds only the operators that need it."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+        op1 = _make_operator(name='op1', nvr='op1-1')
+        op2 = _make_operator(name='op2', nvr='op2-1')
+        # op1 needs only 4.14; op2 needs only 4.15.
+        pipeline.fbc_rebuild_targets_by_operator = {'op1-1': {'4.14'}, 'op2-1': {'4.15'}}
+
+        pipeline.trigger_fbc_builds([op1, op2])
+
+        self.assertEqual(mock_start.call_count, 2)
+        by_version = {
+            call.kwargs['params']['ocp-target-version']: call.kwargs['params']['operator-nvrs']
+            for call in mock_start.call_args_list
+        }
+        self.assertEqual(by_version, {'4.14': 'op1-1', '4.15': 'op2-1'})
+
+    @staticmethod
+    def _fbc_source_run(operator_nvrs_value: str, uid: str = 'prev-fbc-uid', name: str = 'build-fbc-prev'):
+        """A prior FBC PipelineRun whose operator-nvrs param drives operator_nvrs()."""
+        return {
+            'metadata': {'uid': uid, 'name': name, 'namespace': 'art-cd'},
+            'spec': {
+                'pipelineRef': {'name': 'build-fbc'},
+                'params': [{'name': 'operator-nvrs', 'value': operator_nvrs_value}],
+            },
+        }
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.RecoveryPlanner')
+    def test_recovery_run_scoped_subset_drops_full_attempt_lineage(
+        self, mock_planner_cls, _mock_ctx, mock_start, _mock_annotate
+    ):
+        """Resolved-parent recovery scoped to a subset must drop the source attempt's lineage.
+
+        When a resolved bundle parent matches a previous multi-operator FBC run, the
+        RecoveryPlanner replays that whole attempt's operator list. The FBC call site
+        must (1) restrict operator-nvrs to the selected target operator (finding 2),
+        and (2) drop the full-attempt rebuilt_from lineage so PipelineHealth does not
+        mark op2/op3 as repaired by this scoped run (finding A).
+        """
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14']
+        op1 = _make_operator(name='op1', nvr='op1-1')
+        bundle1 = _make_bundle(name='op1-bundle', nvr='op1-bundle-1', operator_nvr='op1-1')
+        # Only op1 needs 4.14 this cycle; its bundle is the per-target parent input.
+        pipeline.fbc_rebuild_targets_by_operator = {'op1-1': {'4.14'}}
+        pipeline.bundles_by_operator = {'op1-1': bundle1}
+
+        planner = mock_planner_cls.return_value
+        source = self._fbc_source_run('op1-1,op2-1,op3-1')
+        # Planner replays the whole prior attempt (op1 + op2 + op3) for the resolved parent.
+        planner.plan.return_value = [
+            {
+                'pipeline_name': 'build-fbc',
+                'params': {
+                    'version': pipeline.version,
+                    'assembly': 'stream',
+                    'group': 'oadp-1.5',
+                    'operator-nvrs': 'op1-1,op2-1,op3-1',
+                    'data-path': 'https://github.com/openshift-eng/ocp-build-data',
+                    'data-gitref': '',
+                    'dry-run': 'false',
+                    'ocp-target-version': '4.14',
+                    'force': 'true',
+                },
+                'parent_run': {'metadata': {'uid': 'parent-uid'}},
+                'rebuilt_from': source,
+                'use_current_parent': False,
+            }
+        ]
+
+        pipeline.trigger_fbc_builds([op1])
+
+        # finding 2 (nitpick): the planner is handed the target-specific parents mapping
+        # (op1's NVR -> op1's successful bundle), exercising the resolved-parent path.
+        planner.plan.assert_called_once()
+        plan_args = planner.plan.call_args.args
+        self.assertEqual(plan_args[0], 'build-fbc')
+        self.assertEqual(plan_args[1]['ocp-target-version'], '4.14')
+        self.assertEqual(plan_args[2], {'op1-1': bundle1})
+
+        mock_start.assert_called_once()
+        kwargs = mock_start.call_args.kwargs
+        # Only the selected target operator is submitted; op2/op3 are filtered out.
+        self.assertEqual(kwargs['params']['operator-nvrs'], 'op1-1')
+        # finding A: scoped to a strict subset → full-attempt rebuilt_from lineage dropped.
+        self.assertIsNone(kwargs['rebuilt_from'])
+        # The build-chain parent lineage is still preserved.
+        self.assertEqual(kwargs['parent_run'], {'metadata': {'uid': 'parent-uid'}})
+        planner.close.assert_called_once()
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.start_pipeline_run', return_value='build-fbc-x')
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.tekton.is_tekton_context', return_value=True)
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.RecoveryPlanner')
+    def test_recovery_run_full_coverage_keeps_lineage(self, mock_planner_cls, _mock_ctx, mock_start, _mock_annotate):
+        """When the scoped replay still covers the WHOLE source attempt, keep lineage."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14']
+        op1 = _make_operator(name='op1', nvr='op1-1')
+        op2 = _make_operator(name='op2', nvr='op2-1')
+        b1 = _make_bundle(name='op1-bundle', nvr='op1-bundle-1', operator_nvr='op1-1')
+        b2 = _make_bundle(name='op2-bundle', nvr='op2-bundle-1', operator_nvr='op2-1')
+        # Both operators need 4.14, so the scoped set covers the whole source attempt.
+        pipeline.fbc_rebuild_targets_by_operator = {'op1-1': {'4.14'}, 'op2-1': {'4.14'}}
+        pipeline.bundles_by_operator = {'op1-1': b1, 'op2-1': b2}
+
+        planner = mock_planner_cls.return_value
+        source = self._fbc_source_run('op1-1,op2-1')
+        planner.plan.return_value = [
+            {
+                'pipeline_name': 'build-fbc',
+                'params': {
+                    'version': pipeline.version,
+                    'assembly': 'stream',
+                    'group': 'oadp-1.5',
+                    'operator-nvrs': 'op1-1,op2-1',
+                    'data-path': 'https://github.com/openshift-eng/ocp-build-data',
+                    'data-gitref': '',
+                    'dry-run': 'false',
+                    'ocp-target-version': '4.14',
+                    'force': 'true',
+                },
+                'parent_run': {'metadata': {'uid': 'parent-uid'}},
+                'rebuilt_from': source,
+                'use_current_parent': False,
+            }
+        ]
+
+        pipeline.trigger_fbc_builds([op1, op2])
+
+        mock_start.assert_called_once()
+        kwargs = mock_start.call_args.kwargs
+        self.assertEqual(kwargs['params']['operator-nvrs'], 'op1-1,op2-1')
+        # Full coverage of the source attempt → lineage retained.
+        self.assertIs(kwargs['rebuilt_from'], source)
+        self.assertEqual(kwargs['parent_run'], {'metadata': {'uid': 'parent-uid'}})
 
 
 class TestNaming(unittest.TestCase):
@@ -1457,6 +1753,141 @@ class TestCheckFbcExists(unittest.IsolatedAsyncioTestCase):
         # All versions have pending FBCs, none missing → returns pending record
         self.assertIsNotNone(result)
         self.assertEqual(result.outcome, KonfluxBuildOutcome.PENDING)
+
+    async def test_per_version_records_only_missing_target(self):
+        """The recorded rebuild set holds only the missing target, not the healthy one."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+
+        operator = _make_operator()
+        bundle = _make_bundle()
+
+        fbc_414 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.14')
+
+        mock_fbc_db = MagicMock()
+
+        async def mock_search(**kwargs):
+            extra_patterns = kwargs.get('extra_patterns', {})
+            nvr_pattern = extra_patterns.get('nvr', '')
+            where = kwargs.get('where', {})
+            outcome = where.get('outcome')
+
+            if outcome == KonfluxBuildOutcome.SUCCESS and r'4\.14' in nvr_pattern:
+                yield fbc_414
+            # 4.15 has nothing at all → missing
+
+        mock_fbc_db.search_builds_by_fields = mock_search
+
+        result = await pipeline.check_fbc_exists(mock_fbc_db, operator, bundle)
+        self.assertIsNone(result)
+        # Only the missing target (4.15) is recorded; the healthy 4.14 is not.
+        self.assertEqual(pipeline.fbc_rebuild_targets_by_operator[operator.nvr], {'4.15'})
+
+    async def test_per_version_records_failed_then_missing_then_healthy(self):
+        """Failed target first, then missing, then healthy: no early-return, healthy excluded.
+
+        Ordering the FAILED target first proves the scan does not short-circuit on
+        the first failure, and the trailing healthy target proves successes are not
+        swept into the rebuild set.
+        """
+        pipeline = self._make_pipeline()
+        # Deliberate order: 4.14 FAILED, 4.15 MISSING, 4.16 HEALTHY.
+        pipeline.ocp_target_versions = ['4.14', '4.15', '4.16']
+
+        operator = _make_operator()
+        bundle = _make_bundle()
+
+        pending_414 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.14', outcome=KonfluxBuildOutcome.PENDING)
+        failed_414 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.14', outcome=KonfluxBuildOutcome.FAILURE)
+        fbc_416 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.16')
+
+        mock_fbc_db = MagicMock()
+
+        async def mock_search(**kwargs):
+            extra_patterns = kwargs.get('extra_patterns', {})
+            nvr_pattern = extra_patterns.get('nvr', '')
+            where = kwargs.get('where', {})
+            outcome = where.get('outcome')
+
+            # Failure sub-query: outcome is a list of failure outcomes keyed by nvr
+            if isinstance(outcome, list):
+                if where.get('nvr') == pending_414.nvr:
+                    yield failed_414
+                return
+
+            # 4.14 → pending record that resolves to a failure
+            if outcome == KonfluxBuildOutcome.PENDING and r'4\.14' in nvr_pattern:
+                yield pending_414
+            # 4.15 → nothing at all (missing)
+            # 4.16 → successful FBC (healthy)
+            elif outcome == KonfluxBuildOutcome.SUCCESS and r'4\.16' in nvr_pattern:
+                yield fbc_416
+
+        mock_fbc_db.search_builds_by_fields = mock_search
+
+        result = await pipeline.check_fbc_exists(mock_fbc_db, operator, bundle)
+        # Operator is flagged; exactly the failed + missing targets are recorded,
+        # and the healthy 4.16 is excluded.
+        self.assertIsNone(result)
+        self.assertEqual(pipeline.fbc_rebuild_targets_by_operator[operator.nvr], {'4.14', '4.15'})
+
+    async def test_per_version_all_exist_records_empty_rebuild_set(self):
+        """When every target has a successful FBC, the rebuild set is empty."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+
+        operator = _make_operator()
+        bundle = _make_bundle()
+
+        fbc_414 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.14')
+        fbc_415 = _make_fbc(nvr='oadp-operator-fbc-1.5-1.ocp4.15')
+
+        mock_fbc_db = MagicMock()
+
+        async def mock_search(**kwargs):
+            extra_patterns = kwargs.get('extra_patterns', {})
+            nvr_pattern = extra_patterns.get('nvr', '')
+            where = kwargs.get('where', {})
+            outcome = where.get('outcome')
+
+            if outcome == KonfluxBuildOutcome.SUCCESS:
+                if r'4\.14' in nvr_pattern:
+                    yield fbc_414
+                elif r'4\.15' in nvr_pattern:
+                    yield fbc_415
+
+        mock_fbc_db.search_builds_by_fields = mock_search
+
+        result = await pipeline.check_fbc_exists(mock_fbc_db, operator, bundle)
+        self.assertIsNotNone(result)
+        self.assertEqual(pipeline.fbc_rebuild_targets_by_operator[operator.nvr], set())
+
+    async def test_per_version_confirmed_targets_persist_when_later_query_raises(self):
+        """A later target's query error must not drop already-confirmed rebuild targets."""
+        pipeline = self._make_pipeline()
+        pipeline.ocp_target_versions = ['4.14', '4.15']
+
+        operator = _make_operator()
+        bundle = _make_bundle()
+
+        mock_fbc_db = MagicMock()
+
+        async def mock_search(**kwargs):
+            extra_patterns = kwargs.get('extra_patterns', {})
+            nvr_pattern = extra_patterns.get('nvr', '')
+            # 4.14 is confirmed missing (nothing yielded); querying 4.15 blows up.
+            if r'4\.15' in nvr_pattern:
+                raise RuntimeError('db boom')
+            return
+            yield  # pragma: no cover - makes this an async generator
+
+        mock_fbc_db.search_builds_by_fields = mock_search
+
+        with self.assertRaises(RuntimeError):
+            await pipeline.check_fbc_exists(mock_fbc_db, operator, bundle)
+
+        # 4.14 was confirmed missing before 4.15 raised → persisted despite the error.
+        self.assertEqual(pipeline.fbc_rebuild_targets_by_operator[operator.nvr], {'4.14'})
 
 
 class TestStageReleaseGate(unittest.IsolatedAsyncioTestCase):
