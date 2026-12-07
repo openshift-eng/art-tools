@@ -167,7 +167,7 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
             if run["rebuiltFrom"]:
                 uids.add(run["rebuiltFrom"])
             missing.update(("uid", uid) for uid in uids if uid not in loaded)
-            names = list(run["triggered"])
+            names = list(run["triggered"]) + list(run.get("recoveredRuns", []))
             if run["parent"] and run["pipeline"] != PIPELINES[0]:
                 names.append(run["parent"])
             if run.get("recoveryScan"):

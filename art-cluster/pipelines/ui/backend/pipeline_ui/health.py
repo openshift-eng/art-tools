@@ -56,6 +56,10 @@ def health_run(run: dict, summary: dict) -> dict:
         "rebuiltFrom": annotations.get(f"{LABEL_PREFIX}rebuilt-from"),
         "rebuiltFromUids": list(dict.fromkeys(retry_sources)),
         "recoveryScan": annotations.get(f"{LABEL_PREFIX}recovery-scan"),
+        "forceRelease": str(params.get("force-release", "false")).lower() == "true",
+        "recoveredRuns": sorted(
+            {value for key, value in annotations.items() if key.startswith(f"{LABEL_PREFIX}recovered-") and value}
+        ),
         "hasOlmOperators": {"true": True, "false": False}.get(annotations.get(f"{LABEL_PREFIX}has-olm-operators")),
         "imageList": (
             sorted({name.strip() for name in image_list.split(",") if name.strip()})
@@ -254,6 +258,7 @@ def build_health(
         previous_scan = None
         scan_attempts = []
         scan_has_operators = None
+        reused_bundles = {}
         pending = [root]
         visited = set()
         while pending:
@@ -268,6 +273,40 @@ def build_health(
                 downstream_parent = next(
                     (scan for scan in related if children[scan["uid"]] or issues[scan["uid"]]), effective
                 )
+            elif (
+                effective["pipeline"] == PIPELINES[2]
+                and effective["status"] == "Succeeded"
+                and effective.get("forceRelease")
+                and not effective["dryRun"]
+                and effective.get("operatorNvrs")
+                and not children[effective["uid"]]
+                and not issues[effective["uid"]]
+            ):
+                # Stage-release-only retries reuse existing bundle records. Later
+                # scans therefore attach FBC work to the original bundle attempt.
+                ancestors = {}
+                sources = list(retry_sources[effective["uid"]])
+                while sources:
+                    uid = sources.pop()
+                    if uid not in ancestors:
+                        ancestors[uid] = by_uid[uid]
+                        sources.extend(retry_sources[uid])
+                downstream_parent = next(
+                    (
+                        bundle
+                        for bundle in sorted(ancestors.values(), key=order, reverse=True)
+                        if not bundle["dryRun"]
+                        and bundle.get("operatorNvrs") == effective["operatorNvrs"]
+                        and bundle["completed"]
+                        and effective["created"]
+                        and bundle["completed"] <= effective["created"]
+                        and (children[bundle["uid"]] or issues[bundle["uid"]])
+                    ),
+                    effective,
+                )
+                if downstream_parent["uid"] != effective["uid"]:
+                    reused_bundles[downstream_parent["uid"]] = downstream_parent
+                    attempts.update(ancestors)
             effective = dict(effective)
             if before and (not effective["completed"] or effective["completed"] >= before):
                 effective.update(status="Running", completed=None)
@@ -297,6 +336,57 @@ def build_health(
                 else:
                     chain_issues.add("Unexpected pipeline order in the build chain")
         effective_runs = [run for stage in stages.values() for run in stage.values()]
+        for bundle in reused_bundles.values():
+            target_inputs = defaultdict(set)
+            validated_fbc = set()
+            recovery_runs = {}
+            for child in children[bundle["uid"]].values():
+                if child["pipeline"] != PIPELINES[-1]:
+                    continue
+                versions = [item for item in family(child) if before is None or (item["created"] or "") < before]
+                if not versions or versions[0]["uid"] not in stages[PIPELINES[-1]]:
+                    continue
+                run = versions[0]
+                validated_fbc.add(run["uid"])
+                target_inputs[run["target"]].update(run.get("operatorNvrs") or [])
+                recovery_runs.update((item["uid"], item) for item in versions if item.get("recoveryScan"))
+            # Retrying one target must preserve the earlier scan's full recovery
+            # membership, including targets that never acquired a verified parent.
+            for run in recovery_runs.values():
+                scans = by_name[(run["namespace"], run["recoveryScan"])]
+                scan = scans[0] if len(scans) == 1 else None
+                if (
+                    not scan
+                    or scan["pipeline"] != PIPELINES[0]
+                    or identity(scan) != identity(run)
+                    or scan["status"] != "Succeeded"
+                    or scan["dryRun"]
+                    or not scan["completed"]
+                    or (before and scan["completed"] >= before)
+                    or run["name"] not in scan.get("recoveredRuns", [])
+                ):
+                    chain_issues.add("FBC recovery scan history is incomplete or ambiguous")
+                    continue
+                for name in scan.get("recoveredRuns", []):
+                    targets = by_name[(scan["namespace"], name)]
+                    if len(targets) != 1:
+                        chain_issues.add("FBC recovery scan history is incomplete or ambiguous")
+                        continue
+                    target = targets[0]
+                    if (
+                        target["pipeline"] != PIPELINES[-1]
+                        or identity(target) != identity(bundle)
+                        or (
+                            target.get("operatorNvrs")
+                            and set(target["operatorNvrs"]).isdisjoint(bundle["operatorNvrs"])
+                        )
+                    ):
+                        continue
+                    versions = [item for item in family(target) if before is None or (item["created"] or "") < before]
+                    if not versions or versions[0]["uid"] not in validated_fbc:
+                        chain_issues.add("A recorded FBC recovery target has unresolved build-chain lineage")
+            if not target_inputs or any(not set(bundle["operatorNvrs"]) <= nvrs for nvrs in target_inputs.values()):
+                chain_issues.add("FBC recovery does not cover every reused operator for each target")
         unresolved = [run for run in effective_runs if run["uid"] not in repaired] if repaired else effective_runs
         failed = [run for run in unresolved if run["status"] == "Failed"]
         cancelled = [run for run in unresolved if run["status"] == "Cancelled"]

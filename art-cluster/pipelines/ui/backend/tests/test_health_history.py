@@ -1,11 +1,13 @@
 import asyncio
 import base64
 import json
+import re
 import unittest
 from unittest.mock import MagicMock
 
 from pipeline_ui.health import PIPELINES, build_health
 from pipeline_ui.health_history import HEALTH_FIELDS, load_group_health, load_namespace_health
+from tests import test_health
 from tests.test_health import complete_chain, items, run
 
 
@@ -60,6 +62,39 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
         page, _ = await self.load(chains, [sum(chains[6:], []), sum(chains[2:6], [])], before=cursor)
         self.assertEqual([entry["root"]["name"] for entry in page["history"]], ["7-scan", "6-scan"])
         self.assertEqual(page["health"], result["health"])
+
+    async def test_automated_stage_release_recovery_loads_recorded_fbc_runs(self):
+        runs = test_health.HealthTests().automated_stage_release_recovery()
+        missing = runs[-1]
+        gateway = MagicMock()
+
+        def records(_namespace, *, filter_text, fields):
+            match = re.search(r"data.metadata.name in (\[[^]]*\])", filter_text)
+            if match:
+                names = json.loads(match[1])
+                return items((None, value) for value in runs if value["name"] in names)
+            return items((None, value) for value in runs if value["uid"] != missing["uid"])
+
+        gateway.list_records.side_effect = records
+        errors = []
+        result = await load_group_health(
+            gateway,
+            "art-acm-tenant",
+            "acm-2.15",
+            {value["uid"]: value for value in runs if value["pipeline"] == PIPELINES[0]},
+            {},
+            errors,
+            lambda raw, _source: raw,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result, build_health(runs, history_limit=2)[0])
+        self.assertTrue(
+            any(
+                missing["name"] in call.kwargs["filter_text"] and "data.metadata.name in" in call.kwargs["filter_text"]
+                for call in gateway.list_records.call_args_list
+            )
+        )
 
     async def test_scan_and_live_reads_overlap_and_live_wins_when_archive_finishes_last(self):
         live_started = asyncio.Event()

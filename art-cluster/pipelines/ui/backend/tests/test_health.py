@@ -641,6 +641,181 @@ class HealthTests(unittest.TestCase):
             {item["uid"] for item in result["currentChain"]["stages"][3]["runs"]}, {child["uid"] for child in children}
         )
 
+    def automated_stage_release_recovery(self):
+        runs = complete_chain()[:3]
+        nvrs = ["operator-a-1-1", "operator-b-1-1"]
+        runs[2].update(status="Failed", operatorNvrs=nvrs, source="archive")
+        runs.append(run("stage-release-scan", PIPELINES[0], created="2026-10-08T11:00:00Z"))
+        retry_raw = {
+            "metadata": {
+                "annotations": {
+                    "art.openshift.io/rebuilt-from": runs[2]["uid"],
+                    "art.openshift.io/recovery-scan": "stage-release-scan",
+                },
+                "labels": {"art.openshift.io/parent-pipelinerun": "images"},
+            },
+            "spec": {
+                "params": [
+                    {"name": "group", "value": "acm-2.15"},
+                    {"name": "operator-nvrs", "value": ",".join(nvrs)},
+                    {"name": "force-release", "value": "true"},
+                ]
+            },
+            "status": {"conditions": [{"type": "Succeeded", "status": "True"}]},
+        }
+        runs.append(
+            health_run(
+                retry_raw,
+                run("stage-release-retry", PIPELINES[2], created="2026-10-08T11:01:00Z", source="archive"),
+            )
+        )
+        targets = [
+            run(
+                f"recovered-fbc-{target}",
+                PIPELINES[3],
+                parent="bundle",
+                target=target,
+                operatorNvrs=nvrs,
+                recoveryScan="fbc-recovery-scan",
+                created=f"2026-10-08T12:0{index + 1}:00Z",
+            )
+            for index, target in enumerate(("4.19", "4.20"))
+        ]
+        scan_raw = {
+            "metadata": {
+                "annotations": {
+                    f"art.openshift.io/recovered-{index}": child["name"] for index, child in enumerate(targets)
+                }
+            },
+            "spec": {"params": [{"name": "group", "value": "acm-2.15"}]},
+            "status": {"conditions": [{"type": "Succeeded", "status": "True"}]},
+        }
+        runs.append(health_run(scan_raw, run("fbc-recovery-scan", PIPELINES[0], created="2026-10-08T12:00:00Z")))
+        return runs + targets
+
+    def test_automated_stage_release_and_fbc_recovery_restore_e2e_green(self):
+        runs = self.automated_stage_release_recovery()
+        original = deepcopy(runs)
+        result = build_health(runs)[0]
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result["lastCompletedChain"]["completed"], runs[-1]["completed"])
+        chain = result["currentChain"]
+        self.assertEqual(chain["root"]["name"], "scan")
+        self.assertEqual([item["name"] for item in chain["stages"][2]["runs"]], ["stage-release-retry"])
+        self.assertEqual(chain["stages"][3]["runs"], runs[-2:])
+        self.assertIn(runs[2], chain["attempts"])
+        self.assertEqual(chain["retrySources"]["uid-stage-release-retry"], ["uid-bundle"])
+        self.assertEqual(chain["failures"], [])
+        self.assertEqual(chain["issues"], [])
+        self.assertEqual(runs, original)
+
+    def test_stage_release_recovery_requires_complete_matching_fbc_evidence(self):
+        for case in (
+            "running-target",
+            "failed-target",
+            "missing-target",
+            "partial-inputs",
+            "active-scan",
+            "missing-scan",
+        ):
+            with self.subTest(case=case):
+                runs = self.automated_stage_release_recovery()
+                if case == "running-target":
+                    runs[-1].update(status="Running", completed=None)
+                elif case == "failed-target":
+                    runs[-1]["status"] = "Failed"
+                elif case == "missing-target":
+                    runs.pop()
+                elif case == "partial-inputs":
+                    runs[-1]["operatorNvrs"] = ["operator-a-1-1"]
+                elif case == "active-scan":
+                    runs[-3].update(status="Running", completed=None)
+                else:
+                    runs.pop(-3)
+                self.assertNotEqual(build_health(runs)[0]["health"], "Succeeded")
+
+    def test_stage_release_recovery_does_not_reuse_unverified_bundle_work(self):
+        for changes in (
+            {"forceRelease": False},
+            {"operatorNvrs": []},
+            {"operatorNvrs": ["different-operator-1-1"]},
+            {"dryRun": True},
+            {"triggered": ["missing-new-fbc"]},
+        ):
+            with self.subTest(changes=changes):
+                runs = self.automated_stage_release_recovery()
+                runs[4].update(changes)
+                self.assertNotEqual(build_health(runs)[0]["health"], "Succeeded")
+
+    def test_stage_release_recovery_rejects_unresolved_recorded_targets(self):
+        for status in ("Running", "Failed", "Succeeded"):
+            with self.subTest(status=status):
+                runs = self.automated_stage_release_recovery()
+                runs[-1].update(
+                    parent=None, status=status, completed=None if status == "Running" else runs[-1]["created"]
+                )
+                self.assertNotEqual(build_health(runs)[0]["health"], "Succeeded")
+
+    def test_stage_release_fbc_retry_preserves_original_missing_target_validation(self):
+        for recovery_scan in (None, "second-fbc-scan"):
+            with self.subTest(recovery_scan=recovery_scan):
+                runs = self.automated_stage_release_recovery()
+                missing = runs.pop()
+                original = runs[-1]
+                original["status"] = "Failed"
+                retry = run(
+                    "second-fbc-419",
+                    PIPELINES[-1],
+                    parent="bundle",
+                    target="4.19",
+                    operatorNvrs=original["operatorNvrs"],
+                    rebuiltFrom=original["uid"],
+                    recoveryScan=recovery_scan,
+                    created="2026-10-08T13:01:00Z",
+                )
+                if recovery_scan:
+                    runs.append(
+                        run(
+                            recovery_scan,
+                            PIPELINES[0],
+                            recoveredRuns=[retry["name"]],
+                            created="2026-10-08T13:00:00Z",
+                        )
+                    )
+                runs.append(retry)
+                self.assertNotEqual(build_health(runs)[0]["health"], "Succeeded")
+                runs.append(missing)
+                recovered = build_health(runs)[0]
+                self.assertEqual(recovered["health"], "Succeeded")
+                self.assertEqual(recovered["lastCompletedChain"]["completed"], retry["completed"])
+                self.assertIn(original, recovered["currentChain"]["attempts"])
+
+    def test_stage_release_recovery_does_not_wait_for_unrelated_batches(self):
+        for status in ("Running", "Failed"):
+            with self.subTest(status=status):
+                runs = self.automated_stage_release_recovery()
+                unrelated = run(
+                    "unrelated-fbc",
+                    PIPELINES[-1],
+                    parent="unrelated-bundle",
+                    target="4.20",
+                    operatorNvrs=["other-operator-1-1"],
+                    recoveryScan="fbc-recovery-scan",
+                    status=status,
+                )
+                runs[-3]["recoveredRuns"].append(unrelated["name"])
+                self.assertEqual(build_health(runs + [unrelated])[0]["health"], "Succeeded")
+
+    def test_late_recovery_scan_completion_does_not_hide_a_newer_build_failure(self):
+        runs = self.automated_stage_release_recovery()
+        runs[-3]["completed"] = "2026-10-08T12:10:00Z"
+        newer = complete_chain("newer-", created="2026-10-08T12:05:00Z")
+        newer[-1]["status"] = "Failed"
+        result = build_health(runs + newer)[0]
+        self.assertEqual(result["health"], "Failed")
+        self.assertEqual(result["lastCompletedChain"]["root"]["name"], "newer-scan")
+        self.assertEqual(result["lastSuccessfulChain"]["completed"], runs[-1]["completed"])
+
     def fbc_scan_recovery(self, status="Succeeded"):
         runs = complete_chain()
         runs[-1].update(status="Failed", operatorNvrs=["operator-1-1"])
