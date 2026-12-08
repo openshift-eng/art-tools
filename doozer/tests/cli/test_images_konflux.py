@@ -1,11 +1,15 @@
 import json
+import logging
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import click
 from artcommonlib.build_priority import BuildPriorityPolicy
+from artcommonlib.build_visibility import BuildVisibility
 from artcommonlib.conforma import resolve_stage_policy
+from artcommonlib.constants import KONFLUX_DEFAULT_IMAGE_REPO
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -13,6 +17,7 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
+from doozerlib.backend.konflux_image_builder import KonfluxImageBuilder
 from doozerlib.cli.images_konflux import (
     BundleStageReleaseRelatedImagesCli,
     KonfluxBuildCli,
@@ -21,6 +26,7 @@ from doozerlib.cli.images_konflux import (
     _filter_okd_excluded_metas,
 )
 from doozerlib.exceptions import DoozerFatalError, ParentRebaseFailedError
+from doozerlib.image import ImageMetadata
 from doozerlib.runtime import Runtime
 from doozerlib.source_resolver import SourceResolver
 
@@ -132,6 +138,106 @@ class TestOkdBuildPriority(unittest.IsolatedAsyncioTestCase):
         policy_loader.assert_awaited_once()
 
 
+class TestOkdImageOverrides(unittest.IsolatedAsyncioTestCase):
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxImageBuilder")
+    async def test_build_prefetch_honors_variant_overrides(self, builder_cls):
+        for variant, group_enabled, image_konflux, okd_config, expected_enabled in (
+            (BuildVariant.OKD, False, {}, {"konflux": {"cachi2": {"enabled": True}}}, True),
+            (
+                BuildVariant.OKD,
+                False,
+                {"cachi2": {"enabled": True}},
+                {"konflux": {"cachi2": {"enabled": False}}},
+                False,
+            ),
+            (BuildVariant.OKD, False, {"cachi2": {"enabled": True}}, {}, True),
+            (BuildVariant.OKD, False, {}, {"content": {}}, False),
+            (BuildVariant.OKD, False, None, {"konflux": {"cachi2": {"enabled": True}}}, True),
+            (BuildVariant.OCP, True, {"cachi2": {"enabled": True}}, {"konflux": {"cachi2": {"enabled": False}}}, True),
+            (BuildVariant.OCP, False, {}, {"konflux": {"cachi2": {"enabled": True}}}, False),
+            (
+                BuildVariant.OKD,
+                False,
+                {},
+                {
+                    "konflux": {"cachi2": {"enabled": True}},
+                    "content": {"source": {"git": {"url": "https://example.org/okd.git"}}},
+                    "from": {"stream": "centos"},
+                    "arches": ["aarch64"],
+                    "enabled_repos": ["centos"],
+                },
+                True,
+            ),
+        ):
+            with self.subTest(variant=variant, image=image_konflux, okd=okd_config):
+                runtime = mock.MagicMock(spec=Runtime)
+                runtime.variant = variant
+                runtime.group = "openshift-5.1"
+                runtime.assembly = "test"
+                runtime.product = "okd" if variant == BuildVariant.OKD else "ocp"
+                runtime.working_dir = "/tmp"
+                runtime.exclude = ()
+                runtime.get_major_minor_fields.return_value = (5, 1)
+                runtime.group_config = Model(
+                    {"konflux": {"cachi2": {"enabled": group_enabled}, "network_mode": "open"}}
+                )
+                runtime.source_resolver = mock.Mock()
+                runtime.konflux_db = mock.Mock()
+                runtime.record_logger = mock.Mock()
+
+                metadata = ImageMetadata.__new__(ImageMetadata)
+                metadata.runtime = runtime
+                metadata.logger = logging.getLogger(__name__)
+                metadata.distgit_key = "networking-console-plugin"
+                config = {
+                    "content": {"source": {"pkg_managers": ["npm"]}},
+                    "from": {"member": "ocp-base", "builder": [{"member": "ocp-builder"}]},
+                    "arches": ["x86_64"],
+                    "enabled_repos": ["rhel"],
+                    "okd": okd_config,
+                }
+                if image_konflux is not None:
+                    config["konflux"] = {"vm_override": {"aarch64": "test-vm"}, **image_konflux}
+                    config["konflux"].setdefault("cachi2", {})["lockfile"] = {"enabled": False}
+                metadata.config = Model(config)
+                metadata.should_trigger_base_image_release = mock.Mock(return_value=False)
+                runtime.ordered_image_metas.return_value = [metadata]
+
+                prefetch_inputs = []
+
+                async def build(meta, **kwargs):
+                    prefetch_inputs.append(
+                        KonfluxImageBuilder._prefetch(SimpleNamespace(_logger=metadata.logger), meta, "okd-5.1")
+                    )
+                    return ("nvr", "plr", {})
+
+                builder = mock.Mock()
+                builder.build = mock.AsyncMock(side_effect=build)
+                builder.validate_custom_integration_test_scenarios = mock.AsyncMock()
+                builder._konflux_client = mock.AsyncMock()
+                builder_cls.return_value = builder
+
+                cli = KonfluxBuildCli(
+                    runtime, None, None, "test", "test", None, False, True, None, "1", skip_post_build=True
+                )
+                await cli.run()
+
+                self.assertEqual(prefetch_inputs, [[{"type": "npm", "path": "."}]] if expected_enabled else [[]])
+                self.assertEqual(metadata.get_konflux_network_mode(), "open")
+                if variant == BuildVariant.OKD:
+                    self.assertEqual(metadata.config.enabled_repos, okd_config.get("enabled_repos", []))
+                    if "from" in okd_config:
+                        self.assertEqual(metadata.config['from'].primitive(), {"stream": "centos"})
+                        self.assertEqual(metadata.config.arches, ["aarch64"])
+                        self.assertEqual(metadata.config.content.source.git.url, "https://example.org/okd.git")
+                else:
+                    self.assertEqual(metadata.config.enabled_repos, ["rhel"])
+                    self.assertEqual(metadata.config.arches, ["x86_64"])
+                if image_konflux is not None:
+                    self.assertEqual(metadata.config.konflux.vm_override.aarch64, "test-vm")
+                    self.assertFalse(metadata.config.konflux.cachi2.lockfile.enabled)
+
+
 class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
     def setUp(self, mock_konflux_db_class):
@@ -172,6 +278,68 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         build.name = name
         build.nvr = nvr
         return build
+
+    @mock.patch("doozerlib.cli.images_konflux.require_private_github_repository", return_value="example")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxOlmBundleBuilder")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxOlmBundleRebaser")
+    async def test_public_and_private_stream_bundles_use_art_images(self, rebaser_class, builder_class, private_repo):
+        self.runtime.assembly = "stream"
+        self.bundle_cli.image_repo = KONFLUX_DEFAULT_IMAGE_REPO
+        self.bundle_cli.get_operator_builds = mock.AsyncMock(return_value={})
+        builder = builder_class.return_value
+        builder._konflux_client.ensure_git_auth_secret = mock.AsyncMock()
+        builder._konflux_client.token_refresh_loop = mock.AsyncMock()
+        builder._konflux_client.delete_git_auth_secret = mock.AsyncMock()
+        builder._konflux_client.cleanup_stale_git_auth_secrets = mock.AsyncMock()
+        for visibility in (BuildVisibility.PUBLIC, BuildVisibility.PRIVATE):
+            with self.subTest(visibility=visibility):
+                self.bundle_cli.stream_visibility = visibility
+                self.bundle_cli.private_source_repo = (
+                    "https://github.com/example/private" if visibility is BuildVisibility.PRIVATE else None
+                )
+                await self.bundle_cli.run()
+                self.assertEqual(builder_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
+                self.assertEqual(rebaser_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
+
+    async def test_stream_reuses_matching_visibility_bundle_in_art_images(self):
+        self.runtime.assembly = "stream"
+        operator = KonfluxBuildRecord(name="operator", nvr="operator-container-1.0-1.p2", assembly="stream")
+        image_meta = mock.Mock()
+        image_meta.get_latest_konflux_build = mock.AsyncMock(return_value=operator)
+        image_meta.get_olm_bundle_short_name.return_value = "operator-bundle"
+        public_operand = "agent-container-1.0-1.p2"
+        private_operand = "agent-container-1.0-2.p3"
+        public = KonfluxBundleBuildRecord(
+            nvr="operator-bundle-1.0.1.p2-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=[public_operand],
+            image_pullspec=f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:public",
+        )
+        private = KonfluxBundleBuildRecord(
+            nvr="operator-bundle-1.0.1.p3-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=[private_operand],
+            image_pullspec=f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:private",
+        )
+
+        async def search(**kwargs):
+            for bundle in (private, public):
+                yield bundle
+
+        self.mock_bundle_db.search_builds_by_fields = mock.Mock(side_effect=search)
+        self.bundle_cli._next_bundle_release = mock.AsyncMock(return_value="2")
+        builder = mock.AsyncMock()
+        for visibility, expected in ((BuildVisibility.PUBLIC, public), (BuildVisibility.PRIVATE, private)):
+            with self.subTest(visibility=visibility):
+                self.bundle_cli.stream_visibility = visibility
+
+                async def rebase(*args, find_existing):
+                    return await find_existing(set(expected.operand_nvrs))
+
+                rebaser = mock.Mock(rebase=mock.AsyncMock(side_effect=rebase))
+                result = await self.bundle_cli._build_stream_bundle(rebaser, builder, image_meta, "git-auth")
+                self.assertEqual(result, expected.nvr)
+        builder.build.assert_not_awaited()
 
     async def test_forced_rebuild_allocates_after_releases_from_other_assemblies(self):
         operator = self._create_operator_build("operator", "operator-container-1-1.p2")
@@ -762,11 +930,11 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         runtime.group_config = Model(gc_data)
         return runtime
 
-    def _make_cli(self, runtime, operator_nvrs=("some-operator-nvr",)):
+    def _make_cli(self, runtime, operator_nvrs=("some-operator-nvr",), *, stage_release_plan=None):
         return BundleStageReleaseRelatedImagesCli(
             runtime=runtime,
             operator_nvrs=operator_nvrs,
-            stage_release_plan=None,
+            stage_release_plan=stage_release_plan,
             konflux_kubeconfig="/path/to/kubeconfig",
             konflux_context=None,
             konflux_namespace="test-namespace",
@@ -841,6 +1009,7 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         record = mock.Mock()
         record.name = name
         record.nvr = f"{name}-1-1"
+        record.get_konflux_component_name.return_value = f"{name}-component"
         return record
 
     @staticmethod
@@ -850,6 +1019,9 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         build.rebase_repo_url = "https://git/repo"
         build.rebase_commitish = "deadbeef"
         build.image_pullspec = f"img-{component_name}"
+        build.nvr = f"{component_name}-1.0.1.p2-1"
+        build.operator_nvr = "operator-1.0-1.p2"
+        build.operand_nvrs = ["agent-1.0-1.p2"]
         return build
 
     def _prepare_run(self, runtime, operator_names, records=None):
@@ -861,35 +1033,118 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         runtime.image_map = {name: meta for name in operator_names}
         return operators
 
+    @mock.patch("doozerlib.cli.images_konflux.get_referenced_images", return_value=[])
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
-    async def test_stage_release_creates_snapshot_and_release_for_one_operator(self, mock_db_class):
-        """A single operator's related images go into one Snapshot and one Release."""
-        client = self._mock_konflux_client({"type": "Released", "status": "True", "reason": "Succeeded"})
-        cli = self._make_cli(self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21))
+    async def test_stage_selection_preserves_named_embargo_and_filters_public_stream(self, mock_db, refs):
+        runtime = self._make_runtime(product="quay", version_str="3.18.3", major=4, minor=22)
+        cli = self._make_cli(runtime)
+        cli.stage_release_plan = "stage-plan"
+        operator = self._prepare_run(runtime, ["operator"])[0]
+        private = self._ref("private-bundle")
+        private.nvr = "operator-bundle-1.0.1.p3-1"
+        private.operand_nvrs = ["agent-1.0-2.p3"]
+        private.image_pullspec = f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:private"
+        public = self._ref("public-bundle")
+        public.image_pullspec = f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:public"
 
-        components = [self._component("comp-a", "img-a"), self._component("comp-b", "img-b")]
-        url = await cli._stage_release(
+        async def bundles(**kwargs):
+            for bundle in (private, public):
+                yield bundle
+
+        cli._db_for_bundles.search_builds_by_fields = mock.Mock(side_effect=bundles)
+        cli._stage_release = mock.AsyncMock(return_value="https://example.com/release")
+        for assembly, expected in (("stream", "public-bundle"), ("3.18.3", "private-bundle")):
+            with self.subTest(assembly=assembly):
+                await cli._stage_release_operator(mock.AsyncMock(), operator, "stage-plan", assembly)
+                self.assertEqual(cli._stage_release.await_args.kwargs["components"][0]["name"], expected)
+
+    @mock.patch.dict("os.environ", {"QUAY_AUTH_FILE": "/path/to/auth.json"})
+    @mock.patch("doozerlib.backend.konflux_fbc.util.oc_image_extract_async")
+    @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
+    async def test_stage_release_creates_snapshot_with_csv_version_default_tags(
+        self, mock_db_class, mock_get_refs, mock_extract
+    ):
+        client = self._mock_konflux_client({"type": "Released", "status": "True", "reason": "Succeeded"})
+        runtime = self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21)
+        operator = self._operator_record("operator-a")
+        self._prepare_run(runtime, [operator.name], records=[operator])
+        cli = self._make_cli(runtime)
+        bundle_build = self._ref("bundle-comp")
+        bundle_build.image_pullspec = "quay.io/example/bundle@sha256:abcd"
+        mock_get_refs.return_value = [self._ref("operator-a-component"), self._ref("operand-comp")]
+
+        async def bundle_builds(**kwargs):
+            yield bundle_build
+
+        async def extract(pullspec, *, path_specs, registry_config):
+            self.assertEqual(pullspec, bundle_build.image_pullspec)
+            self.assertEqual(registry_config, "/path/to/auth.json")
+            [path_spec] = path_specs
+            manifests_dir, destination = path_spec.split(":", 1)
+            self.assertEqual(manifests_dir, "manifests/")
+            Path(destination, "operator.clusterserviceversion.yaml").write_text(
+                "spec:\n  version: 2.16.7-rc.1+build.9\n"
+            )
+
+        cli._db_for_bundles.search_builds_by_fields = mock.Mock(side_effect=bundle_builds)
+        mock_extract.side_effect = extract
+        url = await cli._stage_release_operator(
             konflux_client=client,
-            components=components,
+            record=operator,
             release_plan_name="acm-advisory-stage-2-16",
-            group="rhacm2-2.16",
             assembly="stream",
-            operator_name="operator-a",
-            operator_nvr="operator-a-1-1",
         )
 
         self.assertEqual(url, "https://konflux/url")
+        self.assertEqual(
+            cli._db_for_bundles.search_builds_by_fields.call_args.kwargs["where"]["operator_nvr"], operator.nvr
+        )
+        mock_extract.assert_awaited_once()
         self.assertEqual([c.args[0]["kind"] for c in client._create.call_args_list], ["Snapshot", "Release"])
         snapshot = client._create.call_args_list[0].args[0]
-        self.assertEqual([c["name"] for c in snapshot["spec"]["components"]], ["comp-a", "comp-b"])
+        self.assertEqual(
+            [c["name"] for c in snapshot["spec"]["components"]],
+            ["bundle-comp", "operand-comp", "operator-a-component"],
+        )
         self.assertEqual(snapshot["metadata"]["labels"]["release.appstudio.openshift.io/auto-release"], "false")
         # Names are generated server-side so two operators cannot collide on a truncated label
         self.assertNotIn("name", snapshot["metadata"])
         self.assertTrue(snapshot["metadata"]["generateName"].startswith("fbc-ri-stage-rhacm2-2-16-operator-a-"))
         release = client._create.call_args_list[1].args[0]
         self.assertEqual(release["spec"]["releasePlan"], "acm-advisory-stage-2-16")
+        self.assertEqual(
+            release["spec"]["data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.7-rc.1_build.9", "2.16.7-rc.1_build.9"]}}},
+        )
         self.assertEqual(release["metadata"]["annotations"]["art.redhat.com/operator-nvr"], "operator-a-1-1")
         client.wait_for_release.assert_awaited_once_with("release-xyz")
+
+    @mock.patch("doozerlib.cli.images_konflux.load_csv_from_bundle")
+    @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxClient")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
+    @mock.patch("doozerlib.cli.images_konflux.resolve_konflux_fbc_stage_release_plan")
+    async def test_run_uses_configured_tags_with_release_plan_override(
+        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs, mock_load_csv
+    ):
+        client = self._mock_konflux_client({"type": "Released", "status": "True", "reason": "Succeeded"})
+        mock_client_cls.from_kubeconfig.return_value = client
+        runtime = self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21)
+        [operator] = self._prepare_run(runtime, ["operator-a"])
+        mock_get_refs.return_value = [self._ref("operator-a-component")]
+
+        async def bundle_builds(**kwargs):
+            yield self._ref("bundle-comp")
+
+        cli = self._make_cli(runtime, operator_nvrs=(operator.nvr,), stage_release_plan="custom-stage")
+        cli._db_for_bundles.search_builds_by_fields = bundle_builds
+        await cli.run()
+
+        mock_resolve.assert_not_called()
+        mock_load_csv.assert_not_awaited()
+        release = client._create.call_args_list[1].args[0]
+        self.assertEqual(release["spec"], {"releasePlan": "custom-stage", "snapshot": "snapshot-xyz"})
 
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
     async def test_stage_release_raises_when_release_fails(self, mock_db_class):
@@ -927,21 +1182,23 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
                 operator_nvr="operator-a-1-1",
             )
 
+    @mock.patch("doozerlib.cli.images_konflux.load_csv_from_bundle")
     @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxClient")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
     @mock.patch("doozerlib.cli.images_konflux.resolve_konflux_fbc_stage_release_plan")
     async def test_run_creates_one_release_per_operator(
-        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs
+        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs, mock_load_csv
     ):
         """Two operators sharing an operand get one Release each; the shared operand is in both."""
         mock_resolve.return_value = "acm-advisory-stage-2-16"
         runtime = self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21)
         self._prepare_run(runtime, ["operator-a", "operator-b"])
+        mock_load_csv.side_effect = [{"spec": {"version": "2.16.1"}}, {"spec": {"version": "2.16.2"}}]
 
         mock_get_refs.side_effect = [
-            [self._ref("comp-a"), self._ref("comp-shared")],
-            [self._ref("comp-b"), self._ref("comp-shared")],
+            [self._ref("operator-a-component"), self._ref("comp-shared")],
+            [self._ref("operator-b-component"), self._ref("comp-shared")],
         ]
 
         async def _bundle_builds(*args, **kwargs):
@@ -956,55 +1213,71 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cli._stage_release.await_count, 2)
         first, second = cli._stage_release.await_args_list
         # The bundle build itself is included alongside the operator + operand images
-        self.assertEqual([c["name"] for c in first.kwargs["components"]], ["bundle-comp", "comp-a", "comp-shared"])
+        self.assertEqual(
+            [c["name"] for c in first.kwargs["components"]], ["bundle-comp", "comp-shared", "operator-a-component"]
+        )
         self.assertEqual(first.kwargs["operator_nvr"], "operator-a-1-1")
-        self.assertEqual([c["name"] for c in second.kwargs["components"]], ["bundle-comp", "comp-b", "comp-shared"])
+        self.assertEqual(
+            [c["name"] for c in second.kwargs["components"]], ["bundle-comp", "comp-shared", "operator-b-component"]
+        )
         self.assertEqual(second.kwargs["operator_nvr"], "operator-b-1-1")
+        self.assertEqual(
+            first.kwargs["release_data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.1", "2.16.1"]}}},
+        )
+        self.assertEqual(
+            second.kwargs["release_data"],
+            {"mapping": {"defaults": {"tags": ["v2.16.2", "2.16.2"]}}},
+        )
 
         statuses = [call.kwargs["status"] for call in runtime.record_logger.add_record.call_args_list]
         self.assertEqual(statuses, [0, 0])
 
+    @mock.patch("doozerlib.cli.images_konflux.load_csv_from_bundle")
     @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxClient")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
     @mock.patch("doozerlib.cli.images_konflux.resolve_konflux_fbc_stage_release_plan")
-    async def test_run_continues_after_operator_failure(
-        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs
+    async def test_run_continues_after_invalid_csv_version(
+        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs, mock_load_csv
     ):
-        """A failing operator is recorded and skipped; the next operator is still released."""
         mock_resolve.return_value = "acm-advisory-stage-2-16"
         runtime = self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21)
         self._prepare_run(runtime, ["operator-a", "operator-b"])
-
-        mock_get_refs.side_effect = [[self._ref("comp-a")], [self._ref("comp-b")]]
+        mock_load_csv.side_effect = [{"spec": {"version": "invalid"}}, {"spec": {"version": "2.16.2"}}]
+        mock_get_refs.return_value = [self._ref("operator-b-component")]
 
         async def _bundle_builds(*args, **kwargs):
-            yield self._ref("bundle-comp")
+            bundle_build = self._ref("bundle-comp")
+            bundle_build.nvr = "bundle-comp-2.16.0.1.p2-1"
+            yield bundle_build
 
         cli = self._make_cli(runtime, operator_nvrs=("operator-a-1-1", "operator-b-1-1"))
         cli._db_for_bundles.search_builds_by_fields = _bundle_builds
-        cli._stage_release = mock.AsyncMock(side_effect=[RuntimeError("release blew up"), "https://konflux/url"])
+        cli._stage_release = mock.AsyncMock(return_value="https://konflux/url")
 
         with self.assertRaisesRegex(DoozerFatalError, "operator-a-1-1"):
             await cli.run()
 
-        self.assertEqual(cli._stage_release.await_count, 2)
+        cli._stage_release.assert_awaited_once()
+        self.assertEqual(cli._stage_release.await_args.kwargs["operator_nvr"], "operator-b-1-1")
         records = [call.kwargs for call in runtime.record_logger.add_record.call_args_list]
         self.assertEqual(
             [(r["operator_nvr"], r["status"]) for r in records], [("operator-a-1-1", 1), ("operator-b-1-1", 0)]
         )
-        self.assertIn("release blew up", records[0]["message"])
+        self.assertIn("Cannot read CSV version from bundle bundle-comp-2.16.0.1.p2-1", records[0]["message"])
 
+    @mock.patch("doozerlib.cli.images_konflux.load_csv_from_bundle")
     @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxClient")
     @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
     @mock.patch("doozerlib.cli.images_konflux.resolve_konflux_fbc_stage_release_plan")
     async def test_run_records_operator_with_missing_build_record(
-        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs
+        self, mock_resolve, mock_db_class, mock_client_cls, mock_get_refs, mock_load_csv
     ):
         """An NVR with no build record fails only itself; the others are still stage-released."""
-        mock_resolve.return_value = "acm-advisory-stage-2-16"
-        runtime = self._make_runtime(product="rhacm2", version_str="2.16.0", major=4, minor=21)
+        mock_resolve.return_value = "ocp-advisory-stage-5-0"
+        runtime = self._make_runtime(product="ocp", major=5, minor=0, group="openshift-5.0")
         self._prepare_run(runtime, ["operator-b"], records=[None, self._operator_record("operator-b")])
 
         mock_get_refs.side_effect = [[self._ref("comp-b")]]
@@ -1021,8 +1294,10 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
 
         # strict=False keeps a missing NVR from taking down the whole command
         self.assertFalse(runtime.konflux_db.get_build_records_by_nvrs.await_args.kwargs["strict"])
+        mock_load_csv.assert_not_awaited()
         cli._stage_release.assert_awaited_once()
         self.assertEqual(cli._stage_release.await_args.kwargs["operator_nvr"], "operator-b-1-1")
+        self.assertIsNone(cli._stage_release.await_args.kwargs["release_data"])
         records = [call.kwargs for call in runtime.record_logger.add_record.call_args_list]
         self.assertEqual(
             [(r["operator_nvr"], r["status"]) for r in records], [("operator-a-1-1", 1), ("operator-b-1-1", 0)]

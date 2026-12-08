@@ -110,7 +110,10 @@ def find_versionlocked_stages(source_dir: Path, entries: list[dict]) -> tuple[se
             ):
                 rpmdb_copies.add(stage)
         elif instruction == "RUN" and stage >= 0:
-            changed_stages.add(stage)
+            # The rebaser injects this cache cleanup into every stage. It does
+            # not change installed RPMs, so preserve inherited versionlocks.
+            if value.strip() != "go clean -cache || true":
+                changed_stages.add(stage)
             commands[stage].append(value)
             scripts = re.finditer(
                 r"(?:^|&&|;|--mount=\S+\s+)\s*(?:bash\s+)?([\w./-]+\.sh)(?=\s|$|[;&|])"

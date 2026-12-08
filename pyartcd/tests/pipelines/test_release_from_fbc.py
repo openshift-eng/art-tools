@@ -16,6 +16,7 @@ from elliottlib.shipment_model import (
     SnapshotComponent,
     SnapshotSpec,
 )
+from parameterized import parameterized
 from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.lp_shipment import FbcRefreshRecord, ShipmentMRActiveStageError, ShipmentMRValidationError
 from pyartcd.pipelines.release_from_fbc import (
@@ -251,13 +252,15 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertTrue(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch("pyartcd.pipelines.release_from_fbc.validate_fbc_refresh_provenance", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.release_from_fbc.build_fbc_catalogs", new_callable=AsyncMock)
     @patch.object(ReleaseFromFbcPipeline, "_load_component_doozer_keys", new_callable=AsyncMock)
-    def test_refresh_reused_mr_checks_operator_before_build(self, mock_keys, mock_build, mock_guard):
+    def test_refresh_reused_mr_checks_operator_before_build(self, policy, mock_keys, mock_build, mock_guard):
         """Reject a stale supplied catalog before starting any replacement FBC build."""
         operator_nvr = "oadp-operator-container-1.4.5-202610110001.p2.el9"
         pipeline = self._make_pipeline(fbc_pullspecs=["quay.io/test/fbc:old"], refresh_fbcs=True)
+        pipeline._image_build_ordering = policy
         pipeline.product = "oadp"
         pipeline._fbc_operator_by_pullspec = {"quay.io/test/fbc:old": "oadp-operator"}
         pipeline._fbc_related_nvrs_by_pullspec = {"quay.io/test/fbc:old": [operator_nvr]}
@@ -269,7 +272,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             asyncio.run(pipeline._refresh_fbc_pullspecs(["oadp-operator-fbc-1.4.5-1.ocp4.20"], mr))
 
         mock_guard.assert_awaited_once_with(
-            pipeline.shipment_data_repo, mr, "oadp", "oadp-1.4", "1.4.5", [operator_nvr]
+            pipeline.shipment_data_repo, mr, "oadp", "oadp-1.4", "1.4.5", [operator_nvr], image_build_ordering=policy
         )
         mock_build.assert_not_awaited()
 
@@ -2424,11 +2427,12 @@ class TestOcpOptionalMode(unittest.TestCase):
         pipeline.validate_fbc_related_images.assert_not_awaited()
         pipeline.create_snapshot.assert_not_awaited()
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch('pyartcd.pipelines.release_from_fbc.load_group_config', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.release_from_fbc._validate_fbc_related_images', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.release_from_fbc.validate_layered_product_fbc_nvrs')
-    def test_auto_version_releases_using_recorded_bundles(self, validate_nvrs, validate_related, load_config):
-        load_config.return_value = {'product': 'rhacm2', 'version': 'auto'}
+    def test_auto_version_releases_using_recorded_bundles(self, policy, validate_nvrs, validate_related, load_config):
+        load_config.return_value = {'product': 'rhacm2', 'version': 'auto', 'image_build_ordering': policy}
         validate_related.return_value = []
         pullspecs = ['quay.io/test/fbc@sha256:' + digit * 64 for digit in ('a', 'b')]
         refreshed = ['quay.io/test/fbc@sha256:' + digit * 64 for digit in ('c', 'd')]

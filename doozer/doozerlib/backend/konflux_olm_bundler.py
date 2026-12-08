@@ -21,7 +21,6 @@ from artcommonlib.build_visibility import (
     BuildVisibility,
     get_konflux_nvr_visibility,
     is_nvr_embargoed,
-    is_private_fix_pullspec,
 )
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.konflux.konflux_build_record import (
@@ -1297,16 +1296,15 @@ class KonfluxOlmBundleRebaser:
         channel_names: Sequence[str] | None = None,
         package_default_channel: str | None = None,
     ):
+        """Advertise every package channel independently of its installation default."""
         override_channel = channel_name
-        override_default = channel_name
+        override_default = str(package_default_channel) if package_default_channel else channel_name
         stable_channel = self._group_config.get('operator_stable_channel_name', 'stable')
 
         # When package.yaml lists multiple channels, advertise all of them.
         if channel_names and len(channel_names) > 1:
             names = list(channel_names)
             override_channel = ','.join(names)
-            if package_default_channel and str(package_default_channel) in names:
-                override_default = str(package_default_channel)
             # see: issues.redhat.com/browse/ART-3107
             if self._group_config.operator_channel_stable in ['default', 'extra']:
                 if stable_channel not in names:
@@ -1690,7 +1688,7 @@ class KonfluxOlmBundleBuilder:
         # Ensure the Application resource exists
         app_name = util.konflux_application_name(metadata.runtime.group)
         component_name = metadata.get_konflux_bundle_component_name(app_name)
-        if is_private_fix_pullspec(output_image):
+        if self.private_source_repo:
             app_name = artlib_util.private_fix_resource_name(app_name)
             component_name = artlib_util.private_fix_resource_name(component_name)
         logger.info(f"Using Konflux application: {app_name}")
@@ -1699,15 +1697,22 @@ class KonfluxOlmBundleBuilder:
         # Ensure the Component resource exists
         logger.info(f"Creating Konflux component: {component_name}")
         dest_image_repo = output_image.split(":")[0]
-        await konflux_client.ensure_component(
-            name=component_name,
-            application=app_name,
-            component_name=component_name,
-            image_repo=dest_image_repo,
-            source_url=bundle_build_repo.https_url,
-            revision=target_branch,
-        )
-        logger.info(f"Konflux component {component_name} created")
+        existing_component = await konflux_client.get_component(component_name, strict=False)
+        # Bundle runs sharing a Component select their revision in the PipelineRun.
+        # Reuse the Component to preserve its owner references across branch switches.
+        if existing_component and KonfluxClient._component_matches(
+            existing_component, app_name, component_name, dest_image_repo, bundle_build_repo.https_url, revision=None
+        ):
+            logger.info(f"Reusing Konflux bundle Component {component_name}")
+        else:
+            await konflux_client.ensure_component(
+                name=component_name,
+                application=app_name,
+                component_name=component_name,
+                image_repo=dest_image_repo,
+                source_url=bundle_build_repo.https_url,
+                revision=target_branch,
+            )
         # Start a PipelineRun
         build_kwargs = dict(
             generate_name=f"{component_name}-",

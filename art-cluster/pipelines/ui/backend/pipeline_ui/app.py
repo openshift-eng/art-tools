@@ -1,11 +1,13 @@
 """ART Pipelines UI API and static frontend."""
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import re
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -22,7 +24,10 @@ from . import loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
-from .health import build_health, health_run
+from .health import health_order, health_run
+from .health_cache import HealthCache, encode_rows
+from .health_history import load_namespace_health
+from .health_shared import SharedHealthCache
 from .messages import lp_rebase_warning, status_message
 from .rebuild import (
     REBUILT_FROM_ANNOTATION,
@@ -32,12 +37,15 @@ from .rebuild import (
     parameter_form,
     pipeline_name,
 )
+from .release_cache import GITLAB_KEY, SharedReleaseCache
 from .releases import (
     attach_preparation,
     discover_releases,
     group_owners,
+    preparation_runs,
     release_catalog,
     release_detail,
+    scoped_releases,
 )
 
 NAMESPACES = tuple(
@@ -61,7 +69,51 @@ MAX_INCIDENTS = 20
 MAX_INCIDENT_HISTORY_ENTRIES = 50
 MAX_INCIDENTS_JSON_BYTES = 900 * 1024
 logger = logging.getLogger(__name__)
-app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+async def collect_health(namespaces):
+    token = Path(os.environ["HEALTH_CACHE_TOKEN_FILE"]).read_text().strip()
+    if not token:
+        raise RuntimeError("The health collector token is empty")
+    async with Gateway(token) as gateway:
+
+        async def collect_namespace(namespace):
+            errors = []
+            items = await load_namespace_health(
+                gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
+            )
+            return namespace, {"items": items, "errors": errors}
+
+        async with asyncio.TaskGroup() as tasks:
+            collected = [tasks.create_task(collect_namespace(namespace)) for namespace in namespaces]
+        return dict(task.result() for task in collected)
+
+
+@asynccontextmanager
+async def lifespan(application):
+    cache = release_cache = None
+    dsn = os.getenv("HEALTH_CACHE_DATABASE_URL", "")
+    try:
+        if dsn:
+            cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+            if os.getenv("RELEASE_HEALTH_CACHE_ENABLED") == "true":
+                release_cache = await SharedReleaseCache.connect((*NAMESPACES, GITLAB_KEY), dsn)
+        elif os.getenv("HEALTH_CACHE_TOKEN_FILE", ""):
+            cache = HealthCache(NAMESPACES, collect_health)
+            cache.start()
+        application.state.health_cache = cache
+        application.state.release_cache = release_cache
+        yield
+    finally:
+        if release_cache:
+            await release_cache.close()
+        if cache:
+            await cache.close()
+        application.state.health_cache = None
+        application.state.release_cache = None
+
+
+app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
 
 class SourceRun(BaseModel):
@@ -196,7 +248,7 @@ def check_csrf(request: Request) -> None:
 
 def run_summary(run: dict, source: str) -> dict:
     metadata = run.get("metadata", {})
-    status = run.get("status", {})
+    status = run.get("status") or {}
     condition = (status.get("conditions") or [{}])[0]
     reason = condition.get("reason") or "Unknown"
     if condition.get("status") == "Unknown":
@@ -319,58 +371,249 @@ async def read_run_summaries(
     return list(items.values())
 
 
+async def can_read_cached_runs(gateway, namespace):
+    # Check current permissions with the viewer's credential on every request.
+    attributes = [("tekton.dev", "pipelineruns", "list")]
+    attributes.extend(
+        ("results.tekton.dev", resource, verb) for resource in ("results", "records") for verb in ("get", "list")
+    )
+    try:
+        reviews = await asyncio.gather(
+            *(
+                gateway.kube_json(
+                    "POST",
+                    "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+                    json={
+                        "apiVersion": "authorization.k8s.io/v1",
+                        "kind": "SelfSubjectAccessReview",
+                        "spec": {
+                            "resourceAttributes": {
+                                "namespace": namespace,
+                                "group": group,
+                                "resource": resource,
+                                "verb": verb,
+                            }
+                        },
+                    },
+                )
+                for group, resource, verb in attributes
+            )
+        )
+        if any(review.get("status", {}).get("evaluationError") for review in reviews):
+            raise UpstreamError(503, "Namespace authorization could not be verified")
+        return all(review.get("status", {}).get("allowed") is True for review in reviews)
+    except UpstreamError as error:
+        if error.status != 403:
+            raise
+        return False
+
+
+async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
+    store = cache if isinstance(cache, SharedHealthCache) else None
+    if store:
+        try:
+            cache = await store.read(names)
+        except Exception:
+            logger.exception("Shared health cache read failed")
+            raise HTTPException(status_code=503, detail="Shared health cache is temporarily unavailable") from None
+    errors = []
+    cached_names = []
+    snapshots = {}
+
+    async def read(namespace):
+        if await can_read_cached_runs(gateway, namespace):
+            cached_names.append(namespace)
+            if namespace in cache.failures:
+                errors.append(
+                    {
+                        "namespace": namespace,
+                        "source": "cache",
+                        "status": 502,
+                        "message": "Background health refresh failed. Showing the previous snapshot.",
+                    }
+                )
+            snapshot = cache.entries.get(namespace)
+            if snapshot is not None:
+                snapshots[namespace] = snapshot
+                return snapshot["rows"]
+            return []
+        items = await load_namespace_health(
+            gateway, namespace, errors, lambda run, source: health_run(run, run_summary(run, source))
+        )
+        return encode_rows(items)
+
+    groups = await asyncio.gather(*(read(namespace) for namespace in names))
+    if store:
+        try:
+            await store.track_demand(cache, cached_names, force=refresh)
+        except Exception:
+            logger.exception("Could not request shared health refresh")
+            cache.failures.update(cached_names)
+    else:
+        cache.request(cached_names, force=refresh)
+    rows = sorted((row for group in groups for row in group), key=lambda row: row[0])
+    visible = {row[0][2] for row in rows}
+    errors = [error for error in errors if selected or error["status"] != 403 or error["namespace"] in visible]
+    metadata = cache.metadata(cached_names, snapshots=snapshots) if cached_names else None
+    if store and metadata is not None:
+        metadata["generations"] = {name: snapshot["generation"] for name, snapshot in snapshots.items()}
+    body = b'{"items":[' + b",".join(row[1] for row in rows) + b'],"errors":' + json.dumps(errors).encode()
+    if metadata is not None:
+        body += b',"cache":' + json.dumps(metadata).encode()
+    body += b'}'
+    return Response(
+        content=body,
+        media_type="application/json",
+        status_code=202 if metadata and metadata["warming"] else 200,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.get("/api/pipeline-health")
-async def pipeline_health(request: Request, response: Response, namespace: str | None = None):
+async def pipeline_health(
+    request: Request,
+    response: Response,
+    namespace: str | None = None,
+    group: str | None = Query(None, min_length=1, max_length=128),
+    before: str | None = Query(None, max_length=1024),
+    refresh: bool = False,
+):
+    if (group or before) and not namespace:
+        raise HTTPException(status_code=400, detail="Select a namespace for group history")
+    if before and not group:
+        raise HTTPException(status_code=400, detail="Select a group for earlier chains")
+    cursor = None
+    if before:
+        try:
+            values = json.loads(base64.b64decode(before, altchars=b"-_", validate=True))
+            if (
+                not isinstance(values, list)
+                or len(values) != 2
+                or not all(isinstance(value, str) and value for value in values)
+            ):
+                raise ValueError("Invalid cursor")
+            datetime.fromisoformat(values[0].replace("Z", "+00:00"))
+            cursor = tuple(values)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=400, detail="Invalid history cursor") from None
     names = selected_namespaces(namespace)
     errors = []
     async with Gateway(user_token(request)) as gateway:
+        cache = getattr(request.app.state, "health_cache", None)
+        if cache is not None and group is None and before is None:
+            return await cached_pipeline_health(gateway, cache, names, selected=namespace is not None, refresh=refresh)
         groups = await asyncio.gather(
-            *(read_run_summaries(gateway, name, errors, namespace is not None, include_health=True) for name in names)
+            *(
+                load_namespace_health(
+                    gateway,
+                    name,
+                    errors,
+                    lambda run, source: health_run(run, run_summary(run, source)),
+                    group=group,
+                    before=cursor,
+                )
+                for name in names
+            )
         )
     visible = {run["namespace"] for group in groups for run in group}
     errors = [error for error in errors if namespace or error["status"] != 403 or error["namespace"] in visible]
     response.headers["Cache-Control"] = "no-store"
     return {
-        "items": build_health([run for group in groups for run in group], {error["namespace"] for error in errors}),
+        "items": sorted(
+            [item for items in groups for item in items],
+            key=health_order,
+        ),
         "errors": errors,
     }
 
 
+async def cached_release_health(gateway, store, catalog, errors, *, cutoff, refresh, gitlab_configured):
+    async def check(tenant):
+        namespace = tenant["namespace"]
+        if await can_read_cached_runs(gateway, namespace):
+            return namespace, []
+        return None, await preparation_runs(gateway, errors, namespace)
+
+    checks = await asyncio.gather(*(check(tenant) for tenant in catalog))
+    keys = [namespace for namespace, _runs in checks if namespace]
+    if catalog and gitlab_configured:
+        keys.append(GITLAB_KEY)
+    try:
+        cache = await store.read(keys)
+        await store.track_demand(cache, keys, force=refresh)
+    except Exception:
+        logger.exception("Shared release status cache is unavailable")
+        raise HTTPException(status_code=503, detail="Release Status cache is temporarily unavailable") from None
+
+    runs = []
+    # Match the catalog order, which the request-scoped path also uses.
+    for namespace, accessible_runs in checks:
+        runs.extend(cache.entries.get(namespace, {}).get("data", accessible_runs))
+    gitlab_snapshot = cache.entries.get(GITLAB_KEY)
+    items = []
+    if gitlab_snapshot:
+        items = scoped_releases(gitlab_snapshot["data"], group_owners(catalog), errors, cutoff=cutoff)
+    for key in keys:
+        if key in cache.failures:
+            source = "GitLab release information" if key == GITLAB_KEY else f"{key}: preparation history"
+            suffix = "showing the last snapshot" if key in cache.entries else "no snapshot is available yet"
+            errors.append(f"{source} could not be refreshed; {suffix}")
+    metadata = cache.metadata(keys)
+    metadata["generations"] = {key: entry["generation"] for key, entry in cache.entries.items()}
+    metadata["gitlabGeneration"] = gitlab_snapshot["generation"] if gitlab_snapshot else None
+    return items, runs, metadata
+
+
 @app.get("/api/releases")
 async def releases(
-    request: Request, response: Response, namespace: str | None = None, days: int = Query(7, ge=1, le=90)
+    request: Request,
+    response: Response,
+    namespace: str | None = None,
+    days: int = Query(7, ge=1, le=90),
+    refresh: bool = False,
 ):
     response.headers["Cache-Control"] = "no-store"
     errors = []
-    async with Gateway(user_token(request)) as gateway:
-        catalog = await release_catalog(gateway, selected_namespaces(namespace), errors, selected=bool(namespace))
-    runs = [run for tenant in catalog for run in tenant["runs"]]
+    store = getattr(request.app.state, "release_cache", None)
     token = service_token()
-    items = []
-    if catalog:
-        if token:
-            try:
-                async with GitLabReader(token) as reader:
-                    items = await discover_releases(reader, days, errors, group_owners(catalog))
-            except GitLabReadError as error:
-                errors.append(str(error))
-        else:
-            errors.append("GitLab access is not configured; preparation runs are available")
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    metadata = None
+    async with Gateway(user_token(request)) as gateway:
+        catalog = await release_catalog(
+            gateway, selected_namespaces(namespace), errors, selected=bool(namespace), include_runs=store is None
+        )
+        if store is not None:
+            items, runs, metadata = await cached_release_health(
+                gateway, store, catalog, errors, cutoff=cutoff, refresh=refresh, gitlab_configured=bool(token)
+            )
+        else:
+            runs = [run for tenant in catalog for run in tenant["runs"]]
+            items = []
+            if catalog and token:
+                try:
+                    async with GitLabReader(token) as reader:
+                        items = await discover_releases(reader, days, errors, group_owners(catalog))
+                except GitLabReadError as error:
+                    errors.append(str(error))
+    if catalog and not token:
+        errors.append("GitLab access is not configured; preparation runs are available")
     items = attach_preparation(items, runs)
     items = [
         item
         for item in items
         if item.get("mr") or (item.get("updated") or "") >= cutoff or item["preparation"]["status"] == "Running"
     ]
-    return {
+    result = {
         "items": items,
         "errors": errors,
         "gitlabConfigured": bool(token),
         "supportedNamespaces": [tenant["namespace"] for tenant in catalog],
-        "observedAt": datetime.now(timezone.utc).isoformat(),
+        "observedAt": metadata["updatedAt"] if metadata is not None else datetime.now(timezone.utc).isoformat(),
         "days": days,
     }
+    if metadata is not None:
+        result["cache"] = metadata
+    return result
 
 
 @app.get("/api/releases/mrs/{iid}")
@@ -415,6 +658,13 @@ async def find_run(gateway: Gateway, namespace: str, name: str, uid: str | None 
 @app.get("/api/health")
 async def health():
     return {"ready": True}
+
+
+@app.get("/api/ready")
+async def ready(request: Request):
+    cache = getattr(request.app.state, "health_cache", None)
+    is_ready = await cache.is_ready() if isinstance(cache, SharedHealthCache) else cache is None or cache.ready
+    return JSONResponse({"ready": is_ready}, status_code=200 if is_ready else 503)
 
 
 @app.get("/api/incidents")

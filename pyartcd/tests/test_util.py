@@ -24,6 +24,35 @@ from pyartcd import util
 
 
 class TestUtil(IsolatedAsyncioTestCase):
+    @patch("pyartcd.util.validate_git_branch")
+    @patch("pyartcd.util.gather_git_async")
+    async def test_validate_build_data_branch_requires_a_branch_without_a_matching_tag(self, gather_git, validate):
+        repo = "https://github.com/openshift-priv/ocp-build-data"
+        branch = "release/assembly"
+        branch_ref = f"refs/heads/{branch}"
+        tag_ref = f"refs/tags/{branch}"
+        commit = "a" * 40
+
+        for refs, error in (
+            ((branch_ref,), None),
+            ((branch_ref, tag_ref), "has both"),
+            ((tag_ref,), "missing branch"),
+            ((), "missing branch"),
+        ):
+            with self.subTest(refs=refs):
+                gather_git.reset_mock()
+                validate.reset_mock()
+                gather_git.return_value = (0, "".join(f"{commit}\t{ref}\n" for ref in refs), "")
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        await util.validate_build_data_branch(f"{repo}.git", branch)
+                else:
+                    await util.validate_build_data_branch(f"{repo}.git", branch)
+                validate.assert_called_once_with(branch)
+                gather_git.assert_awaited_once_with(
+                    ["ls-remote", "--refs", "--", repo, branch_ref, tag_ref], github_url=repo
+                )
+
     @patch.dict(os.environ, {'TASKRUN_NAME': 'task', 'TEKTON_PIPELINERUN_NAME': 'build'}, clear=True)
     def test_run_reporting_can_log_without_annotations_in_tekton(self):
         with (
@@ -539,14 +568,22 @@ class TestUtil(IsolatedAsyncioTestCase):
         )
 
     def test_categorize_failed_images_by_outcome(self):
-        """Failure outcomes are mapped to build, ITS, and release categories."""
-        failed_images = ["build-failure", "its-failure", "release-failure", "post-build-failure", "unknown-failure"]
+        """Failure and cancellation outcomes use distinct counter categories."""
+        failed_images = [
+            "build-failure",
+            "its-failure",
+            "release-failure",
+            "post-build-failure",
+            "cancelled-build",
+            "unknown-failure",
+        ]
         failed_entries = {
             "build-failure": {"outcome": "build_error"},
             "its-failure": {"outcome": "its_error"},
             "release-failure": {"outcome": "release_error"},
             "unknown-failure": {"outcome": "unexpected_error"},
             "post-build-failure": {"outcome": "post_build_error"},
+            "cancelled-build": {"outcome": "cancelled"},
         }
 
         categories = util.categorize_failed_images(failed_images, failed_entries)
@@ -555,6 +592,7 @@ class TestUtil(IsolatedAsyncioTestCase):
         self.assertEqual(categories.its, ["its-failure"])
         self.assertEqual(categories.release, ["release-failure"])
         self.assertEqual(categories.post_build, ["post-build-failure"])
+        self.assertEqual(categories.cancelled, ["cancelled-build"])
 
     def test_failed_image_categories_validate_image_lists(self):
         """Failure categories reject values that are not image lists."""
@@ -573,6 +611,7 @@ class TestUtil(IsolatedAsyncioTestCase):
             its=["its-failure"],
             release=["release-failure"],
             post_build=["post-build-failure"],
+            cancelled=["cancelled-build"],
         )
         failed_entries = {
             "build-failure": {
@@ -592,6 +631,10 @@ class TestUtil(IsolatedAsyncioTestCase):
             "release-failure": {
                 "nvrs": "release-1.0-1",
                 "release_pipeline": "https://release/1",
+            },
+            "cancelled-build": {
+                "nvrs": "cancelled-1.0-1",
+                "build_pipeline_url": "https://build/cancelled",
             },
         }
 
@@ -613,6 +656,7 @@ class TestUtil(IsolatedAsyncioTestCase):
                 "count:ec-failure:konflux:openshift-4.18:its-failure",
                 "count:release-failure:konflux:openshift-4.18:release-failure",
                 "count:post-build-failure:konflux:openshift-4.18:post-build-failure",
+                "count:plr-cancellation:konflux:openshift-4.18:cancelled-build",
             ],
         )
         mock_increment.assert_any_await(
@@ -629,6 +673,13 @@ class TestUtil(IsolatedAsyncioTestCase):
             jenkins_url="https://jenkins/1",
             nvr="post-build-1.0-1",
             pipeline_url="https://post-build/1",
+        )
+        mock_increment.assert_any_await(
+            "count:plr-cancellation:konflux:openshift-4.18:cancelled-build",
+            build_variant="ocp",
+            jenkins_url="https://jenkins/1",
+            nvr="cancelled-1.0-1",
+            pipeline_url="https://build/cancelled",
         )
 
     async def test_update_build_fail_counters(self):
@@ -690,6 +741,11 @@ class TestUtil(IsolatedAsyncioTestCase):
                 "count:ec-failure:konflux:openshift-4.18:successful-image",
                 "count:release-failure:konflux:openshift-4.18:successful-image",
                 "count:post-build-failure:konflux:openshift-4.18:successful-image",
+                "count:plr-cancellation:konflux:openshift-4.18:successful-image",
+                "count:plr-cancellation:konflux:openshift-4.18:build-failure",
+                "count:plr-cancellation:konflux:openshift-4.18:its-failure",
+                "count:plr-cancellation:konflux:openshift-4.18:release-failure",
+                "count:plr-cancellation:konflux:openshift-4.18:post-build-failure",
             },
         )
         self.assertEqual(
@@ -702,6 +758,69 @@ class TestUtil(IsolatedAsyncioTestCase):
             ],
         )
         mock_logger.info.assert_called_once()
+
+    async def test_build_and_cancellation_counter_transitions(self):
+        """Cancellation preserves build failures; a real failure or success clears cancellations."""
+        for build_only in (False, True):
+            with self.subTest(build_only=build_only):
+                counts = {}
+                metadata = {}
+                group = "okd-5.1" if build_only else "openshift-4.18"
+                variant = BuildVariant.OKD if build_only else BuildVariant.OCP
+                build_key = f"count:build-failure:konflux:{group}:stream-coreos-extensions"
+                cancel_key = f"count:plr-cancellation:konflux:{group}:stream-coreos-extensions"
+
+                async def reset_counter(branch):
+                    counts.pop(branch, None)
+
+                async def increment_counter(branch, **kwargs):
+                    counts[branch] = counts.get(branch, 0) + 1
+                    metadata[branch] = kwargs
+
+                async def update(outcome):
+                    success = outcome == "success"
+                    await util.update_build_fail_counters(
+                        context=BuildFailCounterContext(
+                            group=group,
+                            assembly="stream",
+                            build_variant=variant,
+                            jenkins_url="https://jenkins/1",
+                            built_images=["stream-coreos-extensions"] if success else [],
+                            failed_images=[] if success else ["stream-coreos-extensions"],
+                            failed_entries={}
+                            if success
+                            else {
+                                "stream-coreos-extensions": {
+                                    "task_id": "plr-1",
+                                    "outcome": outcome,
+                                    "nvrs": "stream-coreos-extensions-1.0-1",
+                                    "build_pipeline_url": "https://build/1",
+                                }
+                            },
+                            reset_counter=reset_counter,
+                            increment_counter=increment_counter,
+                            build_only=build_only,
+                        )
+                    )
+
+                await update("build_error")
+                self.assertEqual(counts, {build_key: 1})
+
+                await update("cancelled")
+                self.assertEqual(counts, {build_key: 1, cancel_key: 1})
+                self.assertEqual(metadata[cancel_key]["pipeline_url"], "https://build/1")
+
+                await update("cancelled")
+                self.assertEqual(counts, {build_key: 1, cancel_key: 2})
+
+                await update("build_error")
+                self.assertEqual(counts, {build_key: 2})
+
+                await update("cancelled")
+                self.assertEqual(counts, {build_key: 2, cancel_key: 1})
+
+                await update("success")
+                self.assertEqual(counts, {})
 
     async def test_update_rebase_fail_counters(self):
         """Rebase counters reset successful images and increment direct failures only."""

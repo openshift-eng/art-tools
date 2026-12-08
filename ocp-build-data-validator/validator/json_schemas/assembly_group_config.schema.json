@@ -83,6 +83,14 @@
     "ignore_incorrect_nvr-": {},
     "product": {"type": "string", "minLength": 1, "description": "Product identifier for layered-product build and release workflows."},
     "version": {"type": "string", "minLength": 1, "description": "Layered-product release version; independent of OCP MAJOR/MINOR variables."},
+    "image_build_ordering": {
+      "type": "string",
+      "enum": ["nvr", "timestamp"],
+      "description": "Image build ordering, defaulting to nvr. Timestamp ordering requires version: auto in a layered-product group."
+    },
+    "image_build_ordering!": {"$ref": "#/properties/image_build_ordering"},
+    "image_build_ordering?": {"$ref": "#/properties/image_build_ordering"},
+    "image_build_ordering-": {},
     "OCP_TARGET_VERSIONS": {"type": "array", "items": {"type": "string", "pattern": "^\\d+\\.\\d+$"}, "uniqueItems": true},
 
     "arches": {
@@ -968,6 +976,11 @@
     "multi_arch": {"type": "object"},
     "new_payload_versioning_scheme": {"type": "boolean"},
     "operator_image_ref_mode": {"type": "string"},
+    "art_yaml_overrides_enabled": {
+      "description": "Apply per-image art.yaml template variable overrides during operator image rebases. Defaults to false and can only be enabled in openshift-4.23 group.yml.",
+      "type": "boolean",
+      "default": false
+    },
     "operator_channel_stable": {"type": "string"},
     "operator_stable_channel_name": {"type": "string", "description": "Channel name used when operator_channel_stable is default or extra. Defaults to stable when omitted."},
     "signing_advisory": {"type": "integer"},

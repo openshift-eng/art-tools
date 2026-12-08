@@ -1,5 +1,6 @@
 """Reconstruct scan-to-FBC build chains and identify matching scan recoveries."""
 
+import base64
 import json
 from collections import defaultdict
 
@@ -7,6 +8,22 @@ from .messages import lp_rebase_warning
 
 PIPELINES = ("layered-products-scan", "build-layered-products", "olm-bundle-konflux", "build-fbc")
 LABEL_PREFIX = "art.openshift.io/"
+TRIGGER_ANNOTATIONS = tuple(f"{LABEL_PREFIX}triggered-{name}" for name in PIPELINES[1:])
+TRIGGER_PREFIXES = tuple(f"{key}-" for key in TRIGGER_ANNOTATIONS)
+
+
+def health_order(item):
+    return item["health"] != "Failed", not item["active"], item["namespace"], item["group"], item["assembly"]
+
+
+def completed_order(chain):
+    root = chain["root"]
+    return chain["completed"] or root["created"] or "", root["created"] or "", root["uid"]
+
+
+def activity_order(chain):
+    root = chain["root"]
+    return bool(chain["active"]), chain["lastActivity"], root["created"] or "", root["uid"]
 
 
 def health_run(run: dict, summary: dict) -> dict:
@@ -14,10 +31,10 @@ def health_run(run: dict, summary: dict) -> dict:
     labels = metadata.get("labels") or {}
     annotations = metadata.get("annotations") or {}
     params = {param["name"]: param.get("value") for param in run.get("spec", {}).get("params", [])}
+    image_list = params.get("image-list")
     operator_nvrs = params.get("operator-nvrs")
-    condition = next(
-        (item for item in run.get("status", {}).get("conditions", []) if item.get("type") == "Succeeded"), {}
-    )
+    conditions = (run.get("status") or {}).get("conditions") or []
+    condition = next((item for item in conditions if item.get("type") == "Succeeded"), {})
     outcome = {"True": "Succeeded", "Unknown": "Running", "False": "Failed"}.get(condition.get("status"), "Unknown")
     if outcome == "Failed" and "cancel" in (condition.get("reason") or "").lower():
         outcome = "Cancelled"
@@ -39,24 +56,39 @@ def health_run(run: dict, summary: dict) -> dict:
         "rebuiltFrom": annotations.get(f"{LABEL_PREFIX}rebuilt-from"),
         "rebuiltFromUids": list(dict.fromkeys(retry_sources)),
         "recoveryScan": annotations.get(f"{LABEL_PREFIX}recovery-scan"),
+        "forceRelease": str(params.get("force-release", "false")).lower() == "true",
+        "recoveredRuns": sorted(
+            {value for key, value in annotations.items() if key.startswith(f"{LABEL_PREFIX}recovered-") and value}
+        ),
+        "hasOlmOperators": {"true": True, "false": False}.get(annotations.get(f"{LABEL_PREFIX}has-olm-operators")),
+        "imageList": (
+            sorted({name.strip() for name in image_list.split(",") if name.strip()})
+            if isinstance(image_list, str) and params.get("image-build-strategy", "only") == "only"
+            else []
+        ),
         "operatorNvrs": (
             sorted({nvr.strip() for nvr in operator_nvrs.split(",") if nvr.strip()})
             if isinstance(operator_nvrs, str)
             else []
         ),
-        "triggered": [
-            value
-            for key, value in annotations.items()
-            if any(
-                key == f"{LABEL_PREFIX}triggered-{name}" or key.startswith(f"{LABEL_PREFIX}triggered-{name}-")
-                for name in PIPELINES[1:]
-            )
-        ],
+        "triggered": sorted(
+            {
+                value
+                for key, value in annotations.items()
+                if key in TRIGGER_ANNOTATIONS or key.startswith(TRIGGER_PREFIXES)
+            }
+        ),
         "dryRun": str(params.get("dry-run", "false")).lower() == "true",
     }
 
 
-def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None) -> list[dict]:
+def build_health(
+    runs: list[dict],
+    incomplete_namespaces: set[str] | None = None,
+    *,
+    history_limit: int = 10,
+    before: tuple[str, str] | None = None,
+) -> list[dict]:
     """A group is green only when a complete, unambiguous, non-dry-run chain succeeded."""
     incomplete_namespaces = incomplete_namespaces or set()
     runs = [
@@ -67,6 +99,8 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
     by_uid = {run["uid"]: run for run in runs}
     by_name = defaultdict(list)
     retries = defaultdict(list)
+    retry_sources = defaultdict(list)
+    same_image_retry_sources = {}
     children = defaultdict(dict)
     issues = defaultdict(set)
 
@@ -103,6 +137,16 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 )
             if valid:
                 retries[source["uid"]].append(run)
+                retry_sources[run["uid"]].append(source["uid"])
+                if (
+                    run["pipeline"] == PIPELINES[1]
+                    and run.get("imageList")
+                    and run["imageList"] == source.get("imageList")
+                    and source.get("hasOlmOperators") is not True
+                    and not source["dryRun"]
+                    and not run["dryRun"]
+                ):
+                    same_image_retry_sources[run["uid"]] = uid
             else:
                 issues[run["uid"]].add("Retry source is missing or does not match the recovery workload")
         if run["parent"] and run["pipeline"] != PIPELINES[0]:
@@ -167,6 +211,7 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
             source = sources[0]
             run["rebuiltFrom"] = source["uid"]
             retries[source["uid"]].append(run)
+            retry_sources[run["uid"]].append(source["uid"])
 
     family_cache = {}
 
@@ -183,15 +228,44 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
             family_cache[run["uid"]] = sorted(found.values(), key=order, reverse=True)
         return family_cache[run["uid"]]
 
-    def chain(root, before=None):
+    def note_successful_retries(version, repaired):
+        sources = version["retrySources"]
+        if not sources:
+            return
+        for stage in version["stages"]:
+            operand_only = stage["pipeline"] == PIPELINES[1] and version["operatorStages"] == "not-required"
+            for run in stage["runs"]:
+                if run["status"] != "Succeeded" or run["dryRun"] or not run["completed"]:
+                    continue
+                pending = [run["uid"]]
+                while pending:
+                    uid = pending.pop()
+                    for source in sources.get(uid, ()):
+                        if (
+                            source in repaired
+                            or by_uid[source]["target"] != by_uid[uid]["target"]
+                            or (operand_only and same_image_retry_sources.get(uid) != source)
+                        ):
+                            continue
+                        repaired.add(source)
+                        pending.append(source)
+
+    def chain(root, before=None, *, repaired=frozenset()):
         stages = {name: {} for name in PIPELINES}
         attempts = {}
         chain_issues = set()
+        scan_completion = None
+        previous_scan = None
+        scan_attempts = []
+        scan_has_operators = None
+        reused_bundles = {}
         pending = [root]
         visited = set()
         while pending:
             original = pending.pop()
             related = [item for item in family(original) if before is None or (item["created"] or "") < before]
+            if not related:
+                continue
             effective = related[0]
             downstream_parent = effective
             if effective["pipeline"] == PIPELINES[0] and effective["status"] == "Succeeded" and not effective["dryRun"]:
@@ -199,6 +273,40 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 downstream_parent = next(
                     (scan for scan in related if children[scan["uid"]] or issues[scan["uid"]]), effective
                 )
+            elif (
+                effective["pipeline"] == PIPELINES[2]
+                and effective["status"] == "Succeeded"
+                and effective.get("forceRelease")
+                and not effective["dryRun"]
+                and effective.get("operatorNvrs")
+                and not children[effective["uid"]]
+                and not issues[effective["uid"]]
+            ):
+                # Stage-release-only retries reuse existing bundle records. Later
+                # scans therefore attach FBC work to the original bundle attempt.
+                ancestors = {}
+                sources = list(retry_sources[effective["uid"]])
+                while sources:
+                    uid = sources.pop()
+                    if uid not in ancestors:
+                        ancestors[uid] = by_uid[uid]
+                        sources.extend(retry_sources[uid])
+                downstream_parent = next(
+                    (
+                        bundle
+                        for bundle in sorted(ancestors.values(), key=order, reverse=True)
+                        if not bundle["dryRun"]
+                        and bundle.get("operatorNvrs") == effective["operatorNvrs"]
+                        and bundle["completed"]
+                        and effective["created"]
+                        and bundle["completed"] <= effective["created"]
+                        and (children[bundle["uid"]] or issues[bundle["uid"]])
+                    ),
+                    effective,
+                )
+                if downstream_parent["uid"] != effective["uid"]:
+                    reused_bundles[downstream_parent["uid"]] = downstream_parent
+                    attempts.update(ancestors)
             effective = dict(effective)
             if before and (not effective["completed"] or effective["completed"] >= before):
                 effective.update(status="Running", completed=None)
@@ -210,6 +318,12 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
             if downstream_parent["dryRun"]:
                 chain_issues.add("Dry-run execution does not establish E2E health")
             stages[effective["pipeline"]][effective["uid"]] = effective
+            if effective["pipeline"] == PIPELINES[0]:
+                scan_has_operators = downstream_parent.get("hasOlmOperators")
+                scan_completion = effective["completed"]
+                if downstream_parent["uid"] != effective["uid"]:
+                    previous_scan = downstream_parent
+                    scan_attempts = related
             if effective["pipeline"] == PIPELINES[-1]:
                 continue
             for child in children[downstream_parent["uid"]].values():
@@ -222,11 +336,76 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 else:
                     chain_issues.add("Unexpected pipeline order in the build chain")
         effective_runs = [run for stage in stages.values() for run in stage.values()]
-        failed = [run for run in effective_runs if run["status"] == "Failed"]
-        cancelled = [run for run in effective_runs if run["status"] == "Cancelled"]
+        for bundle in reused_bundles.values():
+            target_inputs = defaultdict(set)
+            validated_fbc = set()
+            recovery_runs = {}
+            for child in children[bundle["uid"]].values():
+                if child["pipeline"] != PIPELINES[-1]:
+                    continue
+                versions = [item for item in family(child) if before is None or (item["created"] or "") < before]
+                if not versions or versions[0]["uid"] not in stages[PIPELINES[-1]]:
+                    continue
+                run = versions[0]
+                validated_fbc.add(run["uid"])
+                target_inputs[run["target"]].update(run.get("operatorNvrs") or [])
+                recovery_runs.update((item["uid"], item) for item in versions if item.get("recoveryScan"))
+            # Retrying one target must preserve the earlier scan's full recovery
+            # membership, including targets that never acquired a verified parent.
+            for run in recovery_runs.values():
+                scans = by_name[(run["namespace"], run["recoveryScan"])]
+                scan = scans[0] if len(scans) == 1 else None
+                if (
+                    not scan
+                    or scan["pipeline"] != PIPELINES[0]
+                    or identity(scan) != identity(run)
+                    or scan["status"] != "Succeeded"
+                    or scan["dryRun"]
+                    or not scan["completed"]
+                    or (before and scan["completed"] >= before)
+                    or run["name"] not in scan.get("recoveredRuns", [])
+                ):
+                    chain_issues.add("FBC recovery scan history is incomplete or ambiguous")
+                    continue
+                for name in scan.get("recoveredRuns", []):
+                    targets = by_name[(scan["namespace"], name)]
+                    if len(targets) != 1:
+                        chain_issues.add("FBC recovery scan history is incomplete or ambiguous")
+                        continue
+                    target = targets[0]
+                    if (
+                        target["pipeline"] != PIPELINES[-1]
+                        or identity(target) != identity(bundle)
+                        or (
+                            target.get("operatorNvrs")
+                            and set(target["operatorNvrs"]).isdisjoint(bundle["operatorNvrs"])
+                        )
+                    ):
+                        continue
+                    versions = [item for item in family(target) if before is None or (item["created"] or "") < before]
+                    if not versions or versions[0]["uid"] not in validated_fbc:
+                        chain_issues.add("A recorded FBC recovery target has unresolved build-chain lineage")
+            if not target_inputs or any(not set(bundle["operatorNvrs"]) <= nvrs for nvrs in target_inputs.values()):
+                chain_issues.add("FBC recovery does not cover every reused operator for each target")
+        unresolved = [run for run in effective_runs if run["uid"] not in repaired] if repaired else effective_runs
+        failed = [run for run in unresolved if run["status"] == "Failed"]
+        cancelled = [run for run in unresolved if run["status"] == "Cancelled"]
         active = [run for run in effective_runs if run["status"] == "Running"]
-        warnings = [run for run in effective_runs if run["status"] == "Warning"]
-        complete = all(stages.values()) and all(run["status"] == "Succeeded" for run in effective_runs)
+        warnings = [run for run in unresolved if run["status"] == "Warning"]
+        images = stages[PIPELINES[1]].values()
+        operator_stages = "unknown"
+        if any(stages[name] for name in PIPELINES[2:]) or any(run.get("hasOlmOperators") is True for run in images):
+            operator_stages = "required"
+        elif scan_has_operators is False:
+            operator_stages = "not-applicable"
+        elif scan_has_operators is True:
+            operator_stages = (
+                "not-required" if images and all(run.get("hasOlmOperators") is False for run in images) else "required"
+            )
+        required = PIPELINES[:2] if operator_stages in ("not-applicable", "not-required") else PIPELINES
+        complete = all(stages[name] for name in required) and all(
+            run["status"] == "Succeeded" for run in effective_runs
+        )
         if failed:
             status = "Failed"
         elif cancelled:
@@ -241,6 +420,38 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
             status = "Incomplete"
         else:
             status = "Scan only"
+        # A scan-only retry contributes a new completion when it repairs the
+        # previous scan and all required stages now pass.
+        if previous_scan is not None and (previous_scan["status"] == "Succeeded" or status != "Succeeded"):
+            scan_completion = previous_scan["completed"]
+            if before and scan_completion and scan_completion >= before:
+                scan_completion = None
+        elif previous_scan is not None:
+            # Keep the first repair in the current streak of successful retries
+            # reusing the same downstream work.
+            for scan in scan_attempts:
+                if scan["uid"] == previous_scan["uid"]:
+                    break
+                completed_at = scan["completed"]
+                if not completed_at or scan["dryRun"] or (before and completed_at >= before):
+                    continue
+                if scan["status"] in ("Failed", "Cancelled") and scan_completion and completed_at <= scan_completion:
+                    break
+                if scan["status"] == "Succeeded" and (not scan_completion or completed_at < scan_completion):
+                    scan_completion = completed_at
+        downstream = [run for run in effective_runs if run["pipeline"] != PIPELINES[0]]
+        last_finished = max(
+            [run["completed"] for run in downstream if run["completed"]]
+            + ([scan_completion] if scan_completion else []),
+            default=None,
+        )
+        outcome_runs = {"Failed": failed, "Cancelled": cancelled, "Warning": warnings}.get(status)
+        # A sibling's success can advance activity while the failure time stays fixed.
+        completed = (
+            max((run["completed"] for run in outcome_runs if run["completed"]), default=None)
+            if outcome_runs is not None
+            else last_finished
+        )
         history_pending = list(attempts.values())
         history_seen = set()
         while history_pending:
@@ -254,7 +465,11 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         return {
             "root": root,
             "status": status,
-            "completed": max((run["completed"] for run in effective_runs if run["completed"]), default=None),
+            "operatorStages": operator_stages,
+            "completed": completed,
+            "lastActivity": max(
+                [last_finished or "", root["created"] or ""] + [run["created"] or "" for run in downstream]
+            ),
             "stages": [
                 {"pipeline": name, "runs": sorted(stages[name].values(), key=lambda run: (run["target"], order(run)))}
                 for name in PIPELINES
@@ -262,6 +477,11 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
             "failures": sorted(failed + cancelled, key=order),
             "active": sorted(active, key=order),
             "attempts": sorted(attempts.values(), key=order),
+            "retrySources": {
+                uid: sorted(source for source in retry_sources[uid] if source in attempts)
+                for uid in attempts
+                if uid in retry_sources
+            },
             "recovered": any(run["rebuiltFrom"] for run in attempts.values()),
             "issues": sorted(chain_issues),
         }
@@ -275,25 +495,45 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
         if not scans:
             continue
         roots = [run for run in scans if not run["rebuiltFrom"] or run["rebuiltFrom"] not in by_uid]
-        chains = [chain(run) for run in roots]
-        meaningful = [
-            item
-            for item in chains
-            if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled")
-        ]
-        current = meaningful[0] if meaningful else None
-        completed_versions = []
-        for item in meaningful:
-            completed_versions.append(item)
+        meaningful = []
+        current = None
+        last_completed = None
+        last_successful = None
+        for root in roots:
+            item = chain(root)
+            if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled"):
+                if current is None or activity_order(item) > activity_order(current):
+                    current = item
+                if before is None or order(root) < before:
+                    meaningful.append(item)
             retry_times = sorted(
                 {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
             )
-            completed_versions.extend(chain(item["root"], before=timestamp) for timestamp in retry_times)
-        last_completed = next(
-            (item for item in completed_versions if item["status"] in ("Succeeded", "Failed", "Cancelled", "Warning")),
-            None,
-        )
-        last_successful = next((item for item in completed_versions if item["status"] == "Succeeded"), None)
+            repaired = set()
+            for timestamp in (None, *retry_times):
+                if (
+                    timestamp
+                    and last_completed
+                    and last_successful
+                    and timestamp <= min(completed_order(last_completed)[0], completed_order(last_successful)[0])
+                ):
+                    # A historical version can only contain completions strictly before its cutoff.
+                    break
+                # Historical snapshots can retain an outcome while its retry is active.
+                # A completed successful retry retires only its own source attempts.
+                version = chain(root, before=timestamp, repaired=repaired) if timestamp else item
+                note_successful_retries(version, repaired)
+                # An operand-only success still does not establish full E2E health.
+                if version["status"] == "Succeeded" and version["operatorStages"] == "not-required":
+                    continue
+                if version["status"] in ("Succeeded", "Failed", "Cancelled", "Warning") and (
+                    last_completed is None or completed_order(version) > completed_order(last_completed)
+                ):
+                    last_completed = version
+                if version["status"] == "Succeeded" and (
+                    last_successful is None or completed_order(version) > completed_order(last_successful)
+                ):
+                    last_successful = version
         health = last_completed["status"] if last_completed else "Unknown"
         if namespace in incomplete_namespaces and health == "Succeeded":
             health = "Unknown"
@@ -307,18 +547,15 @@ def build_health(runs: list[dict], incomplete_namespaces: set[str] | None = None
                 "currentChain": current,
                 "lastCompletedChain": last_completed,
                 "lastSuccessfulChain": last_successful,
-                "history": meaningful[:10],
+                "history": meaningful[:history_limit],
+                "hasMore": len(meaningful) > history_limit,
+                "nextCursor": base64.urlsafe_b64encode(
+                    json.dumps(order(meaningful[history_limit - 1]["root"])).encode()
+                ).decode()
+                if len(meaningful) > history_limit
+                else None,
                 "incompleteHistory": namespace in incomplete_namespaces,
                 "active": any(run["status"] == "Running" for run in values),
             }
         )
-    return sorted(
-        result,
-        key=lambda item: (
-            item["health"] != "Failed",
-            not item["active"],
-            item["namespace"],
-            item["group"],
-            item["assembly"],
-        ),
-    )
+    return sorted(result, key=health_order)

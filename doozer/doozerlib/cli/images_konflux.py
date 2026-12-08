@@ -14,11 +14,11 @@ from artcommonlib.build_priority import load_build_priority_policy
 from artcommonlib.build_visibility import (
     KONFLUX_PUBLIC_IMAGE_PATTERNS,
     BuildVisibility,
+    bundle_matches_stream_visibility,
     get_konflux_nvr_visibility,
-    is_private_fix_pullspec,
 )
 from artcommonlib.conforma import resolve_stage_policy
-from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE, KONFLUX_PRIVATE_FBC_REPO
+from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE
 from artcommonlib.github_auth import require_private_github_repository
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
@@ -39,6 +39,8 @@ from artcommonlib.util import (
 from artcommonlib.variants import BuildVariant
 from kubernetes.dynamic import exceptions as k8s_exceptions
 from opentelemetry import trace
+from ruamel.yaml.error import YAMLError
+from semver import VersionInfo
 
 from doozerlib import constants, util
 from doozerlib.backend.base_image_handler import BaseImageHandler, BaseImageSnapshotInput
@@ -49,7 +51,7 @@ from doozerlib.backend.konflux_client import (
     KIND_SNAPSHOT,
     KonfluxClient,
 )
-from doozerlib.backend.konflux_fbc import get_referenced_images
+from doozerlib.backend.konflux_fbc import get_referenced_images, load_csv_from_bundle
 from doozerlib.backend.konflux_image_builder import KonfluxImageBuilder, KonfluxImageBuilderConfig
 from doozerlib.backend.konflux_olm_bundler import KonfluxOlmBundleBuilder, KonfluxOlmBundleRebaser, NoPrivateFixes
 from doozerlib.backend.konflux_post_build import build_post_build_callbacks
@@ -372,6 +374,10 @@ class KonfluxBuildCli:
         else:
             runtime.initialize(mode='images', clone_distgits=False)
             metas = _filter_okd_excluded_metas(runtime, runtime.ordered_image_metas())
+            if runtime.variant == BuildVariant.OKD:
+                # Rebase merges image OKD overrides separately; build loads fresh metadata.
+                for meta in metas:
+                    meta.config = meta.get_okd_config()
 
         runtime.konflux_db.bind(KonfluxBuildRecord)
         assert runtime.source_resolver is not None, "source_resolver is not initialized. Doozer bug?"
@@ -995,13 +1001,10 @@ class KonfluxBundleCli:
                 if (
                     set(bundle.operand_nvrs) == operands
                     and bool(bundle.image_pullspec)
-                    and is_private_fix_pullspec(bundle.image_pullspec) == private
+                    and bundle_matches_stream_visibility(
+                        bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, self.stream_visibility
+                    )
                 ):
-                    try:
-                        if get_konflux_nvr_visibility(bundle.nvr) is not self.stream_visibility:
-                            continue
-                    except ValueError:
-                        continue
                     reused = True
                     return bundle.nvr
             return None
@@ -1102,9 +1105,7 @@ class KonfluxBundleCli:
             konflux_namespace=self.konflux_namespace,
             konflux_kubeconfig=self.konflux_kubeconfig,
             konflux_context=self.konflux_context,
-            image_repo=KONFLUX_PRIVATE_FBC_REPO
-            if self.stream_visibility is BuildVisibility.PRIVATE
-            else self.image_repo,
+            image_repo=self.image_repo,
             skip_checks=self.skip_checks,
             skip_tasks=self.skip_tasks,
             pipelinerun_template_url=self.plr_template,
@@ -1468,16 +1469,45 @@ class BundleStageReleaseRelatedImagesCli:
             (
                 build
                 async for build in self._db_for_bundles.search_builds_by_fields(where=where)
-                if not is_private_fix_pullspec(build.image_pullspec)
+                if assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                )
             ),
             None,
         )
         if not bundle_build:
             raise DoozerFatalError(f"No standard bundle build found for operator {operator_name} ({record.nvr})")
-        if bundle_nvr:
+        if bundle_nvr and assembly == "stream":
             for nvr in (bundle_build.nvr, record.nvr, *bundle_build.operand_nvrs):
                 if nvr != "external" and get_konflux_nvr_visibility(nvr) is not BuildVisibility.PUBLIC:
                     raise DoozerFatalError(f"Standard stage release cannot use private build {nvr}")
+
+        release_data = None
+        # An override plan may intentionally exclude the operator from its mapping.
+        if not self.dry_run and not self.stage_release_plan and not runtime.group.startswith("openshift-"):
+            try:
+                csv = await load_csv_from_bundle(bundle_build, "manifests/")
+                version = VersionInfo.parse(csv["spec"]["version"])
+            except (OSError, KeyError, TypeError, ValueError, YAMLError) as exc:
+                raise DoozerFatalError(
+                    f"Cannot read CSV version from bundle {bundle_build.nvr} for operator {record.nvr}: {exc}"
+                ) from exc
+
+            # OCI tags use underscores in place of SemVer's build metadata separator.
+            version_tag = str(version).replace("+", "_")
+            tag = f"v{version_tag}"
+            if len(tag) > 128:
+                raise DoozerFatalError(
+                    f"CSV version tag {tag!r} from bundle {bundle_build.nvr} for operator {record.nvr} "
+                    "exceeds the 128-character tag limit"
+                )
+            # Apply both CSV version tags to the operator, operands, and bundle in this snapshot.
+            release_data = {
+                "mapping": {
+                    "defaults": {"tags": [tag, version_tag]},
+                },
+            }
 
         # Dedup by component name within this operator: an operator can list itself among its operands.
         components: Dict[str, dict] = {}
@@ -1523,6 +1553,7 @@ class BundleStageReleaseRelatedImagesCli:
             assembly=assembly,
             operator_name=operator_name,
             operator_nvr=record.nvr,
+            release_data=release_data,
         )
         self._logger.info("Stage release succeeded for operator %s (%s): %s", operator_name, record.nvr, release_url)
         return release_url
@@ -1536,6 +1567,7 @@ class BundleStageReleaseRelatedImagesCli:
         assembly: str,
         operator_name: str,
         operator_nvr: str,
+        release_data: Optional[dict] = None,
     ) -> str:
         """Create one Snapshot + Release for one operator's related images and wait for it.
 
@@ -1623,6 +1655,8 @@ class BundleStageReleaseRelatedImagesCli:
             },
             "spec": {"releasePlan": release_plan_name, "snapshot": snapshot_name},
         }
+        if release_data:
+            release_obj["spec"]["data"] = release_data
         created_release = await konflux_client._create(release_obj)
         release_name = created_release.metadata.name
         release_url = konflux_client.resource_url(created_release)
@@ -1661,7 +1695,7 @@ class BundleStageReleaseRelatedImagesCli:
     "--stage-release-plan",
     metavar="NAME",
     default=None,
-    help="Override the auto-resolved Konflux ReleasePlan name.",
+    help="Override the auto-resolved Konflux ReleasePlan and use its configured tags.",
 )
 @click.option(
     '--dry-run', default=False, is_flag=True, help='Do not create Snapshots/Releases, only print what would be done.'

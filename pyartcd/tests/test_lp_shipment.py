@@ -40,14 +40,63 @@ YAML = new_roundtrip_yaml_handler()
 
 
 @pytest.mark.parametrize(
-    ("incoming", "blocked"),
+    ("incoming", "blocked", "policy", "existing_version"),
     [
-        ("mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9", True),
-        ("mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9", False),
-        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", False),
+        ("mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9", True, 'nvr', '5.0.0'),
+        ("mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9", False, 'nvr', '5.0.0'),
+        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", False, 'nvr', '5.0.0'),
+        (
+            "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9",
+            False,
+            'timestamp',
+            '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.6-202611060443.p2.g113ec7d.assembly.stream.el9",
+            False,
+            'timestamp',
+            '5.0.6',
+        ),
+        ("mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9", True, 'nvr', '5.0.6'),
+        (
+            "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9",
+            True,
+            'timestamp',
+            '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9",
+            False,
+            'timestamp',
+            '5.0.0',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9_6",
+            False,
+            'timestamp',
+            '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9_6",
+            True,
+            'timestamp',
+            '5.0.6',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611070018.p2.g113ec7d.assembly.stream.el9",
+            False,
+            'timestamp',
+            '5.0',
+        ),
+        (
+            "mce-backplane-operator-container-5.0.0-202611040018.p2.g113ec7d.assembly.stream.el9",
+            True,
+            'timestamp',
+            'v5.0',
+        ),
     ],
 )
-def test_refresh_reuse_rejects_older_operator_build(incoming, blocked):
+def test_refresh_reuse_rejects_older_operator_build(incoming, blocked, policy, existing_version):
     """A replayed refresh cannot replace a newer operator in the existing image shipment."""
     with TemporaryDirectory() as directory:
         path = Path(directory, "shipment/multicluster-engine/mce-5.0/mce-5-0/prod/5.0.0.image.yaml")
@@ -58,7 +107,7 @@ def test_refresh_reuse_rejects_older_operator_build(incoming, blocked):
             "    fbc: false\n"
             "  snapshot:\n"
             "    nvrs:\n"
-            "      - mce-backplane-operator-container-5.0.0-202611060443.p2.g113ec7d.assembly.stream.el9\n"
+            f"      - mce-backplane-operator-container-{existing_version}-202611060443.p2.g113ec7d.assembly.stream.el9\n"
         )
         repo = MagicMock(spec=GitRepository)
         repo._directory = Path(directory)
@@ -67,7 +116,9 @@ def test_refresh_reuse_rejects_older_operator_build(incoming, blocked):
         mr.web_url = "https://gitlab.example/mr/1141"
         mr.changes.return_value = {"changes": [{"new_path": str(path.relative_to(directory))}]}
 
-        operation = validate_fbc_refresh_provenance(repo, mr, "multicluster-engine", "mce-5.0", "5.0.0", [incoming])
+        operation = validate_fbc_refresh_provenance(
+            repo, mr, "multicluster-engine", "mce-5.0", "5.0.0", [incoming], image_build_ordering=policy
+        )
         if blocked:
             with pytest.raises(ValueError, match="older than the one in shipment MR"):
                 asyncio.run(operation)

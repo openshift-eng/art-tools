@@ -41,6 +41,7 @@ from doozerlib.exceptions import ParentRebaseFailedError
 from doozerlib.image import ImageMetadata, extract_builder_info_from_pullspec
 from doozerlib.lockfile import ArtifactLockfileGenerator, RPMLockfileGenerator
 from doozerlib.lockfile_prototype.constants import LockfileBackend
+from doozerlib.olm.art_yaml import render_art_yaml
 from doozerlib.record_logger import RecordLogger
 from doozerlib.repos import Repos
 from doozerlib.runtime import Runtime
@@ -313,7 +314,7 @@ class KonfluxRebaser:
 
         # Determine if parent images contain private fixes
         downstream_parents: list[str] | None = None
-        parent_members: list = []
+        parent_members_by_stage: dict[int, ImageMetadata] = {}
         if "from" in metadata.config:
             # If this image is FROM another group member, we need to wait on that group
             # member to determine if there is a private fix in it.
@@ -324,7 +325,7 @@ class KonfluxRebaser:
             ]
             if failed_parents:
                 raise ParentRebaseFailedError(metadata.distgit_key, failed_parents)
-            downstream_parents, parent_private_fix = await self._resolve_parents(metadata, dfp)
+            downstream_parents, parent_private_fix, parent_members_by_stage = await self._resolve_parents(metadata, dfp)
             # If any of the parent images are private, this image is private
             if parent_private_fix:
                 private_fix = True
@@ -363,7 +364,7 @@ class KonfluxRebaser:
             release,
             downstream_parents,
             force_yum_updates,
-            parent_members=parent_members,
+            parent_members_by_stage=parent_members_by_stage,
         )
         metadata.private_fix = private_fix
 
@@ -525,7 +526,8 @@ class KonfluxRebaser:
         This method handles multi-stage Dockerfiles where some FROM directives may reference
         earlier build stages (e.g., "FROM build") rather than external base images.
         Stage references are preserved as-is, while external base images are resolved
-        according to the metadata configuration.
+        according to the metadata configuration. Return the resolved pullspecs,
+        private-fix flag, and loaded member metadata indexed by Dockerfile stage.
         """
         # Detect which FROM directives are stage references vs external base images
         is_stage_ref = self._identify_stage_references(dfp)
@@ -567,6 +569,8 @@ class KonfluxRebaser:
 
         # Build final parent list: resolved images for base pulls, original stage names for references
         downstream_parents = []
+        parent_members_by_stage: dict[int, ImageMetadata] = {}
+        loaded_members = metadata.get_parent_members()
         resolved_idx = 0
         for i, is_ref in enumerate(is_stage_ref):
             if is_ref:
@@ -575,6 +579,9 @@ class KonfluxRebaser:
             else:
                 # This is an actual base image - use the resolved pullspec
                 downstream_parents.append(mapped_images[resolved_idx][0])
+                member_name = parents[resolved_idx].get("member")
+                if member_name and (member := loaded_members.get(member_name)) is not None:
+                    parent_members_by_stage[i] = member
                 resolved_idx += 1
 
         if self._allows_cross_platform(metadata):
@@ -594,7 +601,7 @@ class KonfluxRebaser:
                     downstream_parents[i] = await self._pin_parent_to_platform(downstream_parents[i], platform)
 
         private_fix = any(private_fix for _, private_fix in mapped_images)
-        return downstream_parents, private_fix
+        return downstream_parents, private_fix, parent_members_by_stage
 
     async def _registry_pullspec_status(self, pullspec: str) -> tuple[bool, str]:
         """Probe the registry for a pullspec.
@@ -1174,7 +1181,7 @@ class KonfluxRebaser:
         release: str,
         downstream_parents: list[str] | None,
         force_yum_updates: bool,
-        parent_members: list | None = None,
+        parent_members_by_stage: dict[int, ImageMetadata] | None = None,
     ):
         with exectools.Dir(dest_dir):
             await self._generate_repo_conf(metadata, dest_dir, self._runtime.repos)
@@ -1201,7 +1208,7 @@ class KonfluxRebaser:
 
             # Generate lockfile after Dockerfile update so --containerfile
             # sees the rebased FROM lines with resolved ART pullspecs
-            await self._write_rpms_lock_file(metadata, dest_dir, downstream_parents, parent_members)
+            await self._write_rpms_lock_file(metadata, dest_dir, downstream_parents, parent_members_by_stage)
 
             if (
                 metadata.is_lockfile_generation_enabled()
@@ -1226,7 +1233,7 @@ class KonfluxRebaser:
         metadata: ImageMetadata,
         dest_dir: Path,
         downstream_parents: list[str] | None = None,
-        parent_members: list | None = None,
+        parent_members_by_stage: dict[int, ImageMetadata] | None = None,
     ):
         if not metadata.is_lockfile_generation_enabled():
             self._logger.debug(f"RPM lockfile generation is disabled for {metadata.distgit_key}")
@@ -1236,7 +1243,7 @@ class KonfluxRebaser:
         self._logger.info(f"Generating RPM lockfile for {metadata.distgit_key} (backend={backend_str})")
 
         if backend_str == LockfileBackend.RPM_LOCKFILE_PROTOTYPE.value:
-            await self._write_rpms_lock_file_prototype(metadata, dest_dir, downstream_parents, parent_members)
+            await self._write_rpms_lock_file_prototype(metadata, dest_dir, downstream_parents, parent_members_by_stage)
         else:
             await self.rpm_lockfile_generator.generate_lockfile(metadata, dest_dir)
 
@@ -1245,23 +1252,23 @@ class KonfluxRebaser:
         metadata: ImageMetadata,
         dest_dir: Path,
         downstream_parents: list[str] | None = None,
-        parent_members: list | None = None,
+        parent_members_by_stage: dict[int, ImageMetadata] | None = None,
     ):
         from doozerlib.lockfile_prototype.rebaser_hooks import generate_lockfile
 
-        if parent_members and self.variant is BuildVariant.OKD:
-            parent_members = [
-                parent
-                for parent in parent_members
-                if parent is not None and not parent.config.content.source.okd_alignment.resolve_as.stream
-            ]
+        if parent_members_by_stage and self.variant is BuildVariant.OKD:
+            parent_members_by_stage = {
+                stage: parent
+                for stage, parent in parent_members_by_stage.items()
+                if not parent.config.content.source.okd_alignment.resolve_as.stream
+            }
         self._shared_dnf_cache = await generate_lockfile(
             metadata,
             dest_dir,
             repos=self._runtime.repos,
             base_dir=self._base_dir,
             downstream_parents=downstream_parents,
-            parent_members=parent_members,
+            parent_members_by_stage=parent_members_by_stage,
             working_dir=Path(self._runtime.working_dir),
             shared_dnf_cache=self._shared_dnf_cache,
             shared_digest_cache=self._shared_digest_cache,
@@ -2906,21 +2913,6 @@ class KonfluxRebaser:
             (e.g., _replace_external_image_refs for processing 'external-images'),
             or None if art.yaml doesn't exist.
         """
-        if version.startswith('v'):
-            version = version[1:]  # strip off leading v
-
-        x, y, z = version.split('.')[0:3]
-        date_time = release.split('.')[0]  # Extract datestamp (YYYYMMDDHHMM[SS])
-
-        replace_args = {
-            'MAJOR': x,
-            'MINOR': y,
-            'SUBMINOR': z,
-            'RELEASE': release,
-            'DATE_TIME': date_time,
-            'FULL_VER': '{}-{}'.format(version, date_time),
-        }
-
         manifests_dir, _, _ = self._get_bundle_paths(csv_config)
         manifests_base = os.path.join(dest_dir, manifests_dir)
         art_yaml = os.path.join(manifests_base, 'art.yaml')
@@ -2932,8 +2924,13 @@ class KonfluxRebaser:
             art_yaml_str = art_file.read()
 
         try:
-            art_yaml_str = art_yaml_str.format(**replace_args)
-            art_yaml_data = yaml.full_load(art_yaml_str)
+            art_yaml_data = render_art_yaml(
+                art_yaml_str,
+                version,
+                release,
+                csv_config.get('art_yaml_overrides', []),
+                group_config=self._runtime.group_config,
+            )
         except Exception as ex:  # exception is low level, need to pull out the details and rethrow
             raise IOError('Error processing art.yaml!\n{}\n\n{}'.format(str(ex), art_yaml_str))
 

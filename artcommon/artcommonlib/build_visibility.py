@@ -133,8 +133,26 @@ def get_konflux_nvr_visibility(nvr: str) -> BuildVisibility:
     raise ValueError(f"Cannot determine Konflux visibility for {nvr!r}: found {flags!r}")
 
 
+def bundle_matches_stream_visibility(
+    bundle_nvr: str, operator_nvr: str, operand_nvrs: list[str], visibility: BuildVisibility
+) -> bool:
+    """Match stream bundle and input visibility independently of their image repository.
+
+    Named assemblies may explicitly pin private inputs in otherwise public bundles;
+    callers must only apply this policy to stream selection.
+    """
+    try:
+        if get_konflux_nvr_visibility(bundle_nvr) is not visibility:
+            return False
+        inputs = [operator_nvr, *(nvr for nvr in operand_nvrs if nvr != "external")]
+        has_private_input = BuildVisibility.PRIVATE in {get_konflux_nvr_visibility(nvr) for nvr in inputs}
+    except ValueError:
+        return False
+    return has_private_input == (visibility is BuildVisibility.PRIVATE)
+
+
 def is_private_fix_pullspec(pullspec: str | None) -> bool:
-    """Recognize artifacts in the dedicated private bundle and FBC image repository."""
+    """Recognize FBCs in the dedicated private catalog image repository."""
     return bool(
         pullspec
         and pullspec.removeprefix("docker://").startswith(

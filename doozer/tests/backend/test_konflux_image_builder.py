@@ -1,9 +1,10 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import RHCOS_IMAGE_REPO
@@ -29,6 +30,14 @@ from parameterized import parameterized
 
 class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        firestore_patcher = patch('artcommonlib.firestore._get_client')
+        self.firestore_client = firestore_patcher.start().return_value
+        self.addCleanup(firestore_patcher.stop)
+
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 
@@ -65,6 +74,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.konflux_db = MagicMock()
 
         metadata.runtime.konflux_db.get_latest_build = AsyncMock(return_value=None)
+        metadata.runtime.group_config.get.side_effect = lambda key, default=None: default
         metadata.runtime.group_config.software_lifecycle.phase = "release"
         metadata.config.konflux.get.return_value = False
         metadata.for_release = True
@@ -93,6 +103,73 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         report.finish_checks.assert_awaited_once()
         self.assertTrue(metadata.build_event.is_set())
+
+    @parameterized.expand([('base', True, False), ('embargoed_base', True, True), ('ordinary', False, False)])
+    async def test_declares_required_release_before_building(self, _name, base, embargoed):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = base
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+            patch.object(self.builder, '_parse_dockerfile', return_value=('uuid', 'image', '1.0', 'release')),
+            patch('doozerlib.backend.konflux_image_builder.is_release_embargoed', return_value=embargoed),
+            patch.object(
+                self.builder, '_get_successful_image_build_by_nvr', side_effect=ValueError('stop preparation')
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, 'stop preparation'):
+                await self.builder.build(metadata)
+        effective = report.configure_checks.await_args.args[0]
+        self.assertEqual(report.configure_checks.await_args_list[0].kwargs['release_required'], None if base else False)
+        self.assertEqual(any(check['kind'] == 'release' for check in effective), base and not embargoed)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], base and not embargoed)
+        report.observe.assert_not_awaited()
+
+    @parameterized.expand([('public', '1.p2', True), ('embargoed', '1.p3', False)])
+    async def test_release_applicability_survives_missing_uuid_tag(self, _name, release, required):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        (dest_dir / 'Dockerfile').write_text(f'FROM scratch\nLABEL release="{release}"\n')
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+        ):
+            with self.assertRaisesRegex(ValueError, '__doozer_uuid_tag'):
+                await self.builder.build(metadata)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], required)
+        self.assertEqual(
+            any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]), required
+        )
+
+    async def test_source_failure_leaves_release_requirement_unknown(self):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch(
+                'doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir',
+                new=AsyncMock(side_effect=IOError('source unavailable')),
+            ),
+        ):
+            with self.assertRaisesRegex(IOError, 'source unavailable'):
+                await self.builder.build(metadata)
+        self.assertIsNone(report.configure_checks.await_args.kwargs['release_required'])
+        self.assertFalse(any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]))
 
     @patch.dict("os.environ", {"RHCOS_QUAY_AUTH_FILE": "/tmp/rhcos-auth.json"}, clear=False)
     def test_registry_auth_file_for_image_uses_rhcos_credentials_only_for_rhcos_repo(self):
@@ -1535,8 +1612,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure_kw.get("release_pipeline", ""), "")
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
 
-    async def test_trigger_base_image_release_failure_preserves_pipeline_url(self):
-        """Test base image release failure preserves release_pipeline URL when available."""
+    @parameterized.expand(
+        [
+            ("failed_release", "failed-release", "releases/failed-release", "Managed release pipeline failed"),
+            ("snapshot_fallback", "", "snapshots/test-snapshot", "Failed to create the Konflux release"),
+        ]
+    )
+    async def test_trigger_base_image_release_failure_preserves_tracking_url(
+        self, _case, release_name, tracking_path, failure_reason
+    ):
+        """Keep the release or snapshot tracking URL in the build record and component report."""
         metadata = self._metadata()
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
@@ -1568,15 +1653,23 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         # Create a failed release result with release_pipeline but no released_pullspec
         from doozerlib.backend.base_image_handler import BaseImageReleaseResult
 
+        tracking_url = f"https://example.com/{tracking_path}"
         failed_result = BaseImageReleaseResult(
-            release_name="failed-release",
+            release_name=release_name,
             snapshot_name="test-snapshot",
             nvr="test-nvr",
-            release_pipeline="https://example.com/failed-release",
+            release_pipeline=tracking_url,
             released_pullspec="",  # Empty indicates failure
+            failure_reason=failure_reason,
         )
+        report = create_autospec(ComponentReport, instance=True)
+        report_release = AsyncMock()
+        report.check_callback.return_value = report_release
+        reporter = MagicMock()
+        reporter.component.return_value = report
 
         with (
+            patch("doozerlib.backend.konflux_image_builder.get_reporter", return_value=reporter),
             patch(
                 "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
                 new=AsyncMock(return_value=build_repo),
@@ -1613,8 +1706,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         failure_call_args = mock_update_db.await_args_list[1][0]
         self.assertEqual(failure_call_args[3], KonfluxBuildOutcome.RELEASE_ERROR)
         failure_kw = mock_update_db.await_args_list[1].kwargs
-        self.assertEqual(failure_kw.get("release_pipeline"), "https://example.com/failed-release")
+        self.assertEqual(failure_kw.get("release_pipeline"), tracking_url)
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
+        report.check_callback.assert_any_call('release', blocking=True)
+        self.assertEqual(
+            report_release.await_args_list,
+            [
+                call('Release', 'Running'),
+                call('Release', 'Failed', url=tracking_url, reason=failure_reason),
+            ],
+        )
 
     async def test_non_base_image_skips_release_trigger(self):
         """Test that non-base images skip the release trigger logic entirely."""
@@ -2321,6 +2422,120 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                         await self.builder.build(metadata)
                 self.assertEqual(record_logger.add_record.call_args.args[0], expected)
 
+    @parameterized.expand(
+        [
+            ('migration', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True),
+            ('auto_stays_strict', 'logging-6.5', 'nvr', '6.5.0', '202612051611', False, False),
+            ('older_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False),
+            ('cannot_bypass', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', True, False),
+            ('equal_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612041611', False, False),
+            ('nonzero_patch', 'logging-6.5', 'timestamp', '6.5.7', '202612051611', False, False),
+            ('ocp_excluded', 'openshift-6.5', 'timestamp', '6.5.0', '202612051611', False, False),
+            ('first_build', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True, False),
+            ('first_build_wrong_version', 'logging-6.5', 'timestamp', '6.5.6', '202612051611', False, False, False),
+            (
+                'minor_suffix_migration',
+                'logging-6.5',
+                'timestamp',
+                '6.5.0',
+                '202612051611',
+                False,
+                True,
+                True,
+                'el9_6',
+            ),
+            ('minor_suffix_stale', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False, True, 'el9_6'),
+        ]
+    )
+    async def test_fixed_lp_version_ordering(
+        self, _, group, policy, version, timestamp, ignore, accepted, has_previous=True, previous_suffix='el9'
+    ):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = group
+        metadata.runtime.group_config = Model(
+            {'version': 'auto', 'image_build_ordering': policy, 'ignore_incorrect_nvr': ignore}
+        )
+        metadata.config.ignore_incorrect_nvr = ignore
+        metadata.get_latest_build.return_value = (
+            MagicMock(nvr=f'test-component-6.5.6-202612041611.p2.{previous_suffix}') if has_previous else None
+        )
+        metadata.runtime.konflux_db.get_latest_build.return_value = metadata.get_latest_build.return_value
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', version, f'{timestamp}.p2.el9'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted) as parents,
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+            if not accepted:
+                parents.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ('pinned', '202612051611', False),
+            ('pinned', '202612071611', True),
+            ('time_basis', '202612051611', False),
+            ('time_basis', '202612071611', True),
+            ('outside_cache', '202610051611', False),
+            ('outside_cache', '202610071611', True),
+        ]
+    )
+    async def test_timestamp_ordering_reuses_standard_lookup(self, selection, timestamp, accepted):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = 'logging-6.5'
+        metadata.runtime.assembly = '6.5.7'
+        metadata.runtime.assembly_basis_event = '2026-12-04T23:00:00Z' if selection == 'time_basis' else None
+        metadata.config['is'] = {'nvr': 'test-component-6.5.6-202612041611.p2.el9'}
+        metadata.runtime.group_config = Model({'version': 'auto', 'image_build_ordering': 'timestamp'})
+        metadata.get_latest_build.return_value = MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9')
+        # Assembly content selection must not replace the standard LP stream
+        # lookup, which retains its cache and bounded history fallback.
+        baseline = '202610061611' if selection == 'outside_cache' else '202612061611'
+        metadata.runtime.konflux_db.get_latest_build.return_value = MagicMock(
+            nvr=f'test-component-6.5.5-{baseline}.p2.el9'
+        )
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', '6.5.0', f'{timestamp}.p2.el9_6'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted),
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+        metadata.get_latest_build.assert_not_awaited()
+        metadata.runtime.konflux_db.get_latest_build.assert_awaited_once_with(
+            name=metadata.distgit_key,
+            group='logging-6.5',
+            el_target='el9',
+            engine=Engine.KONFLUX,
+            artifact_type=ArtifactType.IMAGE,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
+        )
+
     async def test_build_skips_nvr_ordering_check_when_ignore_incorrect_nvr_set(self):
         """When ignore_incorrect_nvr is set in assembly config, a lower NVR should be accepted."""
         metadata = self._metadata()
@@ -2967,6 +3182,53 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(package_nvrs, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
         self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
 
+    async def test_packages_without_purls_ignored(self):
+        """Contextualized SBOM entries without PURLs do not prevent RPM extraction."""
+        for references in (
+            {},
+            {"externalRefs": []},
+            {
+                "externalRefs": [
+                    {
+                        "referenceCategory": "SECURITY",
+                        "referenceType": "cpe23Type",
+                        "referenceLocator": "cpe:2.3:a:example:builder:1:*:*:*:*:*:*:*",
+                    }
+                ]
+            },
+        ):
+            with self.subTest(references=references):
+                sbom = self._make_spdx_sbom(
+                    [
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/libacl@2.3.1-4.el9?arch=x86_64&upstream=acl-2.3.1-4.el9.src.rpm",
+                            name="libacl",
+                        ),
+                        {
+                            "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                            "name": "golang-builder-intermediate",
+                            "downloadLocation": "NOASSERTION",
+                            "filesAnalyzed": False,
+                            **references,
+                        },
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/bash@5.1.8-9.el9?arch=x86_64&repository_id=baseos",
+                            name="bash",
+                        ),
+                    ]
+                )
+
+                with patch("doozerlib.backend.konflux_image_builder.exectools.cmd_gather_async") as mock_cmd:
+                    import json
+
+                    mock_cmd.return_value = (0, json.dumps(sbom), "")
+                    package_nvrs, source_rpms = await KonfluxImageBuilder.get_installed_packages(
+                        "quay.io/test/image@sha256:abc", ["x86_64"]
+                    )
+
+                self.assertEqual(package_nvrs, {"libacl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+                self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+
     async def test_gpg_pubkey_filtered_out(self):
         """gpg-pubkey pseudo-packages should be skipped."""
         sbom = self._make_spdx_sbom(
@@ -3023,6 +3285,10 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         """An SBOM with no RPMs should raise ChildProcessError."""
         sbom = self._make_spdx_sbom(
             [
+                {
+                    "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                    "name": "golang-builder-intermediate",
+                },
                 self._make_rpm_package(
                     "pkg:npm/%40npmcli/agent@2.2.2",
                     name="@npmcli/agent",
@@ -3276,3 +3542,54 @@ class TestResolveSourcePackageNvrs(unittest.TestCase):
         self.assertIn("bash-5.1.8-9.el9", result)
         self.assertIn("kernel-4.18.0-372.el8", result)
         self.assertNotIn("kernel-core-4.18.0-372.el8", result)
+
+
+class TestTaskRunFirestore(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        bq_patcher = patch('doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient')
+        self.bq = bq_patcher.start().return_value.client.insert_rows_json
+        self.addCleanup(bq_patcher.stop)
+        client_patcher = patch('artcommonlib.firestore._get_client')
+        self.client = client_patcher.start().return_value
+        self.addCleanup(client_patcher.stop)
+        self.insert = self.client['art-builds-firestore']['taskruns'].insert_many
+        self.rows = [
+            {'record_id': 'parent', 'task_run_uid': name, 'capture_time': '2026-12-04T10:00:00Z'}
+            for name in ('task-1', 'task-2')
+        ]
+
+    def test_mirrors_only_after_bigquery_accepts_rows(self):
+        events = []
+        self.bq.side_effect = lambda *args, **kwargs: events.append('bigquery') or []
+        self.insert.side_effect = lambda *args, **kwargs: events.append('firestore')
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.assertEqual(events, ['bigquery', 'firestore'])
+        self.assertEqual(len(self.insert.call_args.args[0]), 2)
+
+    def test_bigquery_exception_prevents_firestore_write(self):
+        self.bq.side_effect = RuntimeError('BigQuery unavailable')
+        with self.assertRaises(RuntimeError):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_partial_bigquery_failure_only_mirrors_accepted_rows(self):
+        self.bq.return_value = [{'index': 1, 'errors': [{'reason': 'invalid'}]}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        docs = self.insert.call_args.args[0]
+        self.assertEqual([doc['task_run_uid'] for doc in docs], ['task-1'])
+
+    def test_no_firestore_write_when_bigquery_rejects_all_rows(self):
+        self.bq.return_value = [{'index': 0}, {'index': 1}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_firestore_failure_does_not_fail_taskrun_insert(self):
+        self.bq.return_value = []
+        self.insert.side_effect = TimeoutError('Firestore unavailable')
+        with self.assertLogs('artcommonlib.firestore', level='WARNING'):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.bq.assert_called_once()

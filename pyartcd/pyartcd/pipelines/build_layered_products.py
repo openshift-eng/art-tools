@@ -10,6 +10,7 @@ import yaml
 from artcommonlib import exectools
 from artcommonlib.build_priority import load_build_priority_policy
 from artcommonlib.build_visibility import get_konflux_nvr_visibility, is_nvr_embargoed
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.product_catalog import get_kubeconfig_env_vars
 from artcommonlib.util import (
@@ -120,6 +121,26 @@ class BuildLayeredProductsPipeline:
 
         try:
             records = record_log.get('image_build_konflux', [])
+            if not self.runtime.dry_run and tekton.is_tekton_context():
+                has_operator = any(record.get('has_olm_bundle') == '1' for record in records)
+                # Only a complete, explicit image selection can prove an operand-only build.
+                requested = {name.strip() for name in self.image_list.split(',') if name.strip()}
+                only_operands = (
+                    self.image_build_strategy == BuildStrategy.ONLY
+                    and requested
+                    and requested <= {record.get('name') for record in records}
+                    and all(
+                        record.get('has_olm_bundle') == '0'
+                        and record.get('status') == '0'
+                        and record.get('nvrs') not in (None, '', 'n/a')
+                        for record in records
+                    )
+                )
+                if has_operator or only_operands:
+                    tekton.annotate_current_pipelinerun(
+                        {"art.openshift.io/has-olm-operators": "true" if has_operator else "false"}
+                    )
+
             operator_nvrs = []
             for record in records:
                 if record['has_olm_bundle'] == '1' and record['status'] == '0' and record.get('nvrs', None):
@@ -229,6 +250,10 @@ class BuildLayeredProductsPipeline:
                 raise ValueError(f"No version found in group config for {self.group}")
 
         self.version = resolve_build_version(self.group, self.version)
+        if get_image_build_ordering(self.group, group_config) == 'timestamp':
+            expected_version = resolve_build_version(self.group, 'auto')
+            if self.version != expected_version:
+                raise ValueError(f'timestamp ordering requires image version {expected_version}; got {self.version}')
         self._logger.info(f"Using build version {self.version}")
         if product == 'openshift_agent_installer':
             await self._configure_installer_payload(group_config)

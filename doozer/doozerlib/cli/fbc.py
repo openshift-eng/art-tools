@@ -10,7 +10,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
-from artcommonlib.build_visibility import BuildVisibility, get_konflux_nvr_visibility, is_private_fix_pullspec
+from artcommonlib.build_visibility import (
+    BuildVisibility,
+    bundle_matches_stream_visibility,
+    get_konflux_nvr_visibility,
+    is_private_fix_pullspec,
+)
 from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE, KONFLUX_PRIVATE_FBC_REPO
 from artcommonlib.github_auth import require_private_github_repository
 from artcommonlib.konflux.konflux_build_record import (
@@ -617,7 +622,14 @@ class FbcRebaseAndBuildCli:
             (
                 build
                 async for build in self._db_for_bundles.search_builds_by_fields(where=where)
-                if is_private_fix_pullspec(build.image_pullspec) == self.private_fixes
+                if exact_nvr
+                or self.runtime.assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr,
+                    build.operator_nvr,
+                    build.operand_nvrs,
+                    BuildVisibility.PRIVATE if self.private_fixes else BuildVisibility.PUBLIC,
+                )
             ),
             None,
         )
@@ -626,7 +638,7 @@ class FbcRebaseAndBuildCli:
                 raise IOError(f"Bundle build not found for {operator_build.name}. Please build the bundle first.")
             return None
         assert isinstance(bundle_build, KonfluxBundleBuildRecord)
-        if exact_nvr:
+        if exact_nvr and self.runtime.assembly == "stream":
             expected_visibility = BuildVisibility.PRIVATE if self.private_fixes else BuildVisibility.PUBLIC
             if get_konflux_nvr_visibility(bundle_build.nvr) is not expected_visibility:
                 raise ValueError(f"Bundle {bundle_build.nvr} has the wrong visibility")
@@ -742,7 +754,7 @@ class FbcRebaseAndBuildCli:
                     'catalog.Dockerfile',
                 )
                 labels = DockerfileParser(str(dockerfile)).labels
-                if is_private_fix_pullspec(labels.get("com.redhat.art.bundle.pullspec")):
+                if labels.get("com.redhat.art.private-fixes") == "true":
                     raise ValueError("Cannot build private fixes source for a standard catalog")
                 nvr = labels.get('com.redhat.art.nvr')
                 if not nvr:

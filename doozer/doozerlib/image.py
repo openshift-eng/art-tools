@@ -119,6 +119,10 @@ class ImageMetadata(Metadata):
         process_dependents: Optional[bool] = True,
     ):
         super(ImageMetadata, self).__init__('image', runtime, data_obj, commitish, prevent_cloning=prevent_cloning)
+        # OKD scan and rebase must hash the same assembly-adjusted metadata,
+        # before source resolution and rebase apply their runtime overrides.
+        if runtime.variant == BuildVariant.OKD:
+            self._okd_config_for_digest = deepcopy(self.config.primitive())
         self.required = self.config.get('required', False)
         self.parent = None
         self.children = []  # list of ImageMetadata which use this image as a parent.
@@ -733,6 +737,8 @@ class ImageMetadata(Metadata):
                 return False
 
     def calculate_config_digest(self, group_config, streams):
+        """Fingerprint declared metadata for OKD and the current configuration for OCP."""
+        is_okd = self.runtime.variant == BuildVariant.OKD
         ignore_keys = [
             "owners",
             "okd",
@@ -747,7 +753,13 @@ class ImageMetadata(Metadata):
         # references with self.config, and the `del p[seg]` loop below would
         # corrupt the original config by deleting keys from shared dicts.
         # See: https://redhat.atlassian.net/browse/ART-24592
-        image_config: Dict[str, Any] = deepcopy(self.config.primitive())
+        if is_okd:
+            image_config: Dict[str, Any] = deepcopy(self._okd_config_for_digest)
+            # OKD overrides are build inputs even though they have not been
+            # merged into the declared configuration used for this digest.
+            ignore_keys.remove('okd')
+        else:
+            image_config = deepcopy(self.config.primitive())
 
         # If there is a konflux stanza in the image config, merge it with the main config
         if 'konflux' in image_config:
@@ -775,6 +787,9 @@ class ImageMetadata(Metadata):
         }
 
         repos = set(image_config.get("enabled_repos", []) + image_config.get("non_shipping_repos", []))
+        okd_config = image_config.get('okd', {})
+        if is_okd:
+            repos.update(okd_config.get('enabled_repos', []) + okd_config.get('non_shipping_repos', []))
         if repos:
             # Use runtime.repos which handles both old-style and new-style configurations
             message["repos"] = {repo: self.runtime.repos[repo].to_dict() for repo in repos}
@@ -784,6 +799,13 @@ class ImageMetadata(Metadata):
         referred_streams = {builder.get("stream") for builder in builders if builder.get("stream")}
         if from_stream:
             referred_streams.add(from_stream)
+        if is_okd:
+            okd_from = okd_config.get('from', {})
+            referred_streams.update(
+                builder['stream'] for builder in okd_from.get('builder', []) if builder.get('stream')
+            )
+            if okd_from.get('stream'):
+                referred_streams.add(okd_from['stream'])
         if referred_streams:
             message["streams"] = {
                 stream: self.runtime.resolve_stream(stream).get('image') for stream in referred_streams
@@ -1084,6 +1106,25 @@ class ImageMetadata(Metadata):
                 self.logger.warning(f"Parent member {member_name} not loaded for {self.distgit_key}")
             parent_members[member_name] = member
         return parent_members
+
+    def get_okd_config(self) -> Model:
+        """
+        Return image configuration with OKD overrides applied for rebase and build.
+
+        Clear OCP repositories before merging and replace an explicit OKD parent
+        configuration in full, so OCP builder or member references cannot leak in.
+        """
+        base_config = self.config.primitive()
+        base_config['enabled_repos'] = []
+        if self.config.okd is Missing:
+            return Model(base_config)
+
+        self.logger.info('Merging OKD configuration into image configuration for %s', self.distgit_key)
+        okd_config = self.config.okd.primitive()
+        merged_config = deep_merge(base_config, okd_config)
+        if 'from' in okd_config:
+            merged_config['from'] = okd_config['from']
+        return Model(merged_config)
 
     def is_cachi2_enabled(self):
         """

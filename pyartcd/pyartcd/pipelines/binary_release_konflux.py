@@ -127,12 +127,10 @@ class BinaryReleaseKonfluxPipeline:
         self.shipment_kind = shipment_kind
         self.aggregate = aggregate
         self.build_only = build_only
-        if build_only and not aggregate:
-            raise ValueError("--build-only requires --aggregate")
         if aggregate and (not self.aggregation_profile or len(nvrs) != 1):
             raise ValueError(f"--aggregate requires group {', '.join(AGGREGATION_PROFILES)} and exactly one source NVR")
-        if aggregate and not build_only and (shipment_kind is not None or release_plan_key is not None):
-            raise ValueError("--aggregate cannot use --shipment-kind or --release-plan-key without --build-only")
+        if aggregate and not build_only and (shipment_kind not in (None, "binaries") or release_plan_key is not None):
+            raise ValueError("--aggregate cannot use --shipment-kind other than binaries or --release-plan-key")
         if shipment_kind is not None and shipment_kind not in SUPPORTED_SHIPMENT_KINDS:
             raise ValueError(
                 f"Unsupported --shipment-kind {shipment_kind!r}; supported: {', '.join(SUPPORTED_SHIPMENT_KINDS)}"
@@ -887,7 +885,7 @@ class BinaryReleaseKonfluxPipeline:
             if self.build_only:
                 self.logger.info("--build-only: not creating a shipment for %s", aggregate_nvr)
                 return
-            self.nvrs = self.nvrs + [aggregate_nvr]
+            self.nvrs = [aggregate_nvr] if self.shipment_kind == "binaries" else self.nvrs + [aggregate_nvr]
 
         snapshots_by_kind = {}
         for base_kind, kind_nvrs in self._group_nvrs_by_shipment_kind().items():
@@ -911,6 +909,10 @@ class BinaryReleaseKonfluxPipeline:
 
         if self.aggregation_profile and not self.aggregate and len(snapshots_by_kind) > 1:
             await self.verify_reused_aggregate(snapshots_by_kind["image"][1], snapshots_by_kind["binaries"][1])
+
+        if self.build_only:
+            self.logger.info("--build-only: verified selected builds; not creating a shipment")
+            return
 
         if self.create_mr:
             await self.setup_shipment_repo()
@@ -988,7 +990,11 @@ class BinaryReleaseKonfluxPipeline:
     'Required for single-kind oc-mirror releases and openshift-* groups, e.g. image, binaries or binaries-dev-preview.',
 )
 @click.option('--aggregate', is_flag=True, help='Aggregate the four architectures of one oc-mirror-2.0 source NVR.')
-@click.option('--build-only', is_flag=True, help='With --aggregate, build and verify without creating a shipment.')
+@click.option(
+    '--build-only',
+    is_flag=True,
+    help='Verify selected builds without creating a shipment. With --aggregate, build and verify the binaries image.',
+)
 @pass_runtime
 @click_coroutine
 async def binary_release_konflux(
@@ -1024,8 +1030,10 @@ async def binary_release_konflux(
     and binaries shipment files in one MR. To reuse a successful build, pass both
     the source and aggregate NVRs without --aggregate.
     An image-only or binaries-only oc-mirror release requires --shipment-kind image or binaries.
-    Add --build-only to use an already-published source image and stop after
-    building and verifying the aggregate.
+    Use --aggregate --shipment-kind binaries to build the binaries from a source NVR
+    and prepare only the binaries shipment.
+    Add --build-only to skip shipment creation. With --aggregate, use an already-published
+    source image and stop after building and verifying the aggregate.
     """
     nvrs_list = [nvr.strip() for nvr in nvrs.split(',') if nvr.strip()]
     if not nvrs_list:

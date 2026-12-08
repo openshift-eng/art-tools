@@ -58,8 +58,7 @@ class TestBaseImageHandler(IsolatedAsyncioTestCase):
                 "_create_release_from_snapshot",
                 new=AsyncMock(return_value=("test-release", "https://konflux.example/releases/test-release")),
             ):
-                with patch.object(handler, "_wait_for_release_completion", return_value=True):
-                    result = await handler.snapshot_release(self.default_input)
+                result = await handler.snapshot_release(self.default_input)
 
         self.assertIsNotNone(result)
         self.assertIsInstance(result, BaseImageReleaseResult)
@@ -87,8 +86,7 @@ class TestBaseImageHandler(IsolatedAsyncioTestCase):
                 "_create_release_from_snapshot",
                 new=AsyncMock(return_value=("rel", "https://example.com/releases/rel")),
             ):
-                with patch.object(handler, "_wait_for_release_completion", return_value=True):
-                    await handler.snapshot_release(self.default_input)
+                await handler.snapshot_release(self.default_input)
 
         mock_snap.assert_awaited_once()
         comp = mock_snap.await_args.args[0]
@@ -298,12 +296,25 @@ class TestBaseImageHandler(IsolatedAsyncioTestCase):
     async def test_snapshot_release_failure_preserves_release_pipeline(
         self, mock_kubeconfig, mock_namespace, mock_konflux_client_init
     ):
-        """Test that release_pipeline URL is preserved even when release fails."""
+        """Keep the release URL and managed pipeline failure reason."""
         mock_namespace.return_value = "ocp-art-tenant"
         mock_kubeconfig.return_value = "/path/to/kubeconfig"
-        mock_konflux_client_init.return_value = AsyncMock()
+        mock_client = AsyncMock()
+        mock_client._get.return_value = {
+            "status": {
+                "conditions": [
+                    {"type": "Released", "status": "False", "reason": "Failed", "message": "Release failed"},
+                    {
+                        "type": "ManagedPipelineProcessed",
+                        "status": "False",
+                        "message": "Release processing failed on the managed PipelineRun",
+                    },
+                ]
+            }
+        }
+        mock_konflux_client_init.return_value = mock_client
 
-        handler = BaseImageHandler(self.runtime, dry_run=True)
+        handler = BaseImageHandler(self.runtime)
         self.runtime.image_map = {"test-base": self.metadata}
 
         with patch.object(handler, "_snapshot_from_component", new=AsyncMock(return_value="test-snapshot")):
@@ -312,8 +323,7 @@ class TestBaseImageHandler(IsolatedAsyncioTestCase):
                 "_create_release_from_snapshot",
                 new=AsyncMock(return_value=("failed-release", "https://konflux.example/releases/failed-release")),
             ):
-                with patch.object(handler, "_wait_for_release_completion", return_value=False):
-                    result = await handler.snapshot_release(self.default_input)
+                result = await handler.snapshot_release(self.default_input)
 
         # Should return a result with release_pipeline but empty released_pullspec
         self.assertIsNotNone(result)
@@ -322,6 +332,7 @@ class TestBaseImageHandler(IsolatedAsyncioTestCase):
         self.assertEqual(result.snapshot_name, "test-snapshot")
         self.assertEqual(result.release_pipeline, "https://konflux.example/releases/failed-release")
         self.assertEqual(result.released_pullspec, "")  # Empty on failure
+        self.assertEqual(result.failure_reason, "Release processing failed on the managed PipelineRun")
 
     @patch("doozerlib.backend.base_image_handler.KonfluxClient.from_kubeconfig")
     @patch("doozerlib.backend.base_image_handler.resolve_konflux_namespace_by_product")

@@ -36,7 +36,7 @@ class RebaseCounterContext(BaseCounterModel):
 
 
 class FailedImageCategories(BaseModel):
-    """Validated failed images grouped by the counter category they should update."""
+    """Validated unsuccessful images grouped by the counter category they should update."""
 
     model_config = ConfigDict(validate_assignment=True)
 
@@ -44,6 +44,7 @@ class FailedImageCategories(BaseModel):
     its: list[str]
     release: list[str]
     post_build: list[str] = Field(default_factory=list)
+    cancelled: list[str] = Field(default_factory=list)
 
 
 class FailedImageCounterContext(BaseCounterModel):

@@ -19,6 +19,7 @@ from artcommonlib import exectools, git_helper
 from artcommonlib import util as artlib_util
 from artcommonlib.assembly import AssemblyTypes, assembly_config_struct, assembly_type
 from artcommonlib.build_visibility import is_private_fix_pullspec
+from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO, KONFLUX_RELEASE_BUILD_PRIORITY
 from artcommonlib.konflux.konflux_build_record import (
     Engine,
@@ -68,6 +69,22 @@ async def get_referenced_images(
 
 LOGGER = logging.getLogger(__name__)
 yaml = opm.yaml
+
+
+async def load_csv_from_bundle(bundle_build: KonfluxBundleBuildRecord, manifests_dir: str) -> dict:
+    """Load the ClusterServiceVersion from the given bundle image's manifests directory."""
+    with TemporaryDirectory(prefix="doozer-") as tmpdir:
+        await util.oc_image_extract_async(
+            bundle_build.image_pullspec,
+            path_specs=[f"{manifests_dir}:{tmpdir}"],
+            registry_config=os.environ.get("QUAY_AUTH_FILE"),
+        )
+        csv_file = next(Path(tmpdir).glob("*.clusterserviceversion.yaml"), None)
+        if not csv_file:
+            raise IOError(f"CSV file not found in bundle {bundle_build.nvr} manifests directory {manifests_dir}")
+        with csv_file.open() as stream:
+            return yaml.load(stream)
+
 
 PRODUCTION_INDEX_PULLSPEC_FORMAT = "registry.redhat.io/redhat/redhat-operator-index:v{major}.{minor}"
 BASE_IMAGE_RHEL9_PULLSPEC_FORMAT = "registry.redhat.io/openshift{major}/ose-operator-registry-rhel9:v{major}.{minor}"
@@ -839,10 +856,10 @@ class KonfluxFbcRebaser:
         :raises ValueError: If version cannot be parsed from bundle name
         """
         # Find the version part (starts with .v followed by semantic version)
-        # Split by '.' and look for the part starting with 'v'
+        # Match the whole marker so names like vault-operator are not parsed as versions.
         parts = bundle_name.split('.')
         for i, part in enumerate(parts):
-            if part.startswith('v') and len(parts) > i + 2:
+            if re.fullmatch(r'v\d+', part) and len(parts) > i + 2:
                 # Extract vX.Y.Z format
                 version_str = '.'.join([part[1:]] + parts[i + 1 : i + 3])  # Remove 'v' prefix
                 try:
@@ -927,23 +944,67 @@ class KonfluxFbcRebaser:
         successor['replaces'] = new_entry['name']
         entries.insert(entries.index(successor), new_entry)
 
+    @classmethod
+    def _should_skip_shared_channel_update(cls, channel: Dict, bundle_name: str, logger: logging.Logger) -> bool:
+        """Keep older-minor patches out of an explicitly opted-in shared channel.
+
+        Only stable-v<major> and stable-<major> are shared channels for this
+        policy. Inspect the graph before skip migration or assembly insertion
+        can mutate it. Same-minor backfills retain the existing rewire checks.
+
+        :param channel: Channel from the target catalog, before any updates
+        :param bundle_name: Incoming bundle CSV name
+        :param logger: Logger for the channel skip decision
+        :return: Whether to leave this channel unchanged
+        :raises IOError: If a shared channel's head or versions are ambiguous
+        """
+        if not re.fullmatch(r'stable-v?\d+', channel['name']) or not channel['entries']:
+            return False
+        superseded = {entry['replaces'] for entry in channel['entries'] if entry.get('replaces')}
+        superseded.update(name for entry in channel['entries'] for name in entry.get('skips', []))
+        heads = [entry['name'] for entry in channel['entries'] if entry['name'] not in superseded]
+        if len(heads) != 1:
+            raise IOError(f"Cannot apply FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY to {channel['name']}: expected one head")
+        head = heads[0]
+        try:
+            incoming_version = cls._extract_version_from_bundle_name(bundle_name)
+            head_version = cls._extract_version_from_bundle_name(head)
+        except ValueError as e:
+            raise IOError(f"Cannot apply FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY to {channel['name']}: {e}") from e
+        if incoming_version.major != head_version.major or incoming_version.minor >= head_version.minor:
+            return False
+        logger.info(
+            "Skipping bundle %s (version %s) in shared channel %s: head %s (version %s) has a newer minor; "
+            "FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY is enabled",
+            bundle_name,
+            incoming_version,
+            channel['name'],
+            head,
+            head_version,
+        )
+        return True
+
     _VERSIONED_CHANNEL_RE = re.compile(r'^(.+)-v?(\d+(?:\.\d+)*)$')
 
     @staticmethod
     def _resolve_default_channel(channel_names: Collection[str], default_channel_name: str) -> str:
-        """Resolve the default channel to the highest versioned channel sharing the same prefix.
+        """Preserve rolling defaults and prevent minor-specific defaults moving backward.
 
         For versioned channels (e.g. stable-6.3, release-v1.8), finds all channels in the catalog
         that share the same prefix and returns the one with the highest semver version.
-        For non-versioned channels (e.g. stable, candidate), returns the input unchanged.
+        Non-versioned channels (e.g. stable, candidate) and stable-[v]<major> rolling
+        channels are returned unchanged. The latter select an update policy, not a
+        lower version of stable-[v]<major>.<minor>. Other versioned families retain
+        their existing highest-version policy, including major-only release-N names.
+        The caller must validate that the result exists in the resulting catalog.
 
         :param channel_names: All channel names present in the catalog for the package.
         :param default_channel_name: The default channel name from the bundle label.
         :return: The channel name with the highest version among same-prefix channels,
-                 or default_channel_name if it is non-versioned.
+                 or the unchanged default for rolling channels.
         """
         match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(default_channel_name)
-        if not match:
+        if not match or re.fullmatch(r'stable-v?\d+', default_channel_name):
             return default_channel_name
 
         prefix = match.group(1)
@@ -951,6 +1012,10 @@ class KonfluxFbcRebaser:
         best_version: Optional[VersionInfo] = None
 
         for name in channel_names:
+            # A rolling major channel is a different policy, including when
+            # its normalized version ties a pinned .0 channel.
+            if re.fullmatch(r'stable-v?\d+', name):
+                continue
             ch_match = KonfluxFbcRebaser._VERSIONED_CHANNEL_RE.match(name)
             if not ch_match or ch_match.group(1) != prefix:
                 continue
@@ -1351,7 +1416,7 @@ class KonfluxFbcRebaser:
         manifests_dir = labels.get("operators.operatorframework.io.bundle.manifests.v1")
         if not manifests_dir:
             raise IOError("Manifests directory not found in bundle image labels")
-        csv = await self._load_csv_from_bundle(bundle_build, manifests_dir)
+        csv = await load_csv_from_bundle(bundle_build, manifests_dir)
         olm_skip_range = csv.get("metadata", {}).get("annotations", {}).get("olm.skipRange", None)
 
         # Load referenced images
@@ -1389,7 +1454,16 @@ class KonfluxFbcRebaser:
         logger.info(f"Get assembly csv info: {assembly_csv_info}")
 
         # Update the catalog
+        skipped_channels = []
+
         def _update_channel(channel: Dict):
+            if (
+                not self.group.startswith('openshift-')
+                and getattr(group_config.vars, 'FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY', False) is True
+                and self._should_skip_shared_channel_update(channel, olm_bundle_name, logger)
+            ):
+                skipped_channels.append(channel['name'])
+                return
             # Update "skips" in the channel
             # FIXME: We try to mimic how `skips` field is updated by the old ET centric process.
             # We should verify if this is correct.
@@ -1578,23 +1652,51 @@ class KonfluxFbcRebaser:
                 catalog_blobs.append(channel)
             _update_channel(channel)
 
+        if skipped_channels and not any(
+            entry['name'] == olm_bundle_name
+            for channel in categorized_catalog_blobs[olm_package]['olm.channel'].values()
+            for entry in channel['entries']
+        ):
+            raise IOError(
+                f"FBC_SHARED_CHANNEL_LATEST_MINOR_ONLY skipped {olm_bundle_name} in {skipped_channels}, "
+                "leaving no channel entry for the bundle. Advertise a minor-specific channel "
+                "to receive this update; refusing to write an unreferenced bundle."
+            )
+
         # Add the assembly bundle blob to the catalog if available
         if assembly_csv_info and assembly_csv_info.bundle_blob:
             assembly_bundle_name = assembly_csv_info.csv_name
             if assembly_bundle_name not in categorized_catalog_blobs[olm_package].setdefault("olm.bundle", {}):
-                logger.info("Adding assembly bundle %s to package %s", assembly_bundle_name, olm_package)
-                categorized_catalog_blobs[olm_package]["olm.bundle"][assembly_bundle_name] = (
-                    assembly_csv_info.bundle_blob
-                )
-                catalog_blobs.append(assembly_csv_info.bundle_blob)
+                if skipped_channels and not any(
+                    entry['name'] == assembly_bundle_name
+                    for channel in categorized_catalog_blobs[olm_package]['olm.channel'].values()
+                    for entry in channel['entries']
+                ):
+                    logger.info(
+                        "Not adding assembly bundle %s: no channel references it after shared-channel skipping",
+                        assembly_bundle_name,
+                    )
+                else:
+                    logger.info("Adding assembly bundle %s to package %s", assembly_bundle_name, olm_package)
+                    categorized_catalog_blobs[olm_package]["olm.bundle"][assembly_bundle_name] = (
+                        assembly_csv_info.bundle_blob
+                    )
+                    catalog_blobs.append(assembly_csv_info.bundle_blob)
 
         # Set default channel
         if default_channel_name:
             package_blob = categorized_catalog_blobs[olm_package]["olm.package"][olm_package]
+            package_channels = categorized_catalog_blobs[olm_package].get("olm.channel", {})
             resolved_default = default_channel_name
             if not self.group.startswith('openshift-'):
-                all_channel_names = list(categorized_catalog_blobs[olm_package].get("olm.channel", {}).keys())
+                all_channel_names = list(package_channels)
                 resolved_default = self._resolve_default_channel(all_channel_names, default_channel_name)
+            if resolved_default not in package_channels:
+                raise ValueError(f"Default channel {resolved_default!r} not found in catalog for package {olm_package}")
+            if not package_channels[resolved_default].get('entries'):
+                raise ValueError(
+                    f"Default channel {resolved_default!r} has no bundles in catalog for package {olm_package}"
+                )
             if package_blob.get("defaultChannel") != resolved_default:
                 logger.info("Setting default channel to %s", resolved_default)
                 package_blob["defaultChannel"] = resolved_default
@@ -1681,6 +1783,7 @@ class KonfluxFbcRebaser:
         nvr = f'{name}-{version}-{release}'
         dfp.labels['com.redhat.art.nvr'] = nvr
         dfp.labels['com.redhat.art.bundle.pullspec'] = bundle_prod_pullspec
+        dfp.labels['com.redhat.art.private-fixes'] = str(self.private_fixes).lower()
         return nvr
 
     @staticmethod
@@ -1780,26 +1883,6 @@ class KonfluxFbcRebaser:
             bundle_build.image_pullspec,
             registry_config=os.environ.get("QUAY_AUTH_FILE"),
         )
-
-    async def _load_csv_from_bundle(self, bundle_build: KonfluxBundleBuildRecord, manifests_dir: str):
-        """Load the CSV from the bundle image manifests directory.
-
-        :param bundle_build: The bundle build record.
-        :param manifests_dir: The directory where the manifests are stored in the bundle image.
-        :return: The loaded CSV as a dictionary.
-        """
-        with TemporaryDirectory(prefix="doozer-") as tmpdir:
-            path_specs = [f"{manifests_dir}:{tmpdir}"]
-            await util.oc_image_extract_async(
-                bundle_build.image_pullspec,
-                path_specs=path_specs,
-                registry_config=os.environ.get("QUAY_AUTH_FILE"),
-            )
-            # Find the CSV file in the extracted manifests directory
-            csv_file = next(Path(tmpdir).glob("*.clusterserviceversion.yaml"), None)
-            if not csv_file:
-                raise IOError(f"CSV file not found in bundle image manifests directory {manifests_dir}")
-            return yaml.load(csv_file.open())
 
     async def _fetch_olm_bundle_blob(self, bundle_build: KonfluxBundleBuildRecord, migrate_level: str):
         """Fetch the olm.bundle blob for the given bundle build.
@@ -2043,6 +2126,10 @@ class KonfluxFbcBuilder:
         }
 
         try:
+            ec_policy = resolve_stage_policy(self.product, build_type='fbc')
+            await report.configure_checks(
+                [{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else []
+            )
             # Clone or load the FBC repository
             repo_dir = self.base_dir.joinpath(metadata.distgit_key)
             build_repo = None
@@ -2125,6 +2212,38 @@ class KonfluxFbcBuilder:
                 pipelinerun_dict = pipelinerun_info.to_dict()
                 succeeded_condition = pipelinerun_info.find_condition('Succeeded')
                 outcome = KonfluxBuildOutcome.extract_from_pipelinerun_succeeded_condition(succeeded_condition)
+                ec_pipeline_url = ''
+
+                if outcome is KonfluxBuildOutcome.SUCCESS and ec_policy:
+                    if self.dry_run:
+                        logger.info("Dry run: Would have verified FBC with Conforma policy %s", ec_policy)
+                    else:
+                        results = pipelinerun_dict.get('status', {}).get('results', [])
+                        image_url = next((r['value'] for r in results if r['name'] == 'IMAGE_URL'), None)
+                        image_digest = next((r['value'] for r in results if r['name'] == 'IMAGE_DIGEST'), None)
+                        if not (image_url and image_digest):
+                            raise ValueError(
+                                f"FBC PipelineRun {pipelinerun_name} has no image URL or digest for Conforma"
+                            )
+
+                        ec_result = await self._konflux_client.verify_enterprise_contract(
+                            namespace=self.konflux_namespace,
+                            application_name=self.get_application_name(self.group),
+                            component_name=self.get_component_name(self.group, metadata.distgit_key),
+                            image_pullspec=f"{image_url.rsplit(':', 1)[0]}@{image_digest}",
+                            source_url=build_repo.https_url,
+                            commit_sha=build_repo.commit_hash,
+                            ec_policy=ec_policy,
+                            logger=logger,
+                            on_check_update=report.check_callback('conforma'),
+                        )
+                        ec_pipeline_url = ec_result.ec_pipeline_url
+                        record["ec_pipeline_url"] = ec_pipeline_url
+                        if ec_result.ec_failed:
+                            outcome = KonfluxBuildOutcome.ITS_ERROR
+                            record["outcome"] = str(outcome)
+                elif outcome is KonfluxBuildOutcome.SUCCESS:
+                    logger.info("Skipping FBC Conforma verification: no FBC policy configured for %s", self.product)
 
                 if self.dry_run:
                     logger.info("Dry run: Would have inserted build record in Konflux DB")
@@ -2136,12 +2255,17 @@ class KonfluxFbcBuilder:
                         outcome,
                         arches,
                         logger=logger,
+                        ec_pipeline_url=ec_pipeline_url,
                     )
 
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
                     error = KonfluxFbcBuildError(
-                        f"Konflux image build for {metadata.distgit_key} failed", pipelinerun_name, pipelinerun_dict
+                        f"Konflux FBC build for {metadata.distgit_key} failed with {outcome}",
+                        pipelinerun_name,
+                        pipelinerun_dict,
                     )
+                    if outcome is KonfluxBuildOutcome.ITS_ERROR:
+                        break
                 else:
                     error = None
                     metadata.build_status = True
@@ -2156,6 +2280,7 @@ class KonfluxFbcBuilder:
             await report.failed(str(exc))
             raise
         finally:
+            await report.finish_checks()
             if self._record_logger:
                 self._record_logger.add_record("build_fbc_konflux", **record)
         return pipelinerun_name, pipelinerun_dict
@@ -2310,6 +2435,7 @@ class KonfluxFbcBuilder:
         outcome: KonfluxBuildOutcome,
         arches: Sequence[str],
         logger: Optional[logging.Logger] = None,
+        ec_pipeline_url: str = '',
     ):
         logger = logger or self._logger.getChild(f"[{metadata.distgit_key}]")
         db = self._db
@@ -2364,10 +2490,11 @@ class KonfluxFbcBuilder:
                 'arches': arches,
                 'build_component': build_component,
                 'build_variant': metadata.runtime.variant,
+                'ec_pipeline_url': ec_pipeline_url,
             }
 
             match outcome:
-                case KonfluxBuildOutcome.SUCCESS:
+                case KonfluxBuildOutcome.SUCCESS | KonfluxBuildOutcome.ITS_ERROR:
                     # results:
                     # - name: IMAGE_URL
                     #   value: quay.io/openshift-release-dev/ocp-v4.0-art-dev-test:ose-network-metrics-daemon-rhel9-v4.18.0-20241001.151532
@@ -2390,12 +2517,12 @@ class KonfluxFbcBuilder:
 
                     build_record_params.update(
                         {
-                            'image_pullspec': f"{image_pullspec.split(':')[0]}@{image_digest}",
+                            'image_pullspec': f"{image_pullspec.rsplit(':', 1)[0]}@{image_digest}",
                             'start_time': datetime.strptime(start_time, '%Y-%m-%dT%H:%M:%SZ').replace(
                                 tzinfo=timezone.utc
                             ),
                             'end_time': datetime.strptime(end_time, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc),
-                            'image_tag': image_pullspec.split(':')[-1],
+                            'image_tag': image_pullspec.rsplit(':', 1)[-1],
                         }
                     )
             status = pipelinerun_dict.get('status', {})

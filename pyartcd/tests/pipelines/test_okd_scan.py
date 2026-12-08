@@ -4,7 +4,6 @@
 Unit tests for okd_scan pipeline.
 """
 
-import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -26,8 +25,13 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         self.runtime.dry_run = True
         self.runtime.working_dir = MagicMock()
         self.runtime.working_dir.__truediv__ = lambda self, x: MagicMock()
+        title_patch = patch('pyartcd.pipelines.okd_scan.util.update_run_title')
+        description_patch = patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value=None)
+        title_patch.start()
+        description_patch.start()
+        self.addCleanup(title_patch.stop)
+        self.addCleanup(description_patch.stop)
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -53,7 +57,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         # Should not trigger any builds
         mock_jenkins.start_okd.assert_not_called()
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -91,7 +94,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['test-image-1', 'test-image-2']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -124,7 +126,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['test-image-1']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=False)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -148,7 +149,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         mock_cmd_gather.assert_not_called()
         mock_jenkins.start_okd.assert_not_called()
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -189,7 +189,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
             build_version='4.21', assembly='stream', image_list=['image-1', 'image-2', 'image-3']
         )
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -222,7 +221,6 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         cmd = cmd_calls[0][0][0]  # First positional argument of first call
         self.assertIn('--variant=okd', cmd)
 
-    @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True)
     @patch('pyartcd.pipelines.okd_scan.jenkins')
     @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async')
@@ -273,6 +271,55 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         arches_in_cmd = [arg for arg in pipeline.doozer_base_command if arg.startswith('--arches=')]
         self.assertEqual(len(arches_in_cmd), 1)
         self.assertEqual(arches_in_cmd[0], f'--arches={",".join(OKD_ARCHES)}')
+
+    @patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async', new_callable=AsyncMock)
+    async def test_okd_scan_does_not_pass_ci_kubeconfig_to_doozer(self, gather):
+        gather.return_value = (0, 'images: []', '')
+        pipeline = OkdScanPipeline(
+            self.runtime,
+            '4.21',
+            'https://github.com/openshift-eng/ocp-build-data',
+            'stream',
+            '',
+            '',
+        )
+
+        await pipeline._scan_sources()
+
+        self.assertFalse(any(arg.startswith('--ci-kubeconfig=') for arg in gather.call_args.args[0]))
+
+    @patch('pyartcd.pipelines.okd_scan.tekton.annotate_current_pipelinerun')
+    @patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value='Changed 1 OKD images')
+    @patch('pyartcd.pipelines.okd_scan.util.update_run_title')
+    @patch('pyartcd.pipelines.okd_scan.jenkins.start_okd')
+    def test_tekton_reports_changes_and_keeps_downstream_jenkins_build(
+        self,
+        start_okd,
+        update_title,
+        _update_description,
+        annotate,
+    ):
+        self.runtime.dry_run = False
+        pipeline = OkdScanPipeline(
+            self.runtime,
+            '4.21',
+            'https://github.com/openshift-eng/ocp-build-data',
+            'stream',
+            '',
+            '',
+        )
+        pipeline.report = {'images': [{'name': 'changed-image', 'changed': True}]}
+
+        pipeline._handle_source_changes()
+
+        update_title.assert_called_once_with(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        _update_description.assert_called_once_with('Changed 1 OKD images<br/>')
+        annotate.assert_called_once_with({'art.openshift.io/scan-summary': 'Changed 1 OKD images'})
+        start_okd.assert_called_once_with(
+            build_version='4.21',
+            assembly='stream',
+            image_list=['changed-image'],
+        )
 
 
 if __name__ == '__main__':

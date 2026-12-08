@@ -24,7 +24,14 @@ class TestAssemblyInspector(IsolatedAsyncioTestCase):
         public_url = "https://example.com/public/component"
         pinned_commit = "a" * 40
         runtime = MagicMock(
-            releases_config=Model({"releases": {"custom": {"assembly": {"type": "custom", "visibility": "private"}}}}),
+            releases_config=Model(
+                {
+                    "releases": {
+                        "custom": {"assembly": {"type": "custom", "visibility": "private"}},
+                        "5.0.4": {"assembly": {"type": "standard"}},
+                    }
+                }
+            ),
             group_config=Model({"public_upstreams": [{"private": private_url, "public": public_url}]}),
         )
         image = MagicMock(distgit_key="component")
@@ -44,7 +51,13 @@ class TestAssemblyInspector(IsolatedAsyncioTestCase):
             ("custom", KonfluxBuildRecordInspector, public_url, pinned_commit, None),
             ("custom", KonfluxBuildRecordInspector, f"{private_url}-other", pinned_commit, "git source"),
             ("custom", KonfluxBuildRecordInspector, private_url, "b" * 40, "git commit"),
-            ("stream", KonfluxBuildRecordInspector, private_url, pinned_commit, "git source"),
+            ("stream", KonfluxBuildRecordInspector, private_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, private_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, "git@example.com:private/component.git", pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, public_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, f"{private_url}-other", pinned_commit, "git source"),
+            ("5.0.4", KonfluxBuildRecordInspector, private_url, "b" * 40, "git commit"),
+            ("5.0.4", BrewBuildRecordInspector, private_url, pinned_commit, "git source"),
             ("custom", BrewBuildRecordInspector, private_url, pinned_commit, "git source"),
         ]
         for assembly, inspector_type, source_url, commit, expected_issue in cases:

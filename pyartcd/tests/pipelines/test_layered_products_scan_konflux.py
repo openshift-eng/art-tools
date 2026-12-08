@@ -1,5 +1,6 @@
 import hashlib
 import os
+import re
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -336,6 +337,29 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
             [BuildVisibility.PUBLIC, BuildVisibility.PRIVATE],
         )
 
+    async def test_private_bundle_discovery_uses_visibility_in_art_images(self):
+        pipeline = self._make_pipeline()
+        operator = KonfluxBuildRecord(name="oadp-operator", nvr="oadp-operator-1.5-1.p2")
+        bundle = KonfluxBundleBuildRecord(
+            version="1.5.1.p3",
+            release="1",
+            operator_nvr=operator.nvr,
+            image_pullspec="quay.io/redhat-user-workloads/ocp-art-tenant/art-images@sha256:private",
+        )
+
+        async def latest(**kwargs):
+            return (
+                bundle
+                if all(
+                    re.search(pattern, getattr(bundle, field)) for field, pattern in kwargs["extra_patterns"].items()
+                )
+                else None
+            )
+
+        db = MagicMock(get_latest_build=AsyncMock(side_effect=latest))
+        self.assertIs(await pipeline.check_bundle_exists(db, operator, BuildVisibility.PRIVATE), bundle)
+        self.assertNotIn("image_pullspec", db.get_latest_build.await_args.kwargs["extra_patterns"])
+
     async def test_stream_replacement_waits_only_for_a_matching_active_attempt(self):
         pipeline = self._make_pipeline()
         operator = KonfluxBuildRecord(name="oadp-operator", nvr="oadp-operator-1.5-1.p2")
@@ -394,6 +418,33 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(pipeline.operators_without_bundles, [])
         self.assertEqual(pipeline.operators_without_fbcs, [])
+
+    async def test_records_operator_applicability_on_tekton_scans(self):
+        self.runtime.dry_run = False
+        for names, expected in ((set(), 'false'), ({'oadp-operator'}, 'true')):
+            pipeline = self._make_pipeline()
+            with (
+                self.subTest(names=names),
+                patch.object(pipeline, 'load_operator_names', new_callable=AsyncMock, return_value=names),
+                patch.object(pipeline, '_init_stage_release_check', new_callable=AsyncMock),
+                patch.object(pipeline, 'get_latest_operator_builds', new_callable=AsyncMock, return_value=[]),
+                patch('pyartcd.tekton.is_tekton_context', return_value=True),
+                patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            ):
+                await pipeline.scan_for_missing_bundles_fbcs()
+                annotate.assert_called_once_with({'art.openshift.io/has-olm-operators': expected})
+
+    async def test_failed_operator_discovery_leaves_applicability_unset(self):
+        self.runtime.dry_run = False
+        pipeline = self._make_pipeline()
+        with (
+            patch.object(pipeline, 'load_operator_names', new_callable=AsyncMock, side_effect=RuntimeError('doozer')),
+            patch('pyartcd.tekton.is_tekton_context', return_value=True),
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            self.assertRaisesRegex(RuntimeError, 'doozer'),
+        ):
+            await pipeline.scan_for_missing_bundles_fbcs()
+        annotate.assert_not_called()
 
     async def test_no_successful_builds_found(self):
         """When operators exist but none have successful builds, nothing is triggered."""
@@ -568,9 +619,13 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
 
     @patch('pyartcd.pipelines.layered_products_scan_konflux.load_group_config', new_callable=AsyncMock)
     async def test_auto_version_from_group_name(self, mock_load_group_config):
-        mock_load_group_config.return_value = {'version': 'auto', 'OCP_TARGET_VERSIONS': ['4.22']}
-        for group in ('acm-5.1', 'mce-5.1'):
-            with self.subTest(group=group):
+        for policy, group in ((policy, group) for policy in ('nvr', 'timestamp') for group in ('acm-5.1', 'mce-5.1')):
+            mock_load_group_config.return_value = {
+                'version': 'auto',
+                'image_build_ordering': policy,
+                'OCP_TARGET_VERSIONS': ['4.22'],
+            }
+            with self.subTest(group=group, policy=policy):
                 pipeline = self._make_pipeline(group=group)
 
                 await pipeline.load_ocp_target_versions()

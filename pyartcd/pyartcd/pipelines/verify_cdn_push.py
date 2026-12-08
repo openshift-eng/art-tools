@@ -4,10 +4,12 @@ import logging
 
 import click
 from artcommonlib import exectools
+from artcommonlib.git_helper import validate_git_remote_url
 
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
+from pyartcd.util import split_build_data_repo_url, validate_build_data_branch
 from pyartcd.verify_common import notify_verify_result, report_verify_job_link
 
 LOGGER = logging.getLogger(__name__)
@@ -24,6 +26,9 @@ class VerifyCdnPushPipeline:
         assembly: str,
         poll_interval: int = DEFAULT_POLL_INTERVAL,
         timeout: int = DEFAULT_TIMEOUT,
+        *,
+        data_path: str = constants.OCP_BUILD_DATA_URL,
+        data_gitref: str = "",
     ):
         if poll_interval <= 0:
             raise ValueError(f"poll_interval must be positive, got {poll_interval}")
@@ -32,8 +37,8 @@ class VerifyCdnPushPipeline:
         self.runtime = runtime
         self.version = version
         self.assembly = assembly
-        self.group = f"openshift-{version}"
-        self.data_path = constants.OCP_BUILD_DATA_URL
+        self.group = f"openshift-{version}@{data_gitref}" if data_gitref else f"openshift-{version}"
+        self.data_path = data_path
         self.poll_interval = poll_interval
         self.timeout = timeout
 
@@ -122,6 +127,9 @@ class VerifyCdnPushPipeline:
     "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
 )
 @click.option("--report-to-mr", is_flag=True, default=False, help="Post this run link to the shipment MR at startup.")
+@click.option(
+    "--build-data-repo-url", help="Build-data repository, optionally as repo@branch. Defaults to the group branch."
+)
 @pass_runtime
 @click_coroutine
 async def verify_cdn_push_cli(
@@ -132,6 +140,7 @@ async def verify_cdn_push_cli(
     timeout: int,
     report_to_slack: bool,
     report_to_mr: bool,
+    build_data_repo_url: str | None = None,
 ):
     """Push advisories to CDN staging and poll until all pushes complete.
 
@@ -142,8 +151,19 @@ async def verify_cdn_push_cli(
     Handles blocking/dependency advisories automatically — advisories that
     depend on others being pushed first are retried on each poll iteration.
     """
+    if build_data_repo_url:
+        validate_git_remote_url(build_data_repo_url)
+        if any(char.isspace() for char in build_data_repo_url):
+            raise click.BadParameter("Build-data URL must not contain whitespace", param_hint="--build-data-repo-url")
+    data_path, data_gitref = split_build_data_repo_url(build_data_repo_url or constants.OCP_BUILD_DATA_URL)
+    try:
+        await validate_build_data_branch(data_path, data_gitref or f"openshift-{version}")
+    except ValueError as exc:
+        raise click.BadParameter(str(exc), param_hint="--build-data-repo-url") from exc
     if report_to_mr:
-        await report_verify_job_link(runtime, version, assembly, job_name="verify-cdn-push")
+        await report_verify_job_link(
+            runtime, version, assembly, job_name="verify-cdn-push", data_path=data_path, data_gitref=data_gitref
+        )
     try:
         pipeline = VerifyCdnPushPipeline(
             runtime=runtime,
@@ -151,6 +171,8 @@ async def verify_cdn_push_cli(
             assembly=assembly,
             poll_interval=poll_interval,
             timeout=timeout,
+            data_path=data_path,
+            data_gitref=data_gitref,
         )
         result = await pipeline.run()
     except Exception:

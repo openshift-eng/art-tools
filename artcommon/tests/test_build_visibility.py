@@ -4,6 +4,7 @@ from unittest import TestCase
 from artcommonlib.build_visibility import (
     KONFLUX_PUBLIC_IMAGE_PATTERNS,
     BuildVisibility,
+    bundle_matches_stream_visibility,
     find_all_pflags_in_release,
     get_all_visibility_suffixes,
     get_build_system,
@@ -16,6 +17,22 @@ from artcommonlib.build_visibility import (
 
 
 class TestBuildVisibility(TestCase):
+    def test_stream_bundle_visibility_includes_operand_provenance(self):
+        operator = "demo-operator-1.0-1.p2"
+        public_operand = "demo-agent-1.0-1.p2"
+        private_operand = "demo-agent-1.0-2.p3"
+        for bundle, operands, visibility, expected in (
+            ("demo-bundle-1.0.1.p2-1", [public_operand, "external"], BuildVisibility.PUBLIC, True),
+            ("demo-bundle-1.0.1.p3-1", [private_operand], BuildVisibility.PRIVATE, True),
+            ("demo-bundle-1.0.1.p3-1", [private_operand], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p2-1", [private_operand], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p3-1", [public_operand], BuildVisibility.PRIVATE, False),
+            ("demo-bundle-1.0.1.p2-1", ["demo-agent-1.0-1"], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p2.p3-1", [private_operand], BuildVisibility.PRIVATE, False),
+        ):
+            with self.subTest(bundle=bundle, operands=operands, visibility=visibility):
+                self.assertEqual(bundle_matches_stream_visibility(bundle, operator, operands, visibility), expected)
+
     def test_public_image_patterns_filter_candidates_before_selecting_latest(self):
         candidates = (
             {"version": "1.2", "release": "6.p3"},

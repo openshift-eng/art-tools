@@ -48,6 +48,75 @@ def build(name='build-1', status='Unknown'):
 
 
 class PipelineReportTests(IsolatedAsyncioTestCase):
+    async def test_direct_no_build_status_clears_current_metadata_but_keeps_history(self):
+        for status in ('Skipped', 'Reused', 'DryRun'):
+            with self.subTest(status=status):
+                reporter = MemoryReporter()
+                report = reporter.component('image', 'operator')
+                await report.configure_checks(
+                    [{'kind': 'release', 'name': 'Release', 'blocking': True}], release_required=True
+                )
+                await report.observe(build(status='True'), Client(), attempt=1)
+                await report.set_status('Failed', blocked_by=['base-rhel9'])
+                later = reporter.component('image', 'operator')
+                await later.set_status(status)
+                entry = reporter.entry()
+                self.assertIsNone(entry['currentAttempt'])
+                self.assertNotIn('blockedBy', entry)
+                self.assertNotIn('releaseRequired', entry)
+                self.assertNotIn('checks', entry)
+                self.assertEqual(entry['pipelineRuns'][0]['status'], 'Succeeded')
+                self.assertTrue(entry['pipelineRuns'][0]['releaseRequired'])
+
+    async def test_release_applicability_is_recorded_per_attempt(self):
+        reporter = MemoryReporter()
+        report = reporter.component('image', 'operator')
+        await report.configure_checks([], release_required=False)
+        await report.observe(build(status='True'), Client(), attempt=1)
+        await report.configure_checks([{'kind': 'release', 'name': 'Release', 'blocking': True}], release_required=True)
+        await report.observe(build('public-retry', 'True'), Client(), attempt=2)
+        entry = reporter.entry()
+        self.assertTrue(entry['releaseRequired'])
+        self.assertEqual([attempt['releaseRequired'] for attempt in entry['pipelineRuns']], [False, True])
+        await reporter.component('image', 'operator').observe(build('public-retry', 'True'), Client(), attempt=2)
+        self.assertTrue(reporter.entry()['pipelineRuns'][1]['releaseRequired'])
+
+    async def test_new_invocation_clears_current_attempt_and_old_parent_blockers(self):
+        reporter = MemoryReporter()
+        report = reporter.component('image', 'operator')
+        await report.set_status('Pending')
+        await report.configure_checks([{'kind': 'release', 'name': 'Release', 'blocking': True}])
+        await report.observe(build(status='True'), Client(), attempt=1)
+        await report.check_callback('release')('Release', 'Failed')
+        self.assertEqual(reporter.entry()['currentAttempt'], 1)
+        await report.set_status('Failed', reason='Parent failed', blocked_by=['base-rhel9'])
+        self.assertEqual(reporter.entry()['blockedBy'], ['base-rhel9'])
+        later = MemoryReporter(reporter.run).component('image', 'operator')
+        await later.set_status('Pending')
+        await later.failed('Preparation failed')
+        self.assertIsNone(reporter.entry()['currentAttempt'])
+        self.assertNotIn('blockedBy', reporter.entry())
+        self.assertNotIn('checks', reporter.entry())
+        self.assertEqual(reporter.entry()['pipelineRuns'][0]['checks'][0]['status'], 'Failed')
+        self.assertEqual(reporter.entry()['pipelineRuns'][0]['status'], 'Succeeded')
+        await later.observe(build('retry', 'Unknown'), Client(), attempt=1)
+        self.assertEqual(reporter.entry()['currentAttempt'], 2)
+
+    async def test_declared_release_waits_for_build_and_stays_with_each_retry(self):
+        reporter = MemoryReporter()
+        report = reporter.component('image', 'base-rhel9')
+        await report.configure_checks([{'kind': 'release', 'name': 'Release', 'blocking': True}])
+        await report.observe(build(status='False'), Client(), attempt=1)
+        self.assertEqual(reporter.entry(name='base-rhel9')['checks'][0]['status'], 'Skipped')
+        await report.observe(build('retry', 'True'), Client(), attempt=2)
+        self.assertEqual(reporter.entry(name='base-rhel9')['checks'][0]['status'], 'Pending')
+        await report.check_callback('release')('Release', 'Succeeded', url='https://konflux.example/release')
+        entry = reporter.entry(name='base-rhel9')
+        self.assertEqual(entry['currentAttempt'], 2)
+        self.assertEqual(
+            [attempt['checks'][0]['status'] for attempt in entry['pipelineRuns']], ['Skipped', 'Succeeded']
+        )
+
     async def test_checks_preserve_build_success_and_attempt_history(self):
         reporter = MemoryReporter()
         report = reporter.component('image', 'operator')
@@ -77,6 +146,29 @@ class PipelineReportTests(IsolatedAsyncioTestCase):
         await report.finish_checks()
         self.assertEqual(reporter.entry()['checks'][0]['status'], 'Running')
         self.assertEqual(reporter.entry()['status'], 'Succeeded')
+
+    async def test_release_checks_added_after_build_are_bound_to_their_attempt(self):
+        reporter = MemoryReporter()
+        report = reporter.component('image', 'operator')
+        await report.observe(build(status='True'), Client(), attempt=1)
+        first = report.check_callback('release', blocking=True)
+        await first('Release', 'Running')
+        await first('Release', 'Failed', url='https://konflux.example/release-1', reason='Release failed')
+        await report.observe(build('retry', 'True'), Client(), attempt=2)
+        await report.check_callback('release', blocking=True)(
+            'Release', 'Succeeded', url='https://konflux.example/release-2'
+        )
+        await first('Release', 'Failed', url='https://konflux.example/release-1', reason='Late failure detail')
+
+        entry = reporter.entry()
+        self.assertEqual(entry['status'], 'Succeeded')
+        self.assertEqual(entry['checks'][0]['status'], 'Succeeded')
+        self.assertEqual(entry['checks'][0]['url'], 'https://konflux.example/release-2')
+        first_attempt, second_attempt = entry['pipelineRuns']
+        self.assertEqual([first_attempt['status'], second_attempt['status']], ['Succeeded', 'Succeeded'])
+        self.assertEqual(first_attempt['checks'][0]['status'], 'Failed')
+        self.assertEqual(first_attempt['checks'][0]['reason'], 'Late failure detail')
+        self.assertTrue(first_attempt['checks'][0]['blocking'])
 
     async def test_failed_build_skips_checks_and_retry_starts_fresh(self):
         reporter = MemoryReporter()

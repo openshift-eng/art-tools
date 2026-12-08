@@ -10,12 +10,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, cast
 
-from artcommonlib import bigquery, exectools
+from artcommonlib import bigquery, exectools, firestore
 from artcommonlib import constants as artlib_constants
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.build_priority import BuildPriorityPolicy
 from artcommonlib.build_visibility import is_release_embargoed
+from artcommonlib.image_version import (
+    compare_image_nvr,
+    get_image_build_ordering,
+    image_build_target,
+    validate_timestamp_nvr,
+)
 from artcommonlib.konflux.konflux_build_record import (
     ArtifactType,
     Engine,
@@ -26,7 +32,7 @@ from artcommonlib.model import Missing
 from artcommonlib.oc_image_info import oc_image_info__cached_async
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.release_util import SoftwareLifecyclePhase, isolate_el_version_in_release, split_el_suffix_in_release
-from artcommonlib.rpm_utils import compare_nvr, parse_nvr
+from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import fetch_slsa_attestation, get_konflux_data
 from artcommonlib.variants import BuildVariant
 from dockerfile_parse import DockerfileParser
@@ -206,7 +212,9 @@ class KonfluxImageBuilder:
                     }
                     for name in self._config.integration_test_scenarios
                 )
-            await report.configure_checks(checks)
+            release_candidate = metadata.should_trigger_base_image_release()
+            release_required = None if release_candidate else False
+            await report.configure_checks(checks, release_required=release_required)
             if dest_dir.exists():
                 # Load exiting build source repository
                 build_repo = await BuildRepo.from_local_dir(dest_dir, logger)
@@ -234,9 +242,26 @@ class KonfluxImageBuilder:
                 build_repo = BuildRepo(url=source.url, branch=dest_branch, local_dir=dest_dir, logger=logger)
                 await build_repo.ensure_source()
 
+            # Resolve release applicability before validating other required Dockerfile fields.
+            release_label = (
+                DockerfileParser(str(df_path)).labels.get('release')
+                if release_candidate and df_path.is_file()
+                else None
+            )
+            if release_label:
+                release_required = not is_release_embargoed(release_label, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
+
             # Parse Dockerfile
             uuid_tag, component_name, version, release = self._parse_dockerfile(metadata.distgit_key, df_path)
             nvr = f"{component_name}-{version}-{release}"
+            if release_candidate and release_required is None:
+                release_required = not is_release_embargoed(release, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
 
             # get_latest_build() is assembly-aware and, for assemblies with a basis event,
             # intentionally resolves to the stream build at the basis event. That behavior is
@@ -252,12 +277,26 @@ class KonfluxImageBuilder:
                     "To rebuild, please do another rebase to get a newer NVR"
                 )
 
-            # Sanity check to ensure we're not rebuilding an existing or older NVR
-            latest_build = await metadata.get_latest_build(
-                engine=Engine.KONFLUX.value,
-                outcome=KonfluxBuildOutcome.SUCCESS,
-                exclude_large_columns=True,
-            )
+            image_build_ordering = get_image_build_ordering(metadata.runtime.group, metadata.runtime.group_config)
+            if image_build_ordering == 'timestamp':
+                validate_timestamp_nvr(parse_nvr(nvr), metadata.runtime.group)
+                # Reuse the standard cache and windowed lookup. Assembly content
+                # pins do not restrict the LP stream ordering check.
+                latest_build = await metadata.runtime.konflux_db.get_latest_build(
+                    name=metadata.distgit_key,
+                    group=metadata.runtime.group,
+                    el_target=image_build_target(release),
+                    engine=Engine.KONFLUX,
+                    artifact_type=ArtifactType.IMAGE,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
+            else:
+                latest_build = await metadata.get_latest_build(
+                    engine=Engine.KONFLUX.value,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
             if latest_build:
                 # Parse both NVRs and normalize versions to 3 segments so that
                 # "v4.20" and "v4.20.0" compare as equal (microshift-bootc transition)
@@ -272,10 +311,17 @@ class KonfluxImageBuilder:
                 # openshift-golang-builder-container component.
                 # compare_nvr returns: 1 if target > latest, 0 if equal, -1 if target < latest
                 ignore_name = metadata.runtime.assembly == "test" or metadata.is_golang_builder()
-                if compare_nvr(target_nvr_dict, latest_nvr_dict, ignore_name=ignore_name) <= 0:
+                ordering = compare_image_nvr(
+                    target_nvr_dict,
+                    latest_nvr_dict,
+                    group=metadata.runtime.group,
+                    image_build_ordering=image_build_ordering,
+                    ignore_name=ignore_name,
+                )
+                if ordering <= 0:
                     ignore_incorrect_nvr = (
                         metadata.config.ignore_incorrect_nvr or metadata.runtime.group_config.ignore_incorrect_nvr
-                    )
+                    ) and image_build_ordering != 'timestamp'
                     if ignore_incorrect_nvr:
                         logger.warning(
                             "NVR validation skipped for %s: target NVR %s is not greater than "
@@ -304,9 +350,9 @@ class KonfluxImageBuilder:
                 if parent_member is not None and not parent_member.build_status
             ]
             if failed_parents:
-                raise IOError(
-                    f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
-                )
+                reason = f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
+                await report.set_status('Failed', reason=reason, blocked_by=failed_parents)
+                raise IOError(reason)
 
             # Start the build
             logger.info("Starting Konflux image build for %s...", metadata.distgit_key)
@@ -519,15 +565,25 @@ class KonfluxImageBuilder:
                         and not is_release_embargoed(release, 'konflux')
                         and definitive_image_pullspec is not None
                     ):
+                        report_release = report.check_callback('release', blocking=True)
+                        await report_release('Release', 'Running')
                         release_result = await self._trigger_base_image_release(
                             metadata, nvr, definitive_image_pullspec, build_repo
                         )
                         # Success is indicated by having a released_pullspec (empty on failure)
                         release_succeeded = release_result and release_result.released_pullspec
                         if release_succeeded:
+                            await report_release('Release', 'Succeeded', url=release_result.release_pipeline)
                             logger.info("Base image release succeeded for %s, persisting build record", nvr)
                             record["release_pipeline"] = release_result.release_pipeline
                         else:
+                            await report_release(
+                                'Release',
+                                'Failed',
+                                url=release_result.release_pipeline if release_result else '',
+                                reason=(release_result.failure_reason if release_result else '')
+                                or 'Base image release did not complete',
+                            )
                             logger.error(
                                 "Base image release failed for %s, persisting build record as %s",
                                 nvr,
@@ -1129,8 +1185,9 @@ class KonfluxImageBuilder:
             package_nvrs = set()
 
             for x in sbom_contents["packages"]:
+                # Contextualized SBOMs may include intermediate images without external references.
                 purl_string = next(
-                    (ref["referenceLocator"] for ref in x["externalRefs"] if ref["referenceType"] == "purl"), ""
+                    (ref["referenceLocator"] for ref in x.get("externalRefs", []) if ref["referenceType"] == "purl"), ""
                 )
 
                 # https://github.com/package-url/packageurl-python does not support purl schemes other than "pkg"
@@ -1472,12 +1529,17 @@ class KonfluxImageBuilder:
     def _insert_taskrun_rows(rows: List[Dict]) -> None:
         taskrun_db_client = bigquery.BigQueryClient()
         taskrun_db_client.bind(artlib_constants.TASKRUN_TABLE_ID)
-        taskrun_db_client.client.insert_rows_json(
+        errors = taskrun_db_client.client.insert_rows_json(
             taskrun_db_client.table_ref,
             rows,
             retry=DEFAULT_RETRY.with_timeout(TASKRUN_INSERT_TIMEOUT_SECONDS),
             timeout=TASKRUN_INSERT_TIMEOUT_SECONDS,
         )
+        if errors:
+            failed_indices = {error['index'] for error in errors}
+            LOGGER.warning('BigQuery rejected %s TaskRun rows; skipping their Firestore copies', len(failed_indices))
+            rows = [row for index, row in enumerate(rows) if index not in failed_indices]
+        firestore.mirror_records(artlib_constants.TASKRUN_TABLE_ID, rows)
 
     @staticmethod
     def build_taskrun_records(

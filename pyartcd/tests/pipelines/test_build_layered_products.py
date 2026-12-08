@@ -115,6 +115,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 "count:ec-failure:konflux:oadp-1.4:oadp-operator",
                 "count:release-failure:konflux:oadp-1.4:oadp-operator",
                 "count:post-build-failure:konflux:oadp-1.4:oadp-operator",
+                "count:plr-cancellation:konflux:oadp-1.4:oadp-operator",
+                "count:plr-cancellation:konflux:oadp-1.4:oadp-velero",
             },
         )
         mock_increment.assert_awaited_once_with(
@@ -128,7 +130,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
     @patch("pyartcd.pipelines.build_layered_products.increment_fail_counter", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.build_layered_products.reset_fail_counter", new_callable=AsyncMock)
     async def test_update_build_fail_counters_categorizes_failure_types(self, mock_reset, mock_increment):
-        """Layered-product counters use separate build, ITS, and release categories."""
+        """Layered-product counters keep PLR cancellations separate from failures."""
         record_log_path = Path(self.runtime.doozer_working, "record.log")
         record_log_path.write_text(
             "\n".join(
@@ -137,6 +139,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                     "image_build_konflux|name=build-failure|status=-1|outcome=build_error|build_pipeline_url=http://build/1",
                     "image_build_konflux|name=its-failure|status=-1|outcome=its_error|ec_pipeline_url=http://its/1",
                     "image_build_konflux|name=release-failure|status=-1|outcome=release_error|release_pipeline=http://release/1",
+                    "image_build_konflux|name=cancelled|status=-1|outcome=cancelled|build_pipeline_url=http://build/cancelled",
                 ]
             )
             + "\n"
@@ -144,7 +147,19 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
 
         await self.pipeline.update_build_fail_counters(BuildVariant.OADP)
 
-        self.assertEqual(len(mock_reset.await_args_list), 4)
+        self.assertEqual(
+            {call.args[0] for call in mock_reset.await_args_list},
+            {
+                "count:build-failure:konflux:oadp-1.4:successful",
+                "count:ec-failure:konflux:oadp-1.4:successful",
+                "count:release-failure:konflux:oadp-1.4:successful",
+                "count:post-build-failure:konflux:oadp-1.4:successful",
+                "count:plr-cancellation:konflux:oadp-1.4:successful",
+                "count:plr-cancellation:konflux:oadp-1.4:build-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:its-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:release-failure",
+            },
+        )
         increment_calls = {call.args[0]: call for call in mock_increment.await_args_list}
         self.assertEqual(
             set(increment_calls),
@@ -152,6 +167,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 "count:build-failure:konflux:oadp-1.4:build-failure",
                 "count:ec-failure:konflux:oadp-1.4:its-failure",
                 "count:release-failure:konflux:oadp-1.4:release-failure",
+                "count:plr-cancellation:konflux:oadp-1.4:cancelled",
             },
         )
         self.assertEqual(
@@ -160,6 +176,10 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertEqual(
             increment_calls["count:release-failure:konflux:oadp-1.4:release-failure"].kwargs["pipeline_url"],
             "http://release/1",
+        )
+        self.assertEqual(
+            increment_calls["count:plr-cancellation:konflux:oadp-1.4:cancelled"].kwargs["pipeline_url"],
+            "http://build/cancelled",
         )
 
     @patch("pyartcd.pipelines.build_layered_products.increment_fail_counter", new_callable=AsyncMock)
@@ -695,6 +715,31 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             lines.append(f'image_build_konflux|name={name}|has_olm_bundle=1|status=0|nvrs={nvr}\n')
         record_log_path.write_text(''.join(lines))
 
+    def test_records_operand_only_build_when_every_requested_image_is_accounted_for(self):
+        self.pipeline.skip_bundle_build = False
+        self.pipeline.image_list = 'operand-a,operand-b'
+        operand = {'name': 'operand-a', 'has_olm_bundle': '0', 'status': '0', 'nvrs': 'operand-a-1-1'}
+        other_operand = dict(operand, name='operand-b', nvrs='operand-b-1-1')
+        with (
+            patch.object(self.pipeline, 'parse_record_log') as parse,
+            patch('pyartcd.tekton.is_tekton_context', return_value=True),
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+            patch('pyartcd.tekton.start_pipeline_run') as start,
+        ):
+            for records in ([], [operand], [operand, dict(other_operand, status='-1')]):
+                with self.subTest(records=records):
+                    parse.return_value = {'image_build_konflux': records}
+                    self.pipeline.trigger_bundle_build()
+                    annotate.assert_not_called()
+            parse.return_value = {'image_build_konflux': [operand, other_operand]}
+            self.pipeline.trigger_bundle_build()
+            annotate.assert_called_once_with({'art.openshift.io/has-olm-operators': 'false'})
+            self.pipeline.skip_bundle_build = True
+            annotate.reset_mock()
+            self.pipeline.trigger_bundle_build()
+            annotate.assert_not_called()
+        start.assert_not_called()
+
     def test_tekton_bundle_trigger_uses_generic_olm_pipeline(self):
         self.pipeline.group = 'quay-3.16'
         self.pipeline.skip_bundle_build = False
@@ -818,6 +863,14 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             ('openshift-4.22', None, {'version': 'auto'}, 'ocp', '4.22.0'),
             ('acm-5.1', '5.1.2', {'version': 'auto'}, 'ocp', '5.1.2'),
             ('acm-5.1', 'auto', {'version': '5.1.2'}, 'ocp', '5.1.0'),
+            (
+                'logging-6.5',
+                None,
+                {'version': 'auto', 'image_build_ordering': 'timestamp', 'product': 'openshift-logging'},
+                'openshift-logging',
+                '6.5.0',
+            ),
+            ('acm-5.1', '5.1.0', {'version': 'auto', 'image_build_ordering': 'timestamp'}, 'ocp', '5.1.0'),
         ]
         for group, version, config, expected_product, expected_version in cases:
             with self.subTest(group=group, version=version, config=config):
@@ -833,6 +886,20 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 self.assertEqual(self.pipeline.version, expected_version)
                 mock_build.assert_awaited_once_with(expected_product, KONFLUX_DEFAULT_IMAGE_REPO)
                 mock_trigger.assert_called_once()
+
+    async def test_timestamp_ordering_rejects_conflicting_override_before_rebase(self):
+        self.pipeline.group = 'logging-6.5'
+        self.pipeline.version = '6.5.6'
+        with (
+            patch(
+                'pyartcd.pipelines.build_layered_products.load_group_config',
+                return_value={'version': 'auto', 'image_build_ordering': 'timestamp'},
+            ),
+            patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock) as build,
+            self.assertRaisesRegex(ValueError, 'timestamp ordering requires image version 6.5.0'),
+        ):
+            await self.pipeline.run()
+        build.assert_not_awaited()
 
     async def test_run_auto_version_keeps_zero_patch_for_z_stream_assembly(self):
         self.pipeline.group = 'mce-5.1'
@@ -988,6 +1055,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 'count:ec-failure:konflux:oadp-1.4:ok',
                 'count:release-failure:konflux:oadp-1.4:ok',
                 'count:post-build-failure:konflux:oadp-1.4:ok',
+                'count:plr-cancellation:konflux:oadp-1.4:ok',
+                'count:plr-cancellation:konflux:oadp-1.4:build-fail',
             ],
         )
         mock_increment.assert_awaited_once_with(

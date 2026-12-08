@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import click
+from artcommonlib.constants import CDN_PUSH_ADVISORY_TYPES
 
 from elliottlib import constants
 from elliottlib.cli.common import cli, click_coroutine
@@ -19,7 +20,6 @@ LOGGER = logging.getLogger(__name__)
 PUSH_STATUS_COMPLETE = "COMPLETE"
 PUSH_STATUS_FAILED = "FAILED"
 
-CDN_PUSH_ADVISORY_TYPES = ("rpm", "rhcos")
 CDN_STAGE_TARGETS = ("cdn_stage", "cdn_docker_stage")
 
 

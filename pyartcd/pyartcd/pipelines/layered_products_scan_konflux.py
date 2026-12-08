@@ -16,6 +16,7 @@ from artcommonlib.build_visibility import (
     get_visibility_suffix,
 )
 from artcommonlib.constants import KONFLUX_DEFAULT_FBC_REPO, KONFLUX_PRIVATE_FBC_REPO
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -233,6 +234,17 @@ class LayeredProductsScanPipeline:
             self.logger.info('Could not determine version for group %s; skipping bundle/FBC scan', self.group)
             return
 
+        operator_names = await self.load_operator_names()
+        self.logger.info('Found %d operators in group %s', len(operator_names), self.group)
+        if not self.runtime.dry_run and tekton.is_tekton_context():
+            tekton.annotate_current_pipelinerun(
+                {"art.openshift.io/has-olm-operators": "true" if operator_names else "false"}
+            )
+
+        if not operator_names:
+            self.logger.info('No operators found in group %s; skipping bundle/FBC scan', self.group)
+            return
+
         # Initialize Konflux DB clients
         operator_db = KonfluxDb()
         operator_db.bind(KonfluxBuildRecord)
@@ -242,13 +254,6 @@ class LayeredProductsScanPipeline:
 
         fbc_db = KonfluxDb()
         fbc_db.bind(KonfluxFbcBuildRecord)
-
-        operator_names = await self.load_operator_names()
-        self.logger.info('Found %d operators in group %s', len(operator_names), self.group)
-
-        if not operator_names:
-            self.logger.info('No operators found in group %s; skipping bundle/FBC scan', self.group)
-            return
 
         # FBCs must only reference bundles that already reached the stage registry
         await self._init_stage_release_check()
@@ -377,6 +382,7 @@ class LayeredProductsScanPipeline:
             )
 
             self.private_fixes_enabled = bool(private_fixes_git_repo(self.group, self.assembly, group_config))
+            get_image_build_ordering(self.group, group_config)
             cfg_version = group_config.get('version')
             if cfg_version:
                 self.version = resolve_build_version(self.group, str(cfg_version))
@@ -632,8 +638,6 @@ class LayeredProductsScanPipeline:
             patterns = {"operator_nvr": f"^{re.escape(operator.nvr)}$", "version": rf"\.{suffix}(?:\.|$)"}
 
         success_patterns = dict(patterns)
-        if visibility is BuildVisibility.PRIVATE:
-            success_patterns["image_pullspec"] = rf"^{re.escape(KONFLUX_PRIVATE_FBC_REPO)}[:@]"
         # Check for successful bundle
         bundle = await bundle_db.get_latest_build(
             name=bundle_name,

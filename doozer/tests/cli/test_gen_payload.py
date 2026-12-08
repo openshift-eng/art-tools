@@ -1580,6 +1580,42 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         permitted, report = gpcli.summarize_issue_permits(ai)
         self.assertTrue(permitted)
 
+    def test_standard_private_source_still_requires_embargo_permit_and_ack(self) -> None:
+        """
+        Recognizing a configured private source does not authorize embargoed content.
+        """
+        issue = AssemblyIssue("Private source build", "component", AssemblyIssueCode.EMBARGOED_CONTENT)
+        for permit, ack in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(permit=permit, ack=ack):
+                runtime = MagicMock(
+                    assembly="5.0.4",
+                    assembly_type=AssemblyTypes.STANDARD,
+                    group_config=Model({}),
+                    releases_config=Model(
+                        {
+                            "releases": {
+                                "5.0.4": {
+                                    "assembly": {
+                                        "type": "standard",
+                                        "permits": [{"code": "EMBARGOED_CONTENT", "component": "component"}]
+                                        if permit
+                                        else [],
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                )
+                inspector = AssemblyInspector(runtime)
+                gpcli = rgp_cli.GenPayloadCli(runtime=runtime, embargo_permit_ack=ack)
+                gpcli.assembly_issues = [issue]
+                if permit and not ack:
+                    with self.assertRaisesRegex(IOError, "--embargo-permit-ack"):
+                        gpcli.summarize_issue_permits(inspector)
+                else:
+                    permitted, _ = gpcli.summarize_issue_permits(inspector)
+                    self.assertEqual(permitted, permit and ack)
+
     def test_assess_assembly_viability(self):
         gpcli = rgp_cli.GenPayloadCli(
             apply=True, apply_multi_arch=True, runtime=MagicMock(assembly_type=AssemblyTypes.STREAM)

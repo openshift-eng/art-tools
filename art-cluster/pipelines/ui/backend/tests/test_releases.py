@@ -1,6 +1,8 @@
 import base64
 import os
 import unittest
+from datetime import datetime, timedelta, timezone
+from time import monotonic
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -9,6 +11,8 @@ from pipeline_ui import app as api
 from pipeline_ui import gitlab_read, releases
 from pipeline_ui.cluster import UpstreamError
 from pipeline_ui.gitlab_read import GitLabReader, GitLabReadError
+from pipeline_ui.health_cache import HealthCache
+from pipeline_ui.release_cache import GITLAB_KEY, SharedReleaseCache
 
 NS = "art-acm-tenant"
 OWNERS = {"acm-5.0": {NS}}
@@ -200,6 +204,112 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         linked = next(item for item in result if item.get('mr'))
         self.assertEqual([r['uid'] for r in linked['preparation']['attempts']], [run['uid']])
         self.assertEqual(next(item for item in result if not item.get('mr'))['namespace'], 'other-tenant')
+
+
+class CachedReleaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.other = "art-other-tenant"
+        self.can_read_other = True
+        self.can_read_runs = True
+        self.now = datetime.now(timezone.utc)
+        self.old = (self.now - timedelta(days=14)).isoformat()
+        self.run = {
+            **releases.preparation_run(raw_run()),
+            "created": (self.now - timedelta(days=100)).isoformat(),
+        }
+        self.store = SharedReleaseCache((NS, self.other, GITLAB_KEY), MagicMock())
+        self.store.read = AsyncMock(side_effect=self.read)
+        self.store.request = AsyncMock(return_value=[])
+        self.gateway = MagicMock()
+        self.gateway.pipeline = AsyncMock(side_effect=self.pipeline)
+        self.gateway.kube_json = AsyncMock(side_effect=self.review)
+        self.gateway.list_records.side_effect = lambda *a, **kw: async_items()
+        self.gateway.list_kube.side_effect = lambda *a, **kw: async_items()
+        self.enterContext(patch.object(api, "NAMESPACES", (NS, self.other)))
+        self.enterContext(patch.object(api.app.state, "release_cache", self.store, create=True))
+        self.enterContext(patch.object(api, "Gateway", return_value=self.gateway))
+        self.gateway.__aenter__.return_value = self.gateway
+        self.enterContext(patch.object(api, "service_token", return_value="service-token"))
+        self.gitlab = self.enterContext(patch.object(api, "GitLabReader"))
+        self.client = await self.enterAsyncContext(
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app),
+                base_url="https://test",
+                headers={"x-forwarded-access-token": "viewer"},
+            )
+        )
+
+    async def pipeline(self, namespace, _name):
+        if namespace == self.other and not self.can_read_other:
+            raise UpstreamError(403, "Denied")
+        group = "acm-5.0" if namespace == NS else "secret-5.0"
+        return {"spec": {"params": [{"name": "group", "default": group}]}}
+
+    async def review(self, _method, _path, **kwargs):
+        return {"status": {"allowed": self.can_read_runs}}
+
+    def shipment(self, iid, state, groups):
+        return {
+            "projectId": 1,
+            "updated": self.old,
+            "mr": {"iid": iid, "state": state},
+            "creator": None,
+            "shipments": [{"group": group, "assembly": "5.0.0"} for group in groups],
+            "ci": None,
+            "testMode": False,
+        }
+
+    async def read(self, keys):
+        cache = HealthCache(keys, None)
+        cache.pending.clear()
+        cached = {
+            NS: [self.run],
+            self.other: [],
+            GITLAB_KEY: {
+                "shipments": [
+                    self.shipment(1, "opened", ["acm-5.0"]),
+                    self.shipment(2, "merged", ["acm-5.0"]),
+                    self.shipment(3, "opened", ["acm-5.0", "secret-5.0"]),
+                ],
+                "truncation": {"all": self.old},
+            },
+        }
+        for key in keys:
+            cache.entries[key] = {
+                "generation": 5,
+                "updatedAt": self.now.isoformat(),
+                "observed": monotonic(),
+                "data": cached[key],
+            }
+        return cache
+
+    async def test_cache_keeps_open_mrs_and_reapplies_viewer_scope_when_access_changes(self):
+        first = await self.client.get("/api/releases?refresh=true")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.headers["cache-control"], "no-store")
+        self.assertEqual({item["mr"]["iid"] for item in first.json()["items"]}, {1, 3})
+        self.assertEqual(first.json()["errors"], [])
+        self.assertEqual(first.json()["observedAt"], self.now.isoformat())
+        self.store.request.assert_awaited_once_with([NS, self.other, GITLAB_KEY], force=True)
+
+        self.can_read_other = False
+        second = await self.client.get("/api/releases?days=30")
+        self.assertEqual(second.json()["supportedNamespaces"], [NS])
+        self.assertEqual([item["mr"]["iid"] for item in second.json()["items"]], [1, 2])
+        self.assertEqual(second.json()["errors"], [releases.DISCOVERY_LIMIT_WARNING])
+        self.assertEqual(second.json()["cache"]["refreshIntervalSeconds"], 60)
+        self.assertEqual(second.json()["cache"]["gitlabGeneration"], 5)
+        self.gitlab.assert_not_called()
+        self.gateway.list_records.assert_not_called()
+        self.gateway.list_kube.assert_not_called()
+
+    async def test_viewer_without_run_access_cannot_read_cached_preparation(self):
+        self.can_read_runs = False
+        self.run["status"] = "Running"
+        response = await self.client.get(f"/api/releases?namespace={NS}")
+        self.assertEqual([item["mr"]["iid"] for item in response.json()["items"]], [1])
+        self.store.read.assert_awaited_once_with([GITLAB_KEY])
+        self.gateway.list_records.assert_called_once()
 
 
 class GitLabTests(unittest.IsolatedAsyncioTestCase):
@@ -476,6 +586,9 @@ class ReleaseAccessTests(unittest.IsolatedAsyncioTestCase):
         self.reader.assert_not_called()
 
     async def test_unconfigured_gitlab_preserves_preparation_and_other_tenants_do_not_query_gitlab(self):
+        recent_run = raw_run()
+        recent_run["metadata"]["creationTimestamp"] = datetime.now(timezone.utc).isoformat()
+        self.gateway.list_kube.side_effect = lambda *a, **kw: async_items([recent_run])
         with patch.object(api, 'service_token', return_value=''):
             response = await self.client.get(f'/api/releases?namespace={NS}')
         self.assertEqual(response.status_code, 200)
