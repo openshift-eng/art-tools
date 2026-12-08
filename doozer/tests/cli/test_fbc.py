@@ -716,6 +716,35 @@ class TestFbcSkipRebase(unittest.IsolatedAsyncioTestCase):
         builder.ensure_source.assert_awaited_once_with(operator_meta, upcycle=True)
         builder.build.assert_not_called()
 
+    async def test_tenant_verification_blocks_historical_success_reuse(self):
+        from doozerlib.backend.artifact_verification import verification_identity
+
+        config = {
+            'url': 'https://gitlab.example.com/art-config.git',
+            'revision': 'a' * 40,
+            'path': 'integration-tests/tenant/verify-artifact.yaml',
+        }
+        self.runtime.product = 'ocp'
+        self.runtime.group_config = Model({'konflux': {'verification_pipeline': config}})
+        self.fbc_cli.force = False
+        operator_meta = mock.Mock(distgit_key='test-operator')
+        bundle_build = self._create_mock_bundle_build('bundle', 'bundle-1-1', 'operator-1-1')
+        record = KonfluxFbcBuildRecord(nvr='fbc-1-1', image_pullspec='image@sha256:old')
+        builder = mock.AsyncMock()
+        with mock.patch.object(self.fbc_cli, '_check_existing_fbc_build', new=mock.AsyncMock(return_value=record)):
+            with self.assertRaisesRegex(ValueError, 'verification'):
+                await self.fbc_cli._rebase_and_build(
+                    mock.AsyncMock(), mock.AsyncMock(), builder, operator_meta, bundle_build
+                )
+            builder.build.assert_not_awaited()
+            record.verification_pipeline_id = verification_identity(config, 'rhtap-releng-tenant/fbc-ocp-art-stage')
+            record.ec_pipeline_url = 'https://example.com/verify'
+            result = await self.fbc_cli._rebase_and_build(
+                mock.AsyncMock(), mock.AsyncMock(), builder, operator_meta, bundle_build
+            )
+            self.assertEqual(result, ('fbc-1-1', 'image@sha256:old'))
+            builder.build.assert_not_awaited()
+
     async def test_default_build_resets_and_rebases(self):
         self.assertFalse(self.fbc_cli.skip_rebase)
         operator_meta = mock.Mock(distgit_key="test-operator")

@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
@@ -28,6 +29,7 @@ from dockerfile_parse import DockerfileParser
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from doozerlib import constants, opm
+from doozerlib.backend.artifact_verification import require_verified_reuse, verification_config
 from doozerlib.backend.konflux_fbc import (
     FBC_BUILD_PRIORITY,
     KonfluxFbcBuilder,
@@ -732,6 +734,13 @@ class FbcRebaseAndBuildCli:
                 if existing_fbc_build:
                     self._logger.info(f"Found existing FBC build: {existing_fbc_build.nvr}")
                     if not self.force:
+                        tenant_verification = verification_config(self.runtime.group_config)
+                        if tenant_verification:
+                            require_verified_reuse(
+                                existing_fbc_build,
+                                tenant_verification,
+                                resolve_stage_policy(self.runtime.product, build_type='fbc'),
+                            )
                         await report.set_status('Reused', reason='Existing successful FBC reused')
                         return existing_fbc_build.nvr, existing_fbc_build.image_pullspec or ""
                     self._logger.info("Force flag is set, rebuilding FBC")

@@ -790,6 +790,52 @@
           "$ref": "#/properties/konflux/properties/integration_test_snapshot_annotations"
         },
         "integration_test_snapshot_annotations-": {},
+        "verification_pipeline": {
+          "description": "Opt-in blocking tenant verification for fragment FBC builds, replacing standalone Conforma",
+          "type": "object",
+          "required": [
+            "url",
+            "revision",
+            "path"
+          ],
+          "properties": {
+            "url": {
+              "type": "string",
+              "pattern": "^https://[^\\s]+$"
+            },
+            "revision": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+            },
+            "params": {
+              "type": "object",
+              "propertyNames": {
+                "minLength": 1,
+                "not": {
+                  "enum": [
+                    "SNAPSHOT",
+                    "POLICY_CONFIGURATION",
+                    "ART_CONFIG_REVISION",
+                    "EFFECTIVE_TIME",
+                    "SINGLE_COMPONENT"
+                  ]
+                }
+              },
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        "verification_pipeline!": {"$ref": "#/properties/konflux/properties/verification_pipeline"},
+        "verification_pipeline?": {"$ref": "#/properties/konflux/properties/verification_pipeline"},
+        "verification_pipeline-": {},
         "plr_template_commitish": {
           "description": "Git commit-ish (branch, tag, or SHA) for the Pipeline Run template repository",
           "type": "string",

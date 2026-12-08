@@ -996,6 +996,7 @@ class TestKonfluxDB(IsolatedAsyncioTestCase):
             SchemaField('build_priority', 'INTEGER', 'REQUIRED'),
             SchemaField('ec_pipeline_url', 'STRING', 'REQUIRED'),
             SchemaField('build_variant', 'STRING', 'NULLABLE'),
+            SchemaField('verification_pipeline_id', 'STRING', 'NULLABLE'),
         ]
         self.db.bind(KonfluxFbcBuildRecord)
         self.assertEqual(self.db.generate_build_schema(), expected_fields)
