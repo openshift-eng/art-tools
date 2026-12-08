@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections import defaultdict
 from typing import Dict, List, Optional
 
 import click
@@ -13,8 +14,9 @@ from elliottlib.cli.common import cli, click_coroutine
 from elliottlib.cli.find_builds_cli import _is_image_released
 from elliottlib.constants import errata_url
 from elliottlib.errata import get_advisory_nvrs, get_brew_build, get_raw_erratum
+from elliottlib.imagecfg import ImageMetadata
 from elliottlib.shipment_utils import get_builds_from_mr
-from elliottlib.util import get_nvrs_from_release, parse_nvr
+from elliottlib.util import get_payload_images_from_references, get_release_image_references, parse_nvr
 
 
 class VerifyPayloadPipeline:
@@ -26,6 +28,7 @@ class VerifyPayloadPipeline:
         self.assembly_group_config = {}
         self.all_payload_nvrs: Dict[str, tuple] = {}
         self.all_advisory_nvrs = {}
+        self.payload_tags_by_nvr: dict[tuple[str, str, str], set[str]] = defaultdict(set)
 
     async def run(self):
         # Get the assembly group config
@@ -35,10 +38,17 @@ class VerifyPayloadPipeline:
         # Get rhcos images from the assembly group config
         rhcos_images = {c['name'] for c in rhcos.get_container_configs(self.runtime)}
 
-        # Get the payload or imagestream NVRs
-        self.all_payload_nvrs = await get_nvrs_from_release(
-            self.payload_or_imagestream, rhcos_images, self.logger, registry_config=self.runtime.registry_config
+        # Preserve the tags as well as the NVRs so we can resolve shared component names.
+        tags = await get_release_image_references(
+            self.payload_or_imagestream, logger=self.logger, registry_config=self.runtime.registry_config
         )
+        images = await get_payload_images_from_references(
+            tags, rhcos_images, logger=self.logger, registry_config=self.runtime.registry_config
+        )
+        self.all_payload_nvrs = {image.component: (image.version, image.release) for image in images}
+        self.payload_tags_by_nvr.clear()
+        for image in images:
+            self.payload_tags_by_nvr[(image.component, image.version, image.release)].add(image.tag)
 
         # Check if the payload or imagestream is a Konflux assembly or a Brew assembly
         assembly_basis = assembly_config_struct(releases_config, self.runtime.assembly, "basis", {})
@@ -201,10 +211,9 @@ class VerifyPayloadPipeline:
         if not missing_in_errata:
             return
 
-        # Build a mapping from component name (NVR name) to ImageMetadata
-        component_name_to_meta = {}
+        metadata_by_component: dict[str, list[ImageMetadata]] = defaultdict(list)
         for meta in self.runtime.image_metas():
-            component_name_to_meta[meta.get_component_name()] = meta
+            metadata_by_component[meta.get_component_name()].append(meta)
 
         semaphore = asyncio.Semaphore(30)
 
@@ -216,11 +225,27 @@ class VerifyPayloadPipeline:
 
         async def _check_image(name, nvr):
             parsed = parse_nvr(nvr)
-            image_meta = component_name_to_meta.get(parsed['name'])
-            if not image_meta:
+            candidates = metadata_by_component.get(parsed['name'], [])
+            if not candidates:
                 self.logger.warning(f"No image metadata found for component {parsed['name']}, skipping shipped check")
                 return None
 
+            if len(candidates) > 1:
+                payload_tags = self.payload_tags_by_nvr.get(
+                    (parsed['name'], parsed['version'], parsed['release']), set()
+                )
+                candidates = [
+                    meta for meta in candidates if meta.is_payload and meta.config.get('payload_name') in payload_tags
+                ]
+                if len(candidates) != 1:
+                    self.logger.warning(
+                        "Could not resolve unique image metadata for %s with payload tags %s, skipping shipped check",
+                        nvr,
+                        sorted(payload_tags),
+                    )
+                    return None
+
+            image_meta = candidates[0]
             delivery_repo_names = image_meta.config.delivery.delivery_repo_names
             if delivery_repo_names is Missing or not delivery_repo_names:
                 self.logger.warning(f"No delivery_repo_names for {image_meta.distgit_key}, skipping shipped check")
