@@ -167,7 +167,11 @@ export default function BuildHistory({ namespace, view, request }) {
     return () => controller.abort();
   }, [namespace, request]);
   useEffect(() => {
-    if (!namespace || !view.historySearch || view.recordId || groupsLoading || !groups.length) return;
+    if (!view.historySearch) {
+      setLoading(false); setError(''); setResult(null); setLocalFilter(null); setPage(0);
+      return;
+    }
+    if (!namespace || view.recordId || groupsLoading || !groups.length) return;
     const controller = new AbortController();
     setLoading(true); setError(''); setLocalFilter(null); setPage(0); setResult(null);
     const nextForm = searchForm(view.historySearch, groups);
