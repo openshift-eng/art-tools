@@ -107,6 +107,7 @@ class KonfluxRecord:
         'build_id',
         'nvr',
         'ec_pipeline_url',
+        'verification_pipeline_id',
         'release_pipeline',
         'post_build_pipeline',
         'released_pullspec',
@@ -495,6 +496,7 @@ class KonfluxFbcBuildRecord(KonfluxRecord):
         build_priority: int = constants.KONFLUX_DEFAULT_BUILD_PRIORITY,
         ec_pipeline_url: str = '',
         build_variant: BuildVariant | None = None,
+        verification_pipeline_id: Optional[str] = None,
     ):
         super().__init__(
             name,
@@ -524,4 +526,13 @@ class KonfluxFbcBuildRecord(KonfluxRecord):
         self.bundle_nvrs = bundle_nvrs
         self.arches = arches
         self.ec_pipeline_url = ec_pipeline_url
+        self.verification_pipeline_id = verification_pipeline_id
         self.init_uuids(record_id, build_id, nvr)
+
+    def to_dict(self):
+        # Preserve the legacy insert shape until tenant verification is enabled.
+        # Deploy the nullable column before opting a group into verification.
+        value = super().to_dict()
+        if self.verification_pipeline_id is None:
+            value.pop('verification_pipeline_id', None)
+        return value

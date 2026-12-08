@@ -28,6 +28,11 @@ from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE
 from artcommonlib.github_auth import get_github_app_token_for_org
 from async_lru import alru_cache
 from doozerlib import constants
+from doozerlib.backend.artifact_verification import (
+    ArtifactVerificationResult,
+    validate_aggregate,
+    verification_manifest,
+)
 from doozerlib.backend.konflux_watcher import KonfluxWatcher
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from kubernetes import config, watch
@@ -37,6 +42,9 @@ from ruamel.yaml import YAML
 
 yaml = YAML(typ="safe")
 LOGGER = logging.getLogger(__name__)
+
+# Bound monitoring even when the shared watcher cannot reach the API server.
+ARTIFACT_VERIFICATION_TIMEOUT_SECONDS = 560 * 60
 
 # Prefix and label for transient git-auth secrets created per doozer invocation.
 # Each invocation mints a GitHub App installation token and stores it in a
@@ -1531,6 +1539,55 @@ class KonfluxClient:
             return CustomIntegrationTestResult(blocking_failed, blocking_pipeline_url, pipeline_urls)
         finally:
             await publish_checks(final=True)
+
+    async def verify_artifact(
+        self,
+        *,
+        namespace,
+        application_name,
+        component_name,
+        image_pullspec,
+        source_url,
+        commit_sha,
+        pipeline_config,
+        ec_policy,
+        logger,
+        on_check_update=None,
+    ) -> ArtifactVerificationResult:
+        """Run the tenant's pinned composition once; incomplete evidence fails closed."""
+        pipeline_url = ''
+        await _report_check(on_check_update, 'Artifact verification', 'Running')
+        try:
+            manifest = verification_manifest(
+                config=pipeline_config,
+                namespace=namespace,
+                application_name=application_name,
+                component_name=component_name,
+                image_pullspec=image_pullspec,
+                source_url=source_url,
+                commit_sha=commit_sha,
+                ec_policy=ec_policy,
+                watch_labels=get_common_runtime_watcher_labels(),
+                job_url=os.getenv('BUILD_URL', 'n/a'),
+            )
+            if self.dry_run:
+                logger.info('Dry run: would create tenant verification PipelineRun: %s', manifest)
+                return ArtifactVerificationResult('', False)
+            created = await self._create(manifest, async_req=True)
+            info = PipelineRunInfo(created, {})
+            pipeline_url = self.resource_url(info.to_dict())
+            await _report_check(on_check_update, 'Artifact verification', 'Running', url=pipeline_url)
+            completed = await asyncio.wait_for(
+                self.wait_for_pipelinerun(info.name, namespace=namespace),
+                timeout=ARTIFACT_VERIFICATION_TIMEOUT_SECONDS,
+            )
+            validate_aggregate(completed.to_dict())
+        except Exception as exc:
+            logger.exception('Artifact verification failed: %s', pipeline_url)
+            await _report_check(on_check_update, 'Artifact verification', 'Failed', url=pipeline_url, reason=str(exc))
+            return ArtifactVerificationResult(pipeline_url, True)
+        await _report_check(on_check_update, 'Artifact verification', 'Succeeded', url=pipeline_url)
+        return ArtifactVerificationResult(pipeline_url, False)
 
     @staticmethod
     def _new_ec_pipelinerun(

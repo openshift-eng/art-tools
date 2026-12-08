@@ -32,6 +32,7 @@ from artcommonlib.pipeline_report import get_reporter
 from async_lru import alru_cache
 from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
+from doozerlib.backend.artifact_verification import verification_config, verification_identity
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
@@ -2105,9 +2106,14 @@ class KonfluxFbcBuilder:
 
         try:
             ec_policy = resolve_stage_policy(self.product, build_type='fbc')
-            await report.configure_checks(
-                [{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else []
-            )
+            tenant_verification = verification_config(metadata.runtime.group_config)
+            if tenant_verification and not ec_policy:
+                raise ValueError('Tenant artifact verification requires a configured FBC Conforma policy')
+            if tenant_verification:
+                checks = [{'kind': 'verification', 'name': 'Artifact verification', 'blocking': True}]
+            else:
+                checks = [{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else []
+            await report.configure_checks(checks)
             # Clone or load the FBC repository
             repo_dir = self.base_dir.joinpath(metadata.distgit_key)
             build_repo = None
@@ -2202,7 +2208,7 @@ class KonfluxFbcBuilder:
                                 f"FBC PipelineRun {pipelinerun_name} has no image URL or digest for Conforma"
                             )
 
-                        ec_result = await self._konflux_client.verify_enterprise_contract(
+                        verification_inputs = dict(
                             namespace=self.konflux_namespace,
                             application_name=self.get_application_name(self.group),
                             component_name=self.get_component_name(self.group, metadata.distgit_key),
@@ -2211,11 +2217,23 @@ class KonfluxFbcBuilder:
                             commit_sha=build_repo.commit_hash,
                             ec_policy=ec_policy,
                             logger=logger,
-                            on_check_update=report.check_callback('conforma'),
                         )
-                        ec_pipeline_url = ec_result.ec_pipeline_url
-                        record["ec_pipeline_url"] = ec_pipeline_url
-                        if ec_result.ec_failed:
+                        if tenant_verification:
+                            result = await self._konflux_client.verify_artifact(
+                                **verification_inputs,
+                                pipeline_config=tenant_verification,
+                                on_check_update=report.check_callback('verification'),
+                            )
+                            ec_pipeline_url, verification_failed = result.pipeline_url, result.failed
+                            record['verification_pipeline_url'] = result.pipeline_url
+                        else:
+                            result = await self._konflux_client.verify_enterprise_contract(
+                                **verification_inputs,
+                                on_check_update=report.check_callback('conforma'),
+                            )
+                            ec_pipeline_url, verification_failed = result.ec_pipeline_url, result.ec_failed
+                        record['ec_pipeline_url'] = ec_pipeline_url
+                        if verification_failed:
                             outcome = KonfluxBuildOutcome.ITS_ERROR
                             record["outcome"] = str(outcome)
                 elif outcome is KonfluxBuildOutcome.SUCCESS:
@@ -2232,6 +2250,9 @@ class KonfluxFbcBuilder:
                         arches,
                         logger=logger,
                         ec_pipeline_url=ec_pipeline_url,
+                        verification_pipeline_id=(
+                            verification_identity(tenant_verification, ec_policy) if tenant_verification else None
+                        ),
                     )
 
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
@@ -2409,6 +2430,7 @@ class KonfluxFbcBuilder:
         arches: Sequence[str],
         logger: Optional[logging.Logger] = None,
         ec_pipeline_url: str = '',
+        verification_pipeline_id: Optional[str] = None,
     ):
         logger = logger or self._logger.getChild(f"[{metadata.distgit_key}]")
         db = self._db
@@ -2464,6 +2486,7 @@ class KonfluxFbcBuilder:
                 'build_component': build_component,
                 'build_variant': metadata.runtime.variant,
                 'ec_pipeline_url': ec_pipeline_url,
+                'verification_pipeline_id': verification_pipeline_id,
             }
 
             match outcome:

@@ -189,6 +189,15 @@ class TestKonfluxBundleBuildRecordEC(TestCase):
 
 
 class TestKonfluxFbcBuildRecordEC(TestCase):
+    def test_verification_proof_is_optional_and_preserves_build_identity(self):
+        record = KonfluxFbcBuildRecord()
+        self.assertIsNone(record.verification_pipeline_id)
+        self.assertNotIn('verification_pipeline_id', record.to_dict())
+        before = record.generate_build_id()
+        record.verification_pipeline_id = 'a' * 64
+        self.assertEqual(before, record.generate_build_id())
+        self.assertEqual(record.to_dict()['verification_pipeline_id'], 'a' * 64)
+
     def test_ec_pipeline_url_default(self):
         build = KonfluxFbcBuildRecord()
         self.assertEqual(build.ec_pipeline_url, '')

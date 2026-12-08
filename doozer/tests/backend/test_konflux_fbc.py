@@ -5046,6 +5046,85 @@ class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
         reporter = self.enterContext(patch('doozerlib.backend.konflux_fbc.get_reporter')).return_value
         reporter.component.return_value = self.report
 
+    async def test_tenant_verification_replaces_ec_and_persists_reusable_proof(self):
+        from artcommonlib.model import Model
+        from doozerlib.backend.artifact_verification import (
+            ArtifactVerificationResult,
+            require_verified_reuse,
+            verification_identity,
+        )
+
+        config = {
+            'url': 'https://gitlab.example.com/art-config.git',
+            'revision': 'a' * 40,
+            'path': 'integration-tests/tenant/verify-artifact.yaml',
+        }
+        self.metadata.runtime.group_config = Model({'konflux': {'verification_pipeline': config}})
+        self.data['status']['results'][1]['value'] = 'sha256:' + 'b' * 64
+        self.client.verify_artifact.return_value = ArtifactVerificationResult('https://example.com/verify', False)
+        await self.builder.build(self.metadata)
+        self.client.verify_enterprise_contract.assert_not_awaited()
+        self.client.verify_artifact.assert_awaited_once()
+        call = self.client.verify_artifact.call_args.kwargs
+        self.assertEqual(call['pipeline_config'], {**config, 'params': {}})
+        self.assertEqual(call['image_pullspec'], 'registry.example.com:5000/fbc@sha256:' + 'b' * 64)
+        self.assertEqual(call['ec_policy'], 'rhtap-releng-tenant/fbc-art-acm-stage')
+        record = self.db.add_build.call_args.args[0]
+        self.assertEqual(record.outcome, KonfluxBuildOutcome.SUCCESS)
+        self.assertEqual(record.ec_pipeline_url, 'https://example.com/verify')
+        self.assertEqual(record.verification_pipeline_id, verification_identity(config, call['ec_policy']))
+        require_verified_reuse(record, config, call['ec_policy'])
+        self.report.configure_checks.assert_awaited_once_with(
+            [
+                {'kind': 'verification', 'name': 'Artifact verification', 'blocking': True},
+            ]
+        )
+
+    async def test_tenant_failure_preserves_artifact_without_rebuild(self):
+        from artcommonlib.model import Model
+        from doozerlib.backend.artifact_verification import ArtifactVerificationResult
+
+        self.metadata.runtime.group_config = Model(
+            {
+                'konflux': {
+                    'verification_pipeline': {
+                        'url': 'https://gitlab.example.com/art-config.git',
+                        'revision': 'a' * 40,
+                        'path': 'integration-tests/tenant/verify-artifact.yaml',
+                    }
+                }
+            }
+        )
+        self.client.verify_artifact.return_value = ArtifactVerificationResult('https://example.com/verify', True)
+        with self.assertRaisesRegex(KonfluxFbcBuildError, 'its_error'):
+            await self.builder.build(self.metadata)
+        self.builder._start_build.assert_awaited_once()
+        self.client.verify_enterprise_contract.assert_not_awaited()
+        record = self.db.add_build.call_args.args[0]
+        self.assertEqual(record.outcome, KonfluxBuildOutcome.ITS_ERROR)
+        self.assertEqual(record.image_pullspec, 'registry.example.com:5000/fbc@sha256:abc123')
+        self.assertEqual(record.ec_pipeline_url, 'https://example.com/verify')
+        self.assertEqual(self.record_logger.add_record.call_args.kwargs['status'], -1)
+
+    async def test_tenant_verification_requires_policy_before_build(self):
+        from artcommonlib.model import Model
+
+        self.builder.product = 'unknown-product'
+        self.metadata.runtime.group_config = Model(
+            {
+                'konflux': {
+                    'verification_pipeline': {
+                        'url': 'https://gitlab.example.com/art-config.git',
+                        'revision': 'a' * 40,
+                        'path': 'integration-tests/tenant/verify-artifact.yaml',
+                    }
+                }
+            }
+        )
+        with self.assertRaisesRegex(ValueError, 'Conforma policy'):
+            await self.builder.build(self.metadata)
+        self.builder._start_build.assert_not_awaited()
+
     async def test_build_verifies_with_configured_fbc_policy_for_test_and_stream(self):
         async def verify_after_build(**kwargs):
             self.assertEqual(self.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.PENDING)

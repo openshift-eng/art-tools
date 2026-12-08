@@ -4,6 +4,41 @@ from validator.schema import group_schema
 
 
 class TestGroupSchema(unittest.TestCase):
+    def test_tenant_verification_pipeline_configuration(self):
+        config = {
+            'url': 'https://gitlab.example.com/art-config.git',
+            'revision': 'a' * 40,
+            'path': 'integration-tests/tenant/verify-artifact.yaml',
+            'params': {'TARGET': 'rhosdt'},
+        }
+        for suffix in ('', '!', '?'):
+            self.assertEqual(
+                '',
+                group_schema.validate(
+                    'group.yml',
+                    {
+                        'konflux': {'verification_pipeline' + suffix: config},
+                    },
+                ),
+            )
+        for field, value in (
+            ('revision', 'main'),
+            ('path', '../task.yaml'),
+            ('url', 'http://example.com/a'),
+            ('params', {'SNAPSHOT': '{}'}),
+            ('params', {'TARGET': 1}),
+            ('unknown', True),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertTrue(
+                    group_schema.validate(
+                        'group.yml',
+                        {
+                            'konflux': {'verification_pipeline': {**config, field: value}},
+                        },
+                    )
+                )
+
     def test_image_build_ordering_validated_without_version_history(self):
         for config, error in (
             ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'timestamp'}, ''),
