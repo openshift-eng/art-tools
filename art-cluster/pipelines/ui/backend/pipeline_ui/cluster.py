@@ -4,7 +4,7 @@ import asyncio
 import base64
 import json
 import os
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import httpx
 
@@ -31,10 +31,28 @@ class UpstreamError(Exception):
 
 
 class Gateway:
-    def __init__(self, token: str):
+    def __init__(self, token: str, *, impersonate_group: str | None = None, results_token: str | None = None):
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-        self.kube = httpx.AsyncClient(base_url=KUBE_API, headers=headers, verify=KUBE_CA, timeout=30)
-        self.results = httpx.AsyncClient(base_url=RESULTS_API, headers=headers, verify=RESULTS_CA, timeout=45)
+        kube_headers = list(headers.items())
+        if impersonate_group:
+            kube_headers.extend(
+                [
+                    ("Impersonate-User", "art-pipelines-ui-tenant-impersonation"),
+                    ("Impersonate-Group", impersonate_group),
+                    ("Impersonate-Group", "system:authenticated"),
+                    ("Impersonate-Group", "system:authenticated:oauth"),
+                ]
+            )
+        self.kube = httpx.AsyncClient(base_url=KUBE_API, headers=kube_headers, verify=KUBE_CA, timeout=30)
+        self.results = httpx.AsyncClient(
+            base_url=RESULTS_API,
+            headers={**headers, "Authorization": f"Bearer {results_token or token}"},
+            verify=RESULTS_CA,
+            timeout=45,
+        )
+        self.impersonate_group = impersonate_group
+        self._viewer_token = results_token or token
+        self._results_permissions = set()
         self._session_check = None
 
     async def __aenter__(self):
@@ -65,15 +83,61 @@ class Gateway:
         return self._check(response).json()
 
     async def results_json(self, path: str, **kwargs) -> dict:
+        await self.authorize_results(path)
         response = await self.results.get(path, **kwargs)
         return (await self._check_results(response)).json()
+
+    async def require_access(self, namespace: str, group: str, resource: str, verb: str):
+        name, _, subresource = resource.partition("/")
+        attributes = {"namespace": namespace, "group": group, "resource": name, "verb": verb}
+        if subresource:
+            attributes["subresource"] = subresource
+        review = await self.kube_json(
+            "POST",
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            json={
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": "SelfSubjectAccessReview",
+                "spec": {"resourceAttributes": attributes},
+            },
+        )
+        status = review.get("status", {})
+        if status.get("evaluationError"):
+            raise UpstreamError(503, "Tenant group access could not be verified")
+        if status.get("allowed") is not True:
+            raise UpstreamError(403, "The impersonated tenant group does not have access to this resource")
+
+    async def authorize_results(self, path: str):
+        if not self.impersonate_group:
+            return
+        # Results authenticates bearer tokens rather than Kubernetes impersonation headers.
+        # Check the effective group's permissions before delegating to the viewer's token.
+        prefix = RESULTS_PREFIX + "/"
+        if not path.startswith(prefix):
+            raise UpstreamError(403, "Invalid impersonated Results request")
+        namespace = unquote(path[len(prefix) :].split("/", 1)[0])
+        logs = "/logs/" in path
+        key = (namespace, logs)
+        if key in self._results_permissions:
+            return
+        await self.require_access(namespace, "tekton.dev", "pipelineruns", "list")
+        for resource in ("results", "records", *(("logs",) if logs else ())):
+            for verb in ("get", "list"):
+                await self.require_access(namespace, "results.tekton.dev", resource, verb)
+        self._results_permissions.add(key)
+
+    async def validate_viewer(self):
+        if self.impersonate_group:
+            async with Gateway(self._viewer_token) as gateway:
+                return await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+        return await self.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
 
     async def _check_results(self, response: httpx.Response) -> httpx.Response:
         if response.status_code == 401:
             # Results returns 401 for both expired tokens and namespace RBAC denials.
             # Validate the session before allowing callers to skip an inaccessible tenant.
             if self._session_check is None:
-                self._session_check = asyncio.create_task(self.kube_json("GET", "/apis/user.openshift.io/v1/users/~"))
+                self._session_check = asyncio.create_task(self.validate_viewer())
             await self._session_check
             raise UpstreamError(403, "You do not have access to this Tekton Results history")
         return self._check(response)
@@ -166,6 +230,8 @@ class Gateway:
         raise UpstreamError(404, "PipelineRun was not found in Tekton Results")
 
     async def log_text(self, client: httpx.AsyncClient, path: str, *, params: dict | None = None):
+        if client is self.results:
+            await self.authorize_results(path)
         chunks = []
         length = 0
         truncated = False

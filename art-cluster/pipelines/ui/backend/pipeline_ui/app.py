@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import secrets
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryFile
@@ -64,6 +64,7 @@ PIPELINE_PRIORITY = {name: priority for priority, names in enumerate(PIPELINE_OR
 SCHEDULER_JOB_ANNOTATION = "art.openshift.io/scheduler-job"
 SCHEDULER_JOB_REF = re.compile(r"([a-z0-9](?:[-a-z0-9]*[a-z0-9])?)/([a-z0-9](?:[-.a-z0-9]*[a-z0-9])?)")
 CSRF_COOKIE = "__Host-art-pipelines-csrf"
+IMPERSONATION_COOKIE = "__Host-art-pipelines-impersonation"
 INCIDENTS_FILE = Path(os.getenv("INCIDENTS_FILE", "/etc/incidents/incidents.json"))
 MAX_INCIDENTS = 20
 MAX_INCIDENT_HISTORY_ENTRIES = 50
@@ -227,6 +228,49 @@ def user_token(request: Request) -> str:
             status_code=401, detail="OpenShift login is required", headers={"Cache-Control": "no-store"}
         )
     return token
+
+
+def impersonation_groups() -> tuple[str, ...]:
+    if not os.getenv("IMPERSONATION_TOKEN_FILE"):
+        return ()
+    return tuple(
+        sorted(
+            {
+                group.strip()
+                for group in os.getenv("IMPERSONATION_GROUPS", "").split(",")
+                if re.fullmatch(r"art-[a-z0-9-]+-team-members", group.strip())
+            }
+        )
+    )
+
+
+def check_impersonation(user: dict, group: str):
+    if "art-members" not in user.get("groups", []):
+        raise HTTPException(status_code=403, detail="Only ART members can impersonate tenant groups")
+    if group not in impersonation_groups():
+        raise HTTPException(status_code=403, detail="This tenant group is not available for impersonation")
+
+
+@asynccontextmanager
+async def request_gateway(request: Request):
+    token = user_token(request)
+    group = getattr(request, "cookies", {}).get(IMPERSONATION_COOKIE)
+    if not group:
+        async with Gateway(token) as gateway:
+            yield gateway
+        return
+    # Always verify the original OAuth identity, never forwarded user/group headers.
+    async with Gateway(token) as identity_gateway:
+        user = await identity_gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+    check_impersonation(user, group)
+    try:
+        delegate_token = Path(os.environ["IMPERSONATION_TOKEN_FILE"]).read_text().strip()
+        if not delegate_token:
+            raise OSError("Empty impersonation credential")
+    except OSError:
+        raise HTTPException(status_code=503, detail="Tenant group impersonation is temporarily unavailable") from None
+    async with Gateway(delegate_token, impersonate_group=group, results_token=token) as gateway:
+        yield gateway
 
 
 def allowed_namespace(namespace: str) -> str:
@@ -498,7 +542,7 @@ async def pipeline_health(
             raise HTTPException(status_code=400, detail="Invalid history cursor") from None
     names = selected_namespaces(namespace)
     errors = []
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         cache = getattr(request.app.state, "health_cache", None)
         if cache is not None and group is None and before is None:
             return await cached_pipeline_health(gateway, cache, names, selected=namespace is not None, refresh=refresh)
@@ -578,7 +622,7 @@ async def releases(
     token = service_token()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     metadata = None
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         catalog = await release_catalog(
             gateway, selected_namespaces(namespace), errors, selected=bool(namespace), include_runs=store is None
         )
@@ -626,7 +670,7 @@ async def shipment_release_detail(
 ):
     response.headers["Cache-Control"] = "no-store"
     errors = []
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         catalog = await release_catalog(gateway, selected_namespaces(namespace), errors, selected=bool(namespace))
     if not catalog:
         raise HTTPException(status_code=404, detail="No accessible release-from-fbc pipeline was found")
@@ -688,7 +732,7 @@ async def incidents(request: Request, response: Response):
             items.append(Incident.model_validate(entry).model_dump(mode="json"))
         except (ValidationError, TypeError) as error:
             logger.warning("Ignoring invalid incident entry in %s: %s", INCIDENTS_FILE, error)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         can_manage = await can_manage_incidents(gateway)
         if can_manage:
             _configmap, current_items = await read_incident_configmap(gateway)
@@ -785,7 +829,7 @@ async def write_incident_configmap(gateway: Gateway, configmap: dict, items: lis
 @app.post("/api/incidents", status_code=201)
 async def create_incident(request: Request, body: IncidentCreate):
     check_csrf(request)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         configmap, items = await read_incident_configmap(gateway)
         now = incident_timestamp()
         items.append(
@@ -803,7 +847,7 @@ async def create_incident(request: Request, body: IncidentCreate):
 @app.put("/api/incidents/{incident_id}")
 async def update_incident(request: Request, incident_id: str, body: IncidentUpdate):
     check_csrf(request)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         configmap, items = await read_incident_configmap(gateway)
         for index, incident in enumerate(items):
             if incident.id == incident_id:
@@ -830,7 +874,7 @@ async def update_incident(request: Request, incident_id: str, body: IncidentUpda
 @app.post("/api/incidents/{incident_id}/close")
 async def close_incident(request: Request, incident_id: str):
     check_csrf(request)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         configmap, items = await read_incident_configmap(gateway)
         for index, incident in enumerate(items):
             if incident.id == incident_id:
@@ -853,7 +897,7 @@ async def close_incident(request: Request, incident_id: str):
 @app.delete("/api/incidents/{incident_id}")
 async def delete_incident(request: Request, incident_id: str):
     check_csrf(request)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         configmap, items = await read_incident_configmap(gateway)
         for index, incident in enumerate(items):
             if incident.id == incident_id:
@@ -880,12 +924,50 @@ async def session(request: Request, response: Response):
     csrf = request.cookies.get(CSRF_COOKIE) or secrets.token_urlsafe(32)
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(CSRF_COOKIE, csrf, secure=True, httponly=False, samesite="strict", path="/")
-    return {"csrfToken": csrf, "user": user["metadata"]["name"]}
+    groups = impersonation_groups() if "art-members" in user.get("groups", []) else ()
+    group = request.cookies.get(IMPERSONATION_COOKIE)
+    if group and group not in groups:
+        response.delete_cookie(IMPERSONATION_COOKIE, secure=True, httponly=True, samesite="strict")
+        group = None
+    return {
+        "csrfToken": csrf,
+        "user": user["metadata"]["name"],
+        "canImpersonate": bool(groups),
+        "impersonationGroups": list(groups),
+        "impersonatingGroup": group,
+    }
+
+
+class ImpersonationSelection(BaseModel):
+    group: str = Field(min_length=1, max_length=253)
+
+
+@app.post("/api/impersonation")
+async def start_impersonation(request: Request, response: Response, body: ImpersonationSelection):
+    check_csrf(request)
+    async with Gateway(user_token(request)) as gateway:
+        user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+    check_impersonation(user, body.group)
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(IMPERSONATION_COOKIE, body.group, secure=True, httponly=True, samesite="strict", path="/")
+    logger.info("Tenant group impersonation started: actor=%s group=%s", user["metadata"]["name"], body.group)
+    return {"impersonatingGroup": body.group}
+
+
+@app.delete("/api/impersonation")
+async def stop_impersonation(request: Request, response: Response):
+    check_csrf(request)
+    async with Gateway(user_token(request)) as gateway:
+        user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+    response.headers["Cache-Control"] = "no-store"
+    response.delete_cookie(IMPERSONATION_COOKIE, secure=True, httponly=True, samesite="strict", path="/")
+    logger.info("Tenant group impersonation stopped: actor=%s", user["metadata"]["name"])
+    return {"impersonatingGroup": None}
 
 
 @app.get("/api/namespaces")
 async def namespaces(request: Request):
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
 
         async def visible(namespace: str):
             try:
@@ -904,7 +986,7 @@ async def namespaces(request: Request):
 
 async def history_groups(request: Request, namespace: str):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         return await build_history.tenant_groups(gateway, namespace)
 
 
@@ -942,7 +1024,7 @@ async def build_history_logs(
 @app.get("/api/pipelines")
 async def pipelines(request: Request, namespace: str | None = None, q: str = ""):
     names = selected_namespaces(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
 
         async def read(current: str):
             try:
@@ -961,7 +1043,7 @@ async def pipelines(request: Request, namespace: str | None = None, q: str = "")
 async def cronjobs(request: Request, response: Response, namespace: str | None = None):
     response.headers["Cache-Control"] = "no-store"
     names = selected_namespaces(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
 
         async def read(current: str):
             try:
@@ -982,7 +1064,7 @@ async def cronjobs(request: Request, response: Response, namespace: str | None =
 async def cronjob_detail(request: Request, response: Response, namespace: str, name: str):
     response.headers["Cache-Control"] = "no-store"
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         cronjob = await gateway.cronjob(namespace, name)
         uid = cronjob["metadata"]["uid"]
         jobs = []
@@ -1007,7 +1089,7 @@ async def cronjob_detail(request: Request, response: Response, namespace: str, n
 async def latest_pipeline_runs(request: Request, namespace: str | None = None):
     names = selected_namespaces(namespace)
     errors = []
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         groups = await asyncio.gather(
             *(read_run_summaries(gateway, name, errors, namespace is not None) for name in names)
         )
@@ -1029,7 +1111,7 @@ async def latest_pipeline_runs(request: Request, namespace: str | None = None):
 @app.get("/api/pipelines/{namespace}/{name}")
 async def pipeline_detail(request: Request, namespace: str, name: str):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         pipeline = await gateway.pipeline(namespace, name)
     return {
         **pipeline_summary(pipeline),
@@ -1044,7 +1126,7 @@ async def run_form(
     request: Request, namespace: str, name: str, source_run: str | None = None, source_uid: str | None = None
 ):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         pipeline = await gateway.pipeline(namespace, name)
         source = None
         if source_run:
@@ -1068,7 +1150,7 @@ async def runs(
 ):
     names = selected_namespaces(namespace)
     errors = []
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         groups = await asyncio.gather(
             *(read_run_summaries(gateway, name, errors, namespace is not None) for name in names)
         )
@@ -1095,7 +1177,7 @@ async def runs(
 @app.get("/api/runs/{namespace}/{name}")
 async def run_detail(request: Request, namespace: str, name: str, uid: str | None = None):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         run, source, _ = await find_run(gateway, namespace, name, uid)
     metadata = run.get("metadata", {})
     labels = metadata.get("labels") or {}
@@ -1149,7 +1231,7 @@ async def run_children(request: Request, namespace: str, name: str):
             return found, {"source": "live", "message": error.message}
         return found, None
 
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         (archived, archive_error), (live, live_error) = await asyncio.gather(
             archived_children(gateway), live_children(gateway)
         )
@@ -1161,7 +1243,7 @@ async def run_children(request: Request, namespace: str, name: str):
 @app.get("/api/runs/{namespace}/{name}/logs")
 async def run_logs(request: Request, namespace: str, name: str, uid: str | None = None):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         run, source, record_name = await find_run(gateway, namespace, name, uid)
         if source == "live":
             logs, truncated, missing = await gateway.live_logs(namespace, name)
@@ -1191,8 +1273,10 @@ async def run_logs(request: Request, namespace: str, name: str, uid: str | None 
 async def full_console(request: Request, namespace: str, name: str, uid: UUID):
     allowed_namespace(namespace)
     token = user_token(request)
-    async with Gateway(token) as gateway:
+    async with request_gateway(request) as gateway:
         run, _, _ = await find_run(gateway, namespace, name, str(uid))
+        if getattr(request, "cookies", {}).get(IMPERSONATION_COOKIE):
+            await gateway.require_access(namespace, "", "pods/log", "get")
     # Finish paging before sending a response the Logs tab could mistake for complete.
     output = TemporaryFile()
     try:
@@ -1222,14 +1306,13 @@ async def full_console(request: Request, namespace: str, name: str, uid: UUID):
 @app.get("/api/runs/{namespace}/{name}/logs/stream")
 async def run_log_stream(request: Request, namespace: str, name: str, uid: str | None = None):
     allowed_namespace(namespace)
-    token = user_token(request)
-    async with Gateway(token) as gateway:
+    async with request_gateway(request) as gateway:
         run, source, _ = await find_run(gateway, namespace, name, uid)
 
     def event(kind: str, payload: dict) -> str:
         return f"event: {kind}\ndata: {json.dumps(payload)}\n\n"
 
-    async def stream():
+    async def stream_events():
         if source != "live" or run.get("status", {}).get("completionTime"):
             yield event("done", {})
             return
@@ -1237,7 +1320,7 @@ async def run_log_stream(request: Request, namespace: str, name: str, uid: str |
         queue = asyncio.Queue(maxsize=100)
         watchers = {}
         seen = set()
-        async with Gateway(token) as gateway:
+        async with request_gateway(request) as gateway:
 
             async def follow(key: str, title: str, pod: str, container: str):
                 length = 0
@@ -1338,6 +1421,18 @@ async def run_log_stream(request: Request, namespace: str, name: str, uid: str |
             if not retry_stream:
                 yield event("done", {})
 
+    async def stream():
+        try:
+            async with aclosing(stream_events()) as events:
+                async for message in events:
+                    yield message
+        except HTTPException as error:
+            yield event("failure", {"status": error.status_code, "message": str(error.detail)})
+        except UpstreamError as error:
+            yield event("failure", {"status": error.status, "message": error.message})
+        except httpx.RequestError:
+            yield event("failure", {"status": 502, "message": "Cluster service is temporarily unavailable"})
+
     return StreamingResponse(
         stream(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
@@ -1346,7 +1441,7 @@ async def run_log_stream(request: Request, namespace: str, name: str, uid: str |
 @app.get("/api/runs/{namespace}/{name}/events")
 async def run_events(request: Request, namespace: str, name: str, uid: str | None = None):
     allowed_namespace(namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         run, source, _ = await find_run(gateway, namespace, name, uid)
         run_uid = run.get("metadata", {}).get("uid")
         targets = [("PipelineRun", name, run_uid)]
@@ -1390,7 +1485,7 @@ async def run_events(request: Request, namespace: str, name: str, uid: str | Non
 async def create_run(request: Request, body: CreateRun):
     check_csrf(request)
     allowed_namespace(body.namespace)
-    async with Gateway(user_token(request)) as gateway:
+    async with request_gateway(request) as gateway:
         pipeline = await gateway.pipeline(body.namespace, body.pipeline)
         if pipeline["metadata"]["resourceVersion"] != body.resourceVersion:
             raise HTTPException(status_code=409, detail="Pipeline changed; refresh the form and review its parameters")
