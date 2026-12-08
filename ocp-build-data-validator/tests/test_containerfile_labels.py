@@ -111,7 +111,7 @@ def test_source_resolution_is_shared_with_label_audit():
     assert resolved == [('team/operator', 'main'), ('public/operator', 'stable-6')]
 
 
-def test_ci_reports_label_mismatch_as_warning_not_failure(tmp_path, mocker):
+def test_ci_reports_label_mismatch_as_warning_not_failure(tmp_path, mocker, capsys, monkeypatch):
     import json
 
     from validator import ci
@@ -144,6 +144,15 @@ def test_ci_reports_label_mismatch_as_warning_not_failure(tmp_path, mocker):
     assert all('team/operator' in w and 'release-1.6' in w for w in result['warnings'])
     # One branch lookup and one shared Dockerfile body, regardless of the label-rule count.
     assert session.get.call_count == 2
+    assert 'DEBUG:' not in capsys.readouterr().out
+    assert ci.main(['--repo', str(tmp_path), '--application', 'coo-1-6', '--debug']) == 0
+    output = capsys.readouterr().out
+    assert 'DEBUG: images/operator.yml: team/operator@release-1.6:Dockerfile:' in output
+    assert 'com.redhat.component: mismatch' in output and 'expected=' in output
+    assert 'name: mismatch' in output and 'product/operator' in output
+    monkeypatch.setenv('ART_VALIDATION_DEBUG', 'true')
+    assert ci.main(['--repo', str(tmp_path), '--application', 'coo-1-6']) == 0
+    assert 'DEBUG: images/operator.yml:' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('filename', ['Containerfile', 'Dockerfile', 'konflux.Dockerfile', 'Containerfile.art'])

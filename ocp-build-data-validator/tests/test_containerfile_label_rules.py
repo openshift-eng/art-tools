@@ -4,6 +4,20 @@ import pytest
 from validator.containerfile_labels import audit_labels
 
 
+def test_debug_reports_matched_and_skipped_label_comparisons():
+    debug = []
+    warnings = audit_labels(
+        'FROM scratch\nLABEL com.redhat.component="operator-container" name="${IMAGE_NAME}"\n',
+        {'delivery': {'delivery_repo_names': ['product/operator']}},
+        component='operator-container',
+        bundle_component='operator-metadata-container',
+        debug=debug.append,
+    )
+    assert not warnings
+    assert any('com.redhat.component' in line and 'matched' in line and 'operator-container' in line for line in debug)
+    assert any('name' in line and 'skipped' in line and 'template' in line for line in debug)
+
+
 def audit(content, data=None):
     return audit_labels(
         content,

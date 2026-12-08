@@ -176,6 +176,7 @@ def validate(
     pyxis_root: Path | None = None,
     source_files: set[Path] | None = None,
     audit_warnings: list[str] | None = None,
+    debug: bool = False,
 ) -> list[str]:
     """Collect file and repository errors while keeping WIP findings nonblocking."""
     errors = []
@@ -253,7 +254,10 @@ def validate(
                     )
                 )
                 if audit_labels:
-                    for warning in checks.audit_source_labels(data, relative.stem, client, resolved_sources):
+                    debug_log = (lambda message: print(f'DEBUG: {relative}: {message}')) if debug else None
+                    for warning in checks.audit_source_labels(
+                        data, relative.stem, client, resolved_sources, debug=debug_log
+                    ):
                         message = f'{relative} (Containerfile labels, audit): {warning}'
                         print(f'WARNING: {message}')
                         if audit_warnings is not None:
@@ -305,6 +309,7 @@ def main(argv=None) -> int:
         '--registry-auth-file', type=Path, help='Docker/Podman pull-auth file for production FBC catalogs'
     )
     parser.add_argument('--report', type=Path, help='Write a machine-readable JSON validation artifact')
+    parser.add_argument('--debug', action='store_true', help='Log detailed source label comparisons')
     args = parser.parse_args(argv)
     root = args.repo.resolve()
     selected = []
@@ -332,6 +337,7 @@ def main(argv=None) -> int:
             args.pyxis_root,
             source_files,
             audit_warnings,
+            args.debug or os.environ.get('ART_VALIDATION_DEBUG', '').lower() in {'1', 'true', 'yes'},
         )
         if base:
             errors.extend(validate_version_change(root, base))

@@ -500,7 +500,7 @@ def component_name(application: str, image: str, data: dict, *, bundle: bool = F
 
 
 def audit_source_labels(
-    data: dict, image: str, client: GitHubClient, resolved_sources: list[tuple[str, str]]
+    data: dict, image: str, client: GitHubClient, resolved_sources: list[tuple[str, str]], *, debug=None
 ) -> list[str]:
     """Audit resolved source labels without changing source or RPA validation failures."""
     from artcommonlib.metadata import MetadataBase
@@ -520,6 +520,8 @@ def audit_source_labels(
         else ['Dockerfile', 'Containerfile', 'konflux.Dockerfile', 'Containerfile.art']
     )
     warnings = []
+    if debug and not resolved_sources:
+        debug('label audit skipped: no resolved source branch')
     for repository, branch in dict.fromkeys(resolved_sources):
         for filename in filenames:
             path = posixpath.join(source.get('path', ''), filename)
@@ -530,7 +532,13 @@ def audit_source_labels(
                     continue
                 warnings.extend(
                     f'{location}: {warning}'
-                    for warning in audit_labels(content, data, component=component, bundle_component=bundle_component)
+                    for warning in audit_labels(
+                        content,
+                        data,
+                        component=component,
+                        bundle_component=bundle_component,
+                        debug=(lambda message: debug(f'{location}: {message}')) if debug else None,
+                    )
                 )
             except (RemoteError, ValueError) as error:
                 warnings.append(f'{location}: label audit unavailable: {error}')
