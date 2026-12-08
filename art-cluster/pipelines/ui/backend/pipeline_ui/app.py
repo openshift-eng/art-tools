@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryFile
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import loki
+from . import build_history, loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
@@ -900,6 +900,43 @@ async def namespaces(request: Request):
 
         found = await asyncio.gather(*(visible(namespace) for namespace in NAMESPACES))
     return {"namespaces": [namespace for namespace in found if namespace]}
+
+
+async def history_groups(request: Request, namespace: str):
+    allowed_namespace(namespace)
+    async with Gateway(user_token(request)) as gateway:
+        return await build_history.tenant_groups(gateway, namespace)
+
+
+@app.get("/api/build-history/groups")
+async def build_history_groups(request: Request, response: Response, namespace: str):
+    response.headers["Cache-Control"] = "no-store"
+    return {"groups": await history_groups(request, namespace)}
+
+
+@app.get("/api/build-history")
+async def build_history_search(
+    request: Request, response: Response, filters: Annotated[build_history.HistoryQuery, Query()]
+):
+    response.headers["Cache-Control"] = "no-store"
+    groups = await history_groups(request, filters.namespace)
+    return await build_history.search(filters, groups)
+
+
+@app.get("/api/build-history/{kind}/{record_id}")
+async def build_history_detail(
+    request: Request, response: Response, kind: Literal["image", "bundle", "fbc"], record_id: str, namespace: str
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await build_history.detail(await history_groups(request, namespace), kind, record_id)
+
+
+@app.get("/api/build-history/{kind}/{record_id}/logs")
+async def build_history_logs(
+    request: Request, response: Response, kind: Literal["image", "bundle", "fbc"], record_id: str, namespace: str
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await build_history.logs(await history_groups(request, namespace), kind, record_id)
 
 
 @app.get("/api/pipelines")

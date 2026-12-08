@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
+import BuildHistory from './BuildHistory';
 import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
 import Incidents from './Incidents';
@@ -201,12 +202,14 @@ function App() {
         <a className={view.kind === 'pipelines' || view.kind === 'pipeline' ? 'nav active' : 'nav'} href={viewHref({ kind: 'pipelines', filterNamespace: namespace })}>Pipelines</a>
         <a className={view.kind === 'runs' || view.kind === 'run' ? 'nav active' : 'nav'} href={viewHref({ kind: 'runs', filterNamespace: namespace })}>PipelineRuns</a>
         <a className={view.kind === 'health' ? 'nav active' : 'nav'} href={viewHref({ kind: 'health', filterNamespace: namespace })}>BuildStatus</a>
+        <a className={view.kind === 'build-history' ? 'nav active' : 'nav'} href={viewHref({ kind: 'build-history', filterNamespace: namespace })}>BuildHistory</a>
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
         <select className="namespace-select" value={namespace} onChange={(event) => {
-          const next = { ...parseHash(), filterNamespace: event.target.value };
+          const current = parseHash();
+          const next = { ...(current.kind === 'build-history' ? { kind: current.kind } : current), filterNamespace: event.target.value };
           window.history.replaceState(null, '', viewHref(next));
           setView(next);
         }} aria-label="Namespace">
@@ -227,6 +230,7 @@ function App() {
         {view.kind === 'runs' && <Runs namespace={namespace} />}
         {view.kind === 'cronjobs' && <CronJobs namespace={namespace} request={request} formatDate={formatDate} />}
         {view.kind === 'cronjob' && <CronJobDetail view={view} request={request} formatDate={formatDate} Status={Status} />}
+        {view.kind === 'build-history' && <BuildHistory key={namespace} namespace={namespace} view={view} request={request} />}
         {view.kind === 'health' && <PipelineHealth namespace={namespace} request={request} />}
         {view.kind === 'release-status' && (showReleaseStatus ? <ReleaseStatus namespace={namespace} request={request} /> : <div className="empty">{releaseCapability?.namespace !== namespace ? 'Checking release pipeline availability…' : releaseCapability.error || 'ReleaseStatus is available for tenants with a release-from-fbc pipeline.'}</div>)}
         {view.kind === 'incidents' && <Incidents

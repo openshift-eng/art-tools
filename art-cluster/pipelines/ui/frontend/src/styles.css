@@ -408,7 +408,7 @@ button { cursor: pointer; }
 @media (max-width: 1280px) {
   .cluster-name, .user-name { display: none; }
 }
-@media (max-width: 1100px) {
+@media (max-width: 1280px) {
   .topbar { flex-wrap: wrap; gap: 0 18px; padding: 10px 20px 0; }
   .brand { min-height: 36px; }
   .topnav { order: 3; width: 100%; height: auto; min-height: 39px; flex-wrap: wrap; gap: 0 18px; }
