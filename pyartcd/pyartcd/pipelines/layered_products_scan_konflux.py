@@ -1,13 +1,22 @@
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set
 
 import click
 import yaml
 from artcommonlib import exectools
+from artcommonlib.build_visibility import (
+    KONFLUX_PUBLIC_IMAGE_PATTERNS,
+    BuildVisibility,
+    get_konflux_nvr_visibility,
+    get_visibility_suffix,
+)
+from artcommonlib.constants import KONFLUX_DEFAULT_FBC_REPO, KONFLUX_PRIVATE_FBC_REPO
 from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
@@ -24,7 +33,7 @@ from pyartcd.locks import Lock
 from pyartcd.lp_recovery import RecoveryPlanner
 from pyartcd.runtime import Runtime
 from pyartcd.stage_registry import check_bundle_in_stage_registry, resolve_stage_release_plan
-from pyartcd.util import load_group_config, resolve_build_version
+from pyartcd.util import load_group_config, private_fixes_git_repo, resolve_build_version
 
 
 class LayeredProductsScanPipeline:
@@ -63,6 +72,8 @@ class LayeredProductsScanPipeline:
         # Resolved in _init_stage_release_check(): True when assembly is 'stream'
         # and the product has an FBC advisory-stage ReleasePlan for this version.
         self._check_stage_release = False
+        self.private_fixes_enabled = False
+        self.el_targets_by_image: dict[str, str] = {}
 
         # OCP target versions for FBC builds (loaded from group config)
         self.ocp_target_versions: List[str] = []
@@ -261,7 +272,12 @@ class LayeredProductsScanPipeline:
 
         # Check each operator for missing bundles/FBCs
         results = await asyncio.gather(
-            *[self.check_operator(bundle_db, fbc_db, op) for op in operator_builds],
+            *(
+                self.check_stream_operator(operator_db, bundle_db, fbc_db, op)
+                if self.private_fixes_enabled
+                else self.check_operator(bundle_db, fbc_db, op)
+                for op in operator_builds
+            ),
             return_exceptions=True,
         )
 
@@ -309,11 +325,20 @@ class LayeredProductsScanPipeline:
         delivery repo name (e.g. 'rhacm2/acm-operator-bundle').
         """
 
-        cmd = self.doozer_base_command + ['olm-bundle:list-olm-operators', '--output-format', 'delivery-info']
+        output_format = 'scan-info' if self.private_fixes_enabled else 'delivery-info'
+        cmd = self.doozer_base_command + ['olm-bundle:list-olm-operators', '--output-format', output_format]
 
         _, out, _ = await exectools.cmd_gather_async(cmd, stderr=None)
         self.bundle_names_by_operator = {}
         self.delivery_repo_by_operator = {}
+        if self.private_fixes_enabled:
+            info = json.loads(out)
+            self.el_targets_by_image = info['el_targets']
+            for name, operator in info['operators'].items():
+                self.bundle_names_by_operator[name] = operator['bundle_name']
+                if operator['delivery_repo']:
+                    self.delivery_repo_by_operator[name] = operator['delivery_repo']
+            return set(self.bundle_names_by_operator)
         for line in out.strip().split('\n') if out.strip() else []:
             parts = line.split('\t')
             if len(parts) >= 2:
@@ -367,6 +392,7 @@ class LayeredProductsScanPipeline:
                 doozer_data_gitref=self.data_gitref,
             )
 
+            self.private_fixes_enabled = bool(private_fixes_git_repo(self.group, self.assembly, group_config))
             get_image_build_ordering(self.group, group_config)
             cfg_version = group_config.get('version')
             if cfg_version:
@@ -416,12 +442,155 @@ class LayeredProductsScanPipeline:
                 assembly=self.assembly,
                 outcome=KonfluxBuildOutcome.SUCCESS,
                 exclude_large_columns=True,
+                **({'el_target': self.el_targets_by_image[operator_name]} if self.private_fixes_enabled else {}),
             )
             for operator_name in operator_names
         ]
 
         builds = await asyncio.gather(*tasks)
         return [build for build in builds if build]
+
+    async def _latest_stream_build(self, operator_db, build, public_only=False):
+        if build.name not in self.el_targets_by_image:
+            raise ValueError(f"No current image target for {build.name}")
+        return await operator_db.get_latest_build(
+            name=build.name,
+            group=build.group,
+            assembly=self.assembly,
+            el_target=self.el_targets_by_image[build.name],
+            engine=build.engine,
+            embargoed=False if public_only else None,
+            extra_patterns=KONFLUX_PUBLIC_IMAGE_PATTERNS if public_only else None,
+            exclude_large_columns=True,
+        )
+
+    async def _latest_stream_operands(self, operator_db, operator, bundle, public_only=False):
+        """Use the last bundle's operand provenance to spot builds of the same components."""
+        operand_nvrs = {nvr for nvr in bundle.operand_nvrs if nvr != "external"}
+        if not operand_nvrs:
+            return set(bundle.operand_nvrs)
+        operands = await operator_db.get_build_records_by_nvrs(
+            sorted(operand_nvrs), group=self.group, exclude_large_columns=True, strict=False
+        )
+        if not all(operands):
+            self.logger.warning("Missing operand history for %s; retaining its existing catalog", operator.nvr)
+            return None
+        latest = await asyncio.gather(
+            *(
+                asyncio.sleep(0, result=operator)
+                if build.name == operator.name
+                else self._latest_stream_build(operator_db, build, public_only=public_only)
+                for build in operands
+            )
+        )
+        if not all(latest):
+            if public_only:
+                self.logger.warning("No eligible public operand for %s; retaining the standard catalog", operator.nvr)
+                return None
+            raise ValueError(f"No eligible stream operand for {operator.nvr}")
+        nvrs = {build.nvr for build in latest}
+        for nvr in nvrs:
+            visibility = get_konflux_nvr_visibility(nvr)
+            if public_only and visibility is not BuildVisibility.PUBLIC:
+                raise ValueError(f"Expected a public stream operand, got {nvr}")
+        return nvrs | ({"external"} & set(bundle.operand_nvrs))
+
+    async def check_stream_operator(self, operator_db, bundle_db, fbc_db, latest):
+        if latest.name in self.rebuilding_images:
+            return
+        try:
+            operator_visibility = get_konflux_nvr_visibility(latest.nvr)
+        except ValueError:
+            self.logger.warning("Cannot determine visibility of latest stream operator %s", latest.nvr)
+            operator_visibility = None
+        public_operator = await self._latest_stream_build(operator_db, latest, public_only=True)
+        public_bundle = (
+            await self.check_bundle_exists(bundle_db, public_operator, visibility=BuildVisibility.PUBLIC)
+            if public_operator
+            else None
+        )
+        if public_operator:
+            public_inputs = (
+                await self._latest_stream_operands(operator_db, public_operator, public_bundle, public_only=True)
+                if public_bundle
+                else None
+            )
+            if public_bundle is None or (
+                public_inputs is not None and public_inputs != set(public_bundle.operand_nvrs)
+            ):
+                if not await self._has_pending_stream_bundle(
+                    bundle_db, public_operator, BuildVisibility.PUBLIC, public_inputs, public_bundle
+                ):
+                    self.operators_without_bundles.append(latest)
+                    return
+            elif public_inputs is not None and await self._standard_stream_needs_recovery(
+                fbc_db, public_operator, public_bundle
+            ):
+                self.operators_without_bundles.append(latest)
+                return
+        else:
+            self.logger.warning("No eligible public operator build for %s; retaining the standard catalog", latest.name)
+
+        if operator_visibility is None:
+            return
+        private_bundle = await self.check_bundle_exists(bundle_db, latest, visibility=BuildVisibility.PRIVATE)
+        baseline = private_bundle or public_bundle
+        private_inputs = await self._latest_stream_operands(operator_db, latest, baseline) if baseline else None
+        if operator_visibility is BuildVisibility.PUBLIC and not any(
+            get_konflux_nvr_visibility(nvr) is BuildVisibility.PRIVATE
+            for nvr in (private_inputs or set())
+            if nvr != "external"
+        ):
+            return
+        if private_bundle is None or (
+            private_inputs is not None and private_inputs != set(private_bundle.operand_nvrs)
+        ):
+            if not await self._has_pending_stream_bundle(
+                bundle_db, latest, BuildVisibility.PRIVATE, private_inputs, private_bundle
+            ):
+                self.operators_without_bundles.append(latest)
+            return
+        fbc = await self.check_fbc_exists(fbc_db, latest, private_bundle)
+        if fbc is None or fbc.outcome.is_failure():
+            self.operators_without_bundles.append(latest)
+
+    async def _standard_stream_needs_recovery(self, fbc_db, operator, bundle) -> bool:
+        if self._check_stage_release:
+            staged = await self.check_stage_registry(operator, bundle)
+            if staged is not True:
+                return staged is False
+        fbc = await self.check_fbc_exists(fbc_db, operator, bundle)
+        return fbc is None or fbc.outcome.is_failure()
+
+    async def _has_pending_stream_bundle(self, bundle_db, operator, visibility, operands, completed) -> bool:
+        # A pending row can be left behind if a runner stops before recording the outcome.
+        start_search = datetime.now(timezone.utc) - timedelta(days=1)
+        if completed and completed.start_time:
+            start_search = max(start_search, completed.start_time)
+        suffix = get_visibility_suffix("konflux", visibility)
+        where = {
+            "name": self.get_bundle_name(operator.name),
+            "group": self.group,
+            "assembly": self.assembly,
+            "operator_nvr": operator.nvr,
+        }
+        async for pending in bundle_db.search_builds_by_fields(
+            where={**where, "outcome": KonfluxBuildOutcome.PENDING},
+            extra_patterns={"version": rf"\.{suffix}(?:\.|$)"},
+            start_search=start_search,
+        ):
+            if operands is not None and operands != set(pending.operand_nvrs):
+                continue
+            terminal = await anext(
+                bundle_db.search_builds_by_fields(
+                    where={**where, "build_id": pending.build_id}, start_search=start_search, limit=1
+                ),
+                None,
+            )
+            if terminal is None:
+                self.logger.info("Bundle build for %s in progress: %s", operator.nvr, pending.nvr)
+                return True
+        return False
 
     async def check_operator(self, bundle_db: KonfluxDb, fbc_db: KonfluxDb, operator: KonfluxBuildRecord):
         """Check one operator for missing bundle/FBC builds.
@@ -474,24 +643,35 @@ class LayeredProductsScanPipeline:
         )
 
     async def check_bundle_exists(
-        self, bundle_db: KonfluxDb, operator: KonfluxBuildRecord
+        self,
+        bundle_db: KonfluxDb,
+        operator: KonfluxBuildRecord,
+        visibility: BuildVisibility | None = None,
     ) -> Optional[KonfluxBundleBuildRecord]:
         """Check if bundle build exists for operator."""
 
         bundle_name = self.get_bundle_name(operator.name)
+        patterns = {'operator_nvr': operator.nvr}
+        if visibility is not None:
+            suffix = "p3" if visibility is BuildVisibility.PRIVATE else "p2"
+            patterns = {"operator_nvr": f"^{re.escape(operator.nvr)}$", "version": rf"\.{suffix}(?:\.|$)"}
 
+        success_patterns = dict(patterns)
         # Check for successful bundle
         bundle = await bundle_db.get_latest_build(
             name=bundle_name,
             group=self.group,
             outcome=KonfluxBuildOutcome.SUCCESS,
             assembly=self.assembly,
-            extra_patterns={'operator_nvr': operator.nvr},
+            extra_patterns=success_patterns,
         )
 
         if bundle:
             self.logger.info('  Bundle for %s exists: %s', operator.nvr, bundle.nvr)
             return bundle
+        if visibility is not None:
+            # Stream replacements are checked against their desired operands separately.
+            return None
 
         # Check for the most recent PENDING build
         pending = await bundle_db.get_latest_build(
@@ -499,7 +679,7 @@ class LayeredProductsScanPipeline:
             group=self.group,
             outcome=KonfluxBuildOutcome.PENDING,
             assembly=self.assembly,
-            extra_patterns={'operator_nvr': operator.nvr},
+            extra_patterns=patterns,
         )
 
         if pending:
@@ -532,8 +712,18 @@ class LayeredProductsScanPipeline:
         """
 
         fbc_name = self.get_fbc_name(operator.name)
+        repository_pattern = {}
+        if self.private_fixes_enabled:
+            repo = (
+                KONFLUX_PRIVATE_FBC_REPO
+                if get_konflux_nvr_visibility(bundle.nvr) is BuildVisibility.PRIVATE
+                else KONFLUX_DEFAULT_FBC_REPO
+            )
+            repository_pattern["image_pullspec"] = rf"^{re.escape(repo)}[:@]"
 
         if self.ocp_target_versions:
+            if repository_pattern:
+                return await self._check_fbc_per_version(fbc_db, fbc_name, operator, bundle, repository_pattern)
             return await self._check_fbc_per_version(fbc_db, fbc_name, operator, bundle)
 
         # No target versions configured – original single-check behaviour
@@ -546,6 +736,7 @@ class LayeredProductsScanPipeline:
                 'assembly': self.assembly,
             },
             array_contains={'bundle_nvrs': bundle.nvr},
+            **({"extra_patterns": repository_pattern} if repository_pattern else {}),
             limit=1,
             order_by='start_time',
             sorting='DESC',
@@ -566,6 +757,11 @@ class LayeredProductsScanPipeline:
             order_by='start_time',
             sorting='DESC',
         ):
+            if repository_pattern:
+                attempt = await self._active_or_failed_fbc_attempt(fbc_db, fbc)
+                if attempt is not None:
+                    return attempt
+                continue
             # Check if a failure record with the same NVR exists
             async for failed_build in fbc_db.search_builds_by_fields(
                 where={'nvr': fbc.nvr, 'outcome': [o for o in KonfluxBuildOutcome if o.is_failure()]},
@@ -582,12 +778,22 @@ class LayeredProductsScanPipeline:
         self.logger.info('  FBC MISSING for operator %s', operator.nvr)
         return None
 
+    async def _active_or_failed_fbc_attempt(self, fbc_db, pending):
+        terminal = await anext(fbc_db.search_builds_by_fields(where={'build_id': pending.build_id}, limit=1), None)
+        if terminal is None:
+            return pending
+        if terminal.outcome.is_failure():
+            return terminal
+        # A completed success was not eligible for the requested repository.
+        return None
+
     async def _check_fbc_per_version(
         self,
         fbc_db: KonfluxDb,
         fbc_name: str,
         operator: KonfluxBuildRecord,
         bundle: KonfluxBundleBuildRecord,
+        repository_pattern: dict[str, str] | None = None,
     ) -> Optional[KonfluxFbcBuildRecord]:
         """Check FBC existence for each OCP target version.
 
@@ -616,7 +822,7 @@ class LayeredProductsScanPipeline:
                     'assembly': self.assembly,
                 },
                 array_contains={'bundle_nvrs': bundle.nvr},
-                extra_patterns={'nvr': version_pattern},
+                extra_patterns={'nvr': version_pattern, **(repository_pattern or {})},
                 limit=1,
                 order_by='start_time',
                 sorting='DESC',
@@ -645,6 +851,15 @@ class LayeredProductsScanPipeline:
                 order_by='start_time',
                 sorting='DESC',
             ):
+                if repository_pattern:
+                    attempt = await self._active_or_failed_fbc_attempt(fbc_db, pending_fbc)
+                    if attempt is None:
+                        continue
+                    if attempt.outcome.is_failure():
+                        return attempt
+                    pending_record = attempt
+                    pending_found = True
+                    continue
                 # Check if this pending build has a failure record
                 async for failed_build in fbc_db.search_builds_by_fields(
                     where={'nvr': pending_fbc.nvr, 'outcome': [o for o in KonfluxBuildOutcome if o.is_failure()]},

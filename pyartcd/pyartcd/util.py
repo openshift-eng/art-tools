@@ -164,6 +164,16 @@ async def validate_build_data_branch(data_path: str, branch: str) -> None:
         )
 
 
+def private_fixes_git_repo(group: str, assembly: str, group_config: dict) -> str | None:
+    """Return the configured private source for layered product stream builds."""
+    if assembly != "stream" or group.startswith(("openshift-", "okd-")):
+        return None
+    repo = (group_config.get("konflux") or {}).get("private_fixes_git_repo")
+    if repo is not None and (not isinstance(repo, str) or not repo.strip()):
+        raise ValueError("konflux.private_fixes_git_repo must be a private GitHub repository URL")
+    return repo
+
+
 async def load_group_config(
     group: str,
     assembly: str,

@@ -135,6 +135,7 @@ class TestFbcRebaseAndBuildCli(unittest.IsolatedAsyncioTestCase):
         build.name = name
         build.nvr = nvr
         build.operator_nvr = operator_nvr
+        build.image_pullspec = f"quay.io/example/bundles:{nvr}"
         return build
 
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcImporter")
@@ -462,6 +463,104 @@ class TestFbcRebaseAndBuildCli(unittest.IsolatedAsyncioTestCase):
         result = await self.fbc_cli.get_bundle_build_for(operator_build)
 
         self.assertEqual(result, bundle_build)
+
+    @mock.patch("doozerlib.cli.fbc.KonfluxDb")
+    async def test_only_private_fbcs_use_private_repository(self, mock_db):
+        from artcommonlib.constants import KONFLUX_DEFAULT_FBC_REPO, KONFLUX_PRIVATE_FBC_REPO
+
+        for private in (False, True):
+            with self.subTest(private=private):
+                cli = FbcRebaseAndBuildCli(
+                    runtime=self.runtime,
+                    version="1.0",
+                    release="1",
+                    commit_message="test",
+                    fbc_repo="https://github.com/example/builds",
+                    operator_nvrs=(),
+                    konflux_kubeconfig=None,
+                    konflux_context=None,
+                    konflux_namespace="test",
+                    image_repo=KONFLUX_DEFAULT_FBC_REPO,
+                    skip_checks=False,
+                    plr_template="test",
+                    dry_run=False,
+                    force=False,
+                    output="json",
+                    reset_to_prod=True,
+                    private_fixes=private,
+                )
+                self.assertEqual(cli.image_repo, KONFLUX_PRIVATE_FBC_REPO if private else KONFLUX_DEFAULT_FBC_REPO)
+
+    async def test_standard_lookup_ignores_private_bundle_for_same_operator(self):
+        self.runtime.assembly = "stream"
+        operator = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1.p2")
+        public = self._create_mock_bundle_build(
+            "test-operator-bundle", "test-operator-bundle-1.0.0.1.p2-1", operator.nvr
+        )
+        private = self._create_mock_bundle_build(
+            "test-operator-bundle", "test-operator-bundle-1.0.0.1.p3-1", operator.nvr
+        )
+        public.operand_nvrs = ["test-agent-1.0.0-1.p2"]
+        private.operand_nvrs = ["test-agent-1.0.0-2.p3"]
+        named = self._create_mock_bundle_build(
+            "test-operator-bundle", "test-operator-bundle-1.0.0.1.p2-2", operator.nvr
+        )
+        named.operand_nvrs = private.operand_nvrs
+        self._setup_database_mocks(bundle_builds=[private, named, public], fbc_builds=[])
+
+        self.assertIs(await self.fbc_cli.get_bundle_build_for(operator), public)
+
+        self._setup_database_mocks(bundle_builds=[private, named], fbc_builds=[])
+        with self.assertRaisesRegex(IOError, "Bundle build not found"):
+            await self.fbc_cli.get_bundle_build_for(operator)
+
+    async def test_private_exact_lookup_requires_private_inputs(self):
+        self.runtime.assembly = "stream"
+        operator = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1.p2")
+        private = self._create_mock_bundle_build(
+            "test-operator-bundle", "test-operator-bundle-1.0.0.1.p3-1", operator.nvr
+        )
+        self.fbc_cli.private_fixes = True
+        self.fbc_cli.bundle_nvrs = {operator.nvr: private.nvr}
+        private.operand_nvrs = ["test-agent-1.0.0-1.p3"]
+        self._setup_database_mocks(bundle_builds=[private], fbc_builds=[])
+
+        self.assertIs(await self.fbc_cli.get_bundle_build_for(operator), private)
+
+        private.operand_nvrs = ["test-agent-1.0.0-1.p2"]
+        with self.assertRaisesRegex(ValueError, "different build visibility"):
+            await self.fbc_cli.get_bundle_build_for(operator)
+
+    async def test_named_assembly_accepts_private_operands_in_shared_bundle_repository(self):
+        operator = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1.p2")
+        for visibility in ("p2", "p3"):
+            with self.subTest(bundle_visibility=visibility):
+                bundle = self._create_mock_bundle_build(
+                    "test-operator-bundle", f"test-operator-bundle-1.0.0.1.{visibility}-1", operator.nvr
+                )
+                bundle.operand_nvrs = ["test-agent-1.0.0-2.p3"]
+                self._setup_database_mocks(bundle_builds=[bundle])
+                self.assertIs(await self.fbc_cli.get_bundle_build_for(operator), bundle)
+
+    async def test_skip_rebase_rejects_private_source_with_bundle_in_art_images(self):
+        self.fbc_cli.skip_rebase = True
+        builder = mock.AsyncMock()
+        with tempfile.TemporaryDirectory() as working_dir:
+            self.runtime.working_dir = working_dir
+            dockerfile = Path(
+                working_dir, constants.WORKING_SUBDIR_KONFLUX_FBC_SOURCES, "test-operator", "catalog.Dockerfile"
+            )
+            dockerfile.parent.mkdir(parents=True)
+            dockerfile.write_text(
+                'FROM scratch\n'
+                'LABEL com.redhat.art.private-fixes="true"\n'
+                'LABEL com.redhat.art.bundle.pullspec="quay.io/example/art-images@sha256:private"\n'
+            )
+            with self.assertRaisesRegex(ValueError, "Cannot build private fixes source"):
+                await self.fbc_cli._rebase_and_build(
+                    mock.AsyncMock(), mock.AsyncMock(), builder, mock.Mock(distgit_key="test-operator"), None
+                )
+        builder.build.assert_not_awaited()
 
     async def test_get_bundle_build_for_not_found_strict(self):
         operator_build = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1")

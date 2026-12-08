@@ -18,8 +18,9 @@ import truststore
 from artcommonlib import exectools, git_helper
 from artcommonlib import util as artlib_util
 from artcommonlib.assembly import AssemblyTypes, assembly_config_struct, assembly_type
+from artcommonlib.build_visibility import is_private_fix_pullspec
 from artcommonlib.conforma import resolve_stage_policy
-from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY
+from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO, KONFLUX_RELEASE_BUILD_PRIORITY
 from artcommonlib.konflux.konflux_build_record import (
     Engine,
     KonfluxBuildOutcome,
@@ -224,6 +225,7 @@ class KonfluxFbcImporter:
         fbc_repo: str = constants.ART_FBC_GIT_REPO,
         auth: Optional[opm.OpmRegistryAuth] = None,
         logger: logging.Logger | None = None,
+        private_fixes: bool = False,
     ):
         self.base_dir = base_dir
         self.group = group
@@ -233,6 +235,7 @@ class KonfluxFbcImporter:
         self.push = push
         self.commit_message = commit_message
         self.fbc_git_repo = fbc_repo
+        self.private_fixes = private_fixes
         self.auth = auth
         self._logger = logger or LOGGER.getChild(self.__class__.__name__)
 
@@ -278,7 +281,13 @@ class KonfluxFbcImporter:
             group=self.group, assembly=self.assembly, distgit_key=metadata.distgit_key, ocp_version=self.ocp_version
         )
         logger.info("Cloning FBC repo %s branch %s into %s", self.fbc_git_repo, build_branch, repo_dir)
-        build_repo = BuildRepo(url=self.fbc_git_repo, branch=build_branch, local_dir=repo_dir, logger=logger)
+        build_repo = BuildRepo(
+            url=self.fbc_git_repo,
+            branch=build_branch,
+            local_dir=repo_dir,
+            logger=logger,
+            verify_remote=self.private_fixes,
+        )
         await build_repo.ensure_source(upcycle=self.upcycle, strict=False)
 
         # Update the FBC directory
@@ -813,6 +822,7 @@ class KonfluxFbcRebaser:
         ocp_version_override: Optional[Tuple[int, int]] = None,
         insert_missing_entry: bool = False,
         record_logger: Optional[RecordLogger] = None,
+        private_fixes: bool = False,
         logger: Optional[logging.Logger] = None,
     ) -> None:
         self.base_dir = Path(base_dir)
@@ -826,6 +836,7 @@ class KonfluxFbcRebaser:
         self.upcycle = upcycle
         self.ocp_version_override = ocp_version_override
         self._record_logger = record_logger
+        self.private_fixes = private_fixes
         self._logger = logger or LOGGER.getChild(self.__class__.__name__)
         self.insert_missing_entry = insert_missing_entry
 
@@ -1313,7 +1324,13 @@ class KonfluxFbcRebaser:
                 group=self.group, assembly=self.assembly, distgit_key=metadata.distgit_key, ocp_version=ocp_version
             )
             logger.info("Cloning FBC repo %s branch %s into %s", self.fbc_repo, fbc_build_branch, repo_dir)
-            build_repo = BuildRepo(url=self.fbc_repo, branch=fbc_build_branch, local_dir=repo_dir, logger=logger)
+            build_repo = BuildRepo(
+                url=self.fbc_repo,
+                branch=fbc_build_branch,
+                local_dir=repo_dir,
+                logger=logger,
+                verify_remote=self.private_fixes,
+            )
             await build_repo.ensure_source(
                 upcycle=self.upcycle,
                 strict=False,
@@ -1433,8 +1450,7 @@ class KonfluxFbcRebaser:
             )
 
         # Get assembly bundle info from the latest named assembly's shipment
-        assembly_csv_info: Optional[AssemblyBundleCsvInfo] = None
-        assembly_csv_info = await self._get_assembly_bundle_csv_info(metadata)
+        assembly_csv_info = None if self.private_fixes else await self._get_assembly_bundle_csv_info(metadata)
         logger.info(f"Get assembly csv info: {assembly_csv_info}")
 
         # Update the catalog
@@ -1685,9 +1701,13 @@ class KonfluxFbcRebaser:
                 logger.info("Setting default channel to %s", resolved_default)
                 package_blob["defaultChannel"] = resolved_default
 
-        # Replace pullspecs to use the prod registry
+        # Standard bundles use their delivery pullspec. Private bundles are pulled directly.
         digest = bundle_build.image_pullspec.split('@', 1)[-1]
-        bundle_prod_pullspec = f"{constants.DELIVERY_IMAGE_REGISTRY}/{delivery_repo_name}@{digest}"
+        bundle_prod_pullspec = (
+            bundle_build.image_pullspec
+            if self.private_fixes
+            else f"{constants.DELIVERY_IMAGE_REGISTRY}/{delivery_repo_name}@{digest}"
+        )
         olm_bundle_blob["image"] = bundle_prod_pullspec
         related_images = olm_bundle_blob.get("relatedImages", [])
         if related_images:
@@ -1763,6 +1783,7 @@ class KonfluxFbcRebaser:
         nvr = f'{name}-{version}-{release}'
         dfp.labels['com.redhat.art.nvr'] = nvr
         dfp.labels['com.redhat.art.bundle.pullspec'] = bundle_prod_pullspec
+        dfp.labels['com.redhat.art.private-fixes'] = str(self.private_fixes).lower()
         return nvr
 
     @staticmethod
@@ -2074,12 +2095,21 @@ class KonfluxFbcBuilder:
             branch=build_branch,
             local_dir=repo_dir,
             logger=self._logger.getChild(f"[{metadata.get_olm_bundle_short_name()}]"),
+            verify_remote=self.image_repo == KONFLUX_PRIVATE_FBC_REPO,
         )
         if upcycle:
             await build_repo.ensure_source(upcycle=True, strict=True)
         else:
             await build_repo.ensure_source(strict=True)
         return build_repo
+
+    def _get_resource_names(self, metadata: ImageMetadata, output_image: str) -> tuple[str, str]:
+        app_name = self.get_application_name(self.group)
+        component_name = self.get_component_name(self.group, metadata.distgit_key)
+        if is_private_fix_pullspec(output_image):
+            app_name = artlib_util.private_fix_resource_name(app_name)
+            component_name = artlib_util.private_fix_resource_name(component_name)
+        return app_name, component_name
 
     async def build(
         self, metadata: ImageMetadata, operator_nvr: Optional[str] = None, git_auth_secret: Optional[str] = None
@@ -2111,7 +2141,9 @@ class KonfluxFbcBuilder:
             # Clone or load the FBC repository
             repo_dir = self.base_dir.joinpath(metadata.distgit_key)
             build_repo = None
-            if repo_dir.exists():
+            if self.image_repo == KONFLUX_PRIVATE_FBC_REPO and repo_dir.exists():
+                build_repo = await BuildRepo.from_local_dir(repo_dir, logger, expected_url=self.fbc_repo)
+            elif repo_dir.exists():
                 logger.info("Loading existing FBC repository...")
                 build_repo = await BuildRepo.from_local_dir(repo_dir, logger)
                 logger.info("FBC repository loaded from %s", repo_dir)
@@ -2147,6 +2179,7 @@ class KonfluxFbcBuilder:
                 raise ValueError("FBC NVR not found in the catalog.Dockerfile. Did you rebase?")
             record["fbc_nvr"] = nvr
             output_image = f"{self.image_repo}:{nvr}"
+            app_name, component_name = self._get_resource_names(metadata, output_image)
 
             try:
                 arches = await self._get_build_arches(metadata, logger)
@@ -2204,8 +2237,8 @@ class KonfluxFbcBuilder:
 
                         ec_result = await self._konflux_client.verify_enterprise_contract(
                             namespace=self.konflux_namespace,
-                            application_name=self.get_application_name(self.group),
-                            component_name=self.get_component_name(self.group, metadata.distgit_key),
+                            application_name=app_name,
+                            component_name=component_name,
                             image_pullspec=f"{image_url.rsplit(':', 1)[0]}@{image_digest}",
                             source_url=build_repo.https_url,
                             commit_sha=build_repo.commit_hash,
@@ -2338,13 +2371,12 @@ class KonfluxFbcBuilder:
             logger.info("No additional tags to be added")
 
         # Ensure the Application resource exists
-        app_name = self.get_application_name(self.group)
+        app_name, component_name = self._get_resource_names(metadata, output_image)
         logger.info(f"Using Konflux application: {app_name}")
         konflux_client = self._konflux_client
         await konflux_client.ensure_application(name=app_name, display_name=app_name)
         logger.info(f"Konflux application {app_name} created")
         # Ensure the Component resource exists
-        component_name = self.get_component_name(self.group, metadata.distgit_key)
         logger.info(f"Creating Konflux component: {component_name}")
         dest_image_repo = output_image.split(":")[0]
         # For FBC builds, multiple OCP target versions share the same Component

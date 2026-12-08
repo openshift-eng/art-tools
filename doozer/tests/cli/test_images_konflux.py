@@ -7,7 +7,9 @@ from unittest import mock
 
 import click
 from artcommonlib.build_priority import BuildPriorityPolicy
+from artcommonlib.build_visibility import BuildVisibility
 from artcommonlib.conforma import resolve_stage_policy
+from artcommonlib.constants import KONFLUX_DEFAULT_IMAGE_REPO
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -277,6 +279,68 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         build.nvr = nvr
         return build
 
+    @mock.patch("doozerlib.cli.images_konflux.require_private_github_repository", return_value="example")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxOlmBundleBuilder")
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxOlmBundleRebaser")
+    async def test_public_and_private_stream_bundles_use_art_images(self, rebaser_class, builder_class, private_repo):
+        self.runtime.assembly = "stream"
+        self.bundle_cli.image_repo = KONFLUX_DEFAULT_IMAGE_REPO
+        self.bundle_cli.get_operator_builds = mock.AsyncMock(return_value={})
+        builder = builder_class.return_value
+        builder._konflux_client.ensure_git_auth_secret = mock.AsyncMock()
+        builder._konflux_client.token_refresh_loop = mock.AsyncMock()
+        builder._konflux_client.delete_git_auth_secret = mock.AsyncMock()
+        builder._konflux_client.cleanup_stale_git_auth_secrets = mock.AsyncMock()
+        for visibility in (BuildVisibility.PUBLIC, BuildVisibility.PRIVATE):
+            with self.subTest(visibility=visibility):
+                self.bundle_cli.stream_visibility = visibility
+                self.bundle_cli.private_source_repo = (
+                    "https://github.com/example/private" if visibility is BuildVisibility.PRIVATE else None
+                )
+                await self.bundle_cli.run()
+                self.assertEqual(builder_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
+                self.assertEqual(rebaser_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
+
+    async def test_stream_reuses_matching_visibility_bundle_in_art_images(self):
+        self.runtime.assembly = "stream"
+        operator = KonfluxBuildRecord(name="operator", nvr="operator-container-1.0-1.p2", assembly="stream")
+        image_meta = mock.Mock()
+        image_meta.get_latest_konflux_build = mock.AsyncMock(return_value=operator)
+        image_meta.get_olm_bundle_short_name.return_value = "operator-bundle"
+        public_operand = "agent-container-1.0-1.p2"
+        private_operand = "agent-container-1.0-2.p3"
+        public = KonfluxBundleBuildRecord(
+            nvr="operator-bundle-1.0.1.p2-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=[public_operand],
+            image_pullspec=f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:public",
+        )
+        private = KonfluxBundleBuildRecord(
+            nvr="operator-bundle-1.0.1.p3-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=[private_operand],
+            image_pullspec=f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:private",
+        )
+
+        async def search(**kwargs):
+            for bundle in (private, public):
+                yield bundle
+
+        self.mock_bundle_db.search_builds_by_fields = mock.Mock(side_effect=search)
+        self.bundle_cli._next_bundle_release = mock.AsyncMock(return_value="2")
+        builder = mock.AsyncMock()
+        for visibility, expected in ((BuildVisibility.PUBLIC, public), (BuildVisibility.PRIVATE, private)):
+            with self.subTest(visibility=visibility):
+                self.bundle_cli.stream_visibility = visibility
+
+                async def rebase(*args, find_existing):
+                    return await find_existing(set(expected.operand_nvrs))
+
+                rebaser = mock.Mock(rebase=mock.AsyncMock(side_effect=rebase))
+                result = await self.bundle_cli._build_stream_bundle(rebaser, builder, image_meta, "git-auth")
+                self.assertEqual(result, expected.nvr)
+        builder.build.assert_not_awaited()
+
     async def test_forced_rebuild_allocates_after_releases_from_other_assemblies(self):
         operator = self._create_operator_build("operator", "operator-container-1-1.p2")
         image_meta = mock.Mock()
@@ -298,6 +362,58 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, "operator-bundle-1-12")
         rebaser.rebase.assert_awaited_once_with(image_meta, operator, "12")
         builder.build.assert_awaited_once()
+
+    async def test_explicit_stream_operator_is_preserved_and_validated(self):
+        self.runtime.assembly = "stream"
+        self.bundle_cli.force = True
+        self.bundle_cli.release = "1"
+        self.bundle_cli._get_bundle_build_by_nvr = mock.AsyncMock(return_value=None)
+        newer = KonfluxBuildRecord(name="operator", nvr="operator-1.0-2.p2", assembly="stream")
+        meta = mock.Mock(get_latest_konflux_build=mock.AsyncMock(return_value=newer))
+        for visibility, flag in ((BuildVisibility.PUBLIC, "p2"), (BuildVisibility.PRIVATE, "p3")):
+            with self.subTest(visibility=visibility):
+                selected = KonfluxBuildRecord(name="operator", nvr=f"operator-1.0-1.{flag}", assembly="stream")
+                self.bundle_cli.operator_nvrs = [selected.nvr]
+                self.bundle_cli.stream_visibility = visibility
+                rebaser = mock.Mock(rebase=mock.AsyncMock(return_value=f"operator-bundle-1.0.1.{flag}-1"))
+                await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+                self.assertIs(rebaser.rebase.await_args.args[1], selected)
+        meta.get_latest_konflux_build.assert_not_awaited()
+
+        self.bundle_cli.stream_visibility = BuildVisibility.PUBLIC
+        with self.assertRaisesRegex(DoozerFatalError, "public operator"):
+            await self.bundle_cli._rebase_and_build(mock.AsyncMock(), mock.AsyncMock(), meta, selected)
+        self.bundle_cli.public_operator_fallback = True
+        rebaser = mock.Mock(rebase=mock.AsyncMock(return_value="operator-bundle-1.0.2.p2-1"))
+        await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+        self.assertIs(rebaser.rebase.await_args.args[1], newer)
+        selected.assembly = "1.0.1"
+        with self.assertRaisesRegex(DoozerFatalError, "not a stream build"):
+            await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+
+    async def test_ordinary_stream_reuse_filters_private_inputs_before_selection(self):
+        operator = KonfluxBuildRecord(name="operator", nvr="operator-1.0-1.p2")
+        self.runtime.image_map = {}
+        private = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p3-1", operator_nvr=operator.nvr, operand_nvrs=["agent-1.0-2.p3"]
+        )
+        named = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p2-2", operator_nvr=operator.nvr, operand_nvrs=private.operand_nvrs
+        )
+        public = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p2-1", operator_nvr=operator.nvr, operand_nvrs=["agent-1.0-1.p2"]
+        )
+
+        async def search(**kwargs):
+            self.assertNotIn("limit", kwargs)
+            for bundle in (private, named, public):
+                yield bundle
+
+        self.mock_bundle_db.search_builds_by_fields = mock.Mock(side_effect=search)
+        self.runtime.assembly = "stream"
+        self.assertIs(await self.bundle_cli._get_bundle_build_for(operator), public)
+        self.runtime.assembly = "1.0.1"
+        self.assertIs(await self.bundle_cli._get_bundle_build_for(operator), private)
 
     async def test_explicit_forced_release_retains_collision_check(self):
         self.bundle_cli.force = True
@@ -955,6 +1071,9 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         build.rebase_repo_url = "https://git/repo"
         build.rebase_commitish = "deadbeef"
         build.image_pullspec = f"img-{component_name}"
+        build.nvr = f"{component_name}-1.0.1.p2-1"
+        build.operator_nvr = "operator-1.0-1.p2"
+        build.operand_nvrs = ["agent-1.0-1.p2"]
         return build
 
     def _prepare_run(self, runtime, operator_names, records=None):
@@ -965,6 +1084,31 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         meta.get_olm_bundle_short_name.return_value = "some-bundle"
         runtime.image_map = {name: meta for name in operator_names}
         return operators
+
+    @mock.patch("doozerlib.cli.images_konflux.get_referenced_images", return_value=[])
+    @mock.patch("doozerlib.cli.images_konflux.KonfluxDb")
+    async def test_stage_selection_preserves_named_embargo_and_filters_public_stream(self, mock_db, refs):
+        runtime = self._make_runtime(product="quay", version_str="3.18.3", major=4, minor=22)
+        cli = self._make_cli(runtime)
+        cli.stage_release_plan = "stage-plan"
+        operator = self._prepare_run(runtime, ["operator"])[0]
+        private = self._ref("private-bundle")
+        private.nvr = "operator-bundle-1.0.1.p3-1"
+        private.operand_nvrs = ["agent-1.0-2.p3"]
+        private.image_pullspec = f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:private"
+        public = self._ref("public-bundle")
+        public.image_pullspec = f"{KONFLUX_DEFAULT_IMAGE_REPO}@sha256:public"
+
+        async def bundles(**kwargs):
+            for bundle in (private, public):
+                yield bundle
+
+        cli._db_for_bundles.search_builds_by_fields = mock.Mock(side_effect=bundles)
+        cli._stage_release = mock.AsyncMock(return_value="https://example.com/release")
+        for assembly, expected in (("stream", "public-bundle"), ("3.18.3", "private-bundle")):
+            with self.subTest(assembly=assembly):
+                await cli._stage_release_operator(mock.AsyncMock(), operator, "stage-plan", assembly)
+                self.assertEqual(cli._stage_release.await_args.kwargs["components"][0]["name"], expected)
 
     @mock.patch.dict("os.environ", {"QUAY_AUTH_FILE": "/path/to/auth.json"})
     @mock.patch("doozerlib.backend.konflux_fbc.util.oc_image_extract_async")
@@ -1157,7 +1301,7 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
 
         async def _bundle_builds(*args, **kwargs):
             bundle_build = self._ref("bundle-comp")
-            bundle_build.nvr = "bundle-comp-2.16.0-1"
+            bundle_build.nvr = "bundle-comp-2.16.0.1.p2-1"
             yield bundle_build
 
         cli = self._make_cli(runtime, operator_nvrs=("operator-a-1-1", "operator-b-1-1"))
@@ -1173,7 +1317,7 @@ class TestBundleStageReleaseRelatedImagesCli(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [(r["operator_nvr"], r["status"]) for r in records], [("operator-a-1-1", 1), ("operator-b-1-1", 0)]
         )
-        self.assertIn("Cannot read CSV version from bundle bundle-comp-2.16.0-1", records[0]["message"])
+        self.assertIn("Cannot read CSV version from bundle bundle-comp-2.16.0.1.p2-1", records[0]["message"])
 
     @mock.patch("doozerlib.cli.images_konflux.load_csv_from_bundle")
     @mock.patch("doozerlib.cli.images_konflux.get_referenced_images")

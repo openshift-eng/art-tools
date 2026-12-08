@@ -2,6 +2,8 @@ import re
 from enum import Enum
 from typing import List, Optional
 
+from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO
+
 # from doozerlib.util import isolate_pflag_in_release
 
 
@@ -19,6 +21,14 @@ VISIBILITY_SUFFIX = {
         BuildVisibility.PUBLIC: 'p2',
         BuildVisibility.PRIVATE: 'p3',
     },
+}
+
+# A dot-separated field other than a visibility marker. Keep these patterns
+# compatible with both BigQuery's RE2 and the local build cache's Python regex.
+_NON_VISIBILITY_FIELD = r"(?:[^p.][^.]*|p(?:[^0-3?.][^.]*|[0-3?][^.]+)?)"
+KONFLUX_PUBLIC_IMAGE_PATTERNS = {
+    "version": rf"^[^.]*(?:\.{_NON_VISIBILITY_FIELD})*$",
+    "release": rf"^(?:{_NON_VISIBILITY_FIELD}\.)*p2(?:\.{_NON_VISIBILITY_FIELD})*$",
 }
 
 
@@ -99,7 +109,7 @@ def find_all_pflags_in_release(release: str) -> List[str]:
     """
     suffixes = get_all_visibility_suffixes() + ['p?']
     suffix_pattern = '|'.join(re.escape(suffix) for suffix in suffixes)
-    pattern = rf'\.({suffix_pattern})(?:\.|$)'
+    pattern = rf'\.({suffix_pattern})(?=\.|$)'
     return re.findall(pattern, release)
 
 
@@ -111,3 +121,41 @@ def isolate_pflag_in_release(release: str) -> Optional[str]:
     """
     pflags = find_all_pflags_in_release(release)
     return pflags[0] if pflags else None
+
+
+def get_konflux_nvr_visibility(nvr: str) -> BuildVisibility:
+    """Require one explicit Konflux visibility marker in the version or release."""
+    _name, version, release = nvr.rsplit("-", 2)
+    flags = find_all_pflags_in_release(f"{version}.{release}")
+    for visibility, flag in VISIBILITY_SUFFIX["konflux"].items():
+        if flags == [flag]:
+            return visibility
+    raise ValueError(f"Cannot determine Konflux visibility for {nvr!r}: found {flags!r}")
+
+
+def bundle_matches_stream_visibility(
+    bundle_nvr: str, operator_nvr: str, operand_nvrs: list[str], visibility: BuildVisibility
+) -> bool:
+    """Match stream bundle and input visibility independently of their image repository.
+
+    Named assemblies may explicitly pin private inputs in otherwise public bundles;
+    callers must only apply this policy to stream selection.
+    """
+    try:
+        if get_konflux_nvr_visibility(bundle_nvr) is not visibility:
+            return False
+        inputs = [operator_nvr, *(nvr for nvr in operand_nvrs if nvr != "external")]
+        has_private_input = BuildVisibility.PRIVATE in {get_konflux_nvr_visibility(nvr) for nvr in inputs}
+    except ValueError:
+        return False
+    return has_private_input == (visibility is BuildVisibility.PRIVATE)
+
+
+def is_private_fix_pullspec(pullspec: str | None) -> bool:
+    """Recognize FBCs in the dedicated private catalog image repository."""
+    return bool(
+        pullspec
+        and pullspec.removeprefix("docker://").startswith(
+            (f"{KONFLUX_PRIVATE_FBC_REPO}:", f"{KONFLUX_PRIVATE_FBC_REPO}@")
+        )
+    )

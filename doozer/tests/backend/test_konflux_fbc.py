@@ -92,6 +92,7 @@ class TestKonfluxFbcImporter(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_opm.validate.assert_called_once_with(self.base_dir.joinpath(metadata.distgit_key, "catalog"))
@@ -534,6 +535,7 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_rebase_dir.assert_called_once_with(metadata, build_repo, bundle_build, version, expected_release, ANY)
@@ -584,6 +586,7 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(upcycle=self.upcycle, strict=False)
         mock_rebase_dir.assert_called_once_with(metadata, build_repo, bundle_build, version, expected_release, ANY)
@@ -795,6 +798,7 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
         delivery_pullspec = f"registry.redhat.io/openshift4/foo-bundle@{bundle_digest}"
         self.assertEqual(bundle_blob["image"], delivery_pullspec)
         self.assertEqual(mock_dfp.labels["com.redhat.art.bundle.pullspec"], delivery_pullspec)
+        self.assertEqual(mock_dfp.labels["com.redhat.art.private-fixes"], "false")
         self.assertEqual(bundle_blob["relatedImages"][0]["image"], delivery_pullspec)
 
         images_mirror_set_file.seek(0)
@@ -829,6 +833,17 @@ class TestKonfluxFbcRebaser(unittest.IsolatedAsyncioTestCase):
                 f"registry.redhat.io/openshift4/foo-bundle@sha256:{'b' * 64}",
             )
             self.assertEqual(mock_dfp.envs["__doozer_bundle_nvrs"], bundle_build.nvr)
+
+        with self.subTest("private FBC uses a bundle from art-images"):
+            self.rebaser.private_fixes = True
+            bundle_build.image_pullspec = "quay.io/redhat-user-workloads/ocp-art-tenant/art-images@sha256:" + "c" * 64
+            rebuilt_catalog_file.seek(0)
+            mock_open.return_value.__enter__.side_effect = [rebuilt_catalog_file, StringIO(), StringIO()]
+
+            await self.rebaser._rebase_dir(metadata, build_repo, bundle_build, version, release, logger)
+
+            self.assertEqual(mock_dfp.labels["com.redhat.art.private-fixes"], "true")
+            self.assertEqual(mock_dfp.labels["com.redhat.art.bundle.pullspec"], bundle_build.image_pullspec)
 
     @patch("doozerlib.opm.generate_dockerfile")
     @patch("pathlib.Path.unlink")
@@ -4360,6 +4375,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.18-assembly-test-assembly-fbc-test-operator",
             local_dir=self.base_dir / "test-operator",
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_awaited_once_with(upcycle=True, strict=True)
 
@@ -4630,6 +4646,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             branch="art-test-group-ocp-4.9-assembly-test-assembly-fbc-test-distgit-key",
             local_dir=self.base_dir.joinpath(metadata.distgit_key),
             logger=ANY,
+            verify_remote=False,
         )
         build_repo.ensure_source.assert_called_once_with(strict=True)
         MockDockerfileParser.assert_called_once_with(
@@ -4974,6 +4991,15 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
 
 
 class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
+    async def test_private_fbc_verifies_with_its_private_application_and_component(self):
+        from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO
+
+        self.builder.image_repo = KONFLUX_PRIVATE_FBC_REPO
+        await self.builder.build(self.metadata)
+        verification = self.client.verify_enterprise_contract.await_args.kwargs
+        self.assertEqual(verification['application_name'], 'private-fbc-acm-2-17')
+        self.assertEqual(verification['component_name'], 'private-fbc-acm-2-17-test-operator')
+
     def setUp(self):
         self.client = AsyncMock(spec=KonfluxClient)
         self.enterContext(

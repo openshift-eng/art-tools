@@ -1,9 +1,13 @@
 import hashlib
+import json
 import os
+import re
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
+from artcommonlib.build_visibility import KONFLUX_PUBLIC_IMAGE_PATTERNS, BuildVisibility
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -307,7 +311,182 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
             data_gitref='',
             image_list='',
         )
+        pipeline.el_targets_by_image = {'oadp-operator': 'el9'}
         return pipeline
+
+    async def test_scan_uses_current_metadata_target_instead_of_operand_history(self):
+        pipeline = self._make_pipeline()
+        pipeline.private_fixes_enabled = True
+        info = {
+            'operators': {'oadp-operator': {'bundle_name': 'bundle', 'delivery_repo': 'oadp/bundle'}},
+            'el_targets': {'oadp-operator': 'el9', 'oadp-agent': 'el10'},
+        }
+        with patch(
+            'pyartcd.pipelines.layered_products_scan_konflux.exectools.cmd_gather_async',
+            new=AsyncMock(return_value=(0, json.dumps(info), '')),
+        ) as cmd:
+            self.assertEqual(await pipeline.load_operator_names(), {'oadp-operator'})
+        self.assertIn('scan-info', cmd.await_args.args[0])
+        old_operand = KonfluxBuildRecord(name='oadp-agent', group=pipeline.group, el_target='el8')
+        current = KonfluxBuildRecord(nvr='oadp-agent-1.5-2.p3', el_target='el10')
+        db = MagicMock(get_latest_build=AsyncMock(return_value=current))
+        self.assertIs(await pipeline._latest_stream_build(db, old_operand), current)
+        self.assertEqual(db.get_latest_build.await_args.kwargs['el_target'], 'el10')
+        await pipeline.get_latest_operator_builds(db, {'oadp-operator'})
+        self.assertEqual(db.get_latest_build.await_args.kwargs['el_target'], 'el9')
+
+    async def test_missing_public_operand_history_does_not_block_a_private_operator(self):
+        pipeline = self._make_pipeline()
+        public_operator = KonfluxBuildRecord(name='oadp-operator', nvr='oadp-operator-1.5-1.p2')
+        private_operator = KonfluxBuildRecord(name='oadp-operator', nvr='oadp-operator-1.5-2.p3')
+        public_bundle = KonfluxBundleBuildRecord(operand_nvrs=['oadp-agent-1.5-1.p2'])
+        pipeline._latest_stream_build = AsyncMock(return_value=public_operator)
+        pipeline.check_bundle_exists = AsyncMock(side_effect=[public_bundle, None])
+        pipeline._has_pending_stream_bundle = AsyncMock(return_value=False)
+        db = MagicMock(get_build_records_by_nvrs=AsyncMock(return_value=[None]))
+        await pipeline.check_stream_operator(db, MagicMock(), MagicMock(), private_operator)
+        self.assertEqual(pipeline.operators_without_bundles, [private_operator])
+        self.assertFalse(db.get_build_records_by_nvrs.await_args.kwargs['strict'])
+
+    async def test_pending_public_bundle_does_not_suppress_private_reconciliation(self):
+        pipeline = self._make_pipeline()
+        public = KonfluxBuildRecord(name='oadp-operator', nvr='oadp-operator-1.5-1.p2')
+        private = KonfluxBuildRecord(name='oadp-operator', nvr='oadp-operator-1.5-2.p3')
+        pipeline._latest_stream_build = AsyncMock(return_value=public)
+        pipeline.check_bundle_exists = AsyncMock(return_value=None)
+        pipeline._has_pending_stream_bundle = AsyncMock(side_effect=[True, False])
+        await pipeline.check_stream_operator(MagicMock(), MagicMock(), MagicMock(), private)
+        self.assertEqual(pipeline.operators_without_bundles, [private])
+        self.assertEqual(
+            [c.kwargs['visibility'] for c in pipeline.check_bundle_exists.await_args_list],
+            [BuildVisibility.PUBLIC, BuildVisibility.PRIVATE],
+        )
+
+    async def test_wrong_repository_fbc_success_does_not_leave_attempt_pending(self):
+        for targets in ([], ['4.18']):
+            for outcome in (None, KonfluxBuildOutcome.SUCCESS, KonfluxBuildOutcome.BUILD_ERROR):
+                with self.subTest(targets=targets, terminal=outcome):
+                    pipeline = self._make_pipeline()
+                    pipeline.private_fixes_enabled = True
+                    pipeline.ocp_target_versions = targets
+                    operator = KonfluxBuildRecord(name='oadp-operator', nvr='oadp-operator-1.5-1.p2')
+                    bundle = KonfluxBundleBuildRecord(nvr='bundle-1.5.1.p3-1')
+                    pending = KonfluxFbcBuildRecord(
+                        nvr='oadp-fbc-1.5-1.ocp4.18', build_id='attempt', outcome=KonfluxBuildOutcome.PENDING
+                    )
+                    terminal = KonfluxFbcBuildRecord(
+                        nvr=pending.nvr, build_id=pending.build_id, outcome=outcome or KonfluxBuildOutcome.SUCCESS
+                    )
+
+                    async def search(where, **kwargs):
+                        if where.get('outcome') is KonfluxBuildOutcome.PENDING:
+                            yield pending
+                        elif where.get('build_id') == pending.build_id and outcome is not None:
+                            yield terminal
+
+                    db = MagicMock(search_builds_by_fields=MagicMock(side_effect=search))
+                    result = await pipeline.check_fbc_exists(db, operator, bundle)
+                    self.assertIs(
+                        result,
+                        pending if outcome is None else None if outcome is KonfluxBuildOutcome.SUCCESS else terminal,
+                    )
+
+    async def test_stream_reconciles_private_operand_with_existing_public_catalog(self):
+        pipeline = self._make_pipeline()
+        pipeline.private_fixes_enabled = True
+        operator = KonfluxBuildRecord(name="oadp-operator", nvr="oadp-operator-1.5-1.p2")
+        public_bundle = KonfluxBundleBuildRecord(
+            nvr="oadp-operator-bundle-1.5.1.p2-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=["oadp-agent-1.5-1.p2"],
+        )
+        pipeline.check_bundle_exists = AsyncMock(side_effect=[public_bundle, None])
+        pipeline.check_fbc_exists = AsyncMock(return_value=KonfluxFbcBuildRecord())
+        pipeline._latest_stream_operands = AsyncMock(side_effect=[{"oadp-agent-1.5-1.p2"}, {"oadp-agent-1.5-2.p3"}])
+
+        operator_db = MagicMock(get_latest_build=AsyncMock(return_value=operator))
+        await pipeline.check_stream_operator(operator_db, MagicMock(), MagicMock(), operator)
+
+        self.assertEqual(
+            operator_db.get_latest_build.await_args.kwargs["extra_patterns"], KONFLUX_PUBLIC_IMAGE_PATTERNS
+        )
+        self.assertEqual(pipeline.operators_without_bundles, [operator])
+        self.assertEqual(
+            [call.kwargs["visibility"] for call in pipeline.check_bundle_exists.await_args_list],
+            [BuildVisibility.PUBLIC, BuildVisibility.PRIVATE],
+        )
+
+    async def test_private_bundle_discovery_uses_visibility_in_art_images(self):
+        pipeline = self._make_pipeline()
+        operator = KonfluxBuildRecord(name="oadp-operator", nvr="oadp-operator-1.5-1.p2")
+        bundle = KonfluxBundleBuildRecord(
+            version="1.5.1.p3",
+            release="1",
+            operator_nvr=operator.nvr,
+            image_pullspec="quay.io/redhat-user-workloads/ocp-art-tenant/art-images@sha256:private",
+        )
+
+        async def latest(**kwargs):
+            return (
+                bundle
+                if all(
+                    re.search(pattern, getattr(bundle, field)) for field, pattern in kwargs["extra_patterns"].items()
+                )
+                else None
+            )
+
+        db = MagicMock(get_latest_build=AsyncMock(side_effect=latest))
+        self.assertIs(await pipeline.check_bundle_exists(db, operator, BuildVisibility.PRIVATE), bundle)
+        self.assertNotIn("image_pullspec", db.get_latest_build.await_args.kwargs["extra_patterns"])
+
+    async def test_stream_replacement_waits_only_for_a_matching_active_attempt(self):
+        pipeline = self._make_pipeline()
+        operator = KonfluxBuildRecord(name="oadp-operator", nvr="oadp-operator-1.5-1.p2")
+        public_operand = "oadp-agent-1.5-1.p2"
+        old_private_operand = "oadp-agent-1.5-2.p3"
+        newest_operand = "oadp-agent-1.5-3.p3"
+        public = KonfluxBundleBuildRecord(nvr="bundle-1.5.1.p2-1", operand_nvrs=[public_operand])
+        private = KonfluxBundleBuildRecord(
+            nvr="bundle-1.5.1.p3-1",
+            operand_nvrs=[old_private_operand],
+            start_time=datetime.now(timezone.utc) - timedelta(hours=1),
+        )
+        pending = KonfluxBundleBuildRecord(
+            nvr="bundle-1.5.1.p3-2",
+            outcome=KonfluxBuildOutcome.PENDING,
+            operator_nvr=operator.nvr,
+            build_id="pending-attempt",
+        )
+        bundle_db = MagicMock()
+        operator_db = MagicMock(get_latest_build=AsyncMock(return_value=operator))
+
+        for operands, terminal, should_queue in (
+            ([newest_operand], None, False),
+            ([old_private_operand], None, True),
+            ([newest_operand], KonfluxBuildOutcome.BUILD_ERROR, True),
+        ):
+            with self.subTest(operands=operands, terminal=terminal):
+                pending.operand_nvrs = operands
+
+                async def search_builds(where, start_search, **_):
+                    self.assertEqual(start_search, private.start_time)
+                    self.assertEqual(where["operator_nvr"], operator.nvr)
+                    if where.get("outcome") == KonfluxBuildOutcome.PENDING:
+                        yield pending
+                    else:
+                        self.assertEqual(where["build_id"], pending.build_id)
+                        if terminal:
+                            yield KonfluxBundleBuildRecord(nvr=pending.nvr, outcome=terminal)
+
+                bundle_db.search_builds_by_fields.side_effect = search_builds
+                pipeline.check_bundle_exists = AsyncMock(side_effect=[public, private])
+                pipeline.check_fbc_exists = AsyncMock(return_value=KonfluxFbcBuildRecord())
+                pipeline._latest_stream_operands = AsyncMock(side_effect=[{public_operand}, {newest_operand}])
+                pipeline.operators_without_bundles.clear()
+
+                await pipeline.check_stream_operator(operator_db, bundle_db, MagicMock(), operator)
+
+                self.assertEqual(pipeline.operators_without_bundles, [operator] if should_queue else [])
 
     async def test_no_operators_found(self):
         """When no operators are found, the scan should return without triggering builds."""

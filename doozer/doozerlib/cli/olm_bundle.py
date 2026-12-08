@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import traceback
@@ -26,9 +27,9 @@ LOGGER = logutil.get_logger(__name__)
 @cli.command('olm-bundle:list-olm-operators', short_help='List all images that are OLM operators')
 @click.option(
     '--output-format',
-    type=click.Choice(['component', 'distgit-key', 'bundle-name', 'delivery-info'], case_sensitive=False),
+    type=click.Choice(['component', 'distgit-key', 'bundle-name', 'delivery-info', 'scan-info'], case_sensitive=False),
     default='component',
-    help='Output format: component name (default), distgit key, bundle short name, or delivery info',
+    help='Output component names, distgit keys, bundle names, delivery info, or JSON scan metadata',
 )
 @pass_runtime
 def list_olm_operators(runtime: Runtime, output_format: str):
@@ -42,6 +43,8 @@ def list_olm_operators(runtime: Runtime, output_format: str):
     Use --output-format=delivery-info to output tab-separated
     "{distgit_key}\t{bundle_short_name}\t{delivery_repo_name}" triplets, adding the bundle
     delivery repository name from the image config (empty if not configured).
+    Use --output-format=scan-info for JSON operator delivery info and current
+    EL targets for every enabled image, using the same target resolver as builds.
 
     Examples:
     $ doozer --group openshift-4.5 olm-bundle:list-olm-operators
@@ -50,6 +53,30 @@ def list_olm_operators(runtime: Runtime, output_format: str):
     $ doozer --group openshift-4.5 olm-bundle:list-olm-operators --output-format=delivery-info
     """
     runtime.initialize(clone_distgits=False, clone_source=False, prevent_cloning=True)
+
+    if output_format == 'scan-info':
+        images = [image for image in runtime.image_metas() if image.enabled]
+        operators = {}
+        for image in images:
+            if image.config['update-csv'] is Missing:
+                continue
+            try:
+                delivery_repo = image.get_olm_bundle_delivery_repo_name()
+            except IOError:
+                delivery_repo = ''
+            operators[image.distgit_key] = {
+                'bundle_name': image.get_olm_bundle_short_name(),
+                'delivery_repo': delivery_repo,
+            }
+        click.echo(
+            json.dumps(
+                {
+                    'operators': operators,
+                    'el_targets': {image.distgit_key: f'el{image.branch_el_target()}' for image in images},
+                }
+            )
+        )
+        return
 
     for image in runtime.image_metas():
         if image.enabled and image.config['update-csv'] is not Missing:
