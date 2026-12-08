@@ -2435,12 +2435,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             self.assertNotIn("RPM_ADVISORY", str(call))
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch(
-        "pyartcd.pipelines.promote.get_github_client_for_org", side_effect=AssertionError("Unexpected GitHub access")
-    )
     @patch("pyartcd.pipelines.promote.Github", side_effect=AssertionError("Unexpected GitHub access"))
     @patch.dict(os.environ, {"GITHUB_TOKEN": ""})
-    async def test_update_qe_repo_dry_run_skips_github(self, mock_github: Mock, mock_get_github_client: Mock, _):
+    async def test_update_qe_repo_dry_run_skips_github(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=True)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="stage")
 
@@ -2449,7 +2446,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         )
 
         mock_github.assert_not_called()
-        mock_get_github_client.assert_not_called()
         pipeline._logger.info.assert_called_once_with("[DRY RUN] Would update QE release tests repo for %s", "4.21.0")
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
@@ -2520,15 +2516,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         )
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch(
-        "pyartcd.pipelines.promote.get_github_client_for_org",
-        side_effect=AssertionError("Unexpected App authentication"),
-    )
     @patch("pyartcd.pipelines.promote.Github")
     @patch.dict(os.environ, {"GITHUB_TOKEN": "fake-token", "GITHUB_APP_ID": "12345"})
-    async def test_update_qe_repo_uses_pat_with_app_credentials(
-        self, mock_github: Mock, mock_get_github_client: Mock, _
-    ):
+    async def test_update_qe_repo_uses_pat_with_app_credentials(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=False)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="prod")
         upstream_repo = MagicMock()
@@ -2543,7 +2533,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         mock_github.assert_called_once()
         self.assertEqual(mock_github.call_args.kwargs["auth"].token, "fake-token")
-        mock_get_github_client.assert_not_called()
         self.assertEqual(mock_github.return_value.get_repo.call_count, 2)
         mock_github.return_value.get_repo.assert_any_call("openshift/release-tests")
         mock_github.return_value.get_repo.assert_any_call("openshift-bot/release-tests")
@@ -2556,10 +2545,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         upstream_repo.create_pull.return_value.merge.assert_called_once_with()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch("pyartcd.pipelines.promote.get_github_client_for_org")
     @patch("pyartcd.pipelines.promote.Github")
     @patch.dict(os.environ, {"GITHUB_APP_ID": "12345"})
-    async def test_update_qe_repo_requires_pat(self, mock_github: Mock, mock_get_github_client: Mock, _):
+    async def test_update_qe_repo_requires_pat(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=False)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="prod")
 
@@ -2573,7 +2561,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
                     pipeline._update_qe_repo.__wrapped__(pipeline, "4.21.0", "ART-1234", {"rpm": 67890})
 
         mock_github.assert_not_called()
-        mock_get_github_client.assert_not_called()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
@@ -3266,10 +3253,18 @@ class TestCreateCincinnatiPrs(IsolatedAsyncioTestCase):
         repo = MagicMock()
         repo.get_branches.return_value = []
         repo.get_contents.return_value.decoded_content = b"name: candidate"
-        github_client = MagicMock()
-        github_client.get_repo.return_value = repo
-        with patch("pyartcd.pipelines.promote.get_github_client_for_org", return_value=github_client):
+        repo.get_branch.return_value.commit.sha = "fake-sha"
+        with (
+            patch("pyartcd.pipelines.promote.Github") as mock_github,
+            patch.dict(os.environ, {"GITHUB_APP_ID": "12345", "GITHUB_TOKEN": "fake-token"}),
+        ):
+            mock_github.return_value.get_repo.return_value = repo
             await pipeline.create_cincinnati_prs(assembly_type, release_info)
+
+        mock_github.assert_called_once()
+        self.assertEqual(mock_github.call_args.kwargs["auth"].token, "fake-token")
+        mock_github.return_value.get_repo.assert_called_once_with("openshift/cincinnati-graph-data")
+        repo.create_git_ref.assert_called_once_with(f"refs/heads/pr_candidate_{release_info['name']}", "fake-sha")
         return repo.create_pull.call_args.kwargs["body"]
 
     @staticmethod
@@ -3277,6 +3272,17 @@ class TestCreateCincinnatiPrs(IsolatedAsyncioTestCase):
         info = {"name": "4.14.76", "content": {"x86_64": {}}, "justifications": []}
         info.update(extra)
         return info
+
+    @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
+    @patch("pyartcd.pipelines.promote.Github")
+    @patch.dict(os.environ, {"GITHUB_APP_ID": "12345", "GITHUB_TOKEN": ""})
+    async def test_requires_pat_with_app_credentials(self, mock_github: Mock, _):
+        pipeline = self._make_pipeline()
+
+        with self.assertRaisesRegex(EnvironmentError, "GITHUB_TOKEN must be set"):
+            await pipeline.create_cincinnati_prs(AssemblyTypes.STANDARD, self._release_info())
+
+        mock_github.assert_not_called()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     async def test_errata_advisory(self, _):
