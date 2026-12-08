@@ -114,6 +114,8 @@ out that ref. For a local checkout, select the revision yourself and unset
 
 Set `konflux.private_fixes_git_repo` in the LP group's `group.yml`
 to the HTTPS URL of a private GitHub repo accessible to the ART GitHub App.
+Also configure `OCP_TARGET_VERSIONS` in the same file; layered-product FBC
+builds require an explicit OpenShift target version.
 The bundle and FBC jobs verify that the repo is private before writing build
 source. Existing Jenkins and Tekton jobs carry exact selections as
 `OPERATOR_NVR=BUNDLE_NVR` in the operator NVR list.

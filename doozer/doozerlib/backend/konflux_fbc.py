@@ -2103,6 +2103,14 @@ class KonfluxFbcBuilder:
             await build_repo.ensure_source(strict=True)
         return build_repo
 
+    def _get_resource_names(self, metadata: ImageMetadata, output_image: str) -> tuple[str, str]:
+        app_name = self.get_application_name(self.group)
+        component_name = self.get_component_name(self.group, metadata.distgit_key)
+        if is_private_fix_pullspec(output_image):
+            app_name = artlib_util.private_fix_resource_name(app_name)
+            component_name = artlib_util.private_fix_resource_name(component_name)
+        return app_name, component_name
+
     async def build(
         self, metadata: ImageMetadata, operator_nvr: Optional[str] = None, git_auth_secret: Optional[str] = None
     ):
@@ -2171,6 +2179,7 @@ class KonfluxFbcBuilder:
                 raise ValueError("FBC NVR not found in the catalog.Dockerfile. Did you rebase?")
             record["fbc_nvr"] = nvr
             output_image = f"{self.image_repo}:{nvr}"
+            app_name, component_name = self._get_resource_names(metadata, output_image)
 
             try:
                 arches = await self._get_build_arches(metadata, logger)
@@ -2228,8 +2237,8 @@ class KonfluxFbcBuilder:
 
                         ec_result = await self._konflux_client.verify_enterprise_contract(
                             namespace=self.konflux_namespace,
-                            application_name=self.get_application_name(self.group),
-                            component_name=self.get_component_name(self.group, metadata.distgit_key),
+                            application_name=app_name,
+                            component_name=component_name,
                             image_pullspec=f"{image_url.rsplit(':', 1)[0]}@{image_digest}",
                             source_url=build_repo.https_url,
                             commit_sha=build_repo.commit_hash,
@@ -2362,11 +2371,7 @@ class KonfluxFbcBuilder:
             logger.info("No additional tags to be added")
 
         # Ensure the Application resource exists
-        app_name = self.get_application_name(self.group)
-        component_name = self.get_component_name(self.group, metadata.distgit_key)
-        if is_private_fix_pullspec(output_image):
-            app_name = artlib_util.private_fix_resource_name(app_name)
-            component_name = artlib_util.private_fix_resource_name(component_name)
+        app_name, component_name = self._get_resource_names(metadata, output_image)
         logger.info(f"Using Konflux application: {app_name}")
         konflux_client = self._konflux_client
         await konflux_client.ensure_application(name=app_name, display_name=app_name)

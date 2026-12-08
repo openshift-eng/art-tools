@@ -65,10 +65,19 @@ class TestStageReleaseRelatedImages(unittest.IsolatedAsyncioTestCase):
         cmd_assert_async.side_effect = ChildProcessError('doozer failed')
         self._write_record_log(
             {'status': '0', 'operator_nvr': 'operator-a-1-1', 'operator': 'operator-a', 'message': ''},
+            {'status': '0', 'operator_nvr': 'operator-b-1-1', 'operator': 'operator-b', 'message': ''},
         )
 
         with self.assertRaises(ChildProcessError):
             await self._run()
+
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.exectools.cmd_assert_async")
+    async def test_partial_child_failure_treats_missing_results_as_unconfirmed(self, cmd):
+        cmd.side_effect = ChildProcessError('child terminated')
+        self._write_record_log({'status': '1', 'operator_nvr': 'operator-a-1-1'})
+        self.assertEqual(await self._run(), ['operator-a-1-1', 'operator-b-1-1'])
+        self._write_record_log({'status': '0', 'operator_nvr': 'operator-a-1-1'})
+        self.assertEqual(await self._run(), ['operator-b-1-1'])
 
     @mock.patch("pyartcd.pipelines.olm_bundle_konflux.exectools.cmd_assert_async")
     async def test_passes_dry_run_through(self, cmd_assert_async: mock.AsyncMock):
@@ -78,6 +87,47 @@ class TestStageReleaseRelatedImages(unittest.IsolatedAsyncioTestCase):
 
 
 class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.tekton.is_tekton_context", return_value=False)
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.resolve_konflux_fbc_stage_release_plan", return_value=True)
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.jenkins")
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.locks")
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.exectools.cmd_assert_async")
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux.load_group_config")
+    @mock.patch("pyartcd.pipelines.olm_bundle_konflux._stage_release_related_images")
+    async def test_stream_force_release_dispatches_fbcs_only_for_new_bundles(
+        self, stage, config, cmd, locks, jenkins, plan, tekton
+    ):
+        for reused in (True, False):
+            with self.subTest(reused=reused):
+                jenkins.start_build_fbc.reset_mock()
+                stage.reset_mock()
+                stage.return_value = []
+
+                async def build(args):
+                    self.assertIn('--public-operator-fallback', args)
+                    self.assertEqual(args[-1], 'operator-1.0-1.p2')
+                    workdir = Path(next(a.split('=', 1)[1] for a in args if a.startswith('--working-dir=')))
+                    (workdir / 'record.log').write_text(
+                        'build_stream_bundle|operator_nvr=operator-1.0-1.p2|bundle_nvr=bundle-1.0.1.p2-1|'
+                        f'planned=false|reused={str(reused).lower()}|\n'
+                    )
+
+                cmd.side_effect = build
+                await self._run_pipeline(
+                    stage,
+                    config,
+                    locks,
+                    jenkins,
+                    nvrs='operator-1.0-1.p2',
+                    force_release=True,
+                    group_config_extra={
+                        'konflux': {'private_fixes_git_repo': 'https://github.com/example/private'},
+                        'OCP_TARGET_VERSIONS': ['4.18'],
+                    },
+                )
+                stage.assert_awaited_once()
+                self.assertEqual(jenkins.start_build_fbc.call_count, 0 if reused else 1)
+
     """Stage release should only run when bundles were actually built, unless --force-release is set."""
 
     def setUp(self):

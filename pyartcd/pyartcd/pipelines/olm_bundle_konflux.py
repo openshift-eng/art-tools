@@ -58,24 +58,28 @@ async def _stage_release_related_images(
         await exectools.cmd_assert_async(cmd)
         return []
     except ChildProcessError as e:
-        failed_nvrs = _parse_failed_stage_releases(runtime)
+        failed_nvrs = _parse_failed_stage_releases(runtime, operator_nvrs)
         if not failed_nvrs:
-            # Doozer failed without attributing the failure to any operator (bad kubeconfig, crash before
-            # the first operator, ...). That is a job-wide failure, not a partial one.
-            runtime.logger.error(f'Stage release of related images failed with no per-operator results: {e}')
+            runtime.logger.error(f'Stage release failed without attributable results: {e}')
             raise
         runtime.logger.error(f'Stage release of related images failed for: {", ".join(failed_nvrs)}')
         return failed_nvrs
 
 
-def _parse_failed_stage_releases(runtime: Runtime) -> list:
-    """Collect operator NVRs whose stage_release_related_images record.log entry reports a failure."""
+def _parse_failed_stage_releases(runtime: Runtime, operator_nvrs: list | None = None) -> list:
+    """Collect failed operators, including requested operators with no confirmed success."""
     record_log_path = Path(runtime.doozer_working, 'record.log')
     if not record_log_path.exists():
         runtime.logger.error('record.log not found - cannot determine stage release results')
         return []
     with record_log_path.open() as file:
         record_log = parse_record_log(file)
+    records = record_log.get('stage_release_related_images', [])
+    if operator_nvrs is not None:
+        if not records:
+            return []
+        succeeded = {record.get('operator_nvr') for record in records if record.get('status') == '0'}
+        return [nvr for nvr in operator_nvrs if nvr not in succeeded]
     failed_nvrs = []
     for record in record_log.get('stage_release_related_images', []):
         if record.get('status') == '0':
@@ -105,6 +109,8 @@ async def _build_stream_bundles(runtime, cmd, requested_nvrs, private_repo, forc
             ]
             if visibility == 'private':
                 flow_cmd.extend(['--private-source-repo', private_repo])
+            else:
+                flow_cmd.append('--public-operator-fallback')
             try:
                 await exectools.cmd_assert_async([*flow_cmd, '--', *requested_nvrs])
             except ChildProcessError as error:
@@ -300,6 +306,8 @@ async def olm_bundle_konflux(
             target_versions = [target_versions]
         for visibility, records in bundles.items():
             if not records:
+                continue
+            if force_release and all(record.get('reused') == 'true' for record in records):
                 continue
             selections = []
             planned_selections = []

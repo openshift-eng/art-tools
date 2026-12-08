@@ -160,9 +160,25 @@ class TestBuildRepo(IsolatedAsyncioTestCase):
     @patch("artcommonlib.git_helper.run_git_async", return_value=0)
     async def test_delete_all_files(self, run_git: AsyncMock):
         await self.repo.delete_all_files()
-        run_git.assert_awaited_once_with(
+        run_git.assert_any_await(
             ["-C", "/path/to/repo", "rm", "-rf", "--ignore-unmatch", "."], github_url=self.repo.url
         )
+        run_git.assert_any_await(["-C", "/path/to/repo", "clean", "-fdx"], github_url=self.repo.url)
+
+    @pytest.mark.subprocess_calls_legit(reason="Exercise generated checkout cleanup with Git in a test-owned directory")
+    async def test_cleanup_removes_manifests_left_by_bundle_reuse(self):
+        with TemporaryDirectory() as directory:
+            repo = BuildRepo("https://git.example.com/repo.git", None, directory)
+            await repo.init()
+            old = Path(directory, "old.yaml")
+            old.write_text("original\n")
+            await git_helper.run_git_async(["-C", directory, "add", "."], github_url=repo.url)
+            await repo.delete_all_files()
+            old.write_text("generated but reused\n")
+            Path(directory, ".ignored").write_text("also generated\n")
+            await repo.delete_all_files()
+            self.assertFalse(old.exists())
+            self.assertFalse(Path(directory, ".ignored").exists())
 
     @patch("doozerlib.backend.build_repo.BuildRepo._get_commit_hash")
     @patch("artcommonlib.git_helper.run_git_async", return_value=0)

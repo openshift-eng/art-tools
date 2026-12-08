@@ -4991,6 +4991,15 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
 
 
 class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
+    async def test_private_fbc_verifies_with_its_private_application_and_component(self):
+        from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO
+
+        self.builder.image_repo = KONFLUX_PRIVATE_FBC_REPO
+        await self.builder.build(self.metadata)
+        verification = self.client.verify_enterprise_contract.await_args.kwargs
+        self.assertEqual(verification['application_name'], 'private-fbc-acm-2-17')
+        self.assertEqual(verification['component_name'], 'private-fbc-acm-2-17-test-operator')
+
     def setUp(self):
         self.client = AsyncMock(spec=KonfluxClient)
         self.enterContext(

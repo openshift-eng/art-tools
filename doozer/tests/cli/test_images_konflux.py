@@ -363,6 +363,58 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         rebaser.rebase.assert_awaited_once_with(image_meta, operator, "12")
         builder.build.assert_awaited_once()
 
+    async def test_explicit_stream_operator_is_preserved_and_validated(self):
+        self.runtime.assembly = "stream"
+        self.bundle_cli.force = True
+        self.bundle_cli.release = "1"
+        self.bundle_cli._get_bundle_build_by_nvr = mock.AsyncMock(return_value=None)
+        newer = KonfluxBuildRecord(name="operator", nvr="operator-1.0-2.p2", assembly="stream")
+        meta = mock.Mock(get_latest_konflux_build=mock.AsyncMock(return_value=newer))
+        for visibility, flag in ((BuildVisibility.PUBLIC, "p2"), (BuildVisibility.PRIVATE, "p3")):
+            with self.subTest(visibility=visibility):
+                selected = KonfluxBuildRecord(name="operator", nvr=f"operator-1.0-1.{flag}", assembly="stream")
+                self.bundle_cli.operator_nvrs = [selected.nvr]
+                self.bundle_cli.stream_visibility = visibility
+                rebaser = mock.Mock(rebase=mock.AsyncMock(return_value=f"operator-bundle-1.0.1.{flag}-1"))
+                await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+                self.assertIs(rebaser.rebase.await_args.args[1], selected)
+        meta.get_latest_konflux_build.assert_not_awaited()
+
+        self.bundle_cli.stream_visibility = BuildVisibility.PUBLIC
+        with self.assertRaisesRegex(DoozerFatalError, "public operator"):
+            await self.bundle_cli._rebase_and_build(mock.AsyncMock(), mock.AsyncMock(), meta, selected)
+        self.bundle_cli.public_operator_fallback = True
+        rebaser = mock.Mock(rebase=mock.AsyncMock(return_value="operator-bundle-1.0.2.p2-1"))
+        await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+        self.assertIs(rebaser.rebase.await_args.args[1], newer)
+        selected.assembly = "1.0.1"
+        with self.assertRaisesRegex(DoozerFatalError, "not a stream build"):
+            await self.bundle_cli._rebase_and_build(rebaser, mock.AsyncMock(), meta, selected)
+
+    async def test_ordinary_stream_reuse_filters_private_inputs_before_selection(self):
+        operator = KonfluxBuildRecord(name="operator", nvr="operator-1.0-1.p2")
+        self.runtime.image_map = {}
+        private = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p3-1", operator_nvr=operator.nvr, operand_nvrs=["agent-1.0-2.p3"]
+        )
+        named = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p2-2", operator_nvr=operator.nvr, operand_nvrs=private.operand_nvrs
+        )
+        public = KonfluxBundleBuildRecord(
+            nvr="bundle-1.0.1.p2-1", operator_nvr=operator.nvr, operand_nvrs=["agent-1.0-1.p2"]
+        )
+
+        async def search(**kwargs):
+            self.assertNotIn("limit", kwargs)
+            for bundle in (private, named, public):
+                yield bundle
+
+        self.mock_bundle_db.search_builds_by_fields = mock.Mock(side_effect=search)
+        self.runtime.assembly = "stream"
+        self.assertIs(await self.bundle_cli._get_bundle_build_for(operator), public)
+        self.runtime.assembly = "1.0.1"
+        self.assertIs(await self.bundle_cli._get_bundle_build_for(operator), private)
+
     async def test_explicit_forced_release_retains_collision_check(self):
         self.bundle_cli.force = True
         self.bundle_cli.release = "7"

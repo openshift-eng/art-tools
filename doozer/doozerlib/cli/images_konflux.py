@@ -824,10 +824,12 @@ class KonfluxBundleCli:
         skip_tasks: tuple[str, ...] = (),
         stream_visibility: BuildVisibility | None = None,
         private_source_repo: str | None = None,
+        public_operator_fallback: bool = False,
     ):
         self.runtime = runtime
         self.stream_visibility = stream_visibility
         self.private_source_repo = private_source_repo
+        self.public_operator_fallback = public_operator_fallback
         self.operator_nvrs = list(operator_nvrs)
         self.force = force
         self.dry_run = dry_run
@@ -902,7 +904,17 @@ class KonfluxBundleCli:
             "operator_nvr": operator_build.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
-        bundle_build = await anext(self._db_for_bundles.search_builds_by_fields(where=where, limit=1), None)
+        bundle_build = await anext(
+            (
+                build
+                async for build in self._db_for_bundles.search_builds_by_fields(where=where)
+                if self.runtime.assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                )
+            ),
+            None,
+        )
         if not bundle_build:
             if strict:
                 raise IOError(f"Bundle build not found for {operator_build.name}. Please build the bundle first.")
@@ -931,7 +943,13 @@ class KonfluxBundleCli:
         git_auth_secret: Optional[str] = None,
     ) -> str | None:
         if self.stream_visibility is not None:
-            return await self._build_stream_bundle(rebaser, builder, image_meta, git_auth_secret)
+            return await self._build_stream_bundle(
+                rebaser,
+                builder,
+                image_meta,
+                git_auth_secret,
+                operator_build=operator_build if self.operator_nvrs else None,
+            )
 
         logger = LOGGER.getChild(f"[{image_meta.distgit_key}]")
         report = get_reporter().component('bundle', image_meta.distgit_key, dry_run=self.dry_run)
@@ -970,13 +988,26 @@ class KonfluxBundleCli:
             logger.info("Bundle build complete")
             return nvr
 
-    async def _build_stream_bundle(self, rebaser, builder, image_meta, git_auth_secret) -> str | None:
+    async def _build_stream_bundle(
+        self, rebaser, builder, image_meta, git_auth_secret, operator_build=None
+    ) -> str | None:
         private = self.stream_visibility is BuildVisibility.PRIVATE
+        if operator_build is not None and operator_build.assembly != "stream":
+            raise DoozerFatalError(f"Requested operator {operator_build.nvr} is not a stream build")
         query = {"assembly": "stream", "honor_is": False, "exclude_large_columns": True}
         if not private:
             query["embargoed"] = False
             query["extra_patterns"] = KONFLUX_PUBLIC_IMAGE_PATTERNS
-        operator = await image_meta.get_latest_konflux_build(**query)
+        operator = operator_build
+        if (
+            operator is not None
+            and not private
+            and self.public_operator_fallback
+            and get_konflux_nvr_visibility(operator.nvr) is BuildVisibility.PRIVATE
+        ):
+            operator = None
+        if operator is None:
+            operator = await image_meta.get_latest_konflux_build(**query)
         if not operator or operator.assembly != "stream":
             raise DoozerFatalError(f"No eligible stream operator build for {image_meta.distgit_key}")
         operator_visibility = get_konflux_nvr_visibility(operator.nvr)
@@ -1025,6 +1056,7 @@ class KonfluxBundleCli:
                 operator_nvr=operator.nvr,
                 bundle_nvr=nvr,
                 planned="true" if self.dry_run and not reused else "false",
+                reused=str(reused).lower(),
             )
         return nvr
 
@@ -1229,6 +1261,11 @@ class KonfluxBundleCli:
 )
 @click.option("--private-source-repo", help="Private Git repository for generated private fixes bundle source.")
 @click.option(
+    "--public-operator-fallback",
+    is_flag=True,
+    help="Allow the public stream flow to select a public operator when given a private operator NVR.",
+)
+@click.option(
     '--plr-template',
     required=False,
     default=constants.KONFLUX_DEFAULT_BUNDLE_BUILD_PLR_TEMPLATE_URL,
@@ -1259,6 +1296,7 @@ async def images_konflux_bundle(
     output: str,
     stream_visibility: str | None,
     private_source_repo: str | None,
+    public_operator_fallback: bool = False,
 ):
     cli = KonfluxBundleCli(
         runtime=runtime,
@@ -1276,6 +1314,7 @@ async def images_konflux_bundle(
         output=output,
         stream_visibility=BuildVisibility[stream_visibility.upper()] if stream_visibility else None,
         private_source_repo=private_source_repo,
+        public_operator_fallback=public_operator_fallback,
     )
     await cli.run()
 

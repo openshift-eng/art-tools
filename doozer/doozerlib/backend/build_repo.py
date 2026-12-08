@@ -267,6 +267,7 @@ class BuildRepo:
         await git_helper.run_git_async(
             ["-C", str(self.local_dir), "rm", "-rf", "--ignore-unmatch", "."], github_url=self.url
         )
+        await git_helper.run_git_async(["-C", str(self.local_dir), "clean", "-fdx"], github_url=self.url)
 
     @staticmethod
     @start_as_current_span_async(TRACER, "build_repo.get_commit_hash")

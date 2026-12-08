@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -25,6 +26,47 @@ from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 
 
 class TestKonfluxOlmBundleRebaser(IsolatedAsyncioTestCase):
+    async def test_concurrent_rebases_keep_independent_operand_selections(self):
+        self.rebaser.stream_visibility = BuildVisibility.PUBLIC
+        first = MagicMock(nvr="agent-1.0-1.p2", assembly="stream")
+        second = MagicMock(nvr="agent-1.0-2.p2", assembly="stream")
+        meta = MagicMock(distgit_key="agent", get_latest_konflux_build=AsyncMock(side_effect=[first, second]))
+        selected, other_selected = asyncio.Event(), asyncio.Event()
+
+        async def begin_rebase():
+            with self.assertRaises(IOError):
+                await self.rebaser.rebase(MagicMock(**{"has_source.return_value": False}), MagicMock(), "1")
+
+        async def first_rebase():
+            await begin_rebase()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), first)
+            selected.set()
+            await other_selected.wait()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), first)
+
+        async def second_rebase():
+            await selected.wait()
+            await begin_rebase()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), second)
+            other_selected.set()
+
+        await asyncio.wait_for(asyncio.gather(first_rebase(), second_rebase()), timeout=2)
+
+    async def test_stream_operand_selection_is_stable_until_the_next_rebase(self):
+        self.rebaser.stream_visibility = BuildVisibility.PUBLIC
+        first = MagicMock(nvr="agent-1.0-1.p2", assembly="stream")
+        second = MagicMock(nvr="agent-1.0-2.p2", assembly="stream")
+        meta = MagicMock(distgit_key="agent", get_latest_konflux_build=AsyncMock(side_effect=[first, second]))
+        a, b = await asyncio.gather(
+            self.rebaser._get_stream_operand_build(meta), self.rebaser._get_stream_operand_build(meta)
+        )
+        self.assertIs(a, first)
+        self.assertIs(b, first)
+        meta.get_latest_konflux_build.assert_awaited_once()
+        with self.assertRaises(IOError):
+            await self.rebaser.rebase(MagicMock(**{"has_source.return_value": False}), MagicMock(), "1")
+        self.assertIs(await self.rebaser._get_stream_operand_build(meta), second)
+
     def setUp(self):
         self.base_dir = Path("/path/to/base/dir")
         self.group = "test-group"

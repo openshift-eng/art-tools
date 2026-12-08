@@ -6,6 +6,7 @@ import re
 import shutil
 import string
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import cached_property, lru_cache
 from pathlib import Path
@@ -152,6 +153,8 @@ class KonfluxOlmBundleRebaser:
         self._record_logger = record_logger
         self.stream_visibility = stream_visibility
         self.private_source_repo = private_source_repo
+        self._stream_operand_builds = ContextVar('stream_operand_builds', default=None)
+        self._stream_operand_builds.set({})
 
     async def rebase(
         self,
@@ -167,6 +170,7 @@ class KonfluxOlmBundleRebaser:
         :param input_release: The release string for the new bundle. None to let the build backend generate it.
         """
         assert input_release, "input_release must be provided"
+        self._stream_operand_builds.set({})
         logger = self._logger.getChild(f"[{metadata.distgit_key}]")
 
         # Initialize record with failure defaults
@@ -1028,6 +1032,16 @@ class KonfluxOlmBundleRebaser:
         return resolved
 
     async def _get_stream_operand_build(self, meta: ImageMetadata) -> KonfluxBuildRecord:
+        key = (meta.distgit_key, self.stream_visibility)
+        builds = self._stream_operand_builds.get()
+        if builds is None:
+            builds = {}
+            self._stream_operand_builds.set(builds)
+        if key not in builds:
+            builds[key] = asyncio.create_task(self._resolve_stream_operand_build(meta))
+        return await builds[key]
+
+    async def _resolve_stream_operand_build(self, meta: ImageMetadata) -> KonfluxBuildRecord:
         query = {
             "assembly": "stream",
             "honor_is": False,
