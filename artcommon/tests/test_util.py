@@ -1911,6 +1911,7 @@ class TestResolveKonfluxFbcStageReleasePlan(unittest.TestCase):
     def test_layered_product_versions_return_exact_names(self):
         expected_plans = {
             ("cert-manager", 1, 19): "cm-advisory-stage-auto-1-19",
+            ("cert-manager", 1, 20): "cm-advisory-stage-auto-1-20",
             ("external-secrets-operator", 1, 1): "eso-advisory-stage-auto-1-1",
             ("multicluster-engine", 2, 6): "mce-advisory-stage-auto-2-6",
             ("multicluster-engine", 2, 8): "mce-advisory-stage-auto-2-8",

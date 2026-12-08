@@ -84,7 +84,10 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             image_policy="rhtap-releng-tenant/registry-art-oap-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
-        fbc_stage_release_plans={(1, 19): "cm-advisory-stage-auto-1-19"},
+        fbc_stage_release_plans={
+            (1, 19): "cm-advisory-stage-auto-1-19",
+            (1, 20): "cm-advisory-stage-auto-1-20",
+        },
         cpe_product_name="cert_manager",
     ),
     ProductConfig(
