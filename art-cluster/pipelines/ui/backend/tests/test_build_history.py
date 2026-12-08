@@ -18,6 +18,12 @@ async def items(values):
 
 
 class QueryTests(unittest.TestCase):
+    def test_failure_filter_includes_recorded_timeouts(self):
+        pipeline = history.search_pipeline(
+            history.HistoryQuery(namespace=NS, group="acm-5.0", outcome=["Failure"]), ["acm-5.0"], now=NOW
+        )
+        self.assertIn("timeout", pipeline[4]["$match"]["outcome"]["$in"])
+
     def test_default_search_is_hermetic_konflux(self):
         filters = history.HistoryQuery(namespace=NS, group="acm-5.0")
         pipeline = history.search_pipeline(filters, ["acm-5.0"], now=NOW)

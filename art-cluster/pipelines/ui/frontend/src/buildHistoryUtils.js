@@ -3,7 +3,7 @@ export const outcomeName = (value) => {
   if (outcome === 'success') return 'Success';
   if (['cancelled', 'canceled'].includes(outcome)) return 'Cancelled';
   if (outcome === 'pending') return 'Pending';
-  if (['failure', 'builderror', 'postbuilderror', 'itserror', 'releaseerror'].includes(outcome)) return 'Failure';
+  if (['failure', 'builderror', 'postbuilderror', 'itserror', 'releaseerror', 'timeout'].includes(outcome)) return 'Failure';
   return 'Unknown';
 };
 
@@ -15,16 +15,25 @@ export function safeUrl(value) {
 }
 
 export function wildcard(value, pattern, prefix = false) {
-  if (!pattern || pattern === '*') return true;
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*');
-  return new RegExp(`${prefix ? '^' : ''}${escaped}`, 'i').test(String(value ?? ''));
+  if (!pattern) return true;
+  const text = String(value ?? '').normalize('NFC').toLowerCase();
+  const normalized = String(pattern).normalize('NFC').toLowerCase();
+  // Match literal segments in order without regular-expression backtracking.
+  let offset = 0;
+  for (const [index, part] of normalized.split('*').entries()) {
+    if (!part) continue;
+    const found = text.indexOf(part, offset);
+    if (found === -1 || (prefix && index === 0 && found !== 0)) return false;
+    offset = found + part.length;
+  }
+  return true;
 }
 
 export function matchesBuild(build, filters) {
-  if (['name', 'assembly', 'nvr', 'source_repo', 'art_job_url'].some((key) => !wildcard(build[key], filters.get(key)))) return false;
+  if (['name', 'assembly', 'nvr', 'source_repo', 'art_job_url'].some((key) => !wildcard(build[key], filters.get(key)?.trim()))) return false;
   if (filters.get('group') && build.group !== filters.get('group')) return false;
   if (filters.get('record_id') && build.record_id !== filters.get('record_id')) return false;
-  if (!wildcard(build.commitish, filters.get('commitish'), true)) return false;
+  if (!wildcard(build.commitish, filters.get('commitish')?.trim(), true)) return false;
   if (filters.get('engine') && filters.get('engine') !== 'both' && build.engine !== filters.get('engine')) return false;
   if (build.type === 'image' && filters.get('hermetic') && filters.get('hermetic') !== 'both' && build.hermetic !== (filters.get('hermetic') === 'true')) return false;
   if (filters.getAll('outcome').length && !filters.getAll('outcome').includes(outcomeName(build.outcome))) return false;

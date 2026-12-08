@@ -38,6 +38,16 @@ export function defaults(search = '') {
   };
 }
 
+export function fetchForm(form, now = new Date()) {
+  const days = { '24h': 1, '7d': 7, '30d': 30 }[form.period];
+  return days ? { ...form, after: dateInput(new Date(now.getTime() - days * 86400000)), before: dateInput(now) } : form;
+}
+
+export function searchForm(search, groups) {
+  const form = defaults(search);
+  return { ...form, group: form.group || groups[0] || '' };
+}
+
 export function formParams(form) {
   const params = new URLSearchParams({ engine: 'konflux', hermetic: 'true' });
   for (const key of ['group', 'name', 'assembly', 'outcome', 'after', 'before', 'period']) {
@@ -116,7 +126,7 @@ function BuildDetail({ namespace, view, request, displayTimezone, onTimezoneChan
     const controller = new AbortController();
     setBuild(null); setError('');
     const path = `/api/build-history/${encodeURIComponent(view.buildType)}/${encodeURIComponent(view.recordId)}`;
-    request(`${path}?namespace=${encodeURIComponent(namespace)}`, { signal: controller.signal }).then(setBuild).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); });
+    request(`${path}?namespace=${encodeURIComponent(namespace)}`, { signal: controller.signal }).then((data) => { if (!controller.signal.aborted) setBuild(data); }).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); });
     return () => controller.abort();
   }, [namespace, view.recordId, view.buildType, request]);
   return <>
@@ -152,23 +162,28 @@ export default function BuildHistory({ namespace, view, request }) {
     const controller = new AbortController();
     setGroupError(''); setGroupsLoading(true);
     request(`/api/build-history/groups?namespace=${encodeURIComponent(namespace)}`, { signal: controller.signal })
-      .then((data) => { setGroups(data.groups); setForm((current) => ({ ...current, group: data.groups.includes(current.group) ? current.group : data.groups[0] || '' })); }).catch((cause) => { if (!controller.signal.aborted) setGroupError(cause.message); })
+      .then((data) => { if (controller.signal.aborted) return; setGroups(data.groups); setForm((current) => ({ ...current, group: data.groups.includes(current.group) ? current.group : data.groups[0] || '' })); }).catch((cause) => { if (!controller.signal.aborted) setGroupError(cause.message); })
       .finally(() => { if (!controller.signal.aborted) setGroupsLoading(false); });
     return () => controller.abort();
   }, [namespace, request]);
   useEffect(() => {
-    if (!namespace || !view.historySearch || view.recordId) return;
+    if (!namespace || !view.historySearch || view.recordId || groupsLoading || !groups.length) return;
     const controller = new AbortController();
     setLoading(true); setError(''); setLocalFilter(null); setPage(0); setResult(null);
-    setForm(defaults(view.historySearch));
-    const params = formParams(defaults(view.historySearch));
+    const nextForm = searchForm(view.historySearch, groups);
+    if (!groups.includes(nextForm.group)) {
+      setLoading(false); setError('Build group is not configured for this tenant');
+      return () => controller.abort();
+    }
+    setForm(nextForm);
+    const params = formParams(nextForm);
     params.delete('period');
     params.set('namespace', namespace);
     request(`/api/build-history?${params}`, { signal: controller.signal })
-      .then(setResult).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
+      .then((data) => { if (!controller.signal.aborted) setResult(data); }).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [namespace, view.historySearch, view.recordId, request, revision]);
+  }, [namespace, view.historySearch, view.recordId, request, revision, groups, groupsLoading]);
   const rows = useMemo(() => {
     const items = (result?.items || []).filter((build) => !localFilter || matchesBuild(build, localFilter));
     const value = (build) => sort.key === 'start_time' ? build.end_time || build.start_time || '' : String(build[sort.key] ?? '');
@@ -177,12 +192,13 @@ export default function BuildHistory({ namespace, view, request }) {
   const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
   const toggleOutcome = (value) => update('outcome', form.outcome.includes(value) ? form.outcome.filter((item) => item !== value) : [...form.outcome, value]);
   const timeRange = (period) => {
-    const days = { '24h': 1, '7d': 7, '30d': 30 }[period];
-    setForm((current) => ({ ...current, period, ...(days ? { after: dateInput(new Date(Date.now() - days * 86400000)), before: dateInput(new Date()) } : {}) }));
+    setForm((current) => fetchForm({ ...current, period }));
   };
   const submit = (event) => {
     event.preventDefault();
-    const historySearch = formParams(form).toString();
+    const nextForm = fetchForm(form);
+    setForm(nextForm);
+    const historySearch = formParams(nextForm).toString();
     if (view.historySearch === historySearch) { refresh.current += 1; setRevision(refresh.current); }
     else window.location.hash = viewHref({ kind: 'build-history', filterNamespace: namespace, historySearch });
   };

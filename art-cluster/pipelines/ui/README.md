@@ -118,7 +118,7 @@ Acceptance: compare ACM and other product tenants against existing shipment MRs,
 
 ## Development
 
-The backend is in `backend/pipeline_ui`; install `backend/requirements.txt` and run `uvicorn pipeline_ui.app:app` from `backend`. The frontend is in `frontend`; run `npm ci` and `npm run build`. Browser requests need an OpenShift OAuth proxy in front of the backend.
+The backend is in `backend/pipeline_ui`; install with `pip install --require-hashes -r backend/requirements.lock` and run `uvicorn pipeline_ui.app:app` from `backend`. The frontend is in `frontend`; run `npm ci` and `npm run build`. Browser requests need an OpenShift OAuth proxy in front of the backend.
 
 Run backend tests from `backend` with `python -m unittest discover -s tests`. Run frontend request and authentication tests from `frontend` with `npm test`.
 
@@ -161,6 +161,10 @@ Check definitions and results use the optional `checks` array on each version 1 
 Rollout: deploy the UI image using the existing BuildConfig, then publish the ART tools image containing the updated reporter and Konflux clients and ensure future ART tasks use it. The UI can be deployed first and remains compatible with older reports. Existing runs, including previously recorded successful builds followed by ITS failures, are not backfilled. No Argo, OAuth scope, or RBAC changes are needed.
 
 Testing plan: run reporter, image builder, backend, and frontend suites, then `npm run build` and lint checks. Inspect light/dark and narrow-screen views with build, Conforma, and release failures; recovered and exhausted retries; dependency navigation while filtered; missing historical results; preparation failures after earlier successful builds; reused/skipped/dry-run builds; and cancellation or interrupted checks. Verify live and archived API results match, reporting failures remain nonfatal, and gating/retry behavior is preserved.
+
+## Backend dependency updates
+
+The UI image installs the exact versions and package hashes in `backend/requirements.lock`; it does not use the repository's `uv.lock`. After changing `backend/requirements.txt`, regenerate the lock from this directory with `uv pip compile backend/requirements.txt --python-version 3.12 --universal --generate-hashes --no-annotate --output-file backend/requirements.lock`. Use `--upgrade-package NAME` when intentionally updating an existing pin. Install with hash verification and rerun backend tests before publishing the image.
 
 ## BuildHistory
 

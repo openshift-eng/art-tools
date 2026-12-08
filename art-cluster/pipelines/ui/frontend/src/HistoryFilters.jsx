@@ -9,11 +9,11 @@ export default function HistoryFilters({ form, groups, groupsLoading, loading, h
         {!groups.length && <option value="">{groupsLoading ? 'Loading enabled groups…' : 'No enabled groups'}</option>}
         {groups.map((group) => <option key={group}>{group}</option>)}
       </select></label>
-      <label className="field"><span>Name</span><input value={form.name} onChange={(event) => onUpdate('name', event.target.value)} placeholder="component name" /></label>
+      <label className="field"><span>Name</span><input maxLength={256} value={form.name} onChange={(event) => onUpdate('name', event.target.value)} placeholder="component name" /></label>
       <label className="field"><span>Assembly</span><select value={form.assemblyChoice} onChange={(event) => onAssemblyChoice(event.target.value)}>
         <option value="stream">stream</option><option value="test">test</option><option value="other">other</option>
       </select></label>
-      {form.assemblyChoice === 'other' && <label className="field"><span>Assembly name</span><input required value={form.assembly} onChange={(event) => onUpdate('assembly', event.target.value)} placeholder="assembly name" /></label>}
+      {form.assemblyChoice === 'other' && <label className="field"><span>Assembly name</span><input required maxLength={128} value={form.assembly} onChange={(event) => onUpdate('assembly', event.target.value)} placeholder="assembly name" /></label>}
       <fieldset className="history-outcomes"><legend>Outcome</legend><div>
         {['Success', 'Failure', 'Cancelled', 'Pending'].map((value) => <label className={`history-outcome ${form.outcome.includes(value) ? 'is-selected' : ''}`} key={value}>
           <input type="checkbox" checked={form.outcome.includes(value)} onChange={() => onToggleOutcome(value)} />{value}

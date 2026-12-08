@@ -53,7 +53,12 @@ export function createApi({ fetch = globalThis.fetch, browser = window } = {}) {
       return response.text();
     }
     if (!contentType.includes('application/json')) throw new Error('Unexpected response from the server');
-    return response.json().catch(() => ({}));
+    const body = await response.json().catch((error) => {
+      if (options.signal?.aborted) throw error;
+      return {};
+    });
+    options.signal?.throwIfAborted();
+    return body;
   }
 
   function checkSession() {

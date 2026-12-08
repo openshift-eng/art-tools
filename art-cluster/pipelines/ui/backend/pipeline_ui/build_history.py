@@ -34,6 +34,7 @@ OUTCOMES = {
         "its_error",
         "release_error",
         "failure",
+        "timeout",
     ],
     "Cancelled": ["Cancelled", "Canceled", "cancelled", "canceled"],
     "Pending": ["Pending", "pending"],

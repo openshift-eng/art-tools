@@ -176,6 +176,23 @@ test('abandoned requests do not initiate recovery', async () => {
   assert.equal(state.redirects.length, 0);
 });
 
+test('cancellation during JSON parsing cannot turn into a successful empty result', async () => {
+  for (const rejectBody of [true, false]) {
+    const controller = new AbortController();
+    const state = setup(() => ({
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      json: async () => {
+        controller.abort();
+        if (rejectBody) throw controller.signal.reason;
+        return { items: [] };
+      },
+    }));
+    await assert.rejects(state.api.request('/api/build-history', { signal: controller.signal }), { name: 'AbortError' });
+    assert.equal(state.redirects.length, 0);
+  }
+});
+
 test('Start/Rebuild submissions are never replayed during recovery', async () => {
   const state = setup(() => json({ detail: 'Unauthorized' }, 401));
   const options = { method: 'POST', body: JSON.stringify({ pipeline: 'test' }) };

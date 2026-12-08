@@ -28,7 +28,7 @@ test('view filtering supports safe wildcards and all build criteria', () => {
 });
 
 test('outcomes accept current and historical spellings', () => {
-  for (const value of ['BuildError', 'PostBuildError', 'ItsError', 'ReleaseError', 'build_error', 'failure']) assert.equal(outcomeName(value), 'Failure');
+  for (const value of ['BuildError', 'PostBuildError', 'ItsError', 'ReleaseError', 'build_error', 'failure', 'timeout']) assert.equal(outcomeName(value), 'Failure');
   assert.equal(outcomeName('success'), 'Success');
   assert.equal(outcomeName('cancelled'), 'Cancelled');
   assert.equal(outcomeName('pending'), 'Pending');
@@ -122,6 +122,53 @@ test('view filtering keeps bundles and FBCs whose schema has no hermetic field',
   const filters = new URLSearchParams({ engine: 'konflux', hermetic: 'true' });
   assert(!matchesBuild(record, filters));
   for (const type of ['bundle', 'fbc']) assert(matchesBuild({ ...record, type, hermetic: undefined }, filters));
+});
+
+test('local matching trims the same name and assembly criteria as the backend', () => {
+  const filters = new URLSearchParams({ name: ' oper* ', assembly: ' stream ' });
+  assert(matchesBuild(record, filters));
+  assert(!matchesBuild({ ...record, name: 'unrelated' }, filters));
+  assert(!matchesBuild({ ...record, assembly: 'test' }, filters));
+  assert(matchesBuild({ ...record, outcome: 'timeout' }, new URLSearchParams({ outcome: 'Failure' })));
+});
+
+test('wildcards match ordered literal segments without regex backtracking', { timeout: 1000 }, () => {
+  assert(!wildcard('a'.repeat(10000), '*a'.repeat(100) + '*z'));
+  assert(!wildcard('a'.repeat(10000), '*'.repeat(100) + 'z'));
+  assert(wildcard('prefix-operator-container-suffix', 'oper*contain'));
+  assert(!wildcard('container-operator', 'oper*contain'));
+  assert(wildcard('Cafe\u0301-operator', 'CAFÉ*OPER'));
+  assert(wildcard('abc123def', 'abc*def', true));
+  assert(!wildcard('prefix-abc123def', 'abc*def', true));
+  assert(wildcard('prefix-abc123def', '*abc*def', true));
+  assert(wildcard('a.b[1]+', '.b[1]+'));
+});
+
+test('each fetch advances relative ranges while custom bounds stay fixed', async () => {
+  const { defaults, fetchForm, formParams } = await loaded;
+  const initial = new Date('2026-12-07T12:00:00Z');
+  const later = new Date('2026-12-07T12:30:00Z');
+  for (const [period, days] of [['24h', 1], ['7d', 7], ['30d', 30]]) {
+    const form = { ...defaults(), period };
+    const first = formParams(fetchForm(form, initial));
+    const second = formParams(fetchForm(form, later));
+    assert.equal(first.get('before'), initial.toISOString().replace('.000', ''));
+    assert.equal(second.get('before'), later.toISOString().replace('.000', ''));
+    assert.equal(Date.parse(second.get('before')) - Date.parse(second.get('after')), days * 86400000);
+  }
+  const custom = defaults('period=custom&after=2026-12-01T01:02:00Z&before=2026-12-02T03:04:00Z');
+  assert.deepEqual(fetchForm(custom, later), custom);
+});
+
+test('shared searches use the first enabled group only when no group is supplied', async () => {
+  const { searchForm, formParams } = await loaded;
+  const groups = ['acm-5.0', 'mce-5.0'];
+  const fallback = searchForm('name=operator', groups);
+  assert.equal(fallback.group, groups[0]);
+  assert.equal(formParams(fallback).get('group'), groups[0]);
+  assert.equal(searchForm('group=mce-5.0', groups).group, 'mce-5.0');
+  // A foreign group must remain invalid, rather than silently broadening the query.
+  assert.equal(searchForm('group=foreign', groups).group, 'foreign');
 });
 
 
