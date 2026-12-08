@@ -1,6 +1,6 @@
 export const pipelineTabs = ['details', 'runs'];
 export const runTabs = ['details', 'components', 'logs', 'events', 'parameters', 'tasks'];
-const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents'];
+const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history'];
 
 export function parseHash(hash = window.location.hash) {
   const [path, search] = hash.replace(/^#\/?/, '').split('?');
@@ -8,6 +8,7 @@ export function parseHash(hash = window.location.hash) {
   const kind = route === 'releases' ? 'release-status' : route;
   const params = new URLSearchParams(search);
   const filterNamespace = params.get('namespace') || '';
+  if (kind === 'build-history') return { kind, filterNamespace, historySearch: params.get('search') || '', recordId: params.get('record') || '', buildType: ['image', 'bundle', 'fbc'].includes(params.get('type')) ? params.get('type') : 'image' };
   if (kind === 'cronjob' && namespace && name) {
     return { kind, namespace: decodeURIComponent(namespace), name: decodeURIComponent(name), filterNamespace };
   }
@@ -29,6 +30,13 @@ export function viewHref(view) {
     path = `${view.kind}/${encodeURIComponent(view.namespace)}/${encodeURIComponent(view.name)}`;
     if (view.kind === 'run' && view.uid) params.set('uid', view.uid);
     if (view.tab) params.set('tab', view.tab);
+  }
+  if (view.kind === 'build-history') {
+    if (view.historySearch) params.set('search', view.historySearch);
+    if (view.recordId) {
+      params.set('record', view.recordId);
+      params.set('type', view.buildType || 'image');
+    }
   }
   if (view.filterNamespace) params.set('namespace', view.filterNamespace);
   return `#/${path}${params.size ? `?${params}` : ''}`;

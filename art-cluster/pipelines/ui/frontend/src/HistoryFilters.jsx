@@ -1,0 +1,32 @@
+import React from 'react';
+import { Button } from '@patternfly/react-core';
+
+export default function HistoryFilters({ form, groups, groupsLoading, loading, hasResults, onUpdate, onAssemblyChoice, onToggleOutcome, onTimeRange, onSubmit, onFilter, onReset }) {
+  return <aside className="panel history-filters" aria-label="Build search filters">
+    <div className="history-filter-heading"><h2>Search filters</h2></div>
+    <form id="build-history-filters" onSubmit={onSubmit}>
+      <label className="field"><span>Group</span><select required value={form.group} onChange={(event) => onUpdate('group', event.target.value)} disabled={groupsLoading || !groups.length}>
+        {!groups.length && <option value="">{groupsLoading ? 'Loading enabled groups…' : 'No enabled groups'}</option>}
+        {groups.map((group) => <option key={group}>{group}</option>)}
+      </select></label>
+      <label className="field"><span>Name</span><input maxLength={256} value={form.name} onChange={(event) => onUpdate('name', event.target.value)} placeholder="component name" /></label>
+      <label className="field"><span>Assembly</span><select value={form.assemblyChoice} onChange={(event) => onAssemblyChoice(event.target.value)}>
+        <option value="stream">stream</option><option value="test">test</option><option value="other">other</option>
+      </select></label>
+      {form.assemblyChoice === 'other' && <label className="field"><span>Assembly name</span><input required maxLength={128} value={form.assembly} onChange={(event) => onUpdate('assembly', event.target.value)} placeholder="assembly name" /></label>}
+      <fieldset className="history-outcomes"><legend>Outcome</legend><div>
+        {['Success', 'Failure', 'Cancelled', 'Pending'].map((value) => <label className={`history-outcome ${form.outcome.includes(value) ? 'is-selected' : ''}`} key={value}>
+          <input type="checkbox" checked={form.outcome.includes(value)} onChange={() => onToggleOutcome(value)} />{value}
+        </label>)}
+      </div><small className="muted">None selected includes all outcomes.</small></fieldset>
+      <label className="field"><span>Build time <small className="muted">UTC</small></span><select value={form.period} onChange={(event) => onTimeRange(event.target.value)}>
+        <option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom range</option>
+      </select></label>
+      {form.period === 'custom' && <div className="history-custom-dates">{[['after', 'From'], ['before', 'To']].map(([key, label]) => <label className="field" key={key}><span>{label} (UTC)</span><input required type="datetime-local" value={form[key]} onChange={(event) => onUpdate(key, event.target.value)} /></label>)}</div>}
+      <div className="history-filter-actions"><div className="history-filter-buttons"><Button variant="primary" type="submit" isDisabled={loading || groupsLoading || !groups.length}>{loading ? 'Fetching…' : 'Fetch builds'}</Button>
+        <Button variant="secondary" aria-describedby="history-filter-hint" isDisabled={!hasResults || loading || (form.assemblyChoice === 'other' && !form.assembly.trim())} onClick={onFilter}>Filter view</Button><Button variant="link" onClick={onReset}>Reset</Button></div>
+        <p id="history-filter-hint" className="history-filter-hint" role="note">Filter view only filters records already loaded from the database.</p>
+      </div>
+    </form>
+  </aside>;
+}
