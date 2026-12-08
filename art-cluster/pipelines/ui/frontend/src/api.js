@@ -39,7 +39,7 @@ export function createApi({ fetch = globalThis.fetch, browser = window } = {}) {
   }
 
   async function fetchBody(path, { responseType = 'json', ...options } = {}) {
-    const response = await fetch(path, { credentials: 'same-origin', ...options });
+    const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...options });
     const contentType = response.headers.get('content-type') || '';
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));

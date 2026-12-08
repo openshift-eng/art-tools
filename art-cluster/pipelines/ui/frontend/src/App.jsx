@@ -7,6 +7,8 @@ import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
 import Incidents from './Incidents';
 import IncidentBanner from './IncidentBanner';
+import UserMenu, { ImpersonationBanner } from './Impersonation.jsx';
+import { loadWorkspaceSession, watchImpersonation } from './impersonation';
 import { CronJobDetail, CronJobs } from './CronJobs';
 import { isPlainClick, navigateRow, hasReleaseStatus, openshiftResourceHref, parseHash, pipelineTabs, runTabs, viewHref } from './navigation';
 
@@ -182,13 +184,18 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
+    let active = true;
+    let identity = null;
     const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
     const onHashChange = () => setView(parseHash());
     window.addEventListener('hashchange', onHashChange);
-    Promise.all([request('/api/session'), request('/api/namespaces')])
-      .then(([identity, result]) => { setSession(identity); setNamespaces(result.namespaces); })
-      .catch((cause) => setError(cause.message));
-    return () => { unsubscribe(); window.removeEventListener('hashchange', onHashChange); };
+    const stopWatching = watchImpersonation(request, () => identity);
+    loadWorkspaceSession(request, {
+      onSession: (next) => { if (active) { identity = next; setSession(next); } },
+      onNamespaces: (next) => { if (active) setNamespaces(next); },
+      onError: (cause) => { if (active) setError(cause.message); },
+    });
+    return () => { active = false; unsubscribe(); stopWatching(); window.removeEventListener('hashchange', onHashChange); };
   }, []);
 
   return <div className="app-shell">
@@ -218,9 +225,11 @@ function App() {
         </select>
         <span className="cluster-name">artc2023</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
-        <span className="user-name">{session?.user || 'OpenShift user'}</span>
+        {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
+        <UserMenu session={session} request={request} />
       </div>
     </header>
+    <ImpersonationBanner session={session} request={request} />
     <main className="content">
       {authenticationError ? (
         <Alert variant="danger" title={authenticationError.message} className="notice" actionLinks={<Button variant="link" onClick={api.signIn}>Sign in again</Button>} />
