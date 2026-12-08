@@ -38,7 +38,6 @@ from artcommonlib.constants import (
 )
 from artcommonlib.exceptions import VerificationError
 from artcommonlib.exectools import manifest_tool, manifest_tool_auth_file, to_thread
-from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
 from artcommonlib.jira_config import JIRA_EMAIL, JIRA_SERVER_URL
 from artcommonlib.model import Missing, Model
@@ -3005,8 +3004,11 @@ class PromotePipeline:
         else:
             pr_messages = "Promoting a hotfix release (e.g. for a single customer). There is no advisory associated. \nPlease merge immediately."
 
-        # create a forked branch
-        github_client = get_github_client_for_org("openshift")
+        # Use the bot PAT for Cincinnati even when App credentials are configured for build-data.
+        github_token = os.environ.get("GITHUB_TOKEN")
+        if not github_token:
+            raise EnvironmentError("GITHUB_TOKEN must be set to create Cincinnati PRs using the openshift-bot PAT")
+        github_client = Github(auth=Auth.Token(github_token))
         upstream_repo = github_client.get_repo("openshift/cincinnati-graph-data")
         for branch in upstream_repo.get_branches():
             if branch.name == branchName:
