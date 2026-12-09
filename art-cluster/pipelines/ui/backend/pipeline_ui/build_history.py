@@ -25,6 +25,7 @@ MAX_BUILDS = 1000
 READ_TIMEOUT = 10
 OPENSHIFT_BRANCH_URL = "https://api.github.com/repos/openshift-eng/ocp-build-data/git/matching-refs/heads/openshift-"
 OPENSHIFT_BRANCH_CACHE_SECONDS = 900
+OPENSHIFT_BRANCH_RETRY_SECONDS = 60
 _openshift_group_cache = None
 OUTCOMES = {
     "Success": ["Success", "success"],
@@ -173,6 +174,7 @@ async def openshift_branch_groups():
     except (httpx.HTTPError, ValueError, TypeError):
         if _openshift_group_cache is not None:
             logger.warning("OpenShift branch refresh failed; retaining the last successful branch list")
+            _openshift_group_cache = (monotonic() + OPENSHIFT_BRANCH_RETRY_SECONDS, _openshift_group_cache[1])
             return list(_openshift_group_cache[1])
         raise UpstreamError(503, "OpenShift build-data branches are temporarily unavailable. Retry shortly.") from None
     _openshift_group_cache = (monotonic() + OPENSHIFT_BRANCH_CACHE_SECONDS, tuple(groups))

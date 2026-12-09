@@ -136,10 +136,19 @@ class OpenShiftGroupsTests(unittest.IsolatedAsyncioTestCase):
         self.response([{"ref": "refs/heads/openshift-4.22"}])
         self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
 
-    async def test_refresh_failure_keeps_last_successful_list(self):
+    async def test_refresh_failure_keeps_groups_and_backs_off_before_retrying(self):
         history._openshift_group_cache = (0, ("openshift-4.22",))
         self.response({"message": "rate limited"}, status=403)
-        self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+        with patch.object(history, "monotonic", return_value=1000) as clock:
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+            self.assertEqual(history._openshift_group_cache, (1060, ("openshift-4.22",)))
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+            self.client.get.assert_awaited_once()
+            clock.return_value = 1061
+            self.response([{"ref": "refs/heads/openshift-4.23"}])
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.23"])
+            self.assertEqual(self.client.get.await_count, 2)
+            self.assertEqual(history._openshift_group_cache, (1961, ("openshift-4.23",)))
 
     async def test_initial_failure_is_retryable_and_sanitized(self):
         for payload, status in [({"message": "private response"}, 403), ({"ref": "bad"}, 200)]:

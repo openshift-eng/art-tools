@@ -280,16 +280,23 @@ test('relative build times describe elapsed and future time without rounding up'
 test('relative time stays below the exact timestamp in either time zone', async () => {
   const { BuildTime } = await loaded;
   const value = '2026-12-08T23:00:00Z';
-  for (const displayTimezone of ['local', 'UTC']) {
-    const html = renderToStaticMarkup(createElement(BuildTime, { value, displayTimezone, now: Date.parse('2026-12-09T12:00:00Z') }));
-    assert.match(html, /datetime="2026-12-08T23:00:00Z"/i);
-    assert.match(html, /history-relative-time/);
-    assert.match(html, /\(13 hours ago\)/);
-    assert.match(html, /Dec 8/);
+  const previous = process.env.TZ;
+  process.env.TZ = 'Europe/Helsinki';
+  try {
+    for (const [displayTimezone, timestamp] of [['local', 'Dec 9 · 01:00:00'], ['UTC', 'Dec 8 · 23:00:00']]) {
+      const html = renderToStaticMarkup(createElement(BuildTime, { value, displayTimezone, now: Date.parse('2026-12-09T12:00:00Z') }));
+      assert.match(html, /datetime="2026-12-08T23:00:00Z"/i);
+      assert.match(html, /history-relative-time/);
+      assert.match(html, /\(13 hours ago\)/);
+      assert(html.includes(timestamp));
+    }
+    const missing = renderToStaticMarkup(createElement(BuildTime, { value: null }));
+    assert.match(missing, /—/);
+    assert.doesNotMatch(missing, /history-relative-time/);
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
   }
-  const missing = renderToStaticMarkup(createElement(BuildTime, { value: null }));
-  assert.match(missing, /—/);
-  assert.doesNotMatch(missing, /history-relative-time/);
 });
 
 
