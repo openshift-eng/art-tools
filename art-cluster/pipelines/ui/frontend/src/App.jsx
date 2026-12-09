@@ -149,7 +149,7 @@ function App() {
   const [startupAttempt, setStartupAttempt] = useState(0);
   const [preferencesOpen, setPreferencesOpen] = useState(false);
   const [defaultTenant, setDefaultTenant] = useState('');
-  const [preferenceNotice, setPreferenceNotice] = useState('');
+  const [preferenceNotice, setPreferenceNotice] = useState(null);
   const [releaseCapability, setReleaseCapability] = useState(null);
   const namespace = view.filterNamespace;
   const [session, setSession] = useState(null);
@@ -159,6 +159,12 @@ function App() {
   const [incidentFeed, setIncidentFeed] = useState({ incidents: [], canManage: false, error: '' });
   const activeIncidents = incidentFeed.incidents.filter((incident) => !['resolved', 'deleted'].includes(incident.status));
   const showReleaseStatus = releaseCapability?.namespace === namespace && releaseCapability.enabled;
+  useEffect(() => {
+    if (!preferenceNotice?.autoDismiss) return undefined;
+    const timer = window.setTimeout(() => setPreferenceNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [preferenceNotice]);
+
   useEffect(() => {
     if (!initialized || view === requestedView) return;
     window.history.replaceState(null, '', viewHref(view));
@@ -219,7 +225,7 @@ function App() {
       try { preferred = readDefaultTenant(window.localStorage, identity.user, CLUSTER_NAME); } catch { /* Storage may be unavailable. */ }
       const resolved = initialTenantView(window.location.hash, preferred, availableNamespaces);
       setDefaultTenant(availableNamespaces.includes(preferred) ? preferred : '');
-      if (resolved.unavailable) setPreferenceNotice('Your saved default tenant is no longer accessible. Choose another in Preferences.');
+      if (resolved.unavailable) setPreferenceNotice({ message: 'Your saved default tenant is no longer accessible. Choose another in Preferences.' });
       setView(resolved.view);
       setInitialized(true);
     };
@@ -266,14 +272,14 @@ function App() {
       setDefaultTenant(tenant);
       selectTenant(tenant);
       setPreferencesOpen(false);
-      setPreferenceNotice('Preferences saved. Your default tenant is now applied.');
+      setPreferenceNotice({ message: 'Preferences saved. Your default tenant is now applied.', autoDismiss: true });
     }} />}
     <main className="content">
       {authenticationError ? (
         <Alert variant="danger" title={authenticationError.message} className="notice" actionLinks={<Button variant="link" onClick={api.signIn}>Sign in again</Button>} />
       ) : <>
         {error && <Alert variant="danger" title={error} className="notice" actionLinks={!initialized || namespaces === null ? <Button variant="link" onClick={() => setStartupAttempt((attempt) => attempt + 1)}>Retry</Button> : undefined} />}
-        {preferenceNotice && <Alert variant="info" title={preferenceNotice} className="notice" /> }
+        {preferenceNotice && <Alert variant="info" title={preferenceNotice.message} className="notice" /> }
         {!initialized || (view.kind !== 'incidents' && namespaces === null) ? (!error && <div className="loading"><Spinner size="lg" /></div>)
           : view.kind !== 'incidents' && namespaces.length === 0 ? <div className="empty">No accessible tenants.</div> : <>
         {view.kind === 'pipelines' && <Pipelines namespace={namespace} />}
