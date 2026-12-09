@@ -10,6 +10,7 @@ from time import monotonic
 from typing import Literal
 
 import google.auth
+import httpx
 import requests
 from google.auth.transport.requests import Request
 from pydantic import BaseModel, Field
@@ -22,6 +23,9 @@ logger = logging.getLogger(__name__)
 COLLECTIONS = {"image": "builds", "bundle": "bundles", "fbc": "fbcs"}
 MAX_BUILDS = 1000
 READ_TIMEOUT = 10
+OPENSHIFT_BRANCH_URL = "https://api.github.com/repos/openshift-eng/ocp-build-data/git/matching-refs/heads/openshift-"
+OPENSHIFT_BRANCH_CACHE_SECONDS = 900
+_openshift_group_cache = None
 OUTCOMES = {
     "Success": ["Success", "success"],
     "Failure": [
@@ -52,7 +56,7 @@ BUILD_PIPELINES = {
 
 
 class HistoryQuery(BaseModel):
-    namespace: str = Field(min_length=1, max_length=128)
+    namespace: str = Field(default="", max_length=128)
     group: str = Field(min_length=1, max_length=128)
     name: str = Field(default="", max_length=256)
     assembly: str = Field(default="", max_length=128)
@@ -138,8 +142,46 @@ async def tenant_groups(gateway, namespace):
                     for value in [param.get("default"), *param.get("enum", [])]
                     if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value)
                 )
+    if namespace == "art-openshift-tenant":
+        # This tenant accepts free-form OpenShift groups rather than a fixed enum.
+        # Complete the viewer-authorized Pipeline read before consulting public refs.
+        groups.update(await openshift_branch_groups())
+    return sorted_groups(groups)
+
+
+async def openshift_branch_groups():
+    global _openshift_group_cache
+    if _openshift_group_cache is not None and monotonic() < _openshift_group_cache[0]:
+        return list(_openshift_group_cache[1])
+    try:
+        async with httpx.AsyncClient(timeout=READ_TIMEOUT, headers={"Accept": "application/vnd.github+json"}) as client:
+            response = await client.get(OPENSHIFT_BRANCH_URL)
+            response.raise_for_status()
+        if len(response.content) > 2_000_000:
+            raise ValueError("Branch response exceeds size limit")
+        refs = response.json()
+        if not isinstance(refs, list) or any(not isinstance(item, dict) for item in refs):
+            raise ValueError("Invalid branch response")
+        prefix = "refs/heads/"
+        groups = sorted_groups(
+            item["ref"][len(prefix) :]
+            for item in refs
+            if isinstance(item.get("ref"), str)
+            and item["ref"].startswith(prefix)
+            and re.fullmatch(r"openshift-[0-9]+\.[0-9]+", item["ref"][len(prefix) :])
+        )
+    except (httpx.HTTPError, ValueError, TypeError):
+        if _openshift_group_cache is not None:
+            logger.warning("OpenShift branch refresh failed; retaining the last successful branch list")
+            return list(_openshift_group_cache[1])
+        raise UpstreamError(503, "OpenShift build-data branches are temporarily unavailable. Retry shortly.") from None
+    _openshift_group_cache = (monotonic() + OPENSHIFT_BRANCH_CACHE_SECONDS, tuple(groups))
+    return groups
+
+
+def sorted_groups(groups):
     return sorted(
-        groups,
+        set(groups),
         key=lambda value: tuple(int(part) if part.isdigit() else part for part in re.split(r"(\d+)", value)),
         reverse=True,
     )

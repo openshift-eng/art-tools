@@ -57,10 +57,11 @@ const loaded = build({
   } }], build: { ssr: new URL('../src/BuildHistory.jsx', import.meta.url).pathname, write: false },
 }).then((bundle) => import(`data:text/javascript;base64,${Buffer.from(bundle.output.find((output) => output.type === 'chunk').code).toString('base64')}`));
 
-test('history requires a selected tenant instead of fetching global builds', async () => {
+test('All accessible tenants exposes the scoped build search', async () => {
   const component = (await loaded).default;
   const html = renderToStaticMarkup(createElement(component, { namespace: '', view: {}, request: () => { throw new Error('must not fetch'); } }));
-  assert.match(html, /Select a tenant above/);
+  assert.match(html, /All accessible tenants/);
+  assert.doesNotMatch(html, /Select a tenant above/);
   assert.match(html, /BuildHistory/);
 });
 
@@ -81,11 +82,11 @@ test('details render build fields safely in the existing theme', async () => {
   assert.match(renderToStaticMarkup(createElement(BuildStages, { build: { ...record, build_pipeline_url: 'javascript:bad()' } })), /Build/);
 });
 
-test('the compact sidebar exposes only the five requested filters', async () => {
+test('the LP sidebar exposes the seven common filters', async () => {
   const component = (await loaded).default;
   const html = renderToStaticMarkup(createElement(component, { namespace: 'art-acm-tenant', view: {}, request: () => {} }));
-  for (const label of ['Group', 'Name', 'Assembly', 'Outcome', 'Build time']) assert.match(html, new RegExp(label));
-  for (const label of ['Build type', 'Record ID', 'Image sha256', 'Source repository', 'Source commit', 'ART job URL', 'Engine']) assert.doesNotMatch(html, new RegExp(label));
+  for (const label of ['Group', 'Name', 'Assembly', 'Outcome', 'Build time', 'Build type', 'NVR']) assert.match(html, new RegExp(label));
+  for (const label of ['Record ID', 'Image SHA', 'Source repository', 'Source commit', 'ART job URL', 'Engine']) assert.doesNotMatch(html, new RegExp(label));
   assert.doesNotMatch(html, /Konflux|Hermetic/);
   assert.match(html, /Last 24 hours/);
   assert.match(html, /Last 7 days/);
@@ -101,8 +102,38 @@ test('removed filters and old engine settings do not silently constrain the simp
   assert.equal(params.get('engine'), 'konflux');
   assert.equal(params.get('hermetic'), 'true');
   assert.equal(params.get('group'), 'acm-5.0');
-  for (const key of ['record_id', 'source_repo', 'nvr', 'build_type', 'image_sha_tag']) assert(!params.has(key));
+  assert.equal(params.get('nvr'), 'old');
+  assert.equal(params.get('build_type'), 'fbc');
+  for (const key of ['record_id', 'source_repo', 'image_sha_tag']) assert(!params.has(key));
   assert.equal(form.period, '7d');
+});
+
+test('ART members get advanced filters without Record ID or Engine controls', async () => {
+  const component = (await loaded).default;
+  const html = renderToStaticMarkup(createElement(component, { namespace: '', view: {}, isArtMember: true, request: () => {} }));
+  for (const label of ['Group', 'NVR', 'Build type', 'Hermetic', 'Image SHA', 'Source repository', 'Source commit', 'ART job URL']) assert.match(html, new RegExp(label));
+  assert.doesNotMatch(html, /Record ID|Engine/);
+});
+
+test('ART search fields round-trip while LP shared links retain only their available criteria', async () => {
+  const { defaults, formParams } = await loaded;
+  const search = new URLSearchParams({ group: 'logging-6.8', nvr: 'operator-*', build_type: 'bundle', hermetic: 'both', source_repo: 'https://github.com/openshift/*', commitish: 'abc123', image_sha_tag: 'sha256:abc', art_job_url: 'https://art.example/run', engine: 'both', record_id: 'hidden' }).toString();
+  const art = formParams(defaults(search, true), true);
+  for (const key of ['nvr', 'build_type', 'hermetic', 'source_repo', 'commitish', 'image_sha_tag', 'art_job_url']) assert.equal(art.get(key), new URLSearchParams(search).get(key));
+  assert.equal(art.get('engine'), 'konflux');
+  assert(!art.has('record_id'));
+  const lp = formParams(defaults(search));
+  assert.equal(lp.get('nvr'), 'operator-*');
+  assert.equal(lp.get('build_type'), 'bundle');
+  assert.equal(lp.get('hermetic'), 'true');
+  for (const key of ['source_repo', 'commitish', 'image_sha_tag', 'art_job_url', 'record_id']) assert(!lp.has(key));
+});
+
+test('NVR and build type apply together to the loaded records', () => {
+  const filters = new URLSearchParams({ nvr: 'operator-5.0*', build_type: 'image' });
+  assert(matchesBuild(record, filters));
+  assert(!matchesBuild({ ...record, type: 'bundle' }, filters));
+  assert(!matchesBuild({ ...record, nvr: 'other-5.0-1' }, filters));
 });
 
 test('custom ranges remain visible and preserve UTC bounds in shared searches', async () => {
@@ -232,6 +263,33 @@ test('UTC display converts both the date and clock without changing local format
     if (previous === undefined) delete process.env.TZ;
     else process.env.TZ = previous;
   }
+});
+
+test('relative build times describe elapsed and future time without rounding up', async () => {
+  const { formatRelativeTime } = await loaded;
+  const now = Date.parse('2026-12-09T12:00:00Z');
+  assert.equal(formatRelativeTime('2026-12-08T22:01:00Z', now), '13 hours ago');
+  assert.equal(formatRelativeTime('2026-12-09T11:58:10Z', now), '1 minute ago');
+  assert.equal(formatRelativeTime('2026-12-07T12:00:00Z', now), '2 days ago');
+  assert.equal(formatRelativeTime('2026-12-09T11:59:45Z', now), 'just now');
+  assert.equal(formatRelativeTime('2026-12-09T14:00:00Z', now), 'in 2 hours');
+  assert.equal(formatRelativeTime(null, now), '');
+  assert.equal(formatRelativeTime('invalid', now), '');
+});
+
+test('relative time stays below the exact timestamp in either time zone', async () => {
+  const { BuildTime } = await loaded;
+  const value = '2026-12-08T23:00:00Z';
+  for (const displayTimezone of ['local', 'UTC']) {
+    const html = renderToStaticMarkup(createElement(BuildTime, { value, displayTimezone, now: Date.parse('2026-12-09T12:00:00Z') }));
+    assert.match(html, /datetime="2026-12-08T23:00:00Z"/i);
+    assert.match(html, /history-relative-time/);
+    assert.match(html, /\(13 hours ago\)/);
+    assert.match(html, /Dec 8/);
+  }
+  const missing = renderToStaticMarkup(createElement(BuildTime, { value: null }));
+  assert.match(missing, /—/);
+  assert.doesNotMatch(missing, /history-relative-time/);
 });
 
 

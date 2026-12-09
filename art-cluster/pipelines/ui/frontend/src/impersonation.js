@@ -23,7 +23,7 @@ export function watchImpersonation(request, getSession, browser = window) {
     checking = true;
     try {
       const current = await request('/api/session');
-      if (active && (current.user !== previous.user || current.impersonatingGroup !== previous.impersonatingGroup || current.canImpersonate !== previous.canImpersonate)) reloadWorkspace(browser);
+      if (active && (current.user !== previous.user || current.impersonatingGroup !== previous.impersonatingGroup || current.canImpersonate !== previous.canImpersonate || current.isArtMember !== previous.isArtMember)) reloadWorkspace(browser);
     } catch { /* Authentication recovery is handled by the request client; transient failures can retry on focus. */ }
     finally { checking = false; }
   };

@@ -932,6 +932,7 @@ async def session(request: Request, response: Response):
     return {
         "csrfToken": csrf,
         "user": user["metadata"]["name"],
+        "isArtMember": "art-members" in user.get("groups", []) and not group,
         "canImpersonate": bool(groups),
         "impersonationGroups": list(groups),
         "impersonatingGroup": group,
@@ -984,14 +985,24 @@ async def namespaces(request: Request):
     return {"namespaces": [namespace for namespace in found if namespace]}
 
 
-async def history_groups(request: Request, namespace: str):
-    allowed_namespace(namespace)
+async def history_groups(request: Request, namespace: str | None):
+    names = selected_namespaces(namespace)
     async with request_gateway(request) as gateway:
-        return await build_history.tenant_groups(gateway, namespace)
+
+        async def enabled(current):
+            try:
+                return await build_history.tenant_groups(gateway, current)
+            except UpstreamError as error:
+                if not namespace and error.status == 403:
+                    return []
+                raise
+
+        found = await asyncio.gather(*(enabled(current) for current in names))
+    return build_history.sorted_groups(group for groups in found for group in groups)
 
 
 @app.get("/api/build-history/groups")
-async def build_history_groups(request: Request, response: Response, namespace: str):
+async def build_history_groups(request: Request, response: Response, namespace: str | None = None):
     response.headers["Cache-Control"] = "no-store"
     return {"groups": await history_groups(request, namespace)}
 
@@ -1007,7 +1018,11 @@ async def build_history_search(
 
 @app.get("/api/build-history/{kind}/{record_id}")
 async def build_history_detail(
-    request: Request, response: Response, kind: Literal["image", "bundle", "fbc"], record_id: str, namespace: str
+    request: Request,
+    response: Response,
+    kind: Literal["image", "bundle", "fbc"],
+    record_id: str,
+    namespace: str | None = None,
 ):
     response.headers["Cache-Control"] = "no-store"
     return await build_history.detail(await history_groups(request, namespace), kind, record_id)
@@ -1015,7 +1030,11 @@ async def build_history_detail(
 
 @app.get("/api/build-history/{kind}/{record_id}/logs")
 async def build_history_logs(
-    request: Request, response: Response, kind: Literal["image", "bundle", "fbc"], record_id: str, namespace: str
+    request: Request,
+    response: Response,
+    kind: Literal["image", "bundle", "fbc"],
+    record_id: str,
+    namespace: str | None = None,
 ):
     response.headers["Cache-Control"] = "no-store"
     return await build_history.logs(await history_groups(request, namespace), kind, record_id)

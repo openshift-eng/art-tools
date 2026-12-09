@@ -12,6 +12,8 @@
 .history-check input { accent-color: var(--ui-red); }
 .history-filters small { font-size: 11px; }
 .history-outcomes > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.history-build-types > div { display: flex; flex-wrap: wrap; }
+.history-art-filters { display: grid; gap: 12px; }
 .history-outcome { display: flex; align-items: center; gap: 6px; padding: 7px; border: 1px solid var(--ui-line); border-radius: 5px; color: var(--ui-body); font-size: 12px; cursor: pointer; }
 .history-outcome.is-selected { background: var(--ui-blue-bg); border-color: var(--ui-link); color: var(--ui-text); }
 .history-outcome input { margin: 0; accent-color: var(--ui-link); }
@@ -29,9 +31,16 @@
 .history-columns summary { cursor: pointer; color: var(--ui-link); font-size: 16px; font-weight: 600; line-height: 1.5; padding: 6px 10px; border: 1px solid var(--ui-control); border-radius: 5px; background: var(--ui-surface); }
 .history-download.pf-v6-c-button { font-size: 13px; padding: 5px 10px; min-height: 32px; }
 .history-columns > div { position: absolute; right: 0; top: calc(100% + 8px); z-index: 3; display: grid; gap: 10px; padding: 16px; width: 190px; border: 1px solid var(--ui-line); border-radius: 5px; background: var(--ui-surface); box-shadow: 0 5px 16px rgb(0 0 0 / 15%); }
+.history-table-scroll { width: 100%; max-width: 100%; max-height: min(65vh, 800px); overflow-x: scroll; overflow-y: auto; scrollbar-color: var(--ui-control) var(--ui-surface); }
+.history-table-scroll::-webkit-scrollbar { width: 11px; height: 11px; }
+.history-table-scroll::-webkit-scrollbar-track { background: var(--ui-surface); }
+.history-table-scroll::-webkit-scrollbar-thumb { background: var(--ui-control); border: 2px solid var(--ui-surface); border-radius: 6px; }
+.history-table { width: max-content; min-width: 100%; }
+.history-table-scroll thead th { position: sticky; top: 0; z-index: 1; }
 .history-table th button { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; }
 .history-table td { vertical-align: top; }
 .history-table small { display: block; }
+.history-relative-time { margin-top: 3px; white-space: nowrap; }
 .history-table tbody tr { cursor: default; }
 .history-nvr { overflow-wrap: anywhere; white-space: normal; min-width: 180px; max-width: 430px; display: inline-block; }
 .history-stages { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; font-size: inherit; }
