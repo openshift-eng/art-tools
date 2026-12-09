@@ -12,6 +12,17 @@ export function readFilters(search = '') {
     build_type: [...new Set(params.getAll('build_type').filter((value) => buildTypes.some(([key]) => key === value)))],
   };
 }
+export function readRange(search = '') {
+  const params = new URLSearchParams(search);
+  return params.has('after') && params.has('before') ? { after: params.get('after'), before: params.get('before'), bucket: 'hour' } : null;
+}
+export function viewSearch(filters, range, tab = 'overview') {
+  const params = queryParams('', filters);
+  params.delete('namespace'); params.delete('page');
+  if (range) { params.set('after', range.after); params.set('before', range.before); }
+  if (tab === 'components') params.set('tab', tab);
+  return params.toString();
+}
 export function queryParams(namespace, filters, range, page = 0) {
   const { build_type = [], ...rest } = filters;
   const params = new URLSearchParams({ namespace, ...rest, page: String(page) });

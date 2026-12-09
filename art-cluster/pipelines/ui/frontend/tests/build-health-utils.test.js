@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { areaGeometry, bucketRange, duration, queryParams, readFilters } from '../src/buildHealthUtils.js';
+import { areaGeometry, bucketRange, duration, queryParams, readFilters, readRange, viewSearch } from '../src/buildHealthUtils.js';
 import { parseHash, viewHref } from '../src/navigation.js';
 
 test('chart positions respect elapsed time and contain no invalid geometry for empty data', () => {
@@ -48,4 +48,22 @@ test('multiple build types survive sharing, pagination and exact component drill
   assert.equal(detail.get('outcome'), 'pending');
   assert.deepEqual(readFilters('build_type=all').build_type, []);
   assert.equal(queryParams('art-acm-tenant', readFilters()).has('build_type'), false);
+});
+
+
+test('shared drilldowns preserve the overview interval separately from hourly API requests', () => {
+  const range = { after: '2026-12-08T00:00:00Z', before: '2026-12-09T00:00:00Z', bucket: 'hour' };
+  for (const bucket of ['auto', 'day']) {
+    const filters = { ...readFilters('outcome=pending&build_type=bundle'), bucket };
+    const saved = viewSearch(filters, range, 'components');
+    assert.equal(new URLSearchParams(saved).get('bucket'), bucket);
+    assert.equal(new URLSearchParams(saved).get('tab'), 'components');
+    assert.deepEqual(readRange(saved), range);
+    assert.equal(queryParams('tenant', readFilters(saved), readRange(saved)).get('bucket'), 'hour');
+    assert.equal(queryParams('tenant', readFilters(saved), null).get('bucket'), bucket);
+    assert.equal(readFilters(saved).outcome, 'pending');
+    assert.deepEqual(readFilters(saved).build_type, ['bundle']);
+  }
+  assert.equal(readRange(''), null);
+  assert.equal(readFilters('bucket=hour').bucket, 'hour');
 });

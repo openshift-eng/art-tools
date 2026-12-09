@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Alert, Button, Spinner } from '@patternfly/react-core';
 import { viewHref } from './navigation';
-import { series, outcomeFilters, buildTypes, readFilters, queryParams, duration, count, stamp, bucketRange, areaGeometry } from './buildHealthUtils';
+import { series, outcomeFilters, buildTypes, readFilters, readRange, viewSearch, queryParams, duration, count, stamp, bucketRange, areaGeometry } from './buildHealthUtils';
 import BuildHealthComponents from './BuildHealthComponents';
 import './buildHealth.css';
 
 const pretty = (value) => series.find(([key]) => key === value)?.[1] || value;
-const outcomeKey = (value = '') => ({ Success: 'success', Pending: 'pending', BuildError: 'build_error', PostBuildError: 'post_build_error', ItsError: 'its_error', ReleaseError: 'release_error', Cancelled: 'cancelled', Canceled: 'cancelled', failure: 'build_error' }[value] || value);
+const outcomeKey = (value = '') => ({ Success: 'success', Pending: 'pending', BuildError: 'build_error', PostBuildError: 'post_build_error', ItsError: 'its_error', ReleaseError: 'release_error', Cancelled: 'cancelled', Canceled: 'cancelled', canceled: 'cancelled', failure: 'build_error' }[value] || value);
 
 export function Summary({ summary }) {
   return <div className="bh-summary" aria-label="Build statistics"><span><b>{count(summary.total)}</b> builds</span><span><b className="bh-good">{summary.successRate == null ? '—' : `${summary.successRate.toFixed(1)}%`}</b> success</span><span><b className="bh-bad">{count(summary.counts.Failure)}</b> failed</span><span><b>{count(summary.counts.Pending)}</b> pending</span><span><b>{duration(summary.medianSeconds)}</b> median</span><span className="bh-summary-note">Latest outcome per build attempt</span></div>;
@@ -49,12 +49,19 @@ export function BuildTable({ data, namespace, label, loading, error, onPage, out
   </section>;
 }
 
-export default function BuildHealth({ namespace, request, view = {} }) {
+export default function BuildHealth(props) {
+  const [navigation, setNavigation] = useState({ view: props.view, version: 0 });
+  // Reset transient state for each incoming navigation, including a bare page link.
+  if (navigation.view !== props.view) setNavigation({ view: props.view, version: navigation.version + 1 });
+  return <BuildHealthPage key={navigation.version} {...props} />;
+}
+
+function BuildHealthPage({ namespace, request, view = {} }) {
   const saved = new URLSearchParams(view.healthSearch || '');
   const [activeTab, setActiveTab] = useState(() => saved.get('tab') === 'components' ? 'components' : 'overview');
   const [filters, setFilters] = useState(() => readFilters(view.healthSearch));
   const [draft, setDraft] = useState(filters);
-  const [range, setRange] = useState(() => saved.has('after') && saved.has('before') ? { after: saved.get('after'), before: saved.get('before'), bucket: saved.get('bucket') || 'hour' } : null);
+  const [range, setRange] = useState(() => readRange(view.healthSearch));
   const [selection, setSelection] = useState(null);
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState(0);
@@ -77,10 +84,8 @@ export default function BuildHealth({ namespace, request, view = {} }) {
     return () => controller.abort();
   }, [namespace, params, request, revision]);
   useEffect(() => {
-    const search = new URLSearchParams(params); search.delete('namespace'); search.delete('page');
-    if (activeTab === 'components') search.set('tab', 'components');
-    window.history.replaceState(null, '', viewHref({ kind: 'build-health', filterNamespace: namespace, healthSearch: search.toString() }));
-  }, [namespace, params, activeTab]);
+    window.history.replaceState(null, '', viewHref({ kind: 'build-health', filterNamespace: namespace, healthSearch: viewSearch(filters, range, activeTab) }));
+  }, [namespace, filters, range, activeTab]);
   useEffect(() => {
     if (!needsDetails) { setDetails(null); setDetailError(''); return undefined; }
     const controller = new AbortController();

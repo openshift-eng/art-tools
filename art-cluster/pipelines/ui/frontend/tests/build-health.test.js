@@ -89,3 +89,13 @@ test('all accessible tenants exposes filters and aggregate build statistics', as
   assert.match(markup, /All groups/);
   assert.doesNotMatch(markup, /Select a tenant above/);
 });
+
+
+test('lowercase canceled outcomes use the canonical cancelled label and style', async () => {
+  const { BuildTable } = await components;
+  const data = { ...sample, builds: [{ ...sample.builds[0], outcome: 'canceled' }] };
+  const markup = renderToStaticMarkup(createElement(BuildTable, { data, namespace: 'art-acm-tenant' }));
+  assert.match(markup, /bh-build-status bh-cancelled/);
+  assert.match(markup, />Cancelled</);
+  assert.doesNotMatch(markup, /bh-canceled|>canceled</);
+});
