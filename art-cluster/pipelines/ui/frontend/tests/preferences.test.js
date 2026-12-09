@@ -93,6 +93,7 @@ test('Preferences offers all tenants only to multi-tenant users', async () => {
     assert.doesNotMatch(single, /<select|All accessible tenants|disabled=""/);
   }
   const multiple = render(['art-acm-tenant', 'art-quay-tenant'], 'art-quay-tenant');
+  assert.doesNotMatch(multiple, /default-tenant-hint|preferences-description|Your links still take priority|Saved for your account/);
   assert.match(multiple, /All accessible tenants/);
   assert.match(multiple, /value="art-quay-tenant" selected=""/);
   const none = render([]);
