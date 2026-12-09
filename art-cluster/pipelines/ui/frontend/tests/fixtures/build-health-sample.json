@@ -1,0 +1,1455 @@
+{
+  "summary": {
+    "total": 2486,
+    "detailCounts": {
+      "success": 2111,
+      "pending": 76,
+      "build_error": 178,
+      "post_build_error": 48,
+      "its_error": 33,
+      "release_error": 0,
+      "cancelled": 40,
+      "timeout": 0,
+      "unknown": 0
+    },
+    "counts": {
+      "Success": 2111,
+      "Failure": 259,
+      "Cancelled": 40,
+      "Pending": 76,
+      "Unknown": 0
+    },
+    "successRate": 89.1,
+    "medianSeconds": 1145.0,
+    "p95Seconds": 2168.0,
+    "timedBuilds": 2370
+  },
+  "builds": [
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:25:04+00:00",
+      "end_time": "2026-12-08 23:58:56+00:00",
+      "record_id": "preview-1044",
+      "nvr": "multicluster-engine-v5.0.0-20261208.2325",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:23:27+00:00",
+      "end_time": "2026-12-08 23:54:00+00:00",
+      "record_id": "preview-1257",
+      "nvr": "observability-addon-v5.0.0-20261208.2323",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:21:39+00:00",
+      "end_time": "2026-12-08 23:24:07+00:00",
+      "record_id": "preview-983",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2321",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 23:17:11+00:00",
+      "end_time": "2026-12-08 23:41:38+00:00",
+      "record_id": "preview-1723",
+      "nvr": "observability-addon-v5.0.0-20261208.2317",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:16:41+00:00",
+      "end_time": "2026-12-09 00:30:41+00:00",
+      "record_id": "preview-30",
+      "nvr": "multiclusterhub-operator-v5.0.0-20261208.2316",
+      "assembly": "test",
+      "engine": "konflux"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 23:15:28+00:00",
+      "end_time": "2026-12-08 23:28:10+00:00",
+      "record_id": "preview-2326",
+      "nvr": "search-v2-operator-v5.0.0-20261208.2315",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:14:44+00:00",
+      "end_time": "2026-12-08 23:43:41+00:00",
+      "record_id": "preview-699",
+      "nvr": "cluster-proxy-addon-v5.0.0-20261208.2314",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 23:11:31+00:00",
+      "end_time": "2026-12-08 23:42:12+00:00",
+      "record_id": "preview-1319",
+      "nvr": "observability-addon-v5.0.0-20261208.2311",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:59:20+00:00",
+      "end_time": "2026-12-08 23:04:26+00:00",
+      "record_id": "preview-335",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2259",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "pending",
+      "start_time": "2026-12-08 22:59:05+00:00",
+      "end_time": null,
+      "record_id": "preview-1914",
+      "nvr": "cluster-proxy-addon-v5.0.0-20261208.2259",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:57:20+00:00",
+      "end_time": "2026-12-08 23:07:28+00:00",
+      "record_id": "preview-1951",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2257",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 22:41:47+00:00",
+      "end_time": "2026-12-08 22:50:12+00:00",
+      "record_id": "preview-645",
+      "nvr": "multiclusterhub-operator-v5.0.0-20261208.2241",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:37:07+00:00",
+      "end_time": "2026-12-08 22:50:03+00:00",
+      "record_id": "preview-243",
+      "nvr": "observability-addon-v5.0.0-20261208.2237",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:24:56+00:00",
+      "end_time": "2026-12-08 22:40:53+00:00",
+      "record_id": "preview-1185",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2224",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:22:25+00:00",
+      "end_time": "2026-12-08 22:58:49+00:00",
+      "record_id": "preview-2194",
+      "nvr": "multiclusterhub-operator-v5.0.0-20261208.2222",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 22:05:08+00:00",
+      "end_time": "2026-12-08 22:12:34+00:00",
+      "record_id": "preview-1858",
+      "nvr": "acm-fbc-v5.0.0-20261208.2205",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:04:18+00:00",
+      "end_time": "2026-12-08 22:19:26+00:00",
+      "record_id": "preview-791",
+      "nvr": "multicluster-engine-v5.0.0-20261208.2204",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 22:00:19+00:00",
+      "end_time": "2026-12-08 22:10:06+00:00",
+      "record_id": "preview-2270",
+      "nvr": "multiclusterhub-operator-v5.0.0-20261208.2200",
+      "assembly": "test",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:55:10+00:00",
+      "end_time": "2026-12-08 22:17:05+00:00",
+      "record_id": "preview-2382",
+      "nvr": "observability-addon-v5.0.0-20261208.2155",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:51:05+00:00",
+      "end_time": "2026-12-08 21:52:12+00:00",
+      "record_id": "preview-965",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2151",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:42:38+00:00",
+      "end_time": "2026-12-08 22:16:40+00:00",
+      "record_id": "preview-2342",
+      "nvr": "search-v2-operator-v5.0.0-20261208.2142",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:30:55+00:00",
+      "end_time": "2026-12-08 21:57:23+00:00",
+      "record_id": "preview-1003",
+      "nvr": "cluster-proxy-addon-v5.0.0-20261208.2130",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:21:58+00:00",
+      "end_time": "2026-12-08 21:29:43+00:00",
+      "record_id": "preview-1741",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2121",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "assisted-service",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:20:23+00:00",
+      "end_time": "2026-12-08 21:55:19+00:00",
+      "record_id": "preview-1923",
+      "nvr": "assisted-service-v5.0.0-20261208.2120",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:19:16+00:00",
+      "end_time": "2026-12-08 21:29:23+00:00",
+      "record_id": "preview-2024",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2119",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:09:12+00:00",
+      "end_time": "2026-12-08 21:16:54+00:00",
+      "record_id": "preview-1542",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2109",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "governance-policy-framework",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:08:34+00:00",
+      "end_time": "2026-12-08 21:34:34+00:00",
+      "record_id": "preview-1665",
+      "nvr": "governance-policy-framework-v5.0.0-20261208.2108",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:06:22+00:00",
+      "end_time": "2026-12-08 21:12:18+00:00",
+      "record_id": "preview-2049",
+      "nvr": "acm-fbc-v5.0.0-20261208.2106",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "assisted-service",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 21:05:09+00:00",
+      "end_time": "2026-12-08 21:36:33+00:00",
+      "record_id": "preview-216",
+      "nvr": "assisted-service-v5.0.0-20261208.2105",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "governance-policy-framework",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 20:59:33+00:00",
+      "end_time": "2026-12-08 21:14:44+00:00",
+      "record_id": "preview-1009",
+      "nvr": "governance-policy-framework-v5.0.0-20261208.2059",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:58:46+00:00",
+      "end_time": "2026-12-08 21:04:58+00:00",
+      "record_id": "preview-767",
+      "nvr": "acm-fbc-v5.0.0-20261208.2058",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "assisted-service",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:58:30+00:00",
+      "end_time": "2026-12-08 21:32:09+00:00",
+      "record_id": "preview-2151",
+      "nvr": "assisted-service-v5.0.0-20261208.2058",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:51:10+00:00",
+      "end_time": "2026-12-08 21:03:40+00:00",
+      "record_id": "preview-766",
+      "nvr": "search-v2-operator-v5.0.0-20261208.2051",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:47:04+00:00",
+      "end_time": "2026-12-08 21:14:42+00:00",
+      "record_id": "preview-1970",
+      "nvr": "search-v2-operator-v5.0.0-20261208.2047",
+      "assembly": "test",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:46:06+00:00",
+      "end_time": "2026-12-08 20:54:57+00:00",
+      "record_id": "preview-1954",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2046",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 20:44:22+00:00",
+      "end_time": "2026-12-08 21:04:05+00:00",
+      "record_id": "preview-611",
+      "nvr": "cluster-proxy-addon-v5.0.0-20261208.2044",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:39:17+00:00",
+      "end_time": "2026-12-08 21:01:23+00:00",
+      "record_id": "preview-1732",
+      "nvr": "multicluster-engine-v5.0.0-20261208.2039",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "hypershift-addon-operator",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:39:00+00:00",
+      "end_time": "2026-12-08 20:47:02+00:00",
+      "record_id": "preview-657",
+      "nvr": "hypershift-addon-operator-v5.0.0-20261208.2039",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:37:38+00:00",
+      "end_time": "2026-12-08 21:08:16+00:00",
+      "record_id": "preview-819",
+      "nvr": "multicluster-engine-v5.0.0-20261208.2037",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:27:09+00:00",
+      "end_time": "2026-12-08 21:01:51+00:00",
+      "record_id": "preview-1459",
+      "nvr": "search-v2-operator-v5.0.0-20261208.2027",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:24:47+00:00",
+      "end_time": "2026-12-08 20:40:16+00:00",
+      "record_id": "preview-2088",
+      "nvr": "multicluster-engine-v5.0.0-20261208.2024",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:21:19+00:00",
+      "end_time": "2026-12-08 20:30:14+00:00",
+      "record_id": "preview-1764",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2021",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "governance-policy-framework",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:16:10+00:00",
+      "end_time": "2026-12-08 20:31:27+00:00",
+      "record_id": "preview-2253",
+      "nvr": "governance-policy-framework-v5.0.0-20261208.2016",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 20:06:51+00:00",
+      "end_time": "2026-12-08 20:29:24+00:00",
+      "record_id": "preview-1115",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.2006",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:58:52+00:00",
+      "end_time": "2026-12-08 20:08:36+00:00",
+      "record_id": "preview-1813",
+      "nvr": "acm-fbc-v5.0.0-20261208.1958",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "registration-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:57:38+00:00",
+      "end_time": "2026-12-08 20:23:33+00:00",
+      "record_id": "preview-1304",
+      "nvr": "registration-operator-v5.0.0-20261208.1957",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:44:07+00:00",
+      "end_time": "2026-12-08 20:06:43+00:00",
+      "record_id": "preview-2303",
+      "nvr": "observability-addon-v5.0.0-20261208.1944",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:43:30+00:00",
+      "end_time": "2026-12-08 19:44:55+00:00",
+      "record_id": "preview-866",
+      "nvr": "acm-operator-bundle-v5.0.0-20261208.1943",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:40:05+00:00",
+      "end_time": "2026-12-08 19:55:00+00:00",
+      "record_id": "preview-874",
+      "nvr": "multicluster-engine-v5.0.0-20261208.1940",
+      "assembly": "stream",
+      "engine": "konflux"
+    },
+    {
+      "name": "registration-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "outcome": "success",
+      "start_time": "2026-12-08 19:37:59+00:00",
+      "end_time": "2026-12-08 19:53:06+00:00",
+      "record_id": "preview-1089",
+      "nvr": "registration-operator-v5.0.0-20261208.1937",
+      "assembly": "stream",
+      "engine": "konflux"
+    }
+  ],
+  "page": 0,
+  "pageSize": 50,
+  "hasMore": true,
+  "granularity": "day",
+  "latestBuildTime": "2026-12-08T23:25:04+00:00",
+  "components": [
+    {
+      "name": "registration-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "total": 220,
+      "detailCounts": {
+        "success": 150,
+        "pending": 6,
+        "build_error": 40,
+        "post_build_error": 12,
+        "its_error": 9,
+        "release_error": 0,
+        "cancelled": 3,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 150,
+        "Failure": 61,
+        "Cancelled": 3,
+        "Pending": 6,
+        "Unknown": 0
+      },
+      "successRate": 71.1,
+      "medianSeconds": 1430.0,
+      "p95Seconds": 2144.0,
+      "timedBuilds": 211,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-1304"
+    },
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "total": 208,
+      "detailCounts": {
+        "success": 157,
+        "pending": 5,
+        "build_error": 27,
+        "post_build_error": 11,
+        "its_error": 6,
+        "release_error": 0,
+        "cancelled": 2,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 157,
+        "Failure": 44,
+        "Cancelled": 2,
+        "Pending": 5,
+        "Unknown": 0
+      },
+      "successRate": 78.1,
+      "medianSeconds": 1436.0,
+      "p95Seconds": 2964.0,
+      "timedBuilds": 201,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-1257"
+    },
+    {
+      "name": "multicluster-engine",
+      "group": "mce-5.0",
+      "type": "image",
+      "total": 166,
+      "detailCounts": {
+        "success": 126,
+        "pending": 3,
+        "build_error": 23,
+        "post_build_error": 3,
+        "its_error": 4,
+        "release_error": 0,
+        "cancelled": 7,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 126,
+        "Failure": 30,
+        "Cancelled": 7,
+        "Pending": 3,
+        "Unknown": 0
+      },
+      "successRate": 80.8,
+      "medianSeconds": 1450.0,
+      "p95Seconds": 2391.0,
+      "timedBuilds": 156,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-1044"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-5.0",
+      "type": "bundle",
+      "total": 220,
+      "detailCounts": {
+        "success": 190,
+        "pending": 11,
+        "build_error": 13,
+        "post_build_error": 3,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 1,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 190,
+        "Failure": 18,
+        "Cancelled": 1,
+        "Pending": 11,
+        "Unknown": 0
+      },
+      "successRate": 91.3,
+      "medianSeconds": 378.0,
+      "p95Seconds": 711.0,
+      "timedBuilds": 208,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-983"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "total": 203,
+      "detailCounts": {
+        "success": 175,
+        "pending": 4,
+        "build_error": 13,
+        "post_build_error": 2,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 7,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 175,
+        "Failure": 17,
+        "Cancelled": 7,
+        "Pending": 4,
+        "Unknown": 0
+      },
+      "successRate": 91.1,
+      "medianSeconds": 1427.0,
+      "p95Seconds": 2179.0,
+      "timedBuilds": 192,
+      "latestOutcome": "Failure",
+      "latestRecordId": "preview-2326"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "total": 206,
+      "detailCounts": {
+        "success": 180,
+        "pending": 10,
+        "build_error": 9,
+        "post_build_error": 2,
+        "its_error": 4,
+        "release_error": 0,
+        "cancelled": 1,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 180,
+        "Failure": 15,
+        "Cancelled": 1,
+        "Pending": 10,
+        "Unknown": 0
+      },
+      "successRate": 92.3,
+      "medianSeconds": 1342.0,
+      "p95Seconds": 3912.0,
+      "timedBuilds": 195,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-699"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "total": 203,
+      "detailCounts": {
+        "success": 179,
+        "pending": 4,
+        "build_error": 10,
+        "post_build_error": 3,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 5,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 179,
+        "Failure": 15,
+        "Cancelled": 5,
+        "Pending": 4,
+        "Unknown": 0
+      },
+      "successRate": 92.3,
+      "medianSeconds": 340.0,
+      "p95Seconds": 636.0,
+      "timedBuilds": 194,
+      "latestOutcome": "Failure",
+      "latestRecordId": "preview-1858"
+    },
+    {
+      "name": "acm-operator-bundle",
+      "group": "acm-2.17",
+      "type": "bundle",
+      "total": 215,
+      "detailCounts": {
+        "success": 192,
+        "pending": 7,
+        "build_error": 10,
+        "post_build_error": 4,
+        "its_error": 0,
+        "release_error": 0,
+        "cancelled": 2,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 192,
+        "Failure": 14,
+        "Cancelled": 2,
+        "Pending": 7,
+        "Unknown": 0
+      },
+      "successRate": 93.2,
+      "medianSeconds": 408.0,
+      "p95Seconds": 867.0,
+      "timedBuilds": 206,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-335"
+    },
+    {
+      "name": "assisted-service",
+      "group": "mce-5.0",
+      "type": "image",
+      "total": 232,
+      "detailCounts": {
+        "success": 202,
+        "pending": 8,
+        "build_error": 10,
+        "post_build_error": 1,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 9,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 202,
+        "Failure": 13,
+        "Cancelled": 9,
+        "Pending": 8,
+        "Unknown": 0
+      },
+      "successRate": 94.0,
+      "medianSeconds": 1525.0,
+      "p95Seconds": 2180.0,
+      "timedBuilds": 215,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-1923"
+    },
+    {
+      "name": "hypershift-addon-operator",
+      "group": "mce-5.0",
+      "type": "image",
+      "total": 209,
+      "detailCounts": {
+        "success": 194,
+        "pending": 3,
+        "build_error": 9,
+        "post_build_error": 1,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 0,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 194,
+        "Failure": 12,
+        "Cancelled": 0,
+        "Pending": 3,
+        "Unknown": 0
+      },
+      "successRate": 94.2,
+      "medianSeconds": 1419.0,
+      "p95Seconds": 2189.0,
+      "timedBuilds": 206,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-657"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "total": 199,
+      "detailCounts": {
+        "success": 176,
+        "pending": 8,
+        "build_error": 8,
+        "post_build_error": 4,
+        "its_error": 0,
+        "release_error": 0,
+        "cancelled": 3,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 176,
+        "Failure": 12,
+        "Cancelled": 3,
+        "Pending": 8,
+        "Unknown": 0
+      },
+      "successRate": 93.6,
+      "medianSeconds": 1488.0,
+      "p95Seconds": 3654.0,
+      "timedBuilds": 188,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-30"
+    },
+    {
+      "name": "governance-policy-framework",
+      "group": "acm-5.0",
+      "type": "image",
+      "total": 205,
+      "detailCounts": {
+        "success": 190,
+        "pending": 7,
+        "build_error": 6,
+        "post_build_error": 2,
+        "its_error": 0,
+        "release_error": 0,
+        "cancelled": 0,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 190,
+        "Failure": 8,
+        "Cancelled": 0,
+        "Pending": 7,
+        "Unknown": 0
+      },
+      "successRate": 96.0,
+      "medianSeconds": 1365.0,
+      "p95Seconds": 2182.0,
+      "timedBuilds": 198,
+      "latestOutcome": "Success",
+      "latestRecordId": "preview-1665"
+    }
+  ],
+  "groups": [
+    {
+      "name": "acm-2.17",
+      "total": 414,
+      "detailCounts": {
+        "success": 368,
+        "pending": 15,
+        "build_error": 18,
+        "post_build_error": 8,
+        "its_error": 0,
+        "release_error": 0,
+        "cancelled": 5,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 368,
+        "Failure": 26,
+        "Cancelled": 5,
+        "Pending": 15,
+        "Unknown": 0
+      },
+      "successRate": 93.4,
+      "medianSeconds": 636.0,
+      "p95Seconds": 2145.0,
+      "timedBuilds": 394
+    },
+    {
+      "name": "acm-5.0",
+      "total": 1465,
+      "detailCounts": {
+        "success": 1221,
+        "pending": 47,
+        "build_error": 118,
+        "post_build_error": 35,
+        "its_error": 25,
+        "release_error": 0,
+        "cancelled": 19,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 1221,
+        "Failure": 178,
+        "Cancelled": 19,
+        "Pending": 47,
+        "Unknown": 0
+      },
+      "successRate": 87.3,
+      "medianSeconds": 1064.0,
+      "p95Seconds": 2152.0,
+      "timedBuilds": 1399
+    },
+    {
+      "name": "mce-5.0",
+      "total": 607,
+      "detailCounts": {
+        "success": 522,
+        "pending": 14,
+        "build_error": 42,
+        "post_build_error": 5,
+        "its_error": 8,
+        "release_error": 0,
+        "cancelled": 16,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 522,
+        "Failure": 55,
+        "Cancelled": 16,
+        "Pending": 14,
+        "Unknown": 0
+      },
+      "successRate": 90.5,
+      "medianSeconds": 1481.0,
+      "p95Seconds": 2195.0,
+      "timedBuilds": 577
+    }
+  ],
+  "types": [
+    {
+      "name": "bundle",
+      "total": 435,
+      "detailCounts": {
+        "success": 382,
+        "pending": 18,
+        "build_error": 23,
+        "post_build_error": 7,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 3,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 382,
+        "Failure": 32,
+        "Cancelled": 3,
+        "Pending": 18,
+        "Unknown": 0
+      },
+      "successRate": 92.3,
+      "medianSeconds": 401.0,
+      "p95Seconds": 732.0,
+      "timedBuilds": 414
+    },
+    {
+      "name": "fbc",
+      "total": 203,
+      "detailCounts": {
+        "success": 179,
+        "pending": 4,
+        "build_error": 10,
+        "post_build_error": 3,
+        "its_error": 2,
+        "release_error": 0,
+        "cancelled": 5,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 179,
+        "Failure": 15,
+        "Cancelled": 5,
+        "Pending": 4,
+        "Unknown": 0
+      },
+      "successRate": 92.3,
+      "medianSeconds": 340.0,
+      "p95Seconds": 636.0,
+      "timedBuilds": 194
+    },
+    {
+      "name": "image",
+      "total": 1848,
+      "detailCounts": {
+        "success": 1550,
+        "pending": 54,
+        "build_error": 145,
+        "post_build_error": 38,
+        "its_error": 29,
+        "release_error": 0,
+        "cancelled": 32,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 1550,
+        "Failure": 212,
+        "Cancelled": 32,
+        "Pending": 54,
+        "Unknown": 0
+      },
+      "successRate": 88.0,
+      "medianSeconds": 1433.0,
+      "p95Seconds": 2192.0,
+      "timedBuilds": 1762
+    }
+  ],
+  "timeline": [
+    {
+      "time": "2026-12-02T00:00:00+00:00",
+      "total": 355,
+      "detailCounts": {
+        "success": 299,
+        "pending": 7,
+        "build_error": 32,
+        "post_build_error": 8,
+        "its_error": 4,
+        "release_error": 0,
+        "cancelled": 5,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 299,
+        "Failure": 44,
+        "Cancelled": 5,
+        "Pending": 7,
+        "Unknown": 0
+      },
+      "successRate": 87.2,
+      "medianSeconds": 1130.0,
+      "p95Seconds": 2149.0,
+      "timedBuilds": 343
+    },
+    {
+      "time": "2026-12-03T00:00:00+00:00",
+      "total": 394,
+      "detailCounts": {
+        "success": 333,
+        "pending": 10,
+        "build_error": 29,
+        "post_build_error": 10,
+        "its_error": 3,
+        "release_error": 0,
+        "cancelled": 9,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 333,
+        "Failure": 42,
+        "Cancelled": 9,
+        "Pending": 10,
+        "Unknown": 0
+      },
+      "successRate": 88.8,
+      "medianSeconds": 1111.0,
+      "p95Seconds": 2175.0,
+      "timedBuilds": 375
+    },
+    {
+      "time": "2026-12-04T00:00:00+00:00",
+      "total": 340,
+      "detailCounts": {
+        "success": 293,
+        "pending": 13,
+        "build_error": 17,
+        "post_build_error": 4,
+        "its_error": 6,
+        "release_error": 0,
+        "cancelled": 7,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 293,
+        "Failure": 27,
+        "Cancelled": 7,
+        "Pending": 13,
+        "Unknown": 0
+      },
+      "successRate": 91.6,
+      "medianSeconds": 1146.0,
+      "p95Seconds": 2162.0,
+      "timedBuilds": 320
+    },
+    {
+      "time": "2026-12-05T00:00:00+00:00",
+      "total": 351,
+      "detailCounts": {
+        "success": 296,
+        "pending": 13,
+        "build_error": 26,
+        "post_build_error": 6,
+        "its_error": 7,
+        "release_error": 0,
+        "cancelled": 3,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 296,
+        "Failure": 39,
+        "Cancelled": 3,
+        "Pending": 13,
+        "Unknown": 0
+      },
+      "successRate": 88.4,
+      "medianSeconds": 1260.0,
+      "p95Seconds": 2179.0,
+      "timedBuilds": 335
+    },
+    {
+      "time": "2026-12-06T00:00:00+00:00",
+      "total": 334,
+      "detailCounts": {
+        "success": 288,
+        "pending": 9,
+        "build_error": 21,
+        "post_build_error": 5,
+        "its_error": 4,
+        "release_error": 0,
+        "cancelled": 7,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 288,
+        "Failure": 30,
+        "Cancelled": 7,
+        "Pending": 9,
+        "Unknown": 0
+      },
+      "successRate": 90.6,
+      "medianSeconds": 1027.0,
+      "p95Seconds": 2164.0,
+      "timedBuilds": 318
+    },
+    {
+      "time": "2026-12-07T00:00:00+00:00",
+      "total": 381,
+      "detailCounts": {
+        "success": 313,
+        "pending": 15,
+        "build_error": 36,
+        "post_build_error": 8,
+        "its_error": 3,
+        "release_error": 0,
+        "cancelled": 6,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 313,
+        "Failure": 47,
+        "Cancelled": 6,
+        "Pending": 15,
+        "Unknown": 0
+      },
+      "successRate": 86.9,
+      "medianSeconds": 1227.0,
+      "p95Seconds": 2177.0,
+      "timedBuilds": 360
+    },
+    {
+      "time": "2026-12-08T00:00:00+00:00",
+      "total": 331,
+      "detailCounts": {
+        "success": 289,
+        "pending": 9,
+        "build_error": 17,
+        "post_build_error": 7,
+        "its_error": 6,
+        "release_error": 0,
+        "cancelled": 3,
+        "timeout": 0,
+        "unknown": 0
+      },
+      "counts": {
+        "Success": 289,
+        "Failure": 30,
+        "Cancelled": 3,
+        "Pending": 9,
+        "Unknown": 0
+      },
+      "successRate": 90.6,
+      "medianSeconds": 1093.0,
+      "p95Seconds": 2184.0,
+      "timedBuilds": 319
+    }
+  ],
+  "failureReasons": [
+    {
+      "name": "build_error",
+      "count": 178
+    },
+    {
+      "name": "post_build_error",
+      "count": 48
+    },
+    {
+      "name": "its_error",
+      "count": 33
+    }
+  ],
+  "recentFailures": [
+    {
+      "name": "observability-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-1723",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 23:17:11+00:00",
+      "end_time": "2026-12-08 23:41:38+00:00"
+    },
+    {
+      "name": "search-v2-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-2326",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 23:15:28+00:00",
+      "end_time": "2026-12-08 23:28:10+00:00"
+    },
+    {
+      "name": "multiclusterhub-operator",
+      "group": "acm-2.17",
+      "type": "image",
+      "record_id": "preview-645",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 22:41:47+00:00",
+      "end_time": "2026-12-08 22:50:12+00:00"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "record_id": "preview-1858",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 22:05:08+00:00",
+      "end_time": "2026-12-08 22:12:34+00:00"
+    },
+    {
+      "name": "governance-policy-framework",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-1009",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 20:59:33+00:00",
+      "end_time": "2026-12-08 21:14:44+00:00"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-611",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 20:44:22+00:00",
+      "end_time": "2026-12-08 21:04:05+00:00"
+    },
+    {
+      "name": "registration-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-1618",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 19:34:10+00:00",
+      "end_time": "2026-12-08 19:58:27+00:00"
+    },
+    {
+      "name": "cluster-proxy-addon",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-1526",
+      "outcome": "its_error",
+      "start_time": "2026-12-08 17:38:45+00:00",
+      "end_time": "2026-12-08 17:49:36+00:00"
+    },
+    {
+      "name": "registration-operator",
+      "group": "acm-5.0",
+      "type": "image",
+      "record_id": "preview-2047",
+      "outcome": "build_error",
+      "start_time": "2026-12-08 17:17:01+00:00",
+      "end_time": "2026-12-08 17:36:45+00:00"
+    },
+    {
+      "name": "acm-fbc",
+      "group": "acm-5.0",
+      "type": "fbc",
+      "record_id": "preview-240",
+      "outcome": "post_build_error",
+      "start_time": "2026-12-08 17:13:26+00:00",
+      "end_time": "2026-12-08 17:20:07+00:00"
+    }
+  ],
+  "availableGroups": [
+    "acm-2.17",
+    "acm-5.0",
+    "mce-5.0"
+  ],
+  "observedAt": "2026-12-09T00:00:00+00:00",
+  "firstObservedBuild": "2026-12-02T00:06:07+00:00",
+  "after": "2026-12-02T00:00:00+00:00",
+  "before": "2026-12-09T00:00:00+00:00"
+}

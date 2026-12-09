@@ -218,3 +218,46 @@ saved multi-tenant default appears and saves correctly, and the sole tenant show
 is also the one saved. Also test Cancel,
 a different account, revoked access, blocked browser storage, keyboard navigation,
 Escape, dialog focus, and narrow/dark layouts.
+
+## Build Health
+
+The Build Health tab reads the tenant-authorized Firestore `builds`, `bundles`, and
+`fbcs` collections through `/api/build-health`. It includes every matching build
+attempt started in the selected 24-hour, 7-day, or 30-day window, with filters for
+group, component name, type, assembly, and outcome. Select a tenant or **All accessible tenants** to combine only viewer-readable groups. Image, Bundle, and FBC types can be selected together; none selected includes all types. Build Health always queries Konflux builds. Pending and final events are collapsed to the
+latest event per build ID before counting. Success rate excludes pending,
+cancelled, and unknown outcomes. Median and P95 durations use successful and
+failed builds with valid start/end timestamps; they include the whole build,
+not individual TaskRun step durations. Raw logs and package lists are never read
+for this view. Only viewer-readable groups are queried; embargoed records are
+excluded using the same policy as BuildHistory.
+
+The compact stacked area chart defaults to daily outcomes for multi-day windows.
+Select a day to inspect hourly outcomes, then select an hour to list matching
+builds. Daily/Hourly controls also change the whole selected period. Legend
+buttons filter by the precise recorded outcome after event deduplication. Outcome dropdowns in the filter bar and matching-build list use the same selection; **Failed (all errors)** combines all error stages and timeouts. Changing the build-list outcome preserves the drilled time interval. The
+build list returns 50 records per page while counts cover every matching build;
+record links open the existing tenant-scoped BuildHistory detail view. Shared
+URLs retain applied filters and the chart's zoom window.
+
+Manual acceptance: select two tenants and verify group isolation, compare a
+component with BuildHistory, drill from a day to an hour and open a build,
+check pagination and legend filtering, reopen a shared zoomed URL, inspect
+zero-result and Firestore-error states, and check both themes and narrow layouts.
+
+Build Health opens on the **Overview** timeline. The **Components** view ranks
+components by failed attempts within the same applied period, group, type, and
+outcome filters. Selecting a component fetches its exact name, group, and build
+type; it cannot accidentally include a similarly named component. The side pane
+shows success/failure counts, P95 duration, and paginated links to build records.
+
+Component acceptance: switch from a zoomed day to Components, search the list,
+select similarly named image/bundle components, page through attempts, open an
+exact build record, and return to the saved Components URL. Check failed-only,
+zero-result, missing-timestamp, and denied-tenant cases.
+
+The header groups **CronJobs**, **Pipelines**, and **PipelineRuns** under
+**Pipelines**, and **BuildStatus** and **Build Health** under **Builds**.
+BuildHistory remains a separate link. Dropdown links retain the selected tenant
+and native open-in-new-tab behavior; arrow keys, Escape, Tab, and outside clicks
+operate the dropdowns.
