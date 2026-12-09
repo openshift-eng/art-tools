@@ -9,6 +9,7 @@ const pipelineViews = [
 const builds = [
   { kind: 'health', label: 'BuildStatus' },
   { kind: 'build-health', label: 'Build Health' },
+  { kind: 'build-history', label: 'BuildHistory' },
 ];
 
 export function NavDropdown({ label, id, items, kind, namespace }) {

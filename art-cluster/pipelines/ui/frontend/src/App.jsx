@@ -254,7 +254,6 @@ function App() {
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
         <NavigationGroups kind={view.kind} namespace={namespace} />
-        <a className={view.kind === 'build-history' ? 'nav active' : 'nav'} href={viewHref({ kind: 'build-history', filterNamespace: namespace })}>BuildHistory</a>
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>

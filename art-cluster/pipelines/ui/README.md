@@ -257,7 +257,7 @@ exact build record, and return to the saved Components URL. Check failed-only,
 zero-result, missing-timestamp, and denied-tenant cases.
 
 The header groups **CronJobs**, **Pipelines**, and **PipelineRuns** under
-**Pipelines**, and **BuildStatus** and **Build Health** under **Builds**.
-BuildHistory remains a separate link. Dropdown links retain the selected tenant
+**Pipelines**, and **BuildStatus**, **Build Health**, and **BuildHistory** under
+**Builds**. Dropdown links retain the selected tenant
 and native open-in-new-tab behavior; arrow keys, Escape, Tab, and outside clicks
 operate the dropdowns.
