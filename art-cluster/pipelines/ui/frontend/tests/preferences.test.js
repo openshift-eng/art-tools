@@ -32,8 +32,8 @@ test('malformed, future-version and unavailable storage cannot break startup', (
   assert.throws(() => saveDefaultTenant(blocked, 'alice', 'cluster', 'tenant-a'), /Blocked/);
 });
 
-test('only the bare landing page uses the saved default', () => {
-  for (const hash of ['', '#', '#/']) {
+test('the landing page and Pipelines without a tenant filter use the saved default', () => {
+  for (const hash of ['', '#', '#/', '#/pipelines', '#/pipelines?']) {
     assert.deepEqual(initialTenantView(hash, 'tenant-a', ['tenant-a']), {
       view: { kind: 'pipelines', filterNamespace: 'tenant-a' }, unavailable: false,
     });
@@ -42,7 +42,7 @@ test('only the bare landing page uses the saved default', () => {
 
 test('all explicit routes retain existing navigation behavior with or without a tenant', () => {
   for (const hash of [
-    '#/pipelines', '#/pipelines?namespace=', '#/pipelines?namespace=tenant-b',
+    '#/pipelines?namespace=', '#/pipelines?namespace=tenant-b',
     '#/runs', '#/health', '#/cronjobs', '#/release-status', '#/incidents',
     '#/run/tenant-b/old-run?uid=archived&tab=logs&custom=value',
     '#/pipeline/tenant-b/build?tab=runs', '#/cronjob/tenant-b/job', '#/unknown',
@@ -58,10 +58,12 @@ test('all explicit routes retain existing navigation behavior with or without a 
   assert.equal(viewHref({ kind: 'runs', filterNamespace: 'tenant-b' }), '#/runs?namespace=tenant-b');
 });
 
-test('removed access falls back only on the bare landing page', () => {
-  assert.deepEqual(initialTenantView('', 'removed-tenant', ['tenant-b']), {
-    view: { kind: 'pipelines', filterNamespace: '' }, unavailable: true,
-  });
+test('removed access falls back on the landing page and unfiltered Pipelines', () => {
+  for (const hash of ['', '#/pipelines']) {
+    assert.deepEqual(initialTenantView(hash, 'removed-tenant', ['tenant-b']), {
+      view: { kind: 'pipelines', filterNamespace: '' }, unavailable: true,
+    });
+  }
   assert.deepEqual(initialTenantView('#/runs', 'removed-tenant', ['tenant-b']), {
     view: parseHash('#/runs'), unavailable: false,
   });
@@ -88,4 +90,8 @@ test('Preferences offers all tenants only to multi-tenant users', async () => {
   assert.match(none, /No accessible tenants/);
   assert.match(none, /disabled="">Save preferences/);
   assert.doesNotMatch(none, /<select|All accessible tenants/);
+  const loading = renderToStaticMarkup(createElement(PreferencesDialog, { namespaces: [], defaultTenant: '', loading: true }));
+  assert.match(loading, /Loading tenants…/);
+  assert.match(loading, /disabled="">Save preferences/);
+  assert.doesNotMatch(loading, /No accessible tenants|All accessible tenants/);
 });

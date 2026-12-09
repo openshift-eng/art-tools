@@ -191,23 +191,27 @@ Acceptance: select ACM and verify that only its configured ACM/MCE groups appear
 ## Default tenant preference
 
 Open the username menu and select **Preferences** to choose a default tenant or
-**All accessible tenants**. Save stores the choice for that signed-in user and
-cluster in this browser. It affects future visits to the bare landing page only;
-it does not change the current view. The header tenant selector remains temporary
+**All accessible tenants** when more than one tenant is accessible. Single-tenant
+users see their tenant name and use it automatically. Save stores the choice for
+that signed-in user and cluster in this browser and applies it immediately. The
+header tenant selector remains temporary
 and does not overwrite the saved default. Other browsers/devices need their own
 setting. Storage failures are reported in the dialog instead of claiming success.
 
-On the bare landing page (no hash route, `#`, or `#/`), startup resolves the user,
-accessible tenants, and preference before fetching tenant-specific page data.
-Preferences do not rewrite URLs or change link generation. Explicit routes such as
-`#/pipelines`, `#/runs`, and resource links retain their original filters, queries,
-tabs, and run UIDs, whether or not they select a tenant. Clicking navigation links
+On the bare landing page (no hash route, `#`, or `#/`) and `#/pipelines` without a
+`namespace` query parameter, startup resolves the user, accessible tenants, and
+preference before fetching tenant-specific page data.
+Saving updates the current filter and URL. Explicit tenant choices (including
+`#/pipelines?namespace=` for all tenants), `#/runs`, and resource links retain their
+filters, queries, tabs, and run UIDs, whether or not they select a tenant. Clicking navigation links
 uses existing behavior. A saved tenant that is no longer accessible falls back
 with a notice on the landing page. Backend authorization is unchanged.
 
-Acceptance: save a default and open the bare landing URL to verify the tenant.
-Switch temporarily to all accessible tenants and reload without changing the saved
-default. Open existing page/resource links with and without tenant filters; verify
-the URL is untouched and an unfiltered link stays unfiltered. Also test Cancel,
+Acceptance: save a default and verify the current filter updates immediately.
+Open the bare landing URL and `#/pipelines` to verify the saved tenant. Open
+`#/pipelines?namespace=` to verify an explicit all-tenant choice takes priority.
+Open existing page/resource links and verify resource identity, tabs, and UIDs are
+preserved. Open Preferences before tenant discovery finishes and verify the sole
+tenant shown is also the one saved. Also test Cancel,
 a different account, revoked access, blocked browser storage, keyboard navigation,
 Escape, dialog focus, and narrow/dark layouts.

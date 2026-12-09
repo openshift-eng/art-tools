@@ -231,6 +231,13 @@ function App() {
     return () => { active = false; unsubscribe(); stopWatching(); window.removeEventListener('hashchange', onHashChange); };
   }, [startupAttempt]);
 
+  const selectTenant = (tenant) => {
+    const current = parseHash();
+    const next = { ...(current.kind === 'build-history' && namespace !== tenant ? { kind: current.kind } : current), filterNamespace: tenant };
+    window.history.replaceState(null, '', viewHref(next));
+    setView(next);
+  };
+
   return <div className="app-shell">
     <IncidentBanner incidents={incidentFeed.incidents} error={incidentFeed.error} />
     <header className="topbar">
@@ -247,12 +254,7 @@ function App() {
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
-        <TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => {
-          const current = parseHash();
-          const next = { ...(current.kind === 'build-history' ? { kind: current.kind } : current), filterNamespace: event.target.value };
-          window.history.replaceState(null, '', viewHref(next));
-          setView(next);
-        }} />
+        <TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} />
         <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
         {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
@@ -260,10 +262,11 @@ function App() {
       </div>
     </header>
     <ImpersonationBanner session={session} request={request} />
-    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant) => {
+    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant) => {
       setDefaultTenant(tenant);
+      selectTenant(tenant);
       setPreferencesOpen(false);
-      setPreferenceNotice('Preferences saved. Your default applies when opening the default landing page.');
+      setPreferenceNotice('Preferences saved. Your default tenant is now applied.');
     }} />}
     <main className="content">
       {authenticationError ? (

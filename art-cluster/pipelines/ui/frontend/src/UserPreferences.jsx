@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { saveDefaultTenant } from './preferences.js';
 
-export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose }) {
+export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose, loading = false }) {
   const dialog = useRef(null);
-  const [tenant, setTenant] = useState(namespaces.length === 1 ? namespaces[0] : defaultTenant);
+  const [tenant, setTenant] = useState(defaultTenant);
+  const effectiveTenant = namespaces.length === 1 ? namespaces[0] : tenant;
   const [error, setError] = useState('');
   useEffect(() => {
     const element = dialog.current;
@@ -21,13 +22,13 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
   };
   const save = (event) => {
     event.preventDefault();
-    if (tenant && !namespaces.includes(tenant)) {
+    if (effectiveTenant && !namespaces.includes(effectiveTenant)) {
       setError('That tenant is no longer available. Choose another tenant.');
       return;
     }
     try {
-      saveDefaultTenant(window.localStorage, user, cluster, tenant);
-      onSave(tenant);
+      saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
+      onSave(effectiveTenant);
     } catch {
       setError('Your browser could not save this preference. Allow site storage and try again.');
     }
@@ -37,11 +38,11 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
     <form onSubmit={save}>
       <div className="modal-body">
         <label className="field"><span id="default-tenant-label" className="field-label">Default tenant</span>
-          {namespaces.length > 1 ? <select value={tenant} onChange={(event) => setTenant(event.target.value)} aria-labelledby="default-tenant-label" aria-describedby="default-tenant-hint" autoFocus>
+          {namespaces.length > 1 ? <select value={effectiveTenant} onChange={(event) => setTenant(event.target.value)} aria-labelledby="default-tenant-label" aria-describedby="default-tenant-hint" autoFocus>
             <option value="">All accessible tenants</option>
             {namespaces.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select> : <span aria-labelledby="default-tenant-label">{namespaces[0] || 'No accessible tenants'}</span>}
-          <span id="default-tenant-hint" className="field-hint">Used when opening the default landing page. Existing links are unaffected.</span>
+          </select> : <span aria-labelledby="default-tenant-label">{loading ? 'Loading tenants…' : namespaces.length === 1 ? effectiveTenant : 'No accessible tenants'}</span>}
+          <span id="default-tenant-hint" className="field-hint">Applies when saved and when opening Pipelines without a tenant filter.</span>
         </label>
         <section className="preferences-note"><h3>Your links still take priority</h3><p>Links to a specific tenant or PipelineRun open the linked resource, even when your default is different.</p></section>
         <p className="muted preferences-storage">Saved for your account in this browser. Set it separately on other browsers or devices.</p>

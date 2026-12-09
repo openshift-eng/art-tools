@@ -19,12 +19,14 @@ export function saveDefaultTenant(storage, user, cluster, tenant) {
 }
 
 export function isDefaultLanding(hash) {
-  return hash === '' || hash === '#' || hash === '#/';
+  if (hash === '' || hash === '#' || hash === '#/') return true;
+  const [path, search] = hash.replace(/^#\/?/, '').split('?');
+  return path === 'pipelines' && !new URLSearchParams(search).has('namespace');
 }
 
 export function initialTenantView(hash, preferred, namespaces) {
   const view = parseHash(hash);
-  // Never reinterpret an explicit route, even if it has no tenant filter.
+  // Explicit tenant choices and resource links take priority over the default.
   if (!isDefaultLanding(hash)) return { view, unavailable: false };
   const unavailable = Boolean(preferred && !namespaces.includes(preferred));
   return { view: { ...view, filterNamespace: unavailable ? '' : preferred }, unavailable };
