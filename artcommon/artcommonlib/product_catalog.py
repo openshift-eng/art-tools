@@ -165,6 +165,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             (2, 17): "mce-advisory-stage-auto-2-17",
             (5, 0): "mce-advisory-stage-auto-5-0",
             (5, 1): "mce-advisory-stage-auto-5-1",
+            (5, 2): "mce-advisory-stage-auto-5-2",
         },
         cpe_product_name="multicluster_engine",
     ),
