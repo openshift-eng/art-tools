@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -158,6 +159,40 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+    async def test_promote_homogeneous_payloads_in_parallel(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        first_started = asyncio.Event()
+        second_finished = asyncio.Event()
+        completed = []
+        release_infos = {"x86_64": {"digest": "fake:amd64"}, "aarch64": {"digest": "fake:arm64"}}
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            if arch == "x86_64":
+                first_started.set()
+                await asyncio.wait_for(second_finished.wait(), timeout=1)
+            else:
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+                second_finished.set()
+            completed.append(arch)
+            return release_infos[arch]
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        result = await pipeline._promote_homogeneous_payloads(
+            AssemblyTypes.STANDARD, "4.22.1", ["x86_64", "aarch64"], ["4.22.0"], [], {}, tag_stable=True
+        )
+
+        self.assertEqual(completed, ["aarch64", "x86_64"])
+        self.assertEqual(result, release_infos)
+        for arch in release_infos:
+            pipeline._promote_arch.assert_any_await(
+                AssemblyTypes.STANDARD, "4.22.1", arch, ["4.22.0"], [], {}, tag_stable=True
+            )
 
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
     @patch("pyartcd.pipelines.promote.exectools.cmd_gather_async", return_value=(0, "{}", ""))
