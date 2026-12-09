@@ -122,7 +122,11 @@ async def get_target_fbc_arches(data_path: str, ocp_version: tuple[int, int], lo
 
 
 def _generate_fbc_branch_name(
-    group: str, assembly: str, distgit_key: str, ocp_version: Optional[Tuple[int, int]] = None
+    group: str,
+    assembly: str,
+    distgit_key: str,
+    ocp_version: Optional[Tuple[int, int]] = None,
+    private_fixes: bool = False,
 ) -> str:
     """Generate FBC branch name with optional OCP version for non-OpenShift products.
 
@@ -131,6 +135,7 @@ def _generate_fbc_branch_name(
         assembly: Assembly name (e.g., "stream", "4.17.1")
         distgit_key: Operator distgit key (e.g., "cluster-nfd-operator")
         ocp_version: Target OCP version tuple (major, minor) for non-OpenShift products
+        private_fixes: Use a separate source branch for private fixes
 
     Returns:
         Branch name following the pattern:
@@ -139,13 +144,14 @@ def _generate_fbc_branch_name(
     """
     if group.startswith('openshift-'):
         # For OpenShift products, use the traditional naming
-        return f"art-{group}-assembly-{assembly}-fbc-{distgit_key}"
+        branch = f"art-{group}-assembly-{assembly}-fbc-{distgit_key}"
     else:
         # For non-OpenShift products, include the target OCP version
         if ocp_version is None:
             raise ValueError(f"ocp_version is required for non-OpenShift group '{group}'")
         ocp_version_str = f"{ocp_version[0]}.{ocp_version[1]}"
-        return f"art-{group}-ocp-{ocp_version_str}-assembly-{assembly}-fbc-{distgit_key}"
+        branch = f"art-{group}-ocp-{ocp_version_str}-assembly-{assembly}-fbc-{distgit_key}"
+    return f"{branch}-private-fixes" if private_fixes else branch
 
 
 async def _fetch_csv_from_git(
@@ -278,7 +284,11 @@ class KonfluxFbcImporter:
 
         # Clone the FBC repo
         build_branch = _generate_fbc_branch_name(
-            group=self.group, assembly=self.assembly, distgit_key=metadata.distgit_key, ocp_version=self.ocp_version
+            group=self.group,
+            assembly=self.assembly,
+            distgit_key=metadata.distgit_key,
+            ocp_version=self.ocp_version,
+            private_fixes=self.private_fixes,
         )
         logger.info("Cloning FBC repo %s branch %s into %s", self.fbc_git_repo, build_branch, repo_dir)
         build_repo = BuildRepo(
@@ -1321,7 +1331,11 @@ class KonfluxFbcRebaser:
         try:
             # Clone the FBC repo
             fbc_build_branch = _generate_fbc_branch_name(
-                group=self.group, assembly=self.assembly, distgit_key=metadata.distgit_key, ocp_version=ocp_version
+                group=self.group,
+                assembly=self.assembly,
+                distgit_key=metadata.distgit_key,
+                ocp_version=ocp_version,
+                private_fixes=self.private_fixes,
             )
             logger.info("Cloning FBC repo %s branch %s into %s", self.fbc_repo, fbc_build_branch, repo_dir)
             build_repo = BuildRepo(
@@ -2087,7 +2101,11 @@ class KonfluxFbcBuilder:
             ocp_version = int(group_config.vars.MAJOR), int(group_config.vars.MINOR)
 
         build_branch = _generate_fbc_branch_name(
-            group=self.group, assembly=self.assembly, distgit_key=metadata.distgit_key, ocp_version=ocp_version
+            group=self.group,
+            assembly=self.assembly,
+            distgit_key=metadata.distgit_key,
+            ocp_version=ocp_version,
+            private_fixes=self.image_repo == KONFLUX_PRIVATE_FBC_REPO,
         )
         repo_dir = self.base_dir.joinpath(metadata.distgit_key)
         build_repo = BuildRepo(

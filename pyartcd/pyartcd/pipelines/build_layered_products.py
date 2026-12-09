@@ -33,7 +33,7 @@ from pyartcd.util import (
     default_release_suffix,
     increment_fail_counter,
     load_group_config,
-    private_fixes_git_repo,
+    private_fixes_enabled,
     reset_fail_counter,
     resolve_build_version,
     update_build_fail_counters,
@@ -231,7 +231,7 @@ class BuildLayeredProductsPipeline:
             doozer_data_gitref=self.data_gitref,
         )
 
-        self.private_fixes_enabled = bool(private_fixes_git_repo(self.group, self.assembly, group_config))
+        self.private_fixes_enabled = private_fixes_enabled(self.group, self.assembly, group_config)
         product = group_config.get('product') or 'ocp'
         if product == 'openshift_agent_installer':
             if not self.payload:

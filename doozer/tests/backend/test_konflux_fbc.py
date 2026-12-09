@@ -4999,6 +4999,10 @@ class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
         verification = self.client.verify_enterprise_contract.await_args.kwargs
         self.assertEqual(verification['application_name'], 'private-fbc-acm-2-17')
         self.assertEqual(verification['component_name'], 'private-fbc-acm-2-17-test-operator')
+        self.assertEqual(
+            self.builder._start_build.await_args.kwargs['output_image'],
+            f'{KONFLUX_PRIVATE_FBC_REPO}:test-operator-fbc-2.17-1',
+        )
 
     def setUp(self):
         self.client = AsyncMock(spec=KonfluxClient)
@@ -5310,6 +5314,14 @@ class TestBaseImagePullspecFormat(unittest.TestCase):
 
 class TestGenerateFbcBranchName(unittest.TestCase):
     """Test the _generate_fbc_branch_name function."""
+
+    def test_private_source_branch_is_separate_in_shared_repository(self):
+        for group in ('acm-2.17', 'oadp-1.5'):
+            with self.subTest(group=group):
+                args = dict(group=group, assembly='stream', distgit_key='operator', ocp_version=(4, 18))
+                public = _generate_fbc_branch_name(**args)
+                private = _generate_fbc_branch_name(**args, private_fixes=True)
+                self.assertEqual(private, f'{public}-private-fixes')
 
     def test_openshift_group_branch_naming(self):
         """Test branch naming for OpenShift groups (traditional naming)."""
