@@ -14,11 +14,15 @@ test('impersonation controls exist only for authorized ART sessions', async () =
     build: { ssr: new URL('../src/Impersonation.jsx', import.meta.url).pathname, write: false },
   });
   const code = bundle.output.find((item) => item.type === 'chunk').code;
-  const { default: UserMenu, ImpersonationBanner } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const { default: UserMenu, ImpersonationBanner, ImpersonationDialog } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
   const render = (Component, identity) => renderToStaticMarkup(createElement(Component, { session: identity, request: async () => ({}) }));
-  assert.match(render(UserMenu, session), /Impersonate tenant group/);
-  assert.match(render(UserMenu, session), /Start impersonating/);
-  assert.match(render(UserMenu, session), /Preferences/);
+  assert.match(render(UserMenu, session), /User menu for alice/);
+  assert.doesNotMatch(render(UserMenu, session), /<select|<form|<dialog/);
+  const dialog = render(ImpersonationDialog, session);
+  assert.match(dialog, /Impersonate tenant group/);
+  assert.match(dialog, /Start impersonating/);
+  assert.match(dialog, /Preview this group’s access\./);
+  assert.doesNotMatch(dialog, /Signed in|stay signed/);
   assert.match(render(UserMenu, { ...session, canImpersonate: false }), /User menu for alice/);
   for (const identity of [null, { ...session, canImpersonate: false, impersonatingGroup: 'art-acm-team-members' }]) {
     assert.doesNotMatch(render(UserMenu, identity), /Impersonate|<details|<select|art-acm-team-members/);
@@ -28,8 +32,11 @@ test('impersonation controls exist only for authorized ART sessions', async () =
   const active = render(ImpersonationBanner, { ...session, impersonatingGroup: 'art-acm-team-members' });
   assert.match(active, /Impersonating:/);
   assert.match(active, /Stop impersonating/);
-  const quay = render(UserMenu, { ...session, impersonationGroups: ['art-acm-team-members', 'art-quay-team-members'], impersonatingGroup: 'art-quay-team-members' });
+  const quay = render(ImpersonationDialog, { ...session, impersonationGroups: ['art-acm-team-members', 'art-quay-team-members'], impersonatingGroup: 'art-quay-team-members' });
   assert.match(quay, /value="art-quay-team-members" selected=""/);
+  const empty = render(ImpersonationDialog, { ...session, impersonationGroups: [] });
+  assert.match(empty, /No tenant groups available/);
+  assert.match(empty, /disabled="">Start impersonating/);
 });
 
 function browserStub() {
