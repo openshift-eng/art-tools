@@ -1,0 +1,65 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { initialTenantView, preferenceKey, readDefaultTenant, saveDefaultTenant } from '../src/preferences.js';
+import { parseHash, viewHref } from '../src/navigation.js';
+
+function storage() {
+  const values = new Map();
+  return { getItem: (key) => values.get(key), setItem: (key, value) => values.set(key, value) };
+}
+
+test('default is versioned and isolated by user and cluster', () => {
+  const store = storage();
+  saveDefaultTenant(store, 'alice', 'cluster-one', 'tenant-a');
+  assert.equal(readDefaultTenant(store, 'alice', 'cluster-one'), 'tenant-a');
+  assert.equal(readDefaultTenant(store, 'bob', 'cluster-one'), '');
+  assert.equal(readDefaultTenant(store, 'alice', 'cluster-two'), '');
+  saveDefaultTenant(store, 'alice', 'cluster-one', '');
+  assert.equal(readDefaultTenant(store, 'alice', 'cluster-one'), '');
+});
+
+test('malformed, future-version and unavailable storage cannot break startup', () => {
+  const store = storage();
+  for (const raw of ['broken', 'null', '[]', '{"version":2,"defaultTenant":"a"}', '{"version":1,"defaultTenant":false}']) {
+    store.setItem(preferenceKey('alice', 'cluster'), raw);
+    assert.equal(readDefaultTenant(store, 'alice', 'cluster'), '');
+  }
+  const blocked = { getItem() { throw new Error('Blocked'); }, setItem() { throw new Error('Blocked'); } };
+  assert.equal(readDefaultTenant(blocked, 'alice', 'cluster'), '');
+  assert.throws(() => saveDefaultTenant(blocked, 'alice', 'cluster', 'tenant-a'), /Blocked/);
+});
+
+test('only the bare landing page uses the saved default', () => {
+  for (const hash of ['', '#', '#/']) {
+    assert.deepEqual(initialTenantView(hash, 'tenant-a', ['tenant-a']), {
+      view: { kind: 'pipelines', filterNamespace: 'tenant-a' }, unavailable: false,
+    });
+  }
+});
+
+test('all explicit routes retain existing navigation behavior with or without a tenant', () => {
+  for (const hash of [
+    '#/pipelines', '#/pipelines?namespace=', '#/pipelines?namespace=tenant-b',
+    '#/runs', '#/health', '#/cronjobs', '#/release-status', '#/incidents',
+    '#/run/tenant-b/old-run?uid=archived&tab=logs&custom=value',
+    '#/pipeline/tenant-b/build?tab=runs', '#/cronjob/tenant-b/job', '#/unknown',
+  ]) {
+    for (const preferred of ['tenant-a', 'removed-tenant']) {
+      assert.deepEqual(initialTenantView(hash, preferred, ['tenant-a', 'tenant-b']), {
+        view: parseHash(hash), unavailable: false,
+      });
+    }
+  }
+  // Generated links remain exactly as they were before preferences were added.
+  assert.equal(viewHref({ kind: 'pipelines', filterNamespace: '' }), '#/pipelines');
+  assert.equal(viewHref({ kind: 'runs', filterNamespace: 'tenant-b' }), '#/runs?namespace=tenant-b');
+});
+
+test('removed access falls back only on the bare landing page', () => {
+  assert.deepEqual(initialTenantView('', 'removed-tenant', ['tenant-b']), {
+    view: { kind: 'pipelines', filterNamespace: '' }, unavailable: true,
+  });
+  assert.deepEqual(initialTenantView('#/runs', 'removed-tenant', ['tenant-b']), {
+    view: parseHash('#/runs'), unavailable: false,
+  });
+});

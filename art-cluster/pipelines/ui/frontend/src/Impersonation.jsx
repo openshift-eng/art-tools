@@ -1,4 +1,5 @@
 import React, { useRef, useState } from 'react';
+import { UserMenu as PreferencesUserMenu } from './UserPreferences';
 import { changeImpersonation } from './impersonation';
 
 export function ImpersonationBanner({ session, request }) {
@@ -17,20 +18,21 @@ export function ImpersonationBanner({ session, request }) {
   </div>;
 }
 
-export default function UserMenu({ session, request }) {
+export default function UserMenu({ session, request, onPreferences, disabled = false }) {
   const menu = useRef(null);
   const [selection, setSelection] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  if (!session?.canImpersonate) return <span className="user-name">{session?.user || 'OpenShift user'}</span>;
+  if (!session?.canImpersonate) return <PreferencesUserMenu user={session?.user || 'OpenShift user'} onPreferences={onPreferences} disabled={disabled} />;
   const group = session.impersonationGroups.includes(selection) ? selection : session.impersonatingGroup || session.impersonationGroups[0] || '';
   return <details ref={menu} className="user-menu" onKeyDown={(event) => {
     if (event.key === 'Escape') { menu.current.open = false; menu.current.querySelector('summary').focus(); }
   }}>
-    <summary aria-label={`${session.user} account menu`}><span>{session.user}</span><span aria-hidden="true">▾</span></summary>
+    <summary id="user-menu-trigger" aria-label={`${session.user} account menu`}><span>{session.user}</span><span aria-hidden="true">▾</span></summary>
     <div className="user-menu-panel">
       <span className="user-menu-caption">Signed in as</span>
       <div className="user-menu-identity"><strong>{session.user}</strong><span>ART member</span></div>
+      <button type="button" className="user-preferences-action" onClick={() => { menu.current.open = false; onPreferences(); }}>Preferences</button>
       <form onSubmit={async (event) => {
         event.preventDefault();
         setPending(true);

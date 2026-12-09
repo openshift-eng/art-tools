@@ -3,6 +3,8 @@ import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
 import BuildHistory from './BuildHistory';
+import { PreferencesDialog } from './UserPreferences';
+import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
 import Incidents from './Incidents';
@@ -12,6 +14,7 @@ import { loadWorkspaceSession, watchImpersonation } from './impersonation';
 import { CronJobDetail, CronJobs } from './CronJobs';
 import { isPlainClick, navigateRow, hasReleaseStatus, openshiftResourceHref, parseHash, pipelineTabs, runTabs, viewHref } from './navigation';
 
+const CLUSTER_NAME = 'artc2023';
 const api = createApi();
 const { request } = api;
 
@@ -140,6 +143,11 @@ function ThemeIcon({ theme }) {
 function App() {
   const [view, setView] = useState(parseHash);
   const [namespaces, setNamespaces] = useState([]);
+  const [initialized, setInitialized] = useState(() => !isDefaultLanding(window.location.hash));
+  const [startupAttempt, setStartupAttempt] = useState(0);
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [defaultTenant, setDefaultTenant] = useState('');
+  const [preferenceNotice, setPreferenceNotice] = useState('');
   const [releaseCapability, setReleaseCapability] = useState(null);
   const namespace = view.filterNamespace;
   const [session, setSession] = useState(null);
@@ -151,6 +159,7 @@ function App() {
   const showReleaseStatus = releaseCapability?.namespace === namespace && releaseCapability.enabled;
   useEffect(() => {
     let active = true;
+    if (!initialized) return undefined;
     const controller = new AbortController();
     const check = async () => {
       if (document.hidden) return;
@@ -164,7 +173,7 @@ function App() {
     check();
     const timer = window.setInterval(check, 60000);
     return () => { active = false; controller.abort(); window.clearInterval(timer); };
-  }, [namespace]);
+  }, [namespace, initialized]);
 
 
   useEffect(() => {
@@ -186,17 +195,32 @@ function App() {
   useEffect(() => {
     let active = true;
     let identity = null;
-    const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
-    const onHashChange = () => setView(parseHash());
-    window.addEventListener('hashchange', onHashChange);
     const stopWatching = watchImpersonation(request, () => identity);
+    setError('');
+    const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
+    const onHashChange = () => {
+      setView(parseHash());
+      if (!isDefaultLanding(window.location.hash)) setInitialized(true);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    let availableNamespaces = null;
+    const initialize = () => {
+      if (!active || !identity || !availableNamespaces) return;
+      let preferred = '';
+      try { preferred = readDefaultTenant(window.localStorage, identity.user, CLUSTER_NAME); } catch { /* Storage may be unavailable. */ }
+      const resolved = initialTenantView(window.location.hash, preferred, availableNamespaces);
+      setDefaultTenant(availableNamespaces.includes(preferred) ? preferred : '');
+      if (resolved.unavailable) setPreferenceNotice('Your saved default tenant is no longer accessible. Choose another in Preferences.');
+      setView(resolved.view);
+      setInitialized(true);
+    };
     loadWorkspaceSession(request, {
-      onSession: (next) => { if (active) { identity = next; setSession(next); } },
-      onNamespaces: (next) => { if (active) setNamespaces(next); },
+      onSession: (next) => { if (active) { identity = next; setSession(next); initialize(); } },
+      onNamespaces: (next) => { if (active) { availableNamespaces = next; setNamespaces(next); initialize(); } },
       onError: (cause) => { if (active) setError(cause.message); },
     });
     return () => { active = false; unsubscribe(); stopWatching(); window.removeEventListener('hashchange', onHashChange); };
-  }, []);
+  }, [startupAttempt]);
 
   return <div className="app-shell">
     <IncidentBanner incidents={incidentFeed.incidents} error={incidentFeed.error} />
@@ -214,7 +238,7 @@ function App() {
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
-        <select className="namespace-select" value={namespace} onChange={(event) => {
+        <select className="namespace-select" disabled={!initialized} value={namespace} onChange={(event) => {
           const current = parseHash();
           const next = { ...(current.kind === 'build-history' ? { kind: current.kind } : current), filterNamespace: event.target.value };
           window.history.replaceState(null, '', viewHref(next));
@@ -223,18 +247,25 @@ function App() {
           <option value="">All accessible tenants</option>
           {namespaces.map((item) => <option key={item} value={item}>{item}</option>)}
         </select>
-        <span className="cluster-name">artc2023</span>
+        <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
         {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
-        <UserMenu session={session} request={request} />
+        <UserMenu session={session} request={request} disabled={!session} onPreferences={() => setPreferencesOpen(true)} />
       </div>
     </header>
     <ImpersonationBanner session={session} request={request} />
+    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant) => {
+      setDefaultTenant(tenant);
+      setPreferencesOpen(false);
+      setPreferenceNotice('Preferences saved. Your default applies when opening the default landing page.');
+    }} />}
     <main className="content">
       {authenticationError ? (
         <Alert variant="danger" title={authenticationError.message} className="notice" actionLinks={<Button variant="link" onClick={api.signIn}>Sign in again</Button>} />
       ) : <>
-        {error && <Alert variant="danger" title={error} className="notice" />}
+        {error && <Alert variant="danger" title={error} className="notice" actionLinks={!initialized ? <Button variant="link" onClick={() => setStartupAttempt((attempt) => attempt + 1)}>Retry</Button> : undefined} />}
+        {preferenceNotice && <Alert variant="info" title={preferenceNotice} className="notice" /> }
+        {!initialized ? (!error && <div className="loading"><Spinner size="lg" /></div>) : <>
         {view.kind === 'pipelines' && <Pipelines namespace={namespace} />}
         {view.kind === 'runs' && <Runs namespace={namespace} />}
         {view.kind === 'cronjobs' && <CronJobs namespace={namespace} request={request} formatDate={formatDate} />}
@@ -252,6 +283,7 @@ function App() {
         />}
         {view.kind === 'pipeline' && <PipelineDetail view={view} csrfToken={session?.csrfToken} />}
         {view.kind === 'run' && <RunDetail view={view} csrfToken={session?.csrfToken} />}
+        </>}
       </>}
     </main>
   </div>;
