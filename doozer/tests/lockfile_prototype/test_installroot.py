@@ -1,0 +1,134 @@
+"""
+Regression tests for independent installation-root extraction contexts.
+"""
+
+from io import StringIO
+
+import bashlex
+import pytest
+from dockerfile_parse import DockerfileParser
+from doozerlib.lockfile_prototype.installroot import parse_view, split_installroot_views
+
+
+def _views(content: str):
+    """
+    Partition a Dockerfile without creating files in the working directory.
+    """
+    return split_installroot_views(DockerfileParser(fileobj=StringIO(content)).structure)
+
+
+def test_collector_roots_preserve_stage_layout_and_source_mapping():
+    content = (
+        "FROM ubi AS install\n"
+        "COPY --from=micro / /mnt/rootfs\n"
+        "RUN dnf install --installroot=/mnt/rootfs --releasever=9 -y systemd && dnf clean all\n"
+        "RUN dnf install -y crypto-policies-scripts && update-crypto-policies --set DEFAULT:PQ\n"
+        "FROM micro\nCOPY --from=install /mnt/rootfs/ /\n"
+    )
+    views = _views(content)
+    assert set(views) == {"/", "/mnt/rootfs"}
+    assert views["/"].stages == {0}
+    assert views["/mnt/rootfs"].stages == {0}
+    assert "systemd" not in views["/"].content
+    assert "crypto-policies-scripts" in views["/"].content
+    assert "systemd" in views["/mnt/rootfs"].content
+    assert "crypto-policies-scripts" not in views["/mnt/rootfs"].content
+    for view in views.values():
+        assert view.content.count("FROM ") == 2
+        assert "COPY --from=micro / /mnt/rootfs" in view.content
+        assert "COPY --from=install /mnt/rootfs/ /" in view.content
+
+
+def test_preserves_conditions_assignments_and_separates_multiple_roots():
+    views = _views(
+        "ARG BASE=ubi\nFROM $BASE\nENV PKG=common\n"
+        "RUN ROOT_PKGS='systemd libfoo'; if [ $(uname -m) = x86_64 ]; then "
+        "dnf --installroot /one install $ROOT_PKGS arch-only; "
+        "else dnf --installroot=/two install $PKG; fi || dnf install fallback\n"
+    )
+    assert set(views) == {"/", "/one", "/two"}
+    for view in views.values():
+        assert "ARG BASE=ubi" in view.content
+        assert "ENV PKG=common" in view.content
+        run = next(entry["value"] for entry in parse_view(view) if entry["instruction"] == "RUN")
+        bashlex.parse(run)
+        assert "ROOT_PKGS='systemd libfoo'" in run
+        assert "if [" in run
+    assert "arch-only" in views["/one"].content
+    assert "--installroot=/two" not in views["/one"].content
+    assert "fallback" not in views["/one"].content
+    assert "--installroot /one" not in views["/two"].content
+    assert "dnf install fallback" in views["/"].content
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dnf --installroot='/mnt/rootfs' install systemd",
+        'dnf install --installroot="/mnt/rootfs" systemd',
+        "LANG=C /usr/bin/dnf --installroot /mnt/rootfs install systemd",
+        '["dnf", "--installroot=/mnt/rootfs", "install", "systemd"]',
+    ],
+)
+def test_supports_quoted_flags_assignments_absolute_commands_and_exec_form(command):
+    views = _views(f"FROM base\nRUN {command}\n")
+    assert views["/mnt/rootfs"].stages == {0}
+    assert "systemd" not in views["/"].content
+    assert "systemd" in views["/mnt/rootfs"].content
+
+
+def test_scripts_remain_in_normal_root_and_cat_expressions_stay_with_their_install():
+    views = _views(
+        "FROM base\nCOPY packages.txt /tmp/packages\n"
+        "RUN ./install-host.sh && dnf --installroot=/rootfs install $(cat /tmp/packages)\n"
+    )
+    assert "./install-host.sh" in views["/"].content
+    assert "$(cat /tmp/packages)" not in views["/"].content
+    assert "./install-host.sh" not in views["/rootfs"].content
+    assert "$(cat /tmp/packages)" in views["/rootfs"].content
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'echo "dnf --installroot=/rootfs install quoted-text"',
+        "dnf install normal-package",
+        "dnf --installroot=/ install normal-package",
+    ],
+)
+def test_does_not_partition_normal_installs_or_quoted_text(command):
+    assert not _views(f"FROM base\nRUN {command}\n")
+
+
+def test_rejects_unsupported_wrapped_installroot_instead_of_using_builder_rpmdb():
+    with pytest.raises(ValueError, match="wrapped installroot"):
+        _views("FROM base\nRUN env dnf --installroot=/rootfs install systemd\n")
+
+
+def test_quoted_root_paths_with_spaces_are_not_resolved_against_the_builder():
+    views = _views('FROM base\nRUN dnf --installroot="/mnt/root fs" install systemd\n')
+    assert views["/mnt/root fs"].stages == {0}
+    assert "systemd" not in views["/"].content
+
+
+def test_explicit_no_rpms_stages_do_not_require_shell_partitioning():
+    entries = DockerfileParser(
+        fileobj=StringIO("FROM base\nRUN env dnf --installroot=/rootfs install ignored\nFROM final\n")
+    ).structure
+    assert not split_installroot_views(entries, {0})
+
+
+def test_same_directory_name_is_independent_across_stages():
+    views = _views(
+        "FROM base AS one\nRUN dnf --installroot=/rootfs install first\n"
+        "FROM base AS two\nRUN dnf --installroot=/rootfs install second\n"
+    )
+    assert views["/rootfs"].stages == {0, 1}
+    stages = []
+    for entry in parse_view(views["/rootfs"]):
+        if entry["instruction"] == "FROM":
+            stages.append([])
+        elif entry["instruction"] == "RUN":
+            stages[-1].append(entry["value"])
+    assert "first" in stages[0][0] and "second" not in stages[0][0]
+    assert "second" in stages[1][0] and "first" not in stages[1][0]

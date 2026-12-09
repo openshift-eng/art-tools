@@ -739,19 +739,19 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
         self.assertIsNone(image_pullspec)
         self.assertEqual(config.context, {"bare": True})
 
-    def test_mixed_install_stage_keeps_image_context(self):
+    def test_mixed_install_stage_resolves_each_root_independently(self):
         """
-        A stage with both normal and installroot installs must remain
-        image-backed because one context applies to the entire resolution.
+        Normal installs retain the image RPM database while alternate roots
+        resolve independently without inheriting the builder's packages.
         """
         meta = self._make_mock_image_meta()
         generator = self._make_generator()
         generator.downstream_parents = ["quay.io/test/base@sha256:abc123"]
 
-        captured: list[tuple[RpmsInConfig, str | None]] = []
+        captured: list[tuple[RpmsInConfig, str | None, str]] = []
 
         async def capture_resolve(config, image_pullspec=None, **kwargs):
-            captured.append((config, image_pullspec))
+            captured.append((config, image_pullspec, Path(kwargs["containerfile_path"]).read_text()))
             return FAKE_LOCKFILE_DATA.model_copy(deep=True)
 
         generator._resolver.resolve = AsyncMock(side_effect=capture_resolve)
@@ -764,10 +764,122 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
             )
             asyncio.run(generator.generate_lockfile(meta, dest_dir))
 
-        self.assertEqual(len(captured), 1)
-        config, image_pullspec = captured[0]
+        self.assertEqual(len(captured), 2)
+        config, image_pullspec, normal_view = captured[0]
         self.assertIsNotNone(image_pullspec)
         self.assertIsNone(config.context)
+        self.assertIn("normal-package", normal_view)
+        self.assertNotIn("test-installroot-only", normal_view)
+        config, image_pullspec, root_view = captured[1]
+        self.assertIsNone(image_pullspec)
+        self.assertEqual(config.context, {"bare": True})
+        self.assertIn("test-installroot-only", root_view)
+        self.assertNotIn("normal-package", root_view)
+
+    def test_collector_mixed_roots_lock_required_packages_and_dependencies_on_all_arches(self):
+        """
+        An RPM installed in the builder cannot satisfy an installroot request.
+        Keep its dependency closure even when the normal-root pass is a no-op.
+        """
+        meta = self._make_mock_image_meta()
+        arches = ["x86_64", "aarch64", "ppc64le", "s390x"]
+        meta.get_arches.return_value = arches
+        generator = self._make_generator()
+        image = "quay.io/test/ubi@sha256:abc123"
+        generator.downstream_parents = [image, "scratch"]
+        generator._container.get_installed_packages = AsyncMock(return_value=["systemd", "crypto-policies-scripts"])
+        captured = []
+
+        async def resolve(config, image_pullspec=None, containerfile_path=None, **kwargs):
+            content = Path(containerfile_path).read_text() if containerfile_path else ""
+            captured.append((config, image_pullspec, content))
+            names = []
+            if config.context == {"bare": True}:
+                self.assertIsNone(image_pullspec)
+                self.assertIn("--installroot=/mnt/rootfs", content)
+                self.assertNotIn("crypto-policies-scripts", content)
+                names = ["systemd", "systemd-libs", "libcap"]
+            elif config.reinstallPackages:
+                self.assertEqual(config.reinstallPackages, ["crypto-policies-scripts"])
+                self.assertEqual(image_pullspec, image)
+                names = ["crypto-policies-scripts"]
+            return LockfileData(
+                arches=[
+                    ArchResult(
+                        arch=arch,
+                        packages=[
+                            PackageEntry(
+                                name=name, evr="1.0-1.el9", repoid="baseos", url=f"https://repo/{arch}/{name}.rpm"
+                            )
+                            for name in names
+                        ],
+                    )
+                    for arch in config.arches
+                ]
+            )
+
+        generator._resolver.resolve = AsyncMock(side_effect=resolve)
+        content = (
+            "FROM ubi AS install\nCOPY --from=micro / /mnt/rootfs\n"
+            "RUN dnf install --installroot=/mnt/rootfs --releasever=9 "
+            "--setopt=install_weak_deps=false --setopt=reposdir=/etc/yum.repos.d --nodocs -y systemd\n"
+            "RUN dnf install --nodocs -y crypto-policies-scripts && "
+            "update-crypto-policies --set DEFAULT:PQ\n"
+            "FROM scratch\nCOPY --from=install /mnt/rootfs/ /\n"
+        )
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text(content)
+            asyncio.run(generator.generate_lockfile(meta, dest))
+            lock = yaml.safe_load((dest / "rpms.lock.yaml").read_text())
+            self.assertEqual((dest / "Dockerfile").read_text(), content)
+            self.assertEqual({p.name for p in dest.iterdir()}, {"Dockerfile", "rpms.lock.yaml"})
+        self.assertEqual({a["arch"] for a in lock["arches"]}, set(arches))
+        for arch in lock["arches"]:
+            self.assertEqual(
+                {p["name"] for p in arch["packages"]}, {"systemd", "systemd-libs", "libcap", "crypto-policies-scripts"}
+            )
+        self.assertTrue(any(config.context == {"bare": True} for config, _, _ in captured))
+
+    def test_installroot_resolution_failure_does_not_exclude_required_package(self):
+        """
+        Unavailable installroot RPMs must fail rebase rather than disappear
+        through the normal retry path's excludePackages fallback.
+        """
+        meta = self._make_mock_image_meta()
+        generator = self._make_generator()
+        generator.downstream_parents = ["quay.io/test/base@sha256:abc123"]
+        generator._resolver.resolve = AsyncMock(side_effect=RuntimeError("No match for argument: systemd"))
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text("FROM base\nRUN dnf --installroot=/rootfs install systemd\n")
+            with self.assertRaisesRegex(RuntimeError, "required installroot RPM resolution failed.*systemd"):
+                asyncio.run(generator.generate_lockfile(meta, dest))
+            self.assertFalse((dest / "rpms.lock.yaml").exists())
+            self.assertEqual({p.name for p in dest.iterdir()}, {"Dockerfile"})
+        generator._resolver.resolve.assert_awaited_once()
+
+    def test_pin_failure_does_not_write_incomplete_lockfile(self):
+        """
+        A failed reinstall of an inherited Dockerfile package is a rebase
+        failure, including the architecture, packages, and original error.
+        """
+        meta = self._make_mock_image_meta()
+        generator = self._make_generator()
+        generator.downstream_parents = ["quay.io/test/base@sha256:abc123"]
+        generator._container.get_installed_packages = AsyncMock(return_value=["crypto-policies-scripts"])
+        generator._resolver.resolve = AsyncMock(
+            side_effect=[LockfileData(), RuntimeError("no package matched: crypto-policies-scripts")]
+        )
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text("FROM base\nRUN dnf install crypto-policies-scripts\n")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "required Dockerfile RPM pinning failed on x86_64.*crypto-policies-scripts.*no package matched",
+            ):
+                asyncio.run(generator.generate_lockfile(meta, dest))
+            self.assertFalse((dest / "rpms.lock.yaml").exists())
 
     def test_cat_file_resolved_from_parent_dockerfile_heredoc(self):
         """

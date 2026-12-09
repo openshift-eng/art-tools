@@ -12,6 +12,7 @@ import logging
 import re
 import shlex
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import yaml
 from artcommonlib import logutil
@@ -34,6 +35,7 @@ from doozerlib.lockfile_prototype.dynamic_packages import (
     discover_dynamic_package_script,
 )
 from doozerlib.lockfile_prototype.fallback import extract_generated_file_content, find_versionlocked_stages
+from doozerlib.lockfile_prototype.installroot import parse_view, split_installroot_views
 from doozerlib.lockfile_prototype.lockfile_merger import merge_lockfiles
 from doozerlib.lockfile_prototype.models import (
     ArchSpecificPackage,
@@ -398,30 +400,9 @@ class RpmLockfilePrototypeGenerator:
             for i, builder_entry in enumerate(builders):
                 if isinstance(builder_entry, dict) and builder_entry.get('no_rpms', False):
                     no_rpms_stages.add(i)
-        cat_packages = await self._resolve_cat_packages(entries, self.downstream_parents)
-        rendered_packages = await resolve_rendered_packages(
-            dest_dir, entries, self.downstream_parents, self._container, repo_list, self.logger, arches, no_rpms_stages
+        cat_packages, dynamic_packages = await self._collect_package_inputs(
+            dockerfile_path, entries, repo_list, arches, no_rpms_stages
         )
-        dynamic_packages: dict[int, DynamicPackageSet] = {}
-        detected_script = discover_dynamic_package_script(dest_dir, entries)
-        if detected_script:
-            dynamic_packages = await DynamicPackageResolver(
-                container=self._container,
-                downstream_parents=self.downstream_parents,
-                parent_source_dirs=self.parent_source_dirs,
-                logger=self.logger,
-            ).resolve(
-                detected_script,
-                dest_dir,
-                arches,
-                entries,
-                repo_list,
-            )
-        for stage, rendered in rendered_packages.items():
-            dynamic = dynamic_packages.setdefault(stage, DynamicPackageSet(common=[], arch_specific={}))
-            dynamic.common.extend(rendered.common)
-            for arch, packages in rendered.arch_specific.items():
-                dynamic.arch_specific.setdefault(arch, []).extend(packages)
 
         # Count stages and track which ones have RUN commands.
         # Stages without RUN (and no $(cat ...) extra packages) can't
@@ -459,6 +440,51 @@ class RpmLockfilePrototypeGenerator:
         )
         lockfile = self._assemble_lockfile(stage_lockfiles, image_meta)
         self._write_lockfile(lockfile, out_file_path, image_meta.distgit_key)
+
+    async def _collect_package_inputs(
+        self,
+        dockerfile_path: Path,
+        entries: list[dict],
+        repo_list: list[RepoEntry],
+        arches: list[str],
+        no_rpms_stages: set[int],
+    ) -> tuple[dict[int, list[str]], dict[int, DynamicPackageSet]]:
+        """
+        Discover extra packages using the same root-specific extraction view.
+        """
+        cat_packages = await self._resolve_cat_packages(entries, self.downstream_parents)
+        rendered_packages = await resolve_rendered_packages(
+            dockerfile_path.parent,
+            entries,
+            self.downstream_parents,
+            self._container,
+            repo_list,
+            self.logger,
+            arches,
+            no_rpms_stages,
+        )
+        dynamic_packages: dict[int, DynamicPackageSet] = {}
+        detected_script = discover_dynamic_package_script(dockerfile_path.parent, entries)
+        if detected_script:
+            dynamic_packages = await DynamicPackageResolver(
+                container=self._container,
+                downstream_parents=self.downstream_parents,
+                parent_source_dirs=self.parent_source_dirs,
+                logger=self.logger,
+            ).resolve(
+                detected_script,
+                dockerfile_path.parent,
+                arches,
+                entries,
+                repo_list,
+            )
+        for stage, rendered in rendered_packages.items():
+            dynamic = dynamic_packages.setdefault(stage, DynamicPackageSet(common=[], arch_specific={}))
+            dynamic.common.extend(rendered.common)
+            for arch, packages in rendered.arch_specific.items():
+                dynamic.arch_specific.setdefault(arch, []).extend(packages)
+
+        return cat_packages, dynamic_packages
 
     async def _resolve_cat_packages(
         self,
@@ -564,6 +590,82 @@ class RpmLockfilePrototypeGenerator:
         no_rpms_stages: set[int] | None = None,
     ) -> list[LockfileData]:
         """
+        Resolve installation roots independently and merge their lockfiles.
+
+        Keep each temporary Containerfile beside the source Dockerfile so
+        upstream COPY/script/package-file discovery uses the original context.
+        """
+        views = split_installroot_views(entries, no_rpms_stages)
+        if not views:
+            return await self._resolve_stage_view(
+                total_stages,
+                cat_packages,
+                dynamic_packages,
+                stages_with_runs,
+                stages_with_bare_updates,
+                repo_list,
+                arches,
+                distgit_key,
+                dockerfile_path,
+                entries,
+                no_rpms_stages,
+            )
+
+        lockfiles: list[LockfileData] = []
+        alternate_stages = set().union(*(view.stages for root, view in views.items() if root != "/"))
+        inherited: RpmInventory = {}
+        for root, view in views.items():
+            skipped = set(no_rpms_stages or ())
+            if root == "/":
+                skipped.update(alternate_stages - view.stages)
+            else:
+                skipped.update(set(range(total_stages)) - view.stages)
+            view_entries = parse_view(view)
+            with NamedTemporaryFile(mode="w", suffix=".Dockerfile", dir=dockerfile_path.parent) as file:
+                file.write(view.content)
+                file.flush()
+                path = Path(file.name)
+                view_cat, view_dynamic = await self._collect_package_inputs(
+                    path, view_entries, repo_list, arches, skipped
+                )
+                self.logger.info("%s: resolving RPM operations for root %s", distgit_key, root)
+                lockfiles.extend(
+                    await self._resolve_stage_view(
+                        total_stages,
+                        view_cat,
+                        view_dynamic,
+                        stages_with_runs,
+                        _detect_stages_with_bare_updates(view_entries),
+                        repo_list,
+                        arches,
+                        distgit_key,
+                        path,
+                        view_entries,
+                        skipped,
+                        bare_stages=view.stages if root != "/" else set(),
+                    )
+                )
+                if root == "/":
+                    inherited = self.inherited_rpms
+        self.inherited_rpms = inherited
+        return lockfiles
+
+    async def _resolve_stage_view(
+        self,
+        total_stages: int,
+        cat_packages: dict[int, list[str]],
+        dynamic_packages: dict[int, DynamicPackageSet],
+        stages_with_runs: set[int],
+        stages_with_bare_updates: set[int],
+        repo_list: list[RepoEntry],
+        arches: list[str],
+        distgit_key: str,
+        dockerfile_path: Path,
+        entries: list[dict],
+        no_rpms_stages: set[int] | None = None,
+        bare_stages: set[int] | None = None,
+    ) -> list[LockfileData]:
+        """
         Resolve RPM packages for each Dockerfile stage.
 
         Package extraction from RUN commands (including builddep) is
@@ -581,7 +683,9 @@ class RpmLockfilePrototypeGenerator:
         final_stage_num = total_stages - 1
         versionlocked, unchanged_references = find_versionlocked_stages(dockerfile_path.parent, entries)
         preserved_stages: dict[int, RpmInventory] = {}
-        stages_with_installroot_only = _detect_stages_with_installroot_only(entries)
+        stages_with_installroot_only = (
+            _detect_stages_with_installroot_only(entries) if bare_stages is None else bare_stages
+        )
         if no_rpms_stages is None:
             no_rpms_stages = set()
 
@@ -603,7 +707,7 @@ class RpmLockfilePrototypeGenerator:
                     continue
 
             image_pullspec = await self._determine_stage_pullspec(stage_num, distgit_key)
-            bare_context = stage_num in stages_with_installroot_only and image_pullspec is not None
+            bare_context = stage_num in stages_with_installroot_only
 
             if stage_num != final_stage_num and not bare_context:
                 if self._has_rhel_version_mismatch(stage_num, repo_list, distgit_key):
@@ -1022,6 +1126,10 @@ class RpmLockfilePrototypeGenerator:
                     stage_num=stage_num + 1 if containerfile_path else None,
                 )
             except RuntimeError as e:
+                if bare_context:
+                    raise RuntimeError(
+                        f"{distgit_key}: stage {stage_num}: required installroot RPM resolution failed: {e}"
+                    ) from e
                 missing = RpmResolver.parse_missing_packages(str(e))
                 if not missing:
                     raise
@@ -1530,11 +1638,11 @@ class RpmLockfilePrototypeGenerator:
             try:
                 pin_result = await self._resolver.resolve(in_yaml, image_pullspec=resolver_pullspec)
             except RuntimeError as e:
-                self.logger.warning(
-                    f"{distgit_key}: stage {stage_num}: pin pass failed on {arch}, "
-                    f"some Dockerfile packages may be unlocked: {e}"
-                )
-                continue
+                raise RuntimeError(
+                    f"{distgit_key}: stage {stage_num}: required Dockerfile RPM pinning failed "
+                    f"on {arch} for {missing}. Ensure the base image's installed RPM versions "
+                    f"are available in the configured repositories: {e}"
+                ) from e
 
             if pin_result and any(ae.packages for ae in pin_result.arches):
                 pinned = {pkg.name for ae in pin_result.arches for pkg in ae.packages}

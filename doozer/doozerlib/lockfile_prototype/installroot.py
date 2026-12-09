@@ -1,0 +1,159 @@
+"""
+Build separate package-extraction views for Dockerfile installation roots.
+
+These views are solver inputs only; the Dockerfile used to build the image
+is unchanged. Keep shell conditions and assignments so the upstream extractor
+continues to handle architecture-specific and variable package lists.
+"""
+
+import json
+import shlex
+from dataclasses import dataclass
+from io import StringIO
+from posixpath import normpath
+
+import bashlex
+from dockerfile_parse import DockerfileParser
+
+from doozerlib.lockfile_prototype.dockerfile_transforms import (
+    _append_command_nodes,
+    _strip_run_options,
+)
+
+_OPERATIONS = {
+    "install",
+    "groupinstall",
+    "update",
+    "upgrade",
+    "reinstall",
+    "remove",
+    "erase",
+    "distro-sync",
+    "module",
+    "builddep",
+    "downgrade",
+    "swap",
+    "autoremove",
+}
+
+
+@dataclass
+class InstallrootView:
+    """
+    A Dockerfile extraction view and the stages that operate on its root.
+    """
+
+    content: str
+    stages: set[int]
+
+
+def _command_root(words: list) -> str:
+    """
+    Read an installroot from parsed words, including quoted paths with spaces.
+    """
+    for index, word in enumerate(words):
+        if word.word.startswith("--installroot="):
+            return normpath(word.word.split("=", 1)[1])
+        if word.word == "--installroot":
+            if index + 1 == len(words) or words[index + 1].word.startswith("-"):
+                raise ValueError("Missing --installroot argument")
+            return normpath(words[index + 1].word)
+    return "/"
+
+
+def split_installroot_views(
+    entries: list[dict],
+    skipped_stages: set[int] | None = None,
+) -> dict[str, InstallrootView]:
+    """
+    Separate direct package-manager operations by their installation root.
+
+    Return an empty mapping when no alternate root is used. Unsupported
+    installroot shell syntax raises instead of resolving against the wrong
+    RPM database. Keep conditions and assignments in every view. External
+    shell-script calls belong to the normal root, like other normal installs.
+    """
+    if not any(entry["instruction"] == "RUN" and "--installroot" in entry["value"] for entry in entries):
+        return {}
+    runs: dict[int, tuple[str, str, list[tuple[int, int, str | None, bool]]]] = {}
+    root_stages: dict[str, set[int]] = {}
+    stage = -1
+    for index, entry in enumerate(entries):
+        if entry["instruction"] == "FROM":
+            stage += 1
+        if entry["instruction"] != "RUN" or stage < 0 or stage in (skipped_stages or ()):
+            continue
+        value = entry["value"]
+        offset, body = _strip_run_options(value)
+        if body.lstrip().startswith("["):
+            try:
+                body = shlex.join(json.loads(body))
+            except (ValueError, TypeError):
+                if "--installroot" in value:
+                    raise ValueError(f"Cannot partition installroot RUN in stage {stage}: {value}")
+                continue
+        try:
+            nodes = bashlex.parse(body, strictmode=False)
+        except (bashlex.errors.ParsingError, NotImplementedError):
+            if "--installroot" in value:
+                raise ValueError(f"Cannot partition installroot RUN in stage {stage}: {value}")
+            runs[index] = (value[:offset], body, [(0, len(body), None, False)])
+            continue
+
+        commands: list = []
+        for node in nodes:
+            _append_command_nodes(node, commands)
+        replacements = []
+        for command in commands:
+            words = [part for part in command.parts if part.kind == "word"]
+            preserve = True
+            root = None
+            if words and words[0].word.rsplit("/", 1)[-1] in {"dnf", "yum", "microdnf"}:
+                if any(word.word in _OPERATIONS for word in words[1:]):
+                    root = _command_root(words[1:])
+                    root_stages.setdefault(root, set()).add(stage)
+            elif (
+                words
+                and words[0].word in {"env", "sudo", "command"}
+                and any(word.word.startswith("--installroot") for word in words)
+            ):
+                raise ValueError(f"Cannot partition wrapped installroot command in stage {stage}: {value}")
+            elif words and (
+                words[0].word.endswith(".sh")
+                or (
+                    words[0].word.rsplit("/", 1)[-1] in {"bash", "sh", "source", "."}
+                    and any(word.word.endswith(".sh") for word in words[1:])
+                )
+            ):
+                root = "/"
+                root_stages.setdefault(root, set()).add(stage)
+            if root is not None:
+                preserve = False
+            replacements.append((*command.pos, root, preserve))
+        runs[index] = (value[:offset], body, replacements)
+
+    if not root_stages.keys() - {"/"}:
+        return {}
+
+    views = {}
+    for root in {"/": set(), **root_stages}:
+        contents = []
+        for index, entry in enumerate(entries):
+            if index not in runs:
+                contents.append(entry["content"])
+                continue
+            prefix, body, commands = runs[index]
+            for start, end, command_root, preserve in sorted(commands, reverse=True):
+                if command_root == root or preserve or (root == "/" and command_root is None):
+                    continue
+                body = body[:start] + ":" + body[end:]
+            contents.append(f"RUN {prefix}{body}\n")
+        views[root] = InstallrootView("".join(contents), root_stages.get(root, set()))
+    return views
+
+
+def parse_view(view: InstallrootView) -> list[dict]:
+    """
+    Parse a solver view without writing a Dockerfile into the current directory.
+    """
+    return DockerfileParser(fileobj=StringIO(view.content)).structure
