@@ -43,7 +43,7 @@ export function viewHref(view) {
       params.set('type', view.buildType || 'image');
     }
   }
-  if (view.filterNamespace) params.set('namespace', view.filterNamespace);
+  if (view.filterNamespace || (path === 'pipelines' && view.filterNamespace === '')) params.set('namespace', view.filterNamespace);
   return `#/${path}${params.size ? `?${params}` : ''}`;
 }
 

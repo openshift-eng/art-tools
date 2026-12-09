@@ -3,8 +3,8 @@ import { saveDefaultTenant } from './preferences.js';
 
 export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose, loading = false }) {
   const dialog = useRef(null);
-  const [tenant, setTenant] = useState(defaultTenant);
-  const effectiveTenant = namespaces.length === 1 ? namespaces[0] : tenant;
+  const [tenant, setTenant] = useState(null);
+  const effectiveTenant = namespaces.length === 1 ? namespaces[0] : tenant ?? defaultTenant;
   const [error, setError] = useState('');
   useEffect(() => {
     const element = dialog.current;

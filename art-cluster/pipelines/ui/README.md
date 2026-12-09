@@ -210,8 +210,11 @@ with a notice on the landing page. Backend authorization is unchanged.
 Acceptance: save a default and verify the current filter updates immediately.
 Open the bare landing URL and `#/pipelines` to verify the saved tenant. Open
 `#/pipelines?namespace=` to verify an explicit all-tenant choice takes priority.
+Select all tenants in the header and reload to verify it stays selected without
+overwriting the saved default.
 Open existing page/resource links and verify resource identity, tabs, and UIDs are
-preserved. Open Preferences before tenant discovery finishes and verify the sole
-tenant shown is also the one saved. Also test Cancel,
+preserved. Open Preferences before tenant discovery finishes and verify that a
+saved multi-tenant default appears and saves correctly, and the sole tenant shown
+is also the one saved. Also test Cancel,
 a different account, revoked access, blocked browser storage, keyboard navigation,
 Escape, dialog focus, and narrow/dark layouts.

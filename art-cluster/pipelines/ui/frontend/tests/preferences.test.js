@@ -53,9 +53,18 @@ test('all explicit routes retain existing navigation behavior with or without a 
       });
     }
   }
-  // Generated links remain exactly as they were before preferences were added.
-  assert.equal(viewHref({ kind: 'pipelines', filterNamespace: '' }), '#/pipelines');
+  assert.equal(viewHref({ kind: 'pipelines', filterNamespace: '' }), '#/pipelines?namespace=');
   assert.equal(viewHref({ kind: 'runs', filterNamespace: 'tenant-b' }), '#/runs?namespace=tenant-b');
+});
+
+test('generated All links keep their explicit selection when reopened with a saved default', () => {
+  const namespaces = ['tenant-a', 'tenant-b'];
+  const allHref = viewHref({ kind: 'pipelines', filterNamespace: '' });
+  assert.equal(allHref, '#/pipelines?namespace=');
+  assert.equal(initialTenantView(allHref, 'tenant-a', namespaces).view.filterNamespace, '');
+  const defaultHref = viewHref({ kind: 'pipelines' });
+  assert.equal(defaultHref, '#/pipelines');
+  assert.equal(initialTenantView(defaultHref, 'tenant-a', namespaces).view.filterNamespace, 'tenant-a');
 });
 
 test('removed access falls back on the landing page and unfiltered Pipelines', () => {
