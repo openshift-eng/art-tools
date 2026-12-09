@@ -2,6 +2,11 @@ export const pipelineTabs = ['details', 'runs'];
 export const runTabs = ['details', 'components', 'logs', 'events', 'parameters', 'tasks'];
 const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history'];
 
+export function withTenantFilter(view, namespaces) {
+  if (namespaces?.length !== 1 || view.filterNamespace === namespaces[0]) return view;
+  return { ...view, filterNamespace: namespaces[0] };
+}
+
 export function parseHash(hash = window.location.hash) {
   const [path, search] = hash.replace(/^#\/?/, '').split('?');
   const [route, namespace, name] = path.split('/');

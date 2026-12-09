@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { build } from 'vite';
 import { initialTenantView, preferenceKey, readDefaultTenant, saveDefaultTenant } from '../src/preferences.js';
 import { parseHash, viewHref } from '../src/navigation.js';
 
@@ -62,4 +65,27 @@ test('removed access falls back only on the bare landing page', () => {
   assert.deepEqual(initialTenantView('#/runs', 'removed-tenant', ['tenant-b']), {
     view: parseHash('#/runs'), unavailable: false,
   });
+});
+
+test('Preferences offers all tenants only to multi-tenant users', async () => {
+  const bundle = await build({
+    configFile: false, logLevel: 'silent',
+    plugins: [{ name: 'external-react', enforce: 'pre', resolveId(id) { if (id === 'react') return { id: import.meta.resolve('react'), external: true }; } }],
+    build: { ssr: new URL('../src/UserPreferences.jsx', import.meta.url).pathname, write: false },
+  });
+  const code = bundle.output.find((item) => item.type === 'chunk').code;
+  const { PreferencesDialog } = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  const render = (namespaces, defaultTenant = '') => renderToStaticMarkup(createElement(PreferencesDialog, { namespaces, defaultTenant, user: 'alice', cluster: 'cluster' }));
+  for (const defaultTenant of ['', 'removed-tenant', 'art-acm-tenant']) {
+    const single = render(['art-acm-tenant'], defaultTenant);
+    assert.match(single, /art-acm-tenant/);
+    assert.doesNotMatch(single, /<select|All accessible tenants|disabled=""/);
+  }
+  const multiple = render(['art-acm-tenant', 'art-quay-tenant'], 'art-quay-tenant');
+  assert.match(multiple, /All accessible tenants/);
+  assert.match(multiple, /value="art-quay-tenant" selected=""/);
+  const none = render([]);
+  assert.match(none, /No accessible tenants/);
+  assert.match(none, /disabled="">Save preferences/);
+  assert.doesNotMatch(none, /<select|All accessible tenants/);
 });

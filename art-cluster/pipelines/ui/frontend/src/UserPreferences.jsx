@@ -3,7 +3,7 @@ import { saveDefaultTenant } from './preferences.js';
 
 export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose }) {
   const dialog = useRef(null);
-  const [tenant, setTenant] = useState(defaultTenant);
+  const [tenant, setTenant] = useState(namespaces.length === 1 ? namespaces[0] : defaultTenant);
   const [error, setError] = useState('');
   useEffect(() => {
     const element = dialog.current;
@@ -37,17 +37,17 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
     <form onSubmit={save}>
       <div className="modal-body">
         <label className="field"><span id="default-tenant-label" className="field-label">Default tenant</span>
-          <select value={tenant} onChange={(event) => setTenant(event.target.value)} aria-labelledby="default-tenant-label" aria-describedby="default-tenant-hint" autoFocus>
+          {namespaces.length > 1 ? <select value={tenant} onChange={(event) => setTenant(event.target.value)} aria-labelledby="default-tenant-label" aria-describedby="default-tenant-hint" autoFocus>
             <option value="">All accessible tenants</option>
             {namespaces.map((name) => <option key={name} value={name}>{name}</option>)}
-          </select>
+          </select> : <span aria-labelledby="default-tenant-label">{namespaces[0] || 'No accessible tenants'}</span>}
           <span id="default-tenant-hint" className="field-hint">Used when opening the default landing page. Existing links are unaffected.</span>
         </label>
         <section className="preferences-note"><h3>Your links still take priority</h3><p>Links to a specific tenant or PipelineRun open the linked resource, even when your default is different.</p></section>
         <p className="muted preferences-storage">Saved for your account in this browser. Set it separately on other browsers or devices.</p>
         {error && <p className="preferences-error" role="alert">{error}</p>}
       </div>
-      <div className="modal-footer"><button type="button" className="pf-v6-c-button pf-m-secondary" onClick={onClose}>Cancel</button><button type="submit" className="pf-v6-c-button pf-m-primary">Save preferences</button></div>
+      <div className="modal-footer"><button type="button" className="pf-v6-c-button pf-m-secondary" onClick={onClose}>Cancel</button><button type="submit" className="pf-v6-c-button pf-m-primary" disabled={namespaces.length === 0}>Save preferences</button></div>
     </form>
   </dialog>;
 }

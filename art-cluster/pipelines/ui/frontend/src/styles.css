@@ -69,6 +69,7 @@ button { cursor: pointer; }
 .topbar-right { display: flex; align-items: center; gap: 14px; margin-left: auto; min-width: 0; }
 .namespace-select, .theme-toggle { height: 39px; background: #26343e; border: 1px solid #52616b; border-radius: 5px; color: #fff; font-size: 13.75px; }
 .namespace-select { max-width: 225px; min-width: 150px; padding: 0 9px; }
+.tenant-name { color: #fff; font-size: 13.75px; overflow-wrap: anywhere; }
 .theme-toggle { display: inline-flex; align-items: center; justify-content: center; width: 39px; padding: 0; }
 .theme-toggle svg { width: 18px; height: 18px; flex: 0 0 18px; }
 .theme-toggle:hover { background: #344550; }
