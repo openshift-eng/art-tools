@@ -66,6 +66,17 @@ button { cursor: pointer; }
 .nav { display: flex; align-items: center; background: none; border: 0; border-bottom: 3px solid transparent; color: #b9c2c8; padding: 3px 0 0; font-size: 15px; font-weight: 700; white-space: nowrap; text-decoration: none; }
 .nav:hover { color: #fff; text-decoration: none; }
 .nav.active { color: #fff; border-bottom-color: var(--ui-red); }
+.nav-dropdown { position: relative; display: flex; }
+.nav-chevron { display: inline-flex; align-items: center; justify-content: center; width: 10px; height: 16px; margin-left: 6px; opacity: .8; }
+.nav-chevron svg { display: block; width: 10px; height: 10px; transition: transform .15s; }
+.nav[aria-expanded='true'] .nav-chevron svg { transform: rotate(180deg); }
+@media (prefers-reduced-motion: reduce) { .nav-chevron svg { transition: none; } }
+.nav-dropdown-panel { position: absolute; top: 100%; left: -12px; z-index: 30; min-width: 185px; margin: 0; padding: 5px; list-style: none; border: 1px solid var(--ui-line); border-radius: 0 0 5px 5px; background: var(--ui-surface); box-shadow: 0 8px 24px rgb(0 0 0 / 20%); }
+.nav-dropdown-panel a { display: block; padding: 10px 12px; color: var(--ui-body); font-size: 13px; text-decoration: none; border-radius: 3px; white-space: nowrap; }
+.nav-dropdown-panel a:hover, .nav-dropdown-panel a:focus-visible { color: var(--ui-text); background: var(--ui-hover); }
+.nav-dropdown-panel a:focus-visible { outline: 2px solid var(--ui-link); outline-offset: -2px; }
+.nav-dropdown-panel a[aria-current='page'] { color: var(--ui-link); background: var(--ui-blue-bg); }
+
 .topbar-right { display: flex; align-items: center; gap: 14px; margin-left: auto; min-width: 0; }
 .namespace-select, .theme-toggle { height: 39px; background: #26343e; border: 1px solid #52616b; border-radius: 5px; color: #fff; font-size: 13.75px; }
 .namespace-select { max-width: 225px; min-width: 150px; padding: 0 9px; }

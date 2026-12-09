@@ -3,6 +3,8 @@ import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
 import BuildHistory from './BuildHistory';
+import BuildHealth from './BuildHealth';
+import NavigationGroups from './NavDropdown';
 import { PreferencesDialog } from './UserPreferences';
 import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
@@ -239,7 +241,7 @@ function App() {
 
   const selectTenant = (tenant) => {
     const current = parseHash();
-    const next = { ...(current.kind === 'build-history' && namespace !== tenant ? { kind: current.kind } : current), filterNamespace: tenant };
+    const next = { ...(['build-history', 'build-health'].includes(current.kind) && namespace !== tenant ? { kind: current.kind } : current), filterNamespace: tenant };
     window.history.replaceState(null, '', viewHref(next));
     setView(next);
   };
@@ -251,11 +253,7 @@ function App() {
         <span className="brand-mark">ART</span><span>Pipelines</span><span className="beta-badge">Beta</span>
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
-        <a className={view.kind === 'cronjobs' || view.kind === 'cronjob' ? 'nav active' : 'nav'} href={viewHref({ kind: 'cronjobs', filterNamespace: namespace })}>CronJobs</a>
-        <a className={view.kind === 'pipelines' || view.kind === 'pipeline' ? 'nav active' : 'nav'} href={viewHref({ kind: 'pipelines', filterNamespace: namespace })}>Pipelines</a>
-        <a className={view.kind === 'runs' || view.kind === 'run' ? 'nav active' : 'nav'} href={viewHref({ kind: 'runs', filterNamespace: namespace })}>PipelineRuns</a>
-        <a className={view.kind === 'health' ? 'nav active' : 'nav'} href={viewHref({ kind: 'health', filterNamespace: namespace })}>BuildStatus</a>
-        <a className={view.kind === 'build-history' ? 'nav active' : 'nav'} href={viewHref({ kind: 'build-history', filterNamespace: namespace })}>BuildHistory</a>
+        <NavigationGroups kind={view.kind} namespace={namespace} />
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
@@ -286,6 +284,7 @@ function App() {
         {view.kind === 'runs' && <Runs namespace={namespace} />}
         {view.kind === 'cronjobs' && <CronJobs namespace={namespace} request={request} formatDate={formatDate} />}
         {view.kind === 'cronjob' && <CronJobDetail view={view} request={request} formatDate={formatDate} Status={Status} />}
+        {view.kind === 'build-health' && <BuildHealth key={namespace} namespace={namespace} request={request} view={view} />}
         {view.kind === 'build-history' && <BuildHistory key={`${namespace}:${session?.isArtMember === true}`} namespace={namespace} view={view} request={request} isArtMember={session?.isArtMember === true} />}
         {view.kind === 'health' && <PipelineHealth namespace={namespace} request={request} />}
         {view.kind === 'release-status' && (showReleaseStatus ? <ReleaseStatus namespace={namespace} request={request} /> : <div className="empty">{releaseCapability?.namespace !== namespace ? 'Checking release pipeline availability…' : releaseCapability.error || 'ReleaseStatus is available for tenants with a release-from-fbc pipeline.'}</div>)}

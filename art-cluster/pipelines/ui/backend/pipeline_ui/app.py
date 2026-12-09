@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import build_history, loki
+from . import build_health, build_history, loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
@@ -1005,6 +1005,15 @@ async def history_groups(request: Request, namespace: str | None):
 async def build_history_groups(request: Request, response: Response, namespace: str | None = None):
     response.headers["Cache-Control"] = "no-store"
     return {"groups": await history_groups(request, namespace)}
+
+
+@app.get("/api/build-health")
+async def build_health_statistics(
+    request: Request, response: Response, filters: Annotated[build_health.HealthQuery, Query()]
+):
+    response.headers["Cache-Control"] = "no-store"
+    groups = await history_groups(request, filters.namespace)
+    return await build_health.statistics(filters, groups)
 
 
 @app.get("/api/build-history")
