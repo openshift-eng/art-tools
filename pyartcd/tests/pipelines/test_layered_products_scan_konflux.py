@@ -386,10 +386,15 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
 
                     db = MagicMock(search_builds_by_fields=MagicMock(side_effect=search))
                     result = await pipeline.check_fbc_exists(db, operator, bundle)
-                    self.assertIs(
-                        result,
-                        pending if outcome is None else None if outcome is KonfluxBuildOutcome.SUCCESS else terminal,
-                    )
+                    expected = pending if outcome is None else None
+                    if not targets and outcome is KonfluxBuildOutcome.BUILD_ERROR:
+                        expected = terminal
+                    self.assertIs(result, expected)
+                    if targets:
+                        self.assertEqual(
+                            pipeline.fbc_rebuild_targets_by_operator[operator.nvr],
+                            {'4.18'} if outcome is not None else set(),
+                        )
 
     async def test_stream_reconciles_private_operand_with_existing_public_catalog(self):
         pipeline = self._make_pipeline()

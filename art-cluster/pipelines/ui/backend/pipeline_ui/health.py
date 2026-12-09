@@ -259,6 +259,7 @@ def build_health(
         scan_attempts = []
         scan_has_operators = None
         reused_bundles = {}
+        fbc_parents = defaultdict(set)
         pending = [root]
         visited = set()
         while pending:
@@ -318,6 +319,8 @@ def build_health(
             if downstream_parent["dryRun"]:
                 chain_issues.add("Dry-run execution does not establish E2E health")
             stages[effective["pipeline"]][effective["uid"]] = effective
+            if effective["pipeline"] == PIPELINES[-1]:
+                fbc_parents[effective["uid"]].update(fbc_parents[original["uid"]])
             if effective["pipeline"] == PIPELINES[0]:
                 scan_has_operators = downstream_parent.get("hasOlmOperators")
                 scan_completion = effective["completed"]
@@ -332,9 +335,47 @@ def build_health(
                 if effective["pipeline"] == PIPELINES[0] and child["pipeline"] in PIPELINES[1:]:
                     pending.append(child)
                 elif PIPELINES.index(child["pipeline"]) == PIPELINES.index(effective["pipeline"]) + 1:
+                    if child["pipeline"] == PIPELINES[-1]:
+                        fbc_parents[child["uid"]].add(downstream_parent["uid"])
                     pending.append(child)
                 else:
                     chain_issues.add("Unexpected pipeline order in the build chain")
+        # A scoped replay deliberately has no full-batch retry lineage. Retire
+        # a failed batch only when later successful siblings verify every input
+        # for the very same bundle parent and OCP target. Requested inputs on a
+        # failed run are never evidence that any individual operator succeeded.
+        covered_fbc = set()
+        fbc_runs = list(stages[PIPELINES[-1]].values())
+        for failed_run in fbc_runs:
+            parents = fbc_parents[failed_run["uid"]]
+            if (
+                failed_run["status"] not in ("Failed", "Cancelled")
+                or failed_run["dryRun"]
+                or not failed_run["target"]
+                or not failed_run.get("operatorNvrs")
+                or not failed_run["created"]
+                or not failed_run["completed"]
+                or len(parents) != 1
+            ):
+                continue
+            covered = set()
+            for success in fbc_runs:
+                if (
+                    success["status"] == "Succeeded"
+                    and not success["dryRun"]
+                    and success["completed"]
+                    and success["created"]
+                    and success["created"] > failed_run["created"]
+                    and success["created"] >= failed_run["completed"]
+                    and success["target"] == failed_run["target"]
+                    and fbc_parents[success["uid"]] == parents
+                    and not issues[success["uid"]]
+                ):
+                    covered.update(success.get("operatorNvrs") or [])
+            if set(failed_run["operatorNvrs"]) <= covered:
+                covered_fbc.add(failed_run["uid"])
+                del stages[PIPELINES[-1]][failed_run["uid"]]
+
         effective_runs = [run for stage in stages.values() for run in stage.values()]
         for bundle in reused_bundles.values():
             target_inputs = defaultdict(set)
@@ -344,7 +385,9 @@ def build_health(
                 if child["pipeline"] != PIPELINES[-1]:
                     continue
                 versions = [item for item in family(child) if before is None or (item["created"] or "") < before]
-                if not versions or versions[0]["uid"] not in stages[PIPELINES[-1]]:
+                if not versions or (
+                    versions[0]["uid"] not in stages[PIPELINES[-1]] and versions[0]["uid"] not in covered_fbc
+                ):
                     continue
                 run = versions[0]
                 validated_fbc.add(run["uid"])
@@ -482,9 +525,9 @@ def build_health(
                 for uid in attempts
                 if uid in retry_sources
             },
-            "recovered": any(run["rebuiltFrom"] for run in attempts.values()),
+            "recovered": bool(covered_fbc) or any(run["rebuiltFrom"] for run in attempts.values()),
             "issues": sorted(chain_issues),
-        }
+        }, covered_fbc
 
     grouped_runs = defaultdict(list)
     for run in runs:
@@ -500,14 +543,20 @@ def build_health(
         last_completed = None
         last_successful = None
         for root in roots:
-            item = chain(root)
+            item, covered_fbc = chain(root)
             if any(stage["runs"] for stage in item["stages"][1:]) or item["status"] in ("Failed", "Cancelled"):
                 if current is None or activity_order(item) > activity_order(current):
                     current = item
                 if before is None or order(root) < before:
                     meaningful.append(item)
             retry_times = sorted(
-                {run["created"] for run in item["attempts"] if run["rebuiltFrom"] and run["created"]}, reverse=True
+                {
+                    run["created"]
+                    for run in item["attempts"]
+                    if run["created"]
+                    and (run["rebuiltFrom"] or (run["pipeline"] == PIPELINES[-1] and run.get("operatorNvrs")))
+                },
+                reverse=True,
             )
             repaired = set()
             for timestamp in (None, *retry_times):
@@ -521,8 +570,11 @@ def build_health(
                     break
                 # Historical snapshots can retain an outcome while its retry is active.
                 # A completed successful retry retires only its own source attempts.
-                version = chain(root, before=timestamp, repaired=repaired) if timestamp else item
+                version, version_covered = (
+                    chain(root, before=timestamp, repaired=repaired) if timestamp else (item, covered_fbc)
+                )
                 note_successful_retries(version, repaired)
+                repaired.update(version_covered)
                 # An operand-only success still does not establish full E2E health.
                 if version["status"] == "Succeeded" and version["operatorStages"] == "not-required":
                     continue

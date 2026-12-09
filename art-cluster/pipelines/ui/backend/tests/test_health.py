@@ -816,6 +816,111 @@ class HealthTests(unittest.TestCase):
         self.assertEqual(result["lastCompletedChain"]["root"]["name"], "newer-scan")
         self.assertEqual(result["lastSuccessfulChain"]["completed"], runs[-1]["completed"])
 
+    def partial_fbc_recovery(self):
+        runs = complete_chain()
+        runs[-1].update(status="Failed", operatorNvrs=["operator-a-1-1", "operator-b-1-1"])
+        for name, operator, timestamp in (
+            ("b-success", "operator-b-1-1", "2026-10-08T11:00:00Z"),
+            ("a-retry", "operator-a-1-1", "2026-10-08T12:00:00Z"),
+        ):
+            runs.append(
+                run(name, PIPELINES[-1], parent="bundle", target="4.20", operatorNvrs=[operator], created=timestamp)
+            )
+        return runs
+
+    def test_partial_fbc_recovery_combines_verified_operator_success(self):
+        runs = self.partial_fbc_recovery()
+        original = deepcopy(runs)
+        result = build_health(runs)[0]
+        self.assertEqual(result["health"], "Succeeded")
+        self.assertEqual(result["currentChain"]["failures"], [])
+        self.assertEqual(result["lastCompletedChain"]["completed"], runs[-1]["completed"])
+        self.assertIn(runs[-3], result["currentChain"]["attempts"])
+        self.assertNotIn(runs[-3], result["currentChain"]["stages"][-1]["runs"])
+        self.assertTrue(result["currentChain"]["recovered"])
+        self.assertFalse(result["currentChain"]["retrySources"])
+        self.assertEqual(runs, original)
+
+    def test_partial_fbc_recovery_keeps_failure_without_verified_coverage(self):
+        for changes in (
+            {"status": "Failed"},
+            {"status": "Running", "completed": None},
+            {"status": "Cancelled"},
+            {"completed": None},
+            {"dryRun": True},
+            {"operatorNvrs": []},
+            {"operatorNvrs": ["different-operator-1-1"]},
+            {"target": "4.19"},
+            {"target": ""},
+            {"parent": "other-bundle"},
+            {"group": "different"},
+            {"namespace": "different"},
+            {"created": "2026-10-08T09:00:00Z", "completed": "2026-10-08T09:01:00Z"},
+        ):
+            for index in (-1, -2):
+                with self.subTest(changes=changes, operator=index):
+                    runs = self.partial_fbc_recovery()
+                    runs[index].update(changes)
+                    result = next(item for item in build_health(runs) if item["group"] == "acm-2.15")
+                    self.assertEqual(result["health"], "Failed")
+                    self.assertIn(runs[-3], result["currentChain"]["failures"])
+
+    def test_partial_fbc_recovery_requires_success_on_every_target(self):
+        runs = self.partial_fbc_recovery()
+        runs[-4].update(status="Failed", operatorNvrs=["operator-a-1-1", "operator-b-1-1"])
+        result = build_health(runs)[0]
+        self.assertEqual(result["health"], "Failed")
+        self.assertEqual(result["currentChain"]["failures"], [runs[-4]])
+
+    def test_partial_fbc_recovery_does_not_cross_bundle_parents(self):
+        runs = self.partial_fbc_recovery()
+        runs.append(run("other-bundle", PIPELINES[2], parent="images"))
+        runs[-2]["parent"] = "other-bundle"
+        self.assertEqual(build_health(runs)[0]["health"], "Failed")
+
+    def test_partial_fbc_recovery_preserves_stage_release_validation(self):
+        runs = self.automated_stage_release_recovery()
+        original = runs[-1]
+        original["status"] = "Failed"
+        for index, operator in enumerate(original["operatorNvrs"]):
+            runs.append(
+                run(
+                    f"partial-{index}",
+                    PIPELINES[-1],
+                    parent="bundle",
+                    target="4.20",
+                    operatorNvrs=[operator],
+                    created=f"2026-10-08T13:0{index}:00Z",
+                )
+            )
+        self.assertEqual(build_health(runs)[0]["health"], "Succeeded")
+
+    def test_partial_fbc_recovery_does_not_hide_overlapping_failure(self):
+        runs = self.partial_fbc_recovery()
+        runs[-3]["completed"] = "2026-10-08T14:00:00Z"
+        result = build_health(runs)[0]
+        self.assertEqual(result["health"], "Failed")
+        self.assertEqual(result["currentChain"]["failures"], [runs[-3]])
+        self.assertEqual(result["lastCompletedChain"]["completed"], "2026-10-08T14:00:00Z")
+
+    def test_partial_fbc_recovery_does_not_hide_later_failure(self):
+        runs = self.partial_fbc_recovery()
+        runs.append(
+            run(
+                "later-failure",
+                PIPELINES[-1],
+                parent="bundle",
+                target="4.20",
+                status="Failed",
+                operatorNvrs=["operator-a-1-1"],
+                created="2026-10-08T13:00:00Z",
+            )
+        )
+        result = build_health(runs)[0]
+        self.assertEqual(result["health"], "Failed")
+        self.assertEqual(result["currentChain"]["failures"], [runs[-1]])
+        self.assertEqual(result["lastSuccessfulChain"]["completed"], runs[-2]["completed"])
+
     def fbc_scan_recovery(self, status="Succeeded"):
         runs = complete_chain()
         runs[-1].update(status="Failed", operatorNvrs=["operator-1-1"])
