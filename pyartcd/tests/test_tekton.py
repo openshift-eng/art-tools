@@ -123,3 +123,11 @@ class TestStartPipelineRunLineage:
         with patch.object(tekton.subprocess, 'run') as oc, pytest.raises(ValueError, match='namespace'):
             self.create(parent_run={'metadata': {'namespace': 'other'}})
         oc.assert_not_called()
+
+
+def test_pipeline_timeout_is_forwarded_without_changing_default():
+    with patch.object(tekton.subprocess, 'run', return_value=MagicMock(stdout='okd-123 created')) as oc:
+        tekton.start_pipeline_run('okd', {'version': '5.2'}, pipeline_timeout='24h0m0s')
+        assert json.loads(oc.call_args.kwargs['input'])['spec']['timeouts'] == {'pipeline': '24h0m0s'}
+        tekton.start_pipeline_run('okd', {'version': '5.2'})
+        assert 'timeouts' not in json.loads(oc.call_args.kwargs['input'])['spec']

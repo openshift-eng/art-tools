@@ -120,14 +120,15 @@ class OkdScanPipeline:
 
     def _check_params(self):
         """
-        Validate pipeline parameters.
-        Non-stream assemblies and custom data paths are only allowed in dry-run mode.
+        Validate parameters for the Jenkins handoff, which uses default build data
+        and the stream assembly. Tekton forwards the scan configuration to builds.
         """
-        if not self.runtime.dry_run:
-            if self.assembly != 'stream':
-                raise ValueError('non-stream assemblies are only allowed in dry-run mode')
-            if self.data_path != constants.OCP_BUILD_DATA_URL or self.data_gitref:
-                raise ValueError('Custom data paths can only be used in dry-run mode')
+        if self.runtime.dry_run or tekton.is_tekton_context():
+            return
+        if self.assembly != 'stream':
+            raise ValueError('non-stream assemblies are only allowed in dry-run mode')
+        if self.data_path != constants.OCP_BUILD_DATA_URL or self.data_gitref:
+            raise ValueError('Custom data paths can only be used in dry-run mode')
 
     async def _scan_sources(self):
         """
@@ -179,11 +180,25 @@ class OkdScanPipeline:
 
         # Trigger okd build
         self.logger.info('Triggering a %s okd build with %d images', self.version, len(changed_okd_images))
-        jenkins.start_okd(
-            build_version=self.version,
-            assembly='stream',
-            image_list=changed_okd_images,
-        )
+        if tekton.is_tekton_context():
+            tekton.start_pipeline_run(
+                'okd',
+                params={
+                    'version': self.version,
+                    'assembly': self.assembly,
+                    'data-path': self.data_path,
+                    'data-gitref': self.data_gitref,
+                    'image-build-strategy': 'only',
+                    'image-list': ','.join(changed_okd_images),
+                },
+                pipeline_timeout='24h0m0s',
+            )
+        else:
+            jenkins.start_okd(
+                build_version=self.version,
+                assembly='stream',
+                image_list=changed_okd_images,
+            )
 
 
 @cli.command('okd-scan')
@@ -205,7 +220,7 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
     """
     Scan OKD image sources for changes and trigger builds when needed.
     """
-    if not runtime.dry_run or not tekton.is_tekton_context():
+    if not tekton.is_tekton_context():
         jenkins.init_jenkins()
 
     pipeline = OkdScanPipeline(
