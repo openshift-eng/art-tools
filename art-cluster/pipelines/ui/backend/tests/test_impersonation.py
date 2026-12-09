@@ -46,6 +46,7 @@ class ImpersonationTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.get("/api/session")
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["canImpersonate"])
+        self.assertTrue(response.json()["isArtMember"])
         self.assertEqual(response.json()["impersonationGroups"], [GROUP, "art-quay-team-members"])
         self.assertIsNone(response.json()["impersonatingGroup"])
 
@@ -55,6 +56,7 @@ class ImpersonationTests(unittest.IsolatedAsyncioTestCase):
         self.client.cookies.set(api.IMPERSONATION_COOKIE, GROUP)
         response = await self.client.get("/api/session")
         self.assertFalse(response.json()["canImpersonate"])
+        self.assertFalse(response.json()["isArtMember"])
         self.assertEqual(response.json()["impersonationGroups"], [])
         self.assertIsNone(response.json()["impersonatingGroup"])
         self.assertIn('Max-Age=0', response.headers.get_list("set-cookie")[-1])
@@ -63,6 +65,14 @@ class ImpersonationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"IMPERSONATION_GROUPS": ""}):
             response = await self.client.get("/api/session")
         self.assertFalse(response.json()["canImpersonate"])
+        self.assertTrue(response.json()["isArtMember"])
+
+    async def test_impersonating_an_lp_group_uses_lp_search_fields(self):
+        self.client.cookies.set(api.IMPERSONATION_COOKIE, GROUP)
+        response = await self.client.get("/api/session")
+        self.assertTrue(response.json()["canImpersonate"])
+        self.assertFalse(response.json()["isArtMember"])
+        self.assertEqual(response.json()["impersonatingGroup"], GROUP)
 
     async def test_start_sets_secure_httponly_session_cookie(self):
         response = await self.client.post("/api/impersonation", json={"group": GROUP})

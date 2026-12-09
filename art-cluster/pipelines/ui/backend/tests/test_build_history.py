@@ -92,6 +92,97 @@ class QueryTests(unittest.TestCase):
         self.assertEqual(pipeline[0]["$match"]["$or"][0]["end_time"]["$gte"].tzinfo, timezone.utc)
 
 
+class OpenShiftGroupsTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(history, "_openshift_group_cache", None))
+        self.client = MagicMock()
+        self.client.get = AsyncMock()
+        context = self.enterContext(patch.object(history.httpx, "AsyncClient")).return_value
+        context.__aenter__.return_value = self.client
+
+    def response(self, value, status=200):
+        self.client.get.return_value = httpx.Response(
+            status, json=value, request=httpx.Request("GET", history.OPENSHIFT_BRANCH_URL)
+        )
+
+    async def test_discovers_exact_public_branches_and_caches_them(self):
+        self.response(
+            [
+                {"ref": f"refs/heads/{name}"}
+                for name in [
+                    "openshift-4.9",
+                    "openshift-4.22",
+                    "openshift-4.22-test",
+                    "openshift-4.19-create-repos",
+                    "openshift-base-ruby",
+                    "openshift-base-rhel9",
+                    "openshift-4.22.1",
+                    "openshift-4.22",
+                    "other-4.22",
+                    "openshift-*",
+                    "openshift-4.22/other",
+                    "openshift-" + "x" * 119,
+                ]
+            ]
+            + [{"ref": "refs/tags/openshift-4.23"}, {"ref": None}]
+        )
+        expected = ["openshift-4.22", "openshift-4.9"]
+        self.assertEqual(await history.openshift_branch_groups(), expected)
+        self.assertEqual(await history.openshift_branch_groups(), expected)
+        self.client.get.assert_awaited_once_with(history.OPENSHIFT_BRANCH_URL)
+
+    async def test_expired_cache_refreshes(self):
+        history._openshift_group_cache = (0, ("openshift-4.21",))
+        self.response([{"ref": "refs/heads/openshift-4.22"}])
+        self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+
+    async def test_refresh_failure_keeps_groups_and_backs_off_before_retrying(self):
+        history._openshift_group_cache = (0, ("openshift-4.22",))
+        self.response({"message": "rate limited"}, status=403)
+        with patch.object(history, "monotonic", return_value=1000) as clock:
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+            self.assertEqual(history._openshift_group_cache, (1060, ("openshift-4.22",)))
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.22"])
+            self.client.get.assert_awaited_once()
+            clock.return_value = 1061
+            self.response([{"ref": "refs/heads/openshift-4.23"}])
+            self.assertEqual(await history.openshift_branch_groups(), ["openshift-4.23"])
+            self.assertEqual(self.client.get.await_count, 2)
+            self.assertEqual(history._openshift_group_cache, (1961, ("openshift-4.23",)))
+
+    async def test_initial_failure_is_retryable_and_sanitized(self):
+        for payload, status in [({"message": "private response"}, 403), ({"ref": "bad"}, 200)]:
+            with self.subTest(status=status):
+                self.response(payload, status)
+                with self.assertRaises(UpstreamError) as caught:
+                    await history.openshift_branch_groups()
+                self.assertEqual(caught.exception.status, 503)
+                self.assertNotIn("private", caught.exception.message)
+
+    async def test_only_authorized_openshift_tenant_gets_public_branches(self):
+        gateway = MagicMock()
+        gateway.list_kube.side_effect = lambda *_: items([])
+        with patch.object(history, "openshift_branch_groups", AsyncMock(return_value=["openshift-4.22"])) as branches:
+            self.assertEqual(await history.tenant_groups(gateway, NS), [])
+            branches.assert_not_awaited()
+            self.assertEqual(await history.tenant_groups(gateway, "art-openshift-tenant"), ["openshift-4.22"])
+            gateway.list_kube.assert_called_with("art-openshift-tenant", "pipelines")
+            branches.assert_awaited_once()
+
+    async def test_denied_pipeline_read_does_not_discover_branches(self):
+        async def denied(*_):
+            raise UpstreamError(403, "Forbidden")
+            yield
+
+        gateway = MagicMock()
+        gateway.list_kube.side_effect = denied
+        with patch.object(history, "openshift_branch_groups", AsyncMock()) as branches:
+            with self.assertRaises(UpstreamError) as caught:
+                await history.tenant_groups(gateway, "art-openshift-tenant")
+            self.assertEqual(caught.exception.status, 403)
+            branches.assert_not_awaited()
+
+
 class HistoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_groups_come_only_from_viewer_readable_build_pipelines(self):
         gateway = MagicMock()
@@ -197,7 +288,61 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.gateway_patch.stop()
         self.namespaces.stop()
 
-    async def test_search_requires_namespace_and_viewer_authentication(self):
+    def configure_multiple_tenants(self):
+        other = "art-logging-tenant"
+        denied = "art-private-tenant"
+        self.namespaces.stop()
+        self.namespaces = patch.object(api, "NAMESPACES", (NS, other, denied))
+        self.namespaces.start()
+
+        async def pipelines(namespace, *_):
+            if namespace == denied:
+                raise UpstreamError(403, "Forbidden")
+            group = "logging-6.8" if namespace == other else "acm-5.0"
+            yield {
+                "metadata": {"name": "build-layered-products"},
+                "spec": {"params": [{"name": "group", "default": group}]},
+            }
+
+        self.gateway.list_kube.side_effect = pipelines
+        return other, denied
+
+    async def test_all_tenants_unions_only_groups_the_viewer_can_read(self):
+        self.configure_multiple_tenants()
+        response = await self.client.get('/api/build-history/groups')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json()['groups']), {'acm-5.0', 'logging-6.8'})
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+
+    async def test_selected_tenant_does_not_include_other_tenants_groups(self):
+        other, denied = self.configure_multiple_tenants()
+        response = await self.client.get(f'/api/build-history/groups?namespace={other}')
+        self.assertEqual(response.json()['groups'], ['logging-6.8'])
+        self.gateway.list_kube.assert_called_once_with(other, 'pipelines')
+        self.assertEqual((await self.client.get(f'/api/build-history/groups?namespace={denied}')).status_code, 403)
+
+    async def test_all_tenant_search_and_detail_use_verified_group_union(self):
+        self.configure_multiple_tenants()
+        with patch.object(history, 'search', new_callable=AsyncMock, return_value={'items': []}) as search:
+            response = await self.client.get('/api/build-history?group=logging-6.8')
+            self.assertEqual(response.status_code, 200)
+            filters, groups = search.call_args.args
+            self.assertEqual(filters.namespace, '')
+            self.assertEqual(set(groups), {'acm-5.0', 'logging-6.8'})
+        with patch.object(history, 'detail', new_callable=AsyncMock, return_value={'record_id': 'id'}) as detail:
+            self.assertEqual((await self.client.get('/api/build-history/image/id')).status_code, 200)
+            self.assertEqual(set(detail.call_args.args[0]), {'acm-5.0', 'logging-6.8'})
+        with patch.object(history, '_read', new_callable=AsyncMock) as read:
+            self.assertEqual((await self.client.get('/api/build-history?group=private-1.0')).status_code, 404)
+            read.assert_not_called()
+
+    async def test_all_tenant_discovery_does_not_hide_authentication_or_upstream_failures(self):
+        for status in [401, 503]:
+            self.gateway.list_kube.side_effect = UpstreamError(status, 'Unavailable')
+            response = await self.client.get('/api/build-history/groups')
+            self.assertEqual(response.status_code, status)
+
+    async def test_search_requires_a_group_and_viewer_authentication(self):
         self.assertEqual((await self.client.get('/api/build-history')).status_code, 422)
         self.assertEqual((await self.client.get('/api/build-history?namespace=foreign&group=acm-5.0')).status_code, 404)
         self.client.headers.clear()

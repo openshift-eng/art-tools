@@ -142,3 +142,15 @@ test('tabs receive broadcast fallback and storage notifications', () => {
   stop();
   assert.equal(closed, true);
 });
+
+test('ART membership changes reload resumed tabs even when impersonation is unavailable', async () => {
+  const browser = Object.assign(new EventTarget(), browserStub(), { document: Object.assign(new EventTarget(), { hidden: false }) });
+  let reloads = 0;
+  browser.location.reload = () => { reloads += 1; };
+  const previous = { ...session, canImpersonate: false, isArtMember: true };
+  const stop = watchImpersonation(async () => ({ ...previous, isArtMember: false }), () => previous, browser);
+  browser.dispatchEvent(new Event('focus'));
+  await new Promise(setImmediate);
+  assert.equal(reloads, 1);
+  stop();
+});

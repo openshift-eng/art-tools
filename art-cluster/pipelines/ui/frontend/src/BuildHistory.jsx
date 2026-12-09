@@ -18,6 +18,26 @@ export function formatTime(value, displayTimezone = 'local') {
   return `${day} · ${time}`;
 }
 
+export function formatRelativeTime(value, now = Date.now()) {
+  if (!value) return '';
+  const seconds = (new Date(value).getTime() - Number(now)) / 1000;
+  if (!Number.isFinite(seconds)) return '';
+  if (Math.abs(seconds) < 60) return 'just now';
+  for (const [unit, size] of [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]]) {
+    if (Math.abs(seconds) >= size) return new Intl.RelativeTimeFormat(undefined, { numeric: 'always' }).format(Math.trunc(seconds / size), unit);
+  }
+  return '';
+}
+
+export function BuildTime({ value, displayTimezone = 'local', now }) {
+  const date = new Date(value);
+  const valid = value && Number.isFinite(date.getTime());
+  const relative = formatRelativeTime(value, now);
+  return <time dateTime={valid ? value : undefined} title={valid ? date.toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long', ...(displayTimezone === 'UTC' ? { timeZone: 'UTC' } : {}) }) : undefined}>
+    {formatTime(value, displayTimezone)}{relative && <small className="muted history-relative-time">({relative})</small>}
+  </time>;
+}
+
 function TimezoneSwitch({ value, onChange }) {
   return <div className="history-timezone" role="group" aria-label="Display time zone">
     <button type="button" aria-pressed={value === 'local'} title="Show browser-local time" onClick={() => onChange('local')}>Local</button>
@@ -25,13 +45,15 @@ function TimezoneSwitch({ value, onChange }) {
   </div>;
 }
 
-export function defaults(search = '') {
+export function defaults(search = '', isArtMember = false) {
   const params = new URLSearchParams(search);
   const period = params.get('period');
   const assembly = params.get('assembly') ?? 'stream';
   return {
     name: params.get('name') || '', assembly, assemblyChoice: ['stream', 'test'].includes(assembly) ? assembly : 'other', group: params.get('group') || '',
-    outcome: params.getAll('outcome'),
+    outcome: params.getAll('outcome'), build_type: params.getAll('build_type'), nvr: params.get('nvr') || '',
+    hermetic: isArtMember && ['true', 'false', 'both'].includes(params.get('hermetic')) ? params.get('hermetic') : 'true',
+    ...Object.fromEntries(['image_sha_tag', 'source_repo', 'commitish', 'art_job_url'].map((key) => [key, isArtMember ? params.get(key) || '' : ''])),
     period: ['24h', '7d', '30d', 'custom'].includes(period) ? period : params.has('after') || params.has('before') ? 'custom' : '7d',
     after: params.get('after')?.slice(0, 16) || dateInput(new Date(Date.now() - 7 * 86400000)),
     before: params.get('before')?.slice(0, 16) || dateInput(new Date()),
@@ -43,14 +65,14 @@ export function fetchForm(form, now = new Date()) {
   return days ? { ...form, after: dateInput(new Date(now.getTime() - days * 86400000)), before: dateInput(now) } : form;
 }
 
-export function searchForm(search, groups) {
-  const form = defaults(search);
+export function searchForm(search, groups, isArtMember = false) {
+  const form = defaults(search, isArtMember);
   return { ...form, group: form.group || groups[0] || '' };
 }
 
-export function formParams(form) {
-  const params = new URLSearchParams({ engine: 'konflux', hermetic: 'true' });
-  for (const key of ['group', 'name', 'assembly', 'outcome', 'after', 'before', 'period']) {
+export function formParams(form, isArtMember = false) {
+  const params = new URLSearchParams({ engine: 'konflux', hermetic: isArtMember ? form.hermetic || 'true' : 'true' });
+  for (const key of ['group', 'name', 'assembly', 'outcome', 'nvr', 'build_type', 'after', 'before', 'period', ...(isArtMember ? ['image_sha_tag', 'source_repo', 'commitish', 'art_job_url'] : [])]) {
     const value = form[key];
     if (Array.isArray(value)) value.forEach((item) => params.append(key, item));
     else if (value) params.set(key, ['after', 'before'].includes(key) ? `${value}:00Z` : value);
@@ -137,14 +159,19 @@ function BuildDetail({ namespace, view, request, displayTimezone, onTimezoneChan
   </>;
 }
 
-export default function BuildHistory({ namespace, view, request }) {
+export default function BuildHistory({ namespace, view, request, isArtMember = false }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 60000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [displayTimezone, setDisplayTimezone] = useState(() => {
     try { return window.localStorage.getItem('art-build-history-timezone') === 'UTC' ? 'UTC' : 'local'; } catch { return 'local'; }
   });
   useEffect(() => {
     try { window.localStorage.setItem('art-build-history-timezone', displayTimezone); } catch { /* Browser storage may be unavailable. */ }
   }, [displayTimezone]);
-  const [form, setForm] = useState(() => defaults(view.historySearch));
+  const [form, setForm] = useState(() => defaults(view.historySearch, isArtMember));
   const [groups, setGroups] = useState([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -158,10 +185,9 @@ export default function BuildHistory({ namespace, view, request }) {
   const refresh = useRef(0);
   const [revision, setRevision] = useState(0);
   useEffect(() => {
-    if (!namespace) return;
     const controller = new AbortController();
     setGroupError(''); setGroupsLoading(true);
-    request(`/api/build-history/groups?namespace=${encodeURIComponent(namespace)}`, { signal: controller.signal })
+    request(`/api/build-history/groups${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`, { signal: controller.signal })
       .then((data) => { if (controller.signal.aborted) return; setGroups(data.groups); setForm((current) => ({ ...current, group: data.groups.includes(current.group) ? current.group : data.groups[0] || '' })); }).catch((cause) => { if (!controller.signal.aborted) setGroupError(cause.message); })
       .finally(() => { if (!controller.signal.aborted) setGroupsLoading(false); });
     return () => controller.abort();
@@ -171,29 +197,30 @@ export default function BuildHistory({ namespace, view, request }) {
       setLoading(false); setError(''); setResult(null); setLocalFilter(null); setPage(0);
       return;
     }
-    if (!namespace || view.recordId || groupsLoading || !groups.length) return;
+    if (view.recordId || groupsLoading || !groups.length) return;
     const controller = new AbortController();
     setLoading(true); setError(''); setLocalFilter(null); setPage(0); setResult(null);
-    const nextForm = searchForm(view.historySearch, groups);
+    const nextForm = searchForm(view.historySearch, groups, isArtMember);
     if (!groups.includes(nextForm.group)) {
       setLoading(false); setError('Build group is not configured for this tenant');
       return () => controller.abort();
     }
     setForm(nextForm);
-    const params = formParams(nextForm);
+    const params = formParams(nextForm, isArtMember);
     params.delete('period');
     params.set('namespace', namespace);
     request(`/api/build-history?${params}`, { signal: controller.signal })
       .then((data) => { if (!controller.signal.aborted) setResult(data); }).catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [namespace, view.historySearch, view.recordId, request, revision, groups, groupsLoading]);
+  }, [namespace, view.historySearch, view.recordId, request, revision, groups, groupsLoading, isArtMember]);
   const rows = useMemo(() => {
     const items = (result?.items || []).filter((build) => !localFilter || matchesBuild(build, localFilter));
     const value = (build) => sort.key === 'start_time' ? build.end_time || build.start_time || '' : String(build[sort.key] ?? '');
     return items.sort((left, right) => value(left).localeCompare(value(right), undefined, { numeric: true }) * (sort.descending ? -1 : 1));
   }, [result, localFilter, sort]);
   const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
+  const toggleType = (value) => update('build_type', form.build_type.includes(value) ? form.build_type.filter((item) => item !== value) : [...form.build_type, value]);
   const toggleOutcome = (value) => update('outcome', form.outcome.includes(value) ? form.outcome.filter((item) => item !== value) : [...form.outcome, value]);
   const timeRange = (period) => {
     setForm((current) => fetchForm({ ...current, period }));
@@ -202,38 +229,37 @@ export default function BuildHistory({ namespace, view, request }) {
     event.preventDefault();
     const nextForm = fetchForm(form);
     setForm(nextForm);
-    const historySearch = formParams(nextForm).toString();
+    const historySearch = formParams(nextForm, isArtMember).toString();
     if (view.historySearch === historySearch) { refresh.current += 1; setRevision(refresh.current); }
     else window.location.hash = viewHref({ kind: 'build-history', filterNamespace: namespace, historySearch });
   };
-  if (!namespace) return <><div className="page-heading"><div><div className="eyebrow">Build explorer</div><Title headingLevel="h1" size="2xl">BuildHistory</Title></div></div><div className="empty">Select a tenant above to explore its product’s builds.</div></>;
   if (view.recordId) return <BuildDetail namespace={namespace} view={view} request={request} displayTimezone={displayTimezone} onTimezoneChange={setDisplayTimezone} />;
   return <>
-    <div className="page-heading"><div><div className="eyebrow">{namespace}</div><Title headingLevel="h1" size="2xl">BuildHistory</Title><p>Search builds, trace sources, and inspect pipeline results for this product.</p></div><span className="count">{rows.length} results{localFilter && ` / ${result?.items.length || 0} fetched`}</span></div>
+    <div className="page-heading"><div><div className="eyebrow">{namespace || 'All accessible tenants'}</div><Title headingLevel="h1" size="2xl">BuildHistory</Title><p>Search builds, trace sources, and inspect pipeline results {namespace ? 'for this product' : 'across your accessible tenants'}.</p></div><span className="count">{rows.length} results{localFilter && ` / ${result?.items.length || 0} fetched`}</span></div>
     <p className="history-availability" role="note">For builds before Dec 7, 2026, use <ExternalLink href="https://art-build-history-art-build-history.apps.artc2023.pc3z.p1.openshiftapps.com/">ART Build History</ExternalLink>.</p>
     {groupError && <Alert variant="danger" title={groupError} className="notice" />}
     {error && <Alert variant="danger" title={error} className="notice" />}
     <div className="history-workspace">
-      <HistoryFilters form={form} groups={groups} groupsLoading={groupsLoading} loading={loading} hasResults={Boolean(result)}
+      <HistoryFilters isArtMember={isArtMember} onToggleType={toggleType} form={form} groups={groups} groupsLoading={groupsLoading} loading={loading} hasResults={Boolean(result)}
         onUpdate={update} onAssemblyChoice={(choice) => setForm((current) => ({ ...current, assemblyChoice: choice, assembly: choice === 'other' ? '' : choice }))} onToggleOutcome={toggleOutcome} onTimeRange={timeRange} onSubmit={submit}
-        onFilter={() => { setLocalFilter(formParams(form)); setPage(0); }}
-        onReset={() => { setForm((current) => ({ ...defaults(), group: current.group })); setLocalFilter(null); setPage(0); }} />
+        onFilter={() => { setLocalFilter(formParams(form, isArtMember)); setPage(0); }}
+        onReset={() => { setForm((current) => ({ ...defaults('', isArtMember), group: current.group })); setLocalFilter(null); setPage(0); }} />
       <section className="history-results" aria-label="Build results" aria-busy={loading}>
         <div className="toolbar"><span className="count" role="status">{loading ? 'Fetching build records…' : result ? `${rows.length} matching builds` : 'Choose filters, then fetch builds'}</span><div className="history-actions">
           {localFilter && <Button variant="link" onClick={() => { setLocalFilter(null); setPage(0); }}>Clear view filter</Button>}
-          <Button variant="secondary" className="history-download" isDisabled={!result || loading} onClick={() => downloadJson(rows, `${namespace}-build-history.json`)}>Download results</Button>
+          <Button variant="secondary" className="history-download" isDisabled={!result || loading} onClick={() => downloadJson(rows, `${namespace || 'accessible-tenants'}-build-history.json`)}>Download results</Button>
           <details className="history-columns"><summary>Columns</summary><div>{columns.map(([key, label]) => <label className="history-check" key={key}><input type="checkbox" checked={visible.includes(key)} onChange={() => setVisible((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key])} />{label}</label>)}</div></details>
         </div></div>
         {result?.truncated && <Alert variant="warning" isInline className="notice" title={`Showing the newest ${result.limit} builds. Narrow your filters to see more specific results.`} />}
         {localFilter && <Alert variant="info" isInline className="notice" title="Filtering fetched results only. Fetch builds to search outside this snapshot." />}
         {loading ? <div className="loading"><Spinner aria-label="Fetching build records" /></div> : !result ? <div className="empty"><h2>Explore your build history</h2><p>{groupsLoading ? 'Loading product groups…' : groupError ? 'Enabled groups could not be loaded. Reload to retry.' : !groups.length ? 'No build groups are configured for this tenant.' : 'Choose filters and select Fetch builds to search this product’s build history.'}</p></div> : !rows.length ? <div className="empty">No matching builds. Adjust your filters or date range.</div> : <>
-          <div className="table-wrap"><table className="data-table history-table"><thead><tr>{columns.filter(([key]) => visible.includes(key)).map(([key, label]) => <th key={key} title={key === 'start_time' ? displayTimezone === 'UTC' ? 'Times are shown in UTC.' : "Times are shown in your browser's local timezone." : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>{['stages', 'links'].includes(key) ? label : <div className={key === 'start_time' ? 'history-time-header' : undefined}><button onClick={() => { setSort({ key, descending: sort.key === key ? !sort.descending : false }); setPage(0); }}>{label}{sort.key === key && (sort.descending ? ' ↓' : ' ↑')}</button>{key === 'start_time' && <TimezoneSwitch value={displayTimezone} onChange={setDisplayTimezone} />}</div>}</th>)}</tr></thead><tbody>{rows.slice(page * 50, (page + 1) * 50).map((build) => {
+          <div className="table-wrap history-table-scroll" role="region" aria-label="Scrollable build history" tabIndex={0}><table className="data-table history-table"><thead><tr>{columns.filter(([key]) => visible.includes(key)).map(([key, label]) => <th key={key} title={key === 'start_time' ? displayTimezone === 'UTC' ? 'Times are shown in UTC.' : "Times are shown in your browser's local timezone." : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>{['stages', 'links'].includes(key) ? label : <div className={key === 'start_time' ? 'history-time-header' : undefined}><button onClick={() => { setSort({ key, descending: sort.key === key ? !sort.descending : false }); setPage(0); }}>{label}{sort.key === key && (sort.descending ? ' ↓' : ' ↑')}</button>{key === 'start_time' && <TimezoneSwitch value={displayTimezone} onChange={setDisplayTimezone} />}</div>}</th>)}</tr></thead><tbody>{rows.slice(page * 50, (page + 1) * 50).map((build) => {
             const detailView = { kind: 'build-history', filterNamespace: namespace, historySearch: view.historySearch, recordId: build.record_id, buildType: build.type };
             const href = viewHref(detailView);
             const cells = {
               name: <a href={href}>{build.name}</a>, outcome: <Label color={color(build.outcome)}>{build.outcome}</Label>, type: build.type === 'fbc' ? 'FBC' : build.type,
               nvr: <a className="history-nvr" href={href}>{build.nvr}</a>, source_repo: <ExternalLink href={safeUrl(build.source_repo) && build.commitish ? `${build.source_repo.replace(/\/$/, '').replace(/\.git$/, '')}/commit/${encodeURIComponent(build.commitish)}` : build.source_repo}>{build.source_repo?.replace('https://github.com/', '').replace(/\.git$/, '') || '—'}{build.commitish && <small className="muted">{build.commitish.slice(0, 8)}</small>}</ExternalLink>,
-              assembly: build.assembly, group: build.group, start_time: <time dateTime={build.end_time || build.start_time} title={build.end_time || build.start_time ? new Date(build.end_time || build.start_time).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long', ...(displayTimezone === 'UTC' ? { timeZone: 'UTC' } : {}) }) : undefined}>{formatTime(build.end_time || build.start_time, displayTimezone)}</time>, stages: <BuildStages build={build} />,
+              assembly: build.assembly, group: build.group, start_time: <BuildTime value={build.end_time || build.start_time} displayTimezone={displayTimezone} now={now} />, stages: <BuildStages build={build} />,
               links: safeUrl(build.art_job_url) ? <ExternalLink href={build.art_job_url}>Logs</ExternalLink> : '—',
             };
             return <tr key={`${build.type}/${build.record_id}`}>{columns.filter(([key]) => visible.includes(key)).map(([key]) => <td key={key}>{cells[key] || '—'}</td>)}</tr>;
