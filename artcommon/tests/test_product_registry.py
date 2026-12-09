@@ -25,6 +25,7 @@ class TestProductCatalog(unittest.TestCase):
             "external-secrets-operator": "external-secrets",
             "openshift-logging": "logging",
             "multicluster-engine": "mce",
+            "multicluster-globalhub": "glo",
             "mirror_gui": "mirror-gui",
             "rhmtc": "mtc",
             "openshift-update-service": "osus",

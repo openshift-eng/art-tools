@@ -20,6 +20,7 @@ class TestProductId(unittest.TestCase):
             "external-secrets-operator": ProductId.EXTERNAL_SECRETS,
             "kueue": ProductId.KUEUE,
             "multicluster-engine": ProductId.MCE,
+            "multicluster-globalhub": ProductId.GLO,
             "openshift-logging": ProductId.LOGGING,
             "mta": ProductId.MTA,
             "microshift": ProductId.MICROSHIFT,
