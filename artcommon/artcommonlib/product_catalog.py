@@ -337,7 +337,10 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             image_policy="rhtap-releng-tenant/registry-art-rhosdt-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
-        fbc_stage_release_plans={(0, 158): "rhosdt-advisory-stage-auto-0-158"},
+        fbc_stage_release_plans={
+            (0, 158): "rhosdt-advisory-stage-auto-0-158",
+            (0, 163): "rhosdt-advisory-stage-auto-0-163",
+        },
         cpe_product_name="openshift_distributed_tracing",
     ),
     ProductConfig(
