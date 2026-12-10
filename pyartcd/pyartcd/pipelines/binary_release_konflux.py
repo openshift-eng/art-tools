@@ -16,7 +16,7 @@ import click
 import yaml as stdlib_yaml
 from artcommonlib import exectools
 from artcommonlib.build_visibility import is_nvr_embargoed
-from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY, SHIPMENT_DATA_URL_TEMPLATE
 from artcommonlib.github_auth import build_git_auth_env
 from artcommonlib.gitlab import GitLabClient
 from artcommonlib.model import ListModel
@@ -823,6 +823,7 @@ class BinaryReleaseKonfluxPipeline:
             self.verify_aggregate_parents(dockerfile.read_text(), parents)
             build = base + [
                 "beta:binaries:konflux:build",
+                f"--build-priority={KONFLUX_RELEASE_BUILD_PRIORITY}",
                 f"--image-repo={image_repo}",
                 f"--konflux-namespace={resolve_konflux_namespace_by_product(self.product)}",
             ]

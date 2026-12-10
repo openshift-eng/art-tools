@@ -77,7 +77,7 @@ Lower numbers have higher priority. Normal workflows use these tiers:
 | Priority | Workload |
 | --- | --- |
 | 1 | Explicit emergency override only |
-| 2 | Bundles and FBCs required by release preparation |
+| 2 | Release preparation bundles, FBCs, and binary aggregation builds |
 | 3-6 | Images, including Golang and layered products |
 | 7 | Other bundles and FBCs, including stream/test and stage catalog merges |
 
@@ -88,5 +88,12 @@ OCP target in a multi-target build. Priority follows the caller's intent, not
 the assembly name. Reused completed builds are not rebuilt just to change
 priority. Already submitted PipelineRuns keep their priority.
 
-`release-from-fbc --test --create-mr --refresh-fbcs` creates test-only catalogs
-and requests background priority 7, even when using a release assembly.
+All release preparation paths request priority 2, including
+`release-from-fbc --test --create-mr --refresh-fbcs`. Test mode changes shipment
+handling, not the priority of artifacts built by a release preparation job.
+Background stream/test bundle and FBC jobs remain at priority 7.
+
+`binary-release-konflux --aggregate` explicitly requests priority 2 for its
+binary transport image, including `--build-only` invocations. Binary builds
+can explicitly select the release tier; regular image builds still bound 2
+to 3. Automatic binary builds continue to use the normal image priority rules.

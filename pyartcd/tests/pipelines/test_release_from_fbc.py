@@ -205,7 +205,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                 self.assertEqual(pipeline._fbc_related_nvrs_by_pullspec, {pipeline.fbc_pullspecs[0]: result})
         mock_load.assert_awaited_once()
 
-    @parameterized.expand([(False, '2'), (True, '7')])
+    @parameterized.expand([(False, '2'), (True, '2')])
     @patch.dict(
         os.environ,
         {'DOOZER_DATA_PATH': 'https://github.com/test/custom-build-data', 'DOOZER_DATA_GITREF': 'custom-policy'},

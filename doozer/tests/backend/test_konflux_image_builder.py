@@ -331,9 +331,10 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         metadata.is_golang_builder.assert_called_once_with()
 
-    async def _assert_build_validates_slsa(self, group_name, variant, expected_priority="5"):
+    async def _assert_build_validates_slsa(self, group_name, variant, expected_priority="5", kind="image"):
         self.builder._config.group_name = group_name
         metadata = self._metadata()
+        metadata.kind = kind
         metadata.runtime.variant = variant
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -390,10 +391,15 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_start.await_args.kwargs["build_priority"], expected_priority)
 
     async def test_build_bounds_explicit_priority_except_emergencies(self):
-        for requested, expected in (("1", "1"), ("2", "3"), ("10", "6")):
+        for requested, expected in (("1", "1"), ("2", "3"), ("02", "3"), ("10", "6")):
             with self.subTest(requested=requested):
                 self.builder._config.build_priority = requested
                 await self._assert_build_validates_slsa("openshift-4.20", BuildVariant.OCP, expected)
+
+    @parameterized.expand([("2",), ("02",)])
+    async def test_binary_release_priority_is_not_clamped_into_the_image_tier(self, priority):
+        self.builder._config.build_priority = priority
+        await self._assert_build_validates_slsa("oc-mirror-2.0", BuildVariant.OCP, expected_priority="2", kind="binary")
 
     async def test_build_uses_definitive_pullspec_for_attestation_validation(self):
         await self._assert_build_validates_slsa("openshift-4.17", BuildVariant.OCP)

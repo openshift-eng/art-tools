@@ -17,6 +17,7 @@ from doozerlib.cli import cli
 from doozerlib.cli.__main__ import main  # noqa: F401
 from doozerlib.cli.images_konflux import KonfluxBuildCli, KonfluxRebaseCli
 from doozerlib.image import ImageMetadata
+from parameterized import parameterized
 
 from conftest import subprocess_calls_legit
 
@@ -219,6 +220,7 @@ class TestKindAwareClis(unittest.IsolatedAsyncioTestCase):
                 build_args=("RELEASE_VERSION",),
             )
 
+    @parameterized.expand([("auto",), ("2",), ("02",)])
     @patch(
         "doozerlib.cli.images_konflux.load_build_priority_policy",
         new_callable=AsyncMock,
@@ -226,7 +228,7 @@ class TestKindAwareClis(unittest.IsolatedAsyncioTestCase):
     )
     @patch("doozerlib.cli.images_konflux.trace.get_current_span")
     @patch("doozerlib.cli.images_konflux.KonfluxImageBuilder")
-    async def test_build_loads_only_binaries(self, builder_cls, _, __):
+    async def test_build_loads_only_binaries(self, priority, builder_cls, _, __):
         meta = MagicMock(distgit_key="openshift-install", kind="binary")
         meta.should_trigger_base_image_release.return_value = False
         meta.config.konflux.get.return_value = None
@@ -253,7 +255,7 @@ class TestKindAwareClis(unittest.IsolatedAsyncioTestCase):
             skip_checks=False,
             dry_run=True,
             plr_template=None,
-            build_priority="auto",
+            build_priority=priority,
             build_args=("RELEASE_VERSION=4.22.18",),
             kind="binary",
         ).run()
@@ -261,6 +263,8 @@ class TestKindAwareClis(unittest.IsolatedAsyncioTestCase):
         runtime.ordered_image_metas.assert_not_called()
         self.assertIs(builder.build.await_args.args[0], meta)
         self.assertEqual(builder_cls.call_args.kwargs["config"].build_args, {"RELEASE_VERSION": "4.22.18"})
+
+        self.assertEqual(builder_cls.call_args.kwargs["config"].build_priority, priority)
 
 
 class TestBinariesCommands(unittest.TestCase):
