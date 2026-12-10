@@ -85,6 +85,8 @@ async def read_tenant(client, namespace):
                     raise ValueError("TaskRun identity is missing")
                 records[uid] = task
             continuation = data.get("metadata", {}).get("continue", "")
+            if not isinstance(continuation, str):
+                raise UpstreamError(502, "Konflux returned an invalid worker continuation token")
             if not continuation:
                 break
             if continuation in seen:

@@ -185,6 +185,8 @@ async def read_tenant(namespace, now):
                 if build:
                     builds[build["uid"]] = build
             continuation = data.get("metadata", {}).get("continue", "")
+            if not isinstance(continuation, str):
+                raise ValueError("Invalid PipelineRun continuation token")
             if not continuation:
                 break
             if continuation in seen:
@@ -267,6 +269,8 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
             if art_namespace not in TENANTS:
                 return {**row, "available": False, "error": "No Konflux tenant mapping is configured"}
 
+            if loop.time() >= deadline:
+                return {**row, "available": False, "error": timeout_error}
             authorized.add(art_namespace)
 
             async def builds():

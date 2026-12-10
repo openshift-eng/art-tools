@@ -465,6 +465,34 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cleaned), 4)
         self.assertTrue(all("deadline" in row["error"] for row in result["tenants"] if not row["available"]))
 
+    async def test_authorization_finishing_after_cutoff_never_dispatches_service_reads(self):
+        for worker_usage in (False, True):
+            loop = asyncio.get_running_loop()
+            clock = [loop.time()]
+            deadline = clock[0] + 0.01
+
+            async def access(*_args, **_kwargs):
+                clock[0] = deadline + 0.01
+                return {}
+
+            with (
+                self.subTest(workers=worker_usage),
+                patch.object(loop, "time", side_effect=lambda: clock[0]),
+                patch.object(activity, "read_tenant", new_callable=AsyncMock) as read,
+                patch.object(activity, "gather_owned", new_callable=AsyncMock) as paired,
+                patch.object(activity, "konflux_client") as credentials,
+            ):
+                result = await activity.snapshot(
+                    MagicMock(kube_json=AsyncMock(side_effect=access)),
+                    ["art-acm-tenant"],
+                    include_worker_usage=worker_usage,
+                    deadline=deadline,
+                )
+            read.assert_not_awaited()
+            paired.assert_not_awaited()
+            credentials.assert_not_called()
+            self.assertEqual(result["coverage"], {"configured": 1, "available": 0, "complete": False})
+
     async def test_missing_mapping_is_an_explicit_unavailable_tenant(self):
         with patch.object(activity, "read_tenant", new_callable=AsyncMock) as read:
             result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), ["art-new-tenant"])
@@ -515,7 +543,13 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cleaned.is_set())
 
     async def test_malformed_and_missing_pipeline_pages_are_rejected_without_partial_counts(self):
-        for page in ({}, [], {"items": None}, {"items": [], "metadata": None}):
+        for page in (
+            {},
+            [],
+            {"items": None},
+            {"items": [], "metadata": None},
+            *({"items": [], "metadata": {"continue": token}} for token in (False, None, 0, [], {})),
+        ):
             with self.subTest(page=page), self.assertRaises(ValueError):
                 await self.read([{"items": [run("first")], "metadata": {"continue": "next"}}, page])
         result, _ = await self.read([{"items": []}])
@@ -790,24 +824,26 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("secret", response.json()["detail"])
 
     async def test_request_budget_includes_gateway_setup_and_membership_check(self):
-        remaining = []
+        loop = asyncio.get_running_loop()
+        started = float(int(loop.time()))
+        clock = [started]
+        received = []
 
         async def membership(*_args, **_kwargs):
-            await asyncio.sleep(0.01)
+            clock[0] += 35
             return {"groups": ["art-members"]}
 
         @asynccontextmanager
         async def gateway(_request):
-            await asyncio.sleep(0.01)
+            clock[0] += 25
             yield MagicMock(kube_json=AsyncMock(side_effect=membership))
 
         async def snapshot(*_args, deadline, **_kwargs):
-            remaining.append(deadline - asyncio.get_running_loop().time())
+            received.append((deadline, deadline - loop.time()))
             return {"tenants": []}
 
         with (
-            patch.object(activity, "SNAPSHOT_TIMEOUT", 1),
-            patch.object(activity, "SNAPSHOT_CLEANUP_RESERVE", 0.1),
+            patch.object(loop, "time", side_effect=lambda: clock[0]),
             patch.object(api, "request_gateway", gateway),
             patch.object(activity, "snapshot", new=AsyncMock(side_effect=snapshot)),
             patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
@@ -815,8 +851,28 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
                 response = await client.get("/api/konflux-activity?worker_usage=true")
         self.assertEqual(response.status_code, 200)
-        self.assertGreater(remaining[0], 0)
-        self.assertLess(remaining[0], 0.89)
+        self.assertEqual(received, [(started + 95, 35)])
+
+    async def test_malformed_membership_replies_fail_closed_before_service_reads(self):
+        for user in (None, [], {"groups": None}, {"groups": "art-members"}, {"groups": ["art-members", None]}):
+
+            @asynccontextmanager
+            async def gateway(_request):
+                yield MagicMock(kube_json=AsyncMock(return_value=user))
+
+            with (
+                self.subTest(user=user),
+                patch.object(api, "request_gateway", gateway),
+                patch.object(activity, "snapshot", new_callable=AsyncMock) as snapshot,
+                patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app), base_url="https://test"
+                ) as client:
+                    response = await client.get("/api/konflux-activity?worker_usage=true")
+                self.assertEqual(response.status_code, 502)
+                self.assertEqual(response.json()["detail"], "ART membership could not be verified")
+                snapshot.assert_not_awaited()
 
     async def test_stalled_gateway_setup_is_bounded_without_starting_snapshot(self):
         cleaned = asyncio.Event()

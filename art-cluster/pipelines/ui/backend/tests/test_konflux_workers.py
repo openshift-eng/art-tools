@@ -107,6 +107,10 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             {"metadata": {"resourceVersion": "snapshot"}},
             {"items": None, "metadata": {"resourceVersion": "snapshot"}},
             [],
+            *(
+                {"items": [], "metadata": {"resourceVersion": "snapshot", "continue": token}}
+                for token in (False, None, 0, [], {})
+            ),
         ):
             client = MagicMock(
                 get=AsyncMock(side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=malformed)])
@@ -115,11 +119,19 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
                 await workers.read_tenant(client, "art-acm-tenant")
         empty = {"items": [], "metadata": {"resourceVersion": "snapshot"}}
         client = MagicMock(
-            get=AsyncMock(side_effect=[httpx.Response(200, json=empty), httpx.Response(200, json=empty)])
+            get=AsyncMock(
+                side_effect=[
+                    httpx.Response(200, json=first),
+                    httpx.Response(200, json=empty),
+                    httpx.Response(200, json=empty),
+                ]
+            )
         )
         result = await workers.read_tenant(client, "art-acm-tenant")
         self.assertTrue(result["available"])
-        self.assertEqual(result["byPlatform"], [])
+        self.assertEqual(
+            result["byPlatform"], [{"platform": "linux/ppc64le", "local": False, "assigned": 1, "waiting": 0}]
+        )
 
 
 class SummaryTests(unittest.TestCase):

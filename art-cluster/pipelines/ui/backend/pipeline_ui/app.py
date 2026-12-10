@@ -1048,7 +1048,10 @@ async def konflux_activity_snapshot(
                 if worker_usage:
                     if not worker_scope:
                         user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
-                        if "art-members" not in user.get("groups", []):
+                        groups = user.get("groups") if isinstance(user, dict) else None
+                        if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+                            raise UpstreamError(502, "ART membership could not be verified")
+                        if "art-members" not in groups:
                             raise HTTPException(
                                 status_code=403,
                                 detail="Shared ART worker usage is available only to ART members",
