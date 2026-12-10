@@ -535,7 +535,7 @@ class TestDetectEmbargoedBuilds(IsolatedAsyncioTestCase):
 
         with (
             patch.object(self.pipeline, 'load_state_yaml', return_value=mock_state),
-            patch('pyartcd.pipelines.okd.jenkins') as mock_jenkins,
+            patch('pyartcd.pipelines.okd.util') as mock_util,
         ):
             # when
             await self.pipeline.detect_embargoed_builds()
@@ -544,9 +544,9 @@ class TestDetectEmbargoedBuilds(IsolatedAsyncioTestCase):
             self.assertEqual(len(self.pipeline.embargoed_builds), 1)
             self.assertEqual(self.pipeline.embargoed_builds[0]['name'], 'installer')
 
-            # Jenkins should be updated with warning
-            mock_jenkins.update_description.assert_called_once()
-            call_args = mock_jenkins.update_description.call_args[0][0]
+            # Run description should be updated with warning
+            mock_util.update_run_description.assert_called_once()
+            call_args = mock_util.update_run_description.call_args[0][0]
             self.assertIn('EMBARGOED', call_args)
             self.assertIn('installer', call_args)
 
@@ -606,7 +606,7 @@ class TestDetectEmbargoedBuilds(IsolatedAsyncioTestCase):
 
         with (
             patch.object(self.pipeline, 'load_state_yaml', return_value=mock_state),
-            patch('pyartcd.pipelines.okd.jenkins') as mock_jenkins,
+            patch('pyartcd.pipelines.okd.util') as mock_util,
         ):
             # when
             await self.pipeline.detect_embargoed_builds()
@@ -616,7 +616,7 @@ class TestDetectEmbargoedBuilds(IsolatedAsyncioTestCase):
             embargoed_names = {img['name'] for img in self.pipeline.embargoed_builds}
             self.assertEqual(embargoed_names, {'image1', 'image2'})
 
-            mock_jenkins.update_description.assert_called_once()
+            mock_util.update_run_description.assert_called_once()
 
     async def test_detect_embargoed_builds_skips_failed_images(self):
         """
@@ -750,7 +750,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
             patch.object(
                 pipeline, '_get_arch_pullspec', new_callable=AsyncMock, return_value='quay.io/okd/cli@sha256:arm64'
             ),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             # when / then — should not raise FileNotFoundError
             await pipeline.update_imagestreams()
@@ -775,7 +775,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
         with (
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock) as mock_tag,
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, return_value=arm64_pullspec),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             # when — should resolve the fork directory, not hardcoded 'ocp-build-data'
             await pipeline.update_imagestreams()
@@ -803,7 +803,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
         with (
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock) as mock_tag,
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, return_value=arm64_pullspec),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             # when / then — should not raise
             await pipeline.update_imagestreams()
@@ -837,7 +837,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
         with (
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock) as mock_tag,
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, side_effect=arch_pullspec_side_effect),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             await pipeline.update_imagestreams()
 
@@ -879,7 +879,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock) as mock_tag,
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, side_effect=arch_pullspec_side_effect),
             patch.object(pipeline, '_get_current_pod_pullspec', new_callable=AsyncMock, return_value=None),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             await pipeline.update_imagestreams()
 
@@ -924,7 +924,7 @@ class TestUpdateImagestreamsDataPath(IsolatedAsyncioTestCase):
                 new_callable=AsyncMock,
                 return_value=pod_placeholder_pullspec,
             ) as mock_get_current_tag,
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             await pipeline.update_imagestreams()
 
@@ -1124,7 +1124,7 @@ class TestArchSuffixedNamespace(IsolatedAsyncioTestCase):
         with (
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock) as mock_tag,
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, return_value=arm64_pullspec),
-            patch('pyartcd.pipelines.okd.jenkins'),
+            patch('pyartcd.pipelines.okd.util'),
         ):
             await pipeline.update_imagestreams()
 
@@ -1174,12 +1174,12 @@ class TestArchSuffixedNamespace(IsolatedAsyncioTestCase):
             patch.object(pipeline, '_tag_image_to_stream', new_callable=AsyncMock),
             patch.object(pipeline, '_get_arch_pullspec', new_callable=AsyncMock, side_effect=arch_pullspec_side_effect),
             patch.object(pipeline, '_get_current_pod_pullspec', new_callable=AsyncMock, return_value=None),
-            patch('pyartcd.pipelines.okd.jenkins') as mock_jenkins,
+            patch('pyartcd.pipelines.okd.util') as mock_util,
         ):
             await pipeline.update_imagestreams()
 
-            # Jenkins description should only mention the primary imagestream
-            desc_calls = mock_jenkins.update_description.call_args_list
+            # Run description should only mention the primary imagestream
+            desc_calls = mock_util.update_run_description.call_args_list
             success_calls = [c for c in desc_calls if 'Updated' in str(c)]
             self.assertEqual(len(success_calls), 1)
             success_msg = success_calls[0][0][0]
@@ -1340,3 +1340,119 @@ class TestRebaseFailCounters(IsolatedAsyncioTestCase):
         mock_reset.assert_not_awaited()
         mock_incr.assert_not_awaited()
         self.pipeline.logger.warning.assert_called_once()
+
+
+class TestOkdTekton(TestKonfluxOkdPipeline):
+    def make_pipeline(self):
+        return KonfluxOkdPipeline(
+            runtime=self.mock_runtime,
+            image_build_strategy='only',
+            image_list='cli',
+            assembly='test',
+            data_path='https://github.com/openshift-eng/ocp-build-data',
+            data_gitref='',
+            version='5.2',
+            ignore_locks=False,
+            plr_template='',
+            lock_identifier='test-lock',
+            build_priority='auto',
+            imagestream_namespace='origin',
+            ci_kubeconfig='/credentials/app-ci',
+        )
+
+    async def test_tekton_initialization_does_not_use_jenkins(self):
+        pipeline = self.make_pipeline()
+        with (
+            patch.dict('os.environ', {'TASKRUN_NAME': 'task', 'TEKTON_PIPELINERUN_NAME': 'okd-123'}),
+            patch.object(pipeline, 'init_build_plan', new_callable=AsyncMock),
+            patch('pyartcd.pipelines.okd.jenkins') as jenkins,
+        ):
+            await pipeline.initialize()
+        jenkins.init_jenkins.assert_not_called()
+        jenkins.update_title.assert_not_called()
+
+    async def test_ci_credentials_only_apply_to_imagestream_commands(self):
+        pipeline = self.make_pipeline()
+        with (
+            patch('pyartcd.pipelines.okd.exectools.cmd_assert_async', new_callable=AsyncMock) as tag,
+            patch(
+                'pyartcd.pipelines.okd.exectools.cmd_gather_async',
+                new_callable=AsyncMock,
+                return_value=(0, 'quay.io/pod@sha256:abc', ''),
+            ) as get,
+        ):
+            await pipeline._tag_image_to_stream('quay.io/cli@sha256:abc', 'origin/scos-5.2-art:cli', {})
+            self.assertEqual(
+                await pipeline._get_current_pod_pullspec('origin-arm64', 'scos-5.2-art-arm64'), 'quay.io/pod@sha256:abc'
+            )
+        self.assertEqual(tag.call_args.args[0][:4], ['oc', '--kubeconfig', '/credentials/app-ci', 'tag'])
+        self.assertEqual(get.call_args.args[0][:4], ['oc', '--kubeconfig', '/credentials/app-ci', 'get'])
+        self.assertFalse(any('kubeconfig' in arg for arg in pipeline._doozer_base_command))
+        pipeline.ci_kubeconfig = None
+        self.assertEqual(pipeline._ci_oc_command(), ['oc'])
+
+    async def test_build_uses_pipelinerun_lock_owner(self):
+        import inspect
+
+        from pyartcd.pipelines.okd import okd
+
+        owner = 'k8s/ns/art-openshift-tenant/tekton.dev~v1~PipelineRun/okd-123'
+
+        async def run_locked(**kwargs):
+            await kwargs['coro']
+
+        with (
+            patch.dict(
+                'os.environ',
+                {
+                    'TASKRUN_NAME': 'task',
+                    'TEKTON_PIPELINERUN_NAME': 'okd-123',
+                    'TASKRUN_NAMESPACE': 'art-openshift-tenant',
+                },
+            ),
+            patch('pyartcd.pipelines.okd.KonfluxOkdPipeline') as pipeline,
+            patch('pyartcd.pipelines.okd.locks.run_with_lock', side_effect=run_locked) as lock,
+        ):
+            pipeline.return_value.run = AsyncMock()
+            await inspect.unwrap(okd.callback)(
+                self.mock_runtime,
+                'only',
+                'cli',
+                'test',
+                'data',
+                '',
+                '5.2',
+                False,
+                '',
+                'auto',
+                'origin',
+                '/credentials/app-ci',
+            )
+        self.assertEqual(lock.call_args.kwargs['lock_id'], owner)
+        self.assertEqual(lock.call_args.kwargs['lock_name'], 'lock:build-okd:5.2')
+        self.assertEqual(pipeline.call_args.kwargs['ci_kubeconfig'], '/credentials/app-ci')
+
+    async def test_tekton_build_requires_explicit_ci_credentials(self):
+        import inspect
+
+        import click
+        from pyartcd.pipelines.okd import okd
+
+        with (
+            patch.dict('os.environ', {'TASKRUN_NAME': 'task', 'TEKTON_PIPELINERUN_NAME': 'okd-123'}),
+            self.assertRaisesRegex(click.UsageError, '--ci-kubeconfig is required'),
+        ):
+            await inspect.unwrap(okd.callback)(
+                self.mock_runtime,
+                'only',
+                'cli',
+                'test',
+                'data',
+                '',
+                '5.2',
+                False,
+                '',
+                'auto',
+                'origin',
+                None,
+            )

@@ -18,7 +18,7 @@ from async_lru import alru_cache
 from doozerlib.cli.images_okd import OKD_DEFAULT_IMAGE_REPO
 from doozerlib.state import STATE_PASS
 
-from pyartcd import jenkins, locks
+from pyartcd import jenkins, locks, tekton, util
 from pyartcd import record as record_util
 from pyartcd.build_strategy import BuildStrategy
 from pyartcd.cli import cli, click_coroutine, pass_runtime
@@ -70,6 +70,7 @@ class KonfluxOkdPipeline:
         lock_identifier: Optional[str],
         build_priority: Optional[str],
         imagestream_namespace: str,
+        ci_kubeconfig: Optional[str] = None,
     ):
         self.runtime = runtime
         self.image_build_strategy = image_build_strategy
@@ -84,6 +85,7 @@ class KonfluxOkdPipeline:
         self.plr_template = plr_template
         self.lock_identifier = lock_identifier
         self.build_priority = build_priority
+        self.ci_kubeconfig = ci_kubeconfig
         self.imagestream_namespace = imagestream_namespace
 
         self.logger = logging.getLogger(__name__)
@@ -121,17 +123,18 @@ class KonfluxOkdPipeline:
             job_url=job_url,
             outcomes=['Pending', 'Success', 'Failure'],
         )
-        jenkins.update_description(f'<a href="{build_history_url}">Status of image builds</a><br/>')
+        util.update_run_description(f'<a href="{build_history_url}">Status of image builds</a><br/>')
 
         await self.rebase_and_build_images()
         await self.update_imagestreams()
         self.finalize()
 
     async def initialize(self):
-        jenkins.init_jenkins()
-        jenkins.update_title(f' - {self.version} ')
+        if not tekton.is_tekton_context():
+            jenkins.init_jenkins()
+        util.update_run_title(f' - {self.version} ')
         if self.assembly.lower() == "test":
-            jenkins.update_title(" [TEST]")
+            util.update_run_title(" [TEST]")
 
         await self.init_build_plan()
         self.slack_client.bind_channel(f'openshift-{self.version}')
@@ -164,13 +167,13 @@ class KonfluxOkdPipeline:
 
     def check_building_images(self):
         if self.build_plan.image_build_strategy == BuildStrategy.NONE:
-            jenkins.update_title('[NO IMAGES]')
+            util.update_run_title('[NO IMAGES]')
 
         elif self.build_plan.image_build_strategy == BuildStrategy.ALL:
             self.build_plan.images_included = []
             self.build_plan.images_excluded = []
-            jenkins.update_description(f'Building {self.build_plan.active_image_count} images.<br>')
-            jenkins.update_title(f'[{self.build_plan.active_image_count}] images')
+            util.update_run_description(f'Building {self.build_plan.active_image_count} images.<br>')
+            util.update_run_title(f'[{self.build_plan.active_image_count}] images')
 
         elif self.build_plan.image_build_strategy == BuildStrategy.ONLY:
             # Filter image_list to only include images that exist in the group
@@ -187,19 +190,19 @@ class KonfluxOkdPipeline:
 
             n_images = len(self.build_plan.images_included)
             if n_images == 0:
-                jenkins.update_title('[NO IMAGES]')
-                jenkins.update_description(
+                util.update_run_title('[NO IMAGES]')
+                util.update_run_description(
                     'No images to build (all requested images were filtered out as non-payload).<br>'
                 )
             elif n_images == 1:
-                jenkins.update_title(f'[{self.build_plan.images_included[0]}]')
-                jenkins.update_description(f'Building image {self.build_plan.images_included[0]}.<br>')
+                util.update_run_title(f'[{self.build_plan.images_included[0]}]')
+                util.update_run_description(f'Building image {self.build_plan.images_included[0]}.<br>')
             elif n_images <= 10:
-                jenkins.update_title(f'[{n_images} images]')
-                jenkins.update_description(f'Building images {", ".join(self.build_plan.images_included)}.<br>')
+                util.update_run_title(f'[{n_images} images]')
+                util.update_run_description(f'Building images {", ".join(self.build_plan.images_included)}.<br>')
             else:
-                jenkins.update_title(f'[{n_images} images]')
-                jenkins.update_description(f'Building {n_images} images.<br>')
+                util.update_run_title(f'[{n_images} images]')
+                util.update_run_description(f'Building {n_images} images.<br>')
 
         else:  # build_plan.build_strategy == BuildStrategy.EXCEPT
             self.build_plan.images_included = []
@@ -207,13 +210,13 @@ class KonfluxOkdPipeline:
             self.build_plan.images_excluded = [img for img in self.image_list if img in self.group_images]
 
             n_images = self.build_plan.active_image_count - len(self.build_plan.images_excluded)
-            jenkins.update_title(f'[{n_images} images]')
+            util.update_run_title(f'[{n_images} images]')
             if len(self.build_plan.images_excluded) <= 10:
-                jenkins.update_description(
+                util.update_run_description(
                     f'Building all images except {",".join(self.build_plan.images_excluded)}.<br>'
                 )
             else:
-                jenkins.update_description(f'Building {n_images} images.<br>')
+                util.update_run_description(f'Building {n_images} images.<br>')
 
     async def rebase_and_build_images(self):
         await self.rebase_images(f"v{self.version}.0", self.release)
@@ -269,9 +272,9 @@ class KonfluxOkdPipeline:
                 f'Following images failed to rebase and won\'t be built: {",".join(self.rebase_failures)}'
             )
             if len(self.rebase_failures) <= 10:
-                jenkins.update_description(f'Rebase failures: {", ".join(self.rebase_failures)}<br>')
+                util.update_run_description(f'Rebase failures: {", ".join(self.rebase_failures)}<br>')
             else:
-                jenkins.update_description(f'Rebase failures: {len(self.rebase_failures)} images.<br>')
+                util.update_run_description(f'Rebase failures: {len(self.rebase_failures)} images.<br>')
 
         # OKD disabled images have not been rebased and must not be built
         skipped_images = [
@@ -284,9 +287,9 @@ class KonfluxOkdPipeline:
                 f'Following images are disabled in OKD and have not been rebased: {",".join(skipped_images)}'
             )
             if len(skipped_images) <= 10:
-                jenkins.update_description(f'Skipped images: {", ".join(skipped_images)}<br>')
+                util.update_run_description(f'Skipped images: {", ".join(skipped_images)}<br>')
             else:
-                jenkins.update_description(f'Skipped {len(skipped_images)} images.<br>')
+                util.update_run_description(f'Skipped {len(skipped_images)} images.<br>')
 
         # Update rebase fail counters in Redis
         rebase_counter_context = RebaseCounterContext(
@@ -429,18 +432,18 @@ class KonfluxOkdPipeline:
         if self.built_images:
             self.logger.info('Built images: %s', self.built_images)
             if len(self.built_images) <= 10:
-                jenkins.update_description(
+                util.update_run_description(
                     f'Built images: {", ".join([image["name"] for image in self.built_images])}<br>'
                 )
             else:
-                jenkins.update_description(f'Built {len(self.built_images)} images.<br>')
+                util.update_run_description(f'Built {len(self.built_images)} images.<br>')
 
         failed_images = [entry['name'] for entry in record_log.get('image_build_okd', []) if int(entry['status'])]
         if failed_images:
             if len(failed_images) <= 10:
-                jenkins.update_description(f'Build failures: {", ".join(failed_images)}<br>')
+                util.update_run_description(f'Build failures: {", ".join(failed_images)}<br>')
             else:
-                jenkins.update_description(f'Build failures: {len(failed_images)} images<br>')
+                util.update_run_description(f'Build failures: {len(failed_images)} images<br>')
 
         failed_entries = {
             entry['name']: entry for entry in record_log.get('image_build_okd', []) if int(entry['status'])
@@ -539,7 +542,7 @@ class KonfluxOkdPipeline:
         else:
             warning_msg = f'<span style="color:red;font-weight:bold">⚠️ {len(embargoed_builds)} EMBARGOED IMAGES EXCLUDED FROM BUILD</span><br>'
 
-        jenkins.update_description(warning_msg)
+        util.update_run_description(warning_msg)
 
     def _get_payload_tag_name(self, image_distgit_key: str, image_metadata: dict) -> str:
         """
@@ -612,8 +615,7 @@ class KonfluxOkdPipeline:
         Cached per pipeline instance: every missing-arch image in a run would
         otherwise trigger the same 'oc get istag' call.
         """
-        cmd = [
-            'oc',
+        cmd = self._ci_oc_command() + [
             'get',
             'istag',
             '-n',
@@ -770,13 +772,19 @@ class KonfluxOkdPipeline:
         if successful_tags and updated_imagestreams:
             is_list = ', '.join(sorted(updated_imagestreams))
             success_msg = f'Updated {is_list} with {len(successful_tags)} images'
-            jenkins.update_description(f'{success_msg}<br>')
+            util.update_run_description(f'{success_msg}<br>')
             self.logger.info(success_msg)
 
         if failed_tags:
             failure_msg = f'Imagestream update failures: {", ".join(failed_tags)}'
-            jenkins.update_description(f'{failure_msg}<br>')
+            util.update_run_description(f'{failure_msg}<br>')
             self.logger.warning(failure_msg)
+
+    def _ci_oc_command(self) -> list[str]:
+        command = ['oc']
+        if self.ci_kubeconfig:
+            command.extend(['--kubeconfig', self.ci_kubeconfig])
+        return command
 
     async def _tag_image_to_stream(self, source_pullspec: str, target_tag: str, env: dict):
         """
@@ -787,8 +795,7 @@ class KonfluxOkdPipeline:
             target_tag (str): Target in format 'namespace/imagestream:tag'
             env (dict): Environment variables for oc command
         """
-        cmd = [
-            'oc',
+        cmd = self._ci_oc_command() + [
             'tag',
             '--import-mode=PreserveOriginal',
             '--',
@@ -932,6 +939,7 @@ class KonfluxOkdPipeline:
     default='origin',
     help='Namespace for OKD imagestream updates (default: origin)',
 )
+@click.option('--ci-kubeconfig', default=None, help='Kubeconfig for app.ci imagestream operations only')
 @pass_runtime
 @click_coroutine
 async def okd(
@@ -946,8 +954,12 @@ async def okd(
     plr_template: str,
     build_priority: Optional[str],
     imagestream_namespace: str,
+    ci_kubeconfig: Optional[str],
 ):
-    lock_identifier = jenkins.get_build_path_or_random()
+    if tekton.is_tekton_context() and not ci_kubeconfig:
+        raise click.UsageError("--ci-kubeconfig is required for OKD builds in Tekton")
+
+    lock_identifier = locks.get_run_lock_owner()
 
     pipeline = KonfluxOkdPipeline(
         runtime=runtime,
@@ -962,6 +974,7 @@ async def okd(
         lock_identifier=lock_identifier,
         build_priority=build_priority,
         imagestream_namespace=imagestream_namespace,
+        ci_kubeconfig=ci_kubeconfig,
     )
 
     if ignore_locks:

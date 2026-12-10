@@ -292,8 +292,12 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
     @patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value='Changed 1 OKD images')
     @patch('pyartcd.pipelines.okd_scan.util.update_run_title')
     @patch('pyartcd.pipelines.okd_scan.jenkins.start_okd')
-    def test_tekton_reports_changes_and_keeps_downstream_jenkins_build(
+    @patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=True)
+    @patch('pyartcd.pipelines.okd_scan.tekton.start_pipeline_run')
+    def test_tekton_reports_changes_and_starts_child_build(
         self,
+        start_pipeline,
+        _is_tekton,
         start_okd,
         update_title,
         _update_description,
@@ -315,11 +319,174 @@ class TestOkdScanPipeline(unittest.IsolatedAsyncioTestCase):
         update_title.assert_called_once_with(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
         _update_description.assert_called_once_with('Changed 1 OKD images<br/>')
         annotate.assert_called_once_with({'art.openshift.io/scan-summary': 'Changed 1 OKD images'})
-        start_okd.assert_called_once_with(
-            build_version='4.21',
-            assembly='stream',
-            image_list=['changed-image'],
+        start_okd.assert_not_called()
+        start_pipeline.assert_called_once_with(
+            'okd',
+            params={
+                'version': '4.21',
+                'assembly': 'stream',
+                'data-path': 'https://github.com/openshift-eng/ocp-build-data',
+                'data-gitref': '',
+                'image-build-strategy': 'only',
+                'image-list': 'changed-image',
+            },
+            pipeline_timeout='24h0m0s',
         )
+
+    async def test_tekton_custom_build_data_and_assembly_reach_child_build(self):
+        self.runtime.dry_run = False
+        data_path = 'https://github.com/locriandev/ocp-build-data'
+        data_gitref = '5.2-test-okd-ironic'
+        for assembly in ('stream', 'test'):
+            with (
+                self.subTest(assembly=assembly),
+                patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=True),
+                patch(
+                    'pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True
+                ),
+                patch(
+                    'pyartcd.pipelines.okd_scan.exectools.cmd_gather_async',
+                    new_callable=AsyncMock,
+                    return_value=(
+                        0,
+                        yaml.safe_dump(
+                            {
+                                'images': [
+                                    {'name': 'ironic', 'changed': True},
+                                    {'name': 'cli', 'changed': False},
+                                ]
+                            }
+                        ),
+                        '',
+                    ),
+                ) as gather,
+                patch('pyartcd.pipelines.okd_scan.tekton.start_pipeline_run') as start,
+                patch('pyartcd.pipelines.okd_scan.jenkins.start_okd') as start_jenkins,
+            ):
+                pipeline = OkdScanPipeline(self.runtime, '5.2', data_path, assembly, data_gitref, 'ironic')
+                await pipeline.run()
+                command = gather.call_args.args[0]
+                self.assertIn(f'--data-path={data_path}', command)
+                self.assertIn(f'--group=openshift-5.2@{data_gitref}', command)
+                self.assertIn(f'--assembly={assembly}', command)
+                self.assertNotIn('--dry-run', command)
+                start.assert_called_once_with(
+                    'okd',
+                    params={
+                        'version': '5.2',
+                        'assembly': assembly,
+                        'data-path': data_path,
+                        'data-gitref': data_gitref,
+                        'image-build-strategy': 'only',
+                        'image-list': 'ironic',
+                    },
+                    pipeline_timeout='24h0m0s',
+                )
+                start_jenkins.assert_not_called()
+
+    async def test_jenkins_rejects_configuration_it_cannot_forward(self):
+        self.runtime.dry_run = False
+        default_path = 'https://github.com/openshift-eng/ocp-build-data'
+        cases = (
+            ('https://github.com/locriandev/ocp-build-data', 'stream', '', 'Custom data paths'),
+            (default_path, 'stream', '5.2-test-okd-ironic', 'Custom data paths'),
+            (default_path, 'test', '', 'non-stream assemblies'),
+        )
+        for data_path, assembly, data_gitref, error in cases:
+            with (
+                self.subTest(data_path=data_path, assembly=assembly, data_gitref=data_gitref),
+                patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=False),
+                patch('pyartcd.pipelines.okd_scan.exectools.cmd_gather_async') as gather,
+                patch('pyartcd.pipelines.okd_scan.jenkins.start_okd') as start,
+            ):
+                pipeline = OkdScanPipeline(self.runtime, '5.2', data_path, assembly, data_gitref, 'ironic')
+                with self.assertRaisesRegex(ValueError, error):
+                    await pipeline.run()
+                gather.assert_not_called()
+                start.assert_not_called()
+
+    async def test_custom_data_dry_run_scans_without_starting_builds(self):
+        self.runtime.dry_run = True
+        for is_tekton in (False, True):
+            with (
+                self.subTest(is_tekton=is_tekton),
+                patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=is_tekton),
+                patch(
+                    'pyartcd.pipelines.okd_scan.util.is_okd_version_enabled', new_callable=AsyncMock, return_value=True
+                ),
+                patch(
+                    'pyartcd.pipelines.okd_scan.exectools.cmd_gather_async',
+                    new_callable=AsyncMock,
+                    return_value=(0, 'images: [{name: ironic, changed: true}]', ''),
+                ) as gather,
+                patch('pyartcd.pipelines.okd_scan.tekton.start_pipeline_run') as start,
+                patch('pyartcd.pipelines.okd_scan.jenkins.start_okd') as start_jenkins,
+            ):
+                pipeline = OkdScanPipeline(
+                    self.runtime,
+                    '5.2',
+                    'https://github.com/locriandev/ocp-build-data',
+                    'test',
+                    '5.2-test-okd-ironic',
+                    'ironic',
+                )
+                await pipeline.run()
+                self.assertIn('--dry-run', gather.call_args.args[0])
+                start.assert_not_called()
+                start_jenkins.assert_not_called()
+
+
+class TestTektonScanDryRun(unittest.TestCase):
+    def test_dry_run_does_not_create_child_build(self):
+        runtime = MagicMock(spec=Runtime)
+        runtime.dry_run = True
+        runtime.working_dir = MagicMock()
+        pipeline = OkdScanPipeline(runtime, '5.2', 'data', 'stream', '', '')
+        pipeline.report = {'images': [{'name': 'cli', 'changed': True}]}
+        with (
+            patch('pyartcd.pipelines.okd_scan.tekton.is_tekton_context', return_value=True),
+            patch('pyartcd.pipelines.okd_scan.tekton.start_pipeline_run') as start,
+            patch('pyartcd.pipelines.okd_scan.tekton.annotate_current_pipelinerun'),
+            patch('pyartcd.pipelines.okd_scan.util.update_run_title'),
+            patch('pyartcd.pipelines.okd_scan.util.update_run_description', return_value=None),
+            patch('pyartcd.pipelines.okd_scan.jenkins') as jenkins,
+        ):
+            pipeline._handle_source_changes()
+        start.assert_not_called()
+        jenkins.start_okd.assert_not_called()
+
+
+class TestTektonScanEntryPoint(unittest.IsolatedAsyncioTestCase):
+    async def test_tekton_scan_runs_without_jenkins_credentials(self):
+        import inspect
+
+        from pyartcd.pipelines.okd_scan import okd_scan
+
+        runtime = MagicMock(spec=Runtime)
+        runtime.dry_run = False
+
+        async def run_locked(**kwargs):
+            await kwargs['coro']
+
+        with (
+            patch.dict(
+                'os.environ',
+                {
+                    'TASKRUN_NAME': 'task',
+                    'TEKTON_PIPELINERUN_NAME': 'scan-123',
+                    'TASKRUN_NAMESPACE': 'art-openshift-tenant',
+                },
+                clear=True,
+            ),
+            patch('pyartcd.pipelines.okd_scan.OkdScanPipeline') as pipeline,
+            patch('pyartcd.pipelines.okd_scan.jenkins') as jenkins,
+            patch('pyartcd.pipelines.okd_scan.locks.run_with_lock', side_effect=run_locked),
+        ):
+            pipeline.return_value.run = AsyncMock()
+            pipeline.return_value.skipped = False
+            await inspect.unwrap(okd_scan.callback)(runtime, '5.2', 'stream', 'data', '', '')
+        pipeline.return_value.run.assert_awaited_once()
+        jenkins.init_jenkins.assert_not_called()
 
 
 if __name__ == '__main__':
