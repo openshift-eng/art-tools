@@ -1,7 +1,9 @@
+import json
 import logging
 import unittest
 from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, call, patch
 
 from artcommonlib.assembly import AssemblyTypes
@@ -10,6 +12,7 @@ from artcommonlib.konflux.konflux_build_record import (
     KonfluxBundleBuildRecord,
     KonfluxFbcBuildRecord,
 )
+from artcommonlib.registry_config import RegistryConfig
 from artcommonlib.variants import BuildVariant
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ECVerificationResult, ImageBuildParams, KonfluxClient
@@ -5222,7 +5225,9 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
         self.sync = self.enterContext(
             patch('doozerlib.backend.konflux_fbc.artlib_util.sync_to_quay', new_callable=AsyncMock)
         )
-        self.enterContext(patch.dict('os.environ', {'QUAY_AUTH_FILE': '/tmp/auth.json'}))
+        self.auth_file = Path(self.enterContext(TemporaryDirectory())) / 'auth.json'
+        self.auth_file.write_text(json.dumps({'auths': {self.builder.image_repo: {'auth': 'test-credential'}}}))
+        self.enterContext(patch.dict('os.environ', {'QUAY_AUTH_FILE': str(self.auth_file)}))
         self.auth = self.enterContext(patch('doozerlib.backend.konflux_fbc.RegistryConfig'))
         self.auth.return_value.__enter__.return_value = '/tmp/docker-config'
         self.source = 'quay.io/test/art-images@sha256:' + 'a' * 64
@@ -5243,7 +5248,7 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 self.source,
                 f'{destination}:sha256-' + 'a' * 64,
                 '--registry-config',
-                '/tmp/auth.json',
+                str(self.auth_file),
             ],
         )
         self.assertEqual(
@@ -5259,12 +5264,74 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.copy.await_args_list[1].kwargs['env']['DOCKER_CONFIG'], '/tmp/docker-config')
         self.auth.assert_called_once_with(
-            source_files=['/tmp/auth.json'],
+            source_files=[str(self.auth_file)],
             registries=[destination],
             collapse_to_host=True,
             output_dir=True,
         )
         self.sync.assert_awaited_once_with(self.source, destination, tags=['fbc-1-1', 'consumer'])
+
+    async def test_cosign_auth_resolves_the_longest_matching_scope(self):
+        destination = self.builder.image_repo
+        host = destination.split('/')[0]
+        namespace = destination.rsplit('/', 1)[0]
+        parent = namespace.rsplit('/', 1)[0]
+        cases = [
+            ({host: {'auth': 'host-credential'}}, 'host-credential'),
+            ({parent: {'auth': 'parent-credential'}}, 'parent-credential'),
+            ({namespace: {'auth': 'namespace-credential'}}, 'namespace-credential'),
+            ({destination: {'auth': 'repository-credential'}}, 'repository-credential'),
+            (
+                {
+                    host: {'auth': 'host-credential'},
+                    namespace: {'auth': 'namespace-credential'},
+                    parent: {'auth': 'parent-credential'},
+                    destination: {'auth': 'repository-credential'},
+                },
+                'repository-credential',
+            ),
+            (
+                {
+                    namespace: {'auth': 'namespace-credential'},
+                    host: {'auth': 'host-credential'},
+                    destination + '-other': {'auth': 'sibling-credential'},
+                },
+                'namespace-credential',
+            ),
+            ({f'https://{namespace}/': {'auth': 'namespace-credential'}}, 'namespace-credential'),
+            ({f'https://{host.upper()}/': {'auth': 'host-credential'}}, 'host-credential'),
+            ({namespace: {'auth': 'namespace-credential'}, destination: {'auth': ''}}, 'namespace-credential'),
+        ]
+        for auths, expected in cases:
+            with self.subTest(scopes=list(auths)):
+                self.auth_file.write_text(json.dumps({'auths': auths}))
+                configs = []
+
+                async def capture_cosign_config(cmd, **kwargs):
+                    if cmd[0] == 'cosign':
+                        config = Path(kwargs['env']['DOCKER_CONFIG']) / 'config.json'
+                        configs.append(json.loads(config.read_text()))
+
+                self.copy.side_effect = capture_cosign_config
+                with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+                    await self.builder._promote_image(self.source, ['consumer'])
+                self.assertEqual(len(configs), 1)
+                self.assertEqual(configs[0]['auths'][host]['auth'], expected)
+
+    async def test_nonmatching_auth_does_not_publish_consumer_tags(self):
+        self.auth_file.write_text(
+            json.dumps(
+                {
+                    'auths': {
+                        self.builder.image_repo + '-other': {'auth': 'sibling-credential'},
+                    }
+                }
+            )
+        )
+        with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+            with self.assertRaisesRegex(ValueError, 'not found in any source file'):
+                await self.builder._promote_image(self.source, ['consumer'])
+        self.sync.assert_not_awaited()
 
     async def test_artifact_copy_failure_does_not_publish_consumer_tags(self):
         self.copy.side_effect = RuntimeError('artifact copy failed')

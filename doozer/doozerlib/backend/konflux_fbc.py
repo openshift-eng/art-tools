@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import json
 import logging
 import os
 import re
@@ -2415,8 +2416,26 @@ class KonfluxFbcBuilder:
             cmd = ['cosign', 'copy', '--force', '--only=sig,att,sbom', source_pullspec, f"{self.image_repo}@{digest}"]
             env = os.environ.copy()
             if auth_file:
+                # RegistryConfig uses exact keys; resolve Docker's longest matching
+                # repository/namespace/host scope before adding a cosign host alias.
+                with open(auth_file, encoding='utf-8') as stream:
+                    auths = json.load(stream).get('auths', {})
+                matching_registry = ''
+                for key, entry in auths.items():
+                    registry = key.split('://', 1)[-1].rstrip('/')
+                    host, separator, path = registry.partition('/')
+                    registry = f'{host.lower()}{separator}{path}'
+                    if (
+                        entry.get('auth')
+                        and (self.image_repo == registry or self.image_repo.startswith(f'{registry}/'))
+                        and len(registry) > len(matching_registry)
+                    ):
+                        matching_registry = registry
                 with RegistryConfig(
-                    source_files=[auth_file], registries=[self.image_repo], collapse_to_host=True, output_dir=True
+                    source_files=[auth_file],
+                    registries=[matching_registry or self.image_repo],
+                    collapse_to_host=True,
+                    output_dir=True,
                 ) as docker_config:
                     env['DOCKER_CONFIG'] = docker_config
                     await exectools.cmd_assert_async(cmd, env=env)
