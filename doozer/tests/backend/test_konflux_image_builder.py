@@ -391,13 +391,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_start.await_args.kwargs["build_priority"], expected_priority)
 
     async def test_build_bounds_explicit_priority_except_emergencies(self):
-        for requested, expected in (("1", "1"), ("2", "3"), ("10", "6")):
+        for requested, expected in (("1", "1"), ("2", "3"), ("02", "3"), ("10", "6")):
             with self.subTest(requested=requested):
                 self.builder._config.build_priority = requested
                 await self._assert_build_validates_slsa("openshift-4.20", BuildVariant.OCP, expected)
 
-    async def test_binary_release_priority_is_not_clamped_into_the_image_tier(self):
-        self.builder._config.build_priority = "2"
+    @parameterized.expand([("2",), ("02",)])
+    async def test_binary_release_priority_is_not_clamped_into_the_image_tier(self, priority):
+        self.builder._config.build_priority = priority
         await self._assert_build_validates_slsa("oc-mirror-2.0", BuildVariant.OCP, expected_priority="2", kind="binary")
 
     async def test_build_uses_definitive_pullspec_for_attestation_validation(self):

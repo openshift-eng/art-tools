@@ -367,11 +367,12 @@ class KonfluxImageBuilder:
                     metadata=metadata, group=self._config.group_name, policy=self._config.build_priority_policy
                 )
                 logger.info(f"Auto-resolved build priority for {metadata.distgit_key}: {build_priority}")
-            elif metadata.kind == 'binary' and self._config.build_priority == str(
-                artlib_constants.KONFLUX_RELEASE_BUILD_PRIORITY
+            elif (
+                metadata.kind == 'binary'
+                and int(self._config.build_priority) == artlib_constants.KONFLUX_RELEASE_BUILD_PRIORITY
             ):
                 # Release aggregation builds a binary transport image through this shared builder.
-                build_priority = self._config.build_priority
+                build_priority = str(artlib_constants.KONFLUX_RELEASE_BUILD_PRIORITY)
                 logger.info(f"Using release binary build priority for {metadata.distgit_key}: {build_priority}")
             else:
                 build_priority = resolve_image_build_priority(self._config.build_priority, emergency_override=True)

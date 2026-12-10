@@ -220,7 +220,7 @@ class TestKindAwareClis(unittest.IsolatedAsyncioTestCase):
                 build_args=("RELEASE_VERSION",),
             )
 
-    @parameterized.expand([("auto",), ("2",)])
+    @parameterized.expand([("auto",), ("2",), ("02",)])
     @patch(
         "doozerlib.cli.images_konflux.load_build_priority_policy",
         new_callable=AsyncMock,
