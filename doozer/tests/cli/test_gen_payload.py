@@ -259,6 +259,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 
         runtime = MagicMock()
+        runtime.assembly = "stream"
         runtime.assembly_type = AssemblyTypes.STREAM
         runtime.build_system = 'konflux'
         runtime.group_config.vars.MAJOR = 4
@@ -304,6 +305,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         matching_record = KonfluxBuildRecord(
             name="driver-toolkit",
             group="openshift-4.17",
+            assembly="stream",
             nvr="driver-toolkit-container-v4.17.0-999",
             outcome=KonfluxBuildOutcome.SUCCESS,
             installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"],
@@ -344,11 +346,14 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         where = captured_kwargs.get("where", {})
         self.assertNotIn("embargoed", where)
         self.assertEqual(where.get("el_target"), "el9")
+        self.assertEqual(where.get("assembly"), "stream")
 
-    async def test_try_resolve_dtk_mismatch_no_matching_build(self):
-        """When no matching DTK build is found in KonfluxDB, the original
-        mismatch issue should be preserved."""
+    async def test_try_resolve_dtk_mismatch_ignores_build_from_another_assembly(self):
+        """Preserve the mismatch when the only kernel match is in another assembly."""
+        from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
+
         runtime = MagicMock()
+        runtime.assembly = "stream"
         runtime.assembly_type = AssemblyTypes.STREAM
         runtime.build_system = 'konflux'
         runtime.group_config.vars.MAJOR = 4
@@ -380,16 +385,28 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         cross_payload_requirements = {"driver-toolkit": ["kernel"]}
 
-        # Mock KonfluxDb to return no results
+        other_assembly_record = KonfluxBuildRecord(
+            name="driver-toolkit",
+            group="openshift-4.17",
+            assembly="art20261210",
+            nvr="driver-toolkit-container-v4.17.0-999",
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"],
+            el_target="el9",
+            embargoed=False,
+        )
         mock_konflux_db = MagicMock()
 
-        async def mock_search_empty(*args, **kwargs):
-            return
-            yield  # make it an async generator
+        async def mock_search(*, where, array_contains, limit):
+            if where.get("assembly", other_assembly_record.assembly) == other_assembly_record.assembly:
+                yield other_assembly_record
 
-        mock_konflux_db.search_builds_by_fields = mock_search_empty
+        mock_konflux_db.search_builds_by_fields = mock_search
 
-        with patch("artcommonlib.konflux.konflux_db.KonfluxDb", return_value=mock_konflux_db):
+        with (
+            patch("artcommonlib.konflux.konflux_db.KonfluxDb", return_value=mock_konflux_db),
+            patch.object(gpcli.payload_generator, "find_rhcos_payload_rpm_inconsistencies", return_value=[]),
+        ):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
@@ -397,11 +414,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 cross_payload_requirements,
             )
 
-        # The issue should remain since no matching build was found
-        self.assertEqual(1, len(result))
-        self.assertEqual("driver-toolkit", result[0].component)
-        # The payload_bri should not have been modified
-        self.assertEqual(payload_bri["driver-toolkit"], old_bri)
+        self.assertEqual(result, [dtk_issue])
+        self.assertIs(payload_bri["driver-toolkit"], old_bri)
 
     async def test_try_resolve_dtk_mismatch_non_dtk_issues_preserved(self):
         """Non-DTK consistency issues should be preserved regardless of DTK resolution."""
