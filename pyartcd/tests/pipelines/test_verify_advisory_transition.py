@@ -123,6 +123,25 @@ class TestVerifyAdvisoryTransition(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.command.await_count, 2)
         self.assert_failure_marked()
 
+    async def test_logs_all_advisory_links_before_a_transition_can_fail(self):
+        self.advisories[0]["url"] = "https://errata.devel.redhat.com/advisory/100"
+        self.advisories[1]["url"] = "https://errata.devel.redhat.com/advisory/101"
+        self.advisories[1]["status"] = "REL_PREP"
+        self.set_inspection()
+        self.command.side_effect = [None, ChildProcessError("transition failed"), None]
+
+        with self.assertLogs(MODULE, level="INFO") as logs:
+            with self.assertRaisesRegex(ChildProcessError, "transition failed"):
+                await self.pipeline.run()
+
+        self.assertEqual(
+            [record.getMessage() for record in logs.records[:2]],
+            [
+                "Advisory https://errata.devel.redhat.com/advisory/100 is in QE",
+                "Advisory https://errata.devel.redhat.com/advisory/101 is in REL_PREP",
+            ],
+        )
+
     async def test_partial_transition_failure_can_be_retried(self):
         self.command.side_effect = [None, None, ChildProcessError("second advisory failed"), None]
         with self.assertRaises(ChildProcessError):
