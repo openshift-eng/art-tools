@@ -17,6 +17,7 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
     }
     try {
       saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
+      window.localStorage.setItem('art-pipelines-timezone', timezone);
       setDisplayTimezone(timezone);
       onSave(effectiveTenant, { tenantChanged: effectiveTenant !== defaultTenant });
     } catch {

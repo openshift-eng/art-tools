@@ -42,32 +42,61 @@ class ClassificationTests(unittest.TestCase):
 
 
 class ReadTests(unittest.IsolatedAsyncioTestCase):
-    async def test_all_pages_and_selectors_deduplicate_by_uid_and_keep_the_latest_state(self):
+    async def test_all_pages_and_selectors_use_the_same_collection_version(self):
         first = task("one", waiting="linux-ppc64le")
         second = task("two", host=None, waiting="linux-s390x")
-        client = MagicMock(
-            get=AsyncMock(
-                side_effect=[
-                    httpx.Response(
-                        200, json={"items": [first, task("done", done=True)], "metadata": {"continue": "next"}}
-                    ),
-                    httpx.Response(
-                        200, json={"items": [first, task("local", platform="linux-x86_64", host="localhost")]}
-                    ),
-                    httpx.Response(200, json={"items": [task("one", done=True, version="2"), second]}),
-                ]
-            )
-        )
+        pages = [
+            {
+                "items": [first, task("done", done=True)],
+                "metadata": {"continue": "next", "resourceVersion": "snapshot"},
+            },
+            {
+                "items": [first, task("local", platform="linux-x86_64", host="localhost")],
+                "metadata": {"resourceVersion": "snapshot"},
+            },
+            {"items": [first], "metadata": {"continue": "waiting-next", "resourceVersion": "snapshot"}},
+            {"items": [second], "metadata": {"resourceVersion": "snapshot"}},
+        ]
+        client = MagicMock(get=AsyncMock(side_effect=[httpx.Response(200, json=page) for page in pages]))
         result = await workers.read_tenant(client, "art-acm-tenant")
         rows = {row["platform"]: row for row in result["byPlatform"]}
-        self.assertNotIn("linux/ppc64le", rows)
+        self.assertEqual(rows["linux/ppc64le"]["assigned"], 1)
+        self.assertEqual(rows["linux/ppc64le"]["waiting"], 0)
         self.assertEqual(rows["linux/s390x"]["waiting"], 1)
         self.assertTrue(rows["linux/x86_64"]["local"])
-        self.assertEqual(client.get.call_args_list[1].kwargs["params"]["continue"], "next")
-        self.assertEqual(client.get.call_args.kwargs["params"]["labelSelector"], workers.WAITING)
+        calls = client.get.call_args_list
+        self.assertEqual(calls[1].kwargs["params"]["continue"], "next")
+        self.assertEqual(
+            calls[2].kwargs["params"],
+            {
+                "limit": 200,
+                "labelSelector": workers.WAITING,
+                "resourceVersion": "snapshot",
+                "resourceVersionMatch": "Exact",
+            },
+        )
+        self.assertEqual(calls[3].kwargs["params"]["continue"], "waiting-next")
+        self.assertNotIn("resourceVersion", calls[3].kwargs["params"])
 
-    async def test_repeated_pagination_and_denied_reads_fail_the_whole_tenant(self):
-        for responses in ([httpx.Response(403)], [httpx.Response(200, json={"metadata": {"continue": "same"}})] * 2):
+    async def test_waiting_to_assigned_transition_cannot_disappear_between_selectors(self):
+        async def get(_path, *, params):
+            if params["labelSelector"] == workers.ASSIGNED:
+                return httpx.Response(200, json={"items": [], "metadata": {"resourceVersion": "42"}})
+            items = [task("moving", host=None, waiting="linux-s390x")] if params.get("resourceVersion") == "42" else []
+            return httpx.Response(200, json={"items": items, "metadata": {"resourceVersion": "42"}})
+
+        result = await workers.read_tenant(MagicMock(get=AsyncMock(side_effect=get)), "art-acm-tenant")
+        self.assertEqual(result["byPlatform"][0]["waiting"], 1)
+
+    async def test_repeated_pagination_denied_and_inconsistent_reads_fail_the_whole_tenant(self):
+        initial = httpx.Response(200, json={"metadata": {"resourceVersion": "1"}})
+        for responses in (
+            [httpx.Response(403)],
+            [httpx.Response(200, json={"metadata": {"continue": "same", "resourceVersion": "1"}})] * 2,
+            [initial, httpx.Response(200, json={"metadata": {"resourceVersion": "2"}})],
+            [initial, httpx.Response(410)],
+            [httpx.Response(200, json={})],
+        ):
             client = MagicMock(get=AsyncMock(side_effect=responses))
             with self.assertRaises(UpstreamError):
                 await workers.read_tenant(client, "art-acm-tenant")

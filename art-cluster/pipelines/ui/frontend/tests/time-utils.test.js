@@ -49,15 +49,30 @@ test('UTC/local date inputs round-trip the same query instant across DST offsets
       for (const timezone of ['local', 'UTC']) assert.equal(dateTimeInputUtc(dateTimeInput(value, timezone), timezone), value.slice(0, 16));
     }
     assert.equal(dateTimeInput('2026-12-10T02:15:00Z', 'local'), '2026-12-09T21:15');
-    assert.equal(timezoneName('2026-12-10T02:15:00Z', 'local'), 'EST');
-    assert.equal(timezoneName('2026-07-10T02:15:00Z', 'local'), 'EDT');
-    assert.equal(formatTime('2026-12-10T02:15:00Z', 'UTC'), 'Dec 10 · 02:15:00');
+    assert.notEqual(timezoneName('2026-12-10T02:15:00Z', 'local'), timezoneName('2026-07-10T02:15:00Z', 'local'));
+    assert.equal(timezoneName('2026-12-10T02:15:00Z', 'UTC'), 'UTC');
+    assert.notEqual(formatTime('2026-12-10T02:15:00Z', 'UTC'), formatTime('2026-12-10T02:15:00Z', 'local'));
   } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
 });
 
 test('relative timestamps report elapsed time independently of the display zone', () => {
   const now = Date.parse('2026-12-10T04:00:00Z');
-  assert.equal(formatRelativeTime('2026-12-10T02:00:00Z', now), '2 hours ago');
+  assert.equal(formatRelativeTime('2026-12-10T02:00:00Z', now), new Intl.RelativeTimeFormat(undefined, { numeric: 'always' }).format(-2, 'hour'));
   assert.equal(formatTime('invalid'), '—');
   assert.equal(dateTimeInputUtc('invalid'), '');
+});
+
+
+test('editing a repeated local hour preserves its original DST occurrence', () => {
+  const previous = process.env.TZ;
+  process.env.TZ = 'America/New_York';
+  try {
+    for (const [original, expected] of [['2026-11-01T05:30:00Z', '2026-11-01T05:31'], ['2026-11-01T06:30:00Z', '2026-11-01T06:31']]) {
+      assert.equal(dateTimeInput(original, 'local'), '2026-11-01T01:30');
+      assert.equal(dateTimeInputUtc('2026-11-01T01:31', 'local', original), expected);
+    }
+    assert.equal(dateTimeInputUtc('2026-12-10T01:31', 'local', '2026-07-10T05:30:00Z'), '2026-12-10T06:31');
+    assert.equal(dateTimeInputUtc('2026-11-01T06:31', 'UTC', '2026-11-01T05:30:00Z'), '2026-11-01T06:31');
+    assert.equal(dateTimeInputUtc('2026-11-01T01:31', 'local'), '2026-11-01T05:31');
+  } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
 });

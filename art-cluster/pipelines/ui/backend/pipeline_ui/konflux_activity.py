@@ -218,6 +218,8 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False):
                     if error.status == 403
                     else "ART tenant access could not be verified",
                 }
+            except httpx.RequestError:
+                return {**row, "available": False, "error": "ART tenant access could not be verified"}
 
             async def builds():
                 try:

@@ -52,6 +52,7 @@ def classify(task):
 
 async def read_tenant(client, namespace):
     records = {}
+    resource_version = None
     for selector in (ASSIGNED, WAITING):
         continuation = ""
         seen = set()
@@ -59,22 +60,24 @@ async def read_tenant(client, namespace):
             params = {"limit": 200, "labelSelector": selector}
             if continuation:
                 params["continue"] = continuation
+            elif resource_version:
+                params.update(resourceVersion=resource_version, resourceVersionMatch="Exact")
             response = await client.get(f"/apis/tekton.dev/v1/namespaces/{quote(namespace)}/taskruns", params=params)
             if response.status_code in (401, 403):
                 raise UpstreamError(503, "Konflux credentials do not allow reading worker allocations in this tenant")
             if response.is_error:
                 raise UpstreamError(502, "Konflux worker allocations could not be read")
             data = response.json()
+            version = data.get("metadata", {}).get("resourceVersion")
+            if not isinstance(version, str) or not version or (resource_version and version != resource_version):
+                raise UpstreamError(502, "Konflux returned an inconsistent worker allocation snapshot")
+            resource_version = version
             for task in data.get("items", []):
                 metadata = task.get("metadata") or {}
                 uid = metadata.get("uid") or metadata.get("name")
                 if not uid:
                     raise ValueError("TaskRun identity is missing")
-                previous = records.get(uid)
-                version = metadata.get("resourceVersion", "0")
-                old_version = (previous or {}).get("metadata", {}).get("resourceVersion", "0")
-                if previous is None or int(version) >= int(old_version):
-                    records[uid] = task
+                records[uid] = task
             continuation = data.get("metadata", {}).get("continue", "")
             if not continuation:
                 break

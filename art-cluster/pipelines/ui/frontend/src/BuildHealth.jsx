@@ -21,8 +21,8 @@ export function OutcomeChart({ data, activeOutcome = '', onOutcome = () => {}, o
   const chart = areaGeometry(data.timeline, keys);
   const active = hovered == null ? null : data.timeline[hovered];
   const tickEvery = Math.max(1, Math.ceil(data.timeline.length / 8));
-  const label = (row) => data.granularity === 'hour' ? new Date(row.time).toLocaleString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...timezoneOptions(displayTimezone) }) : new Date(row.time).toLocaleDateString('en-US', { month: 'short', day: 'numeric', ...timezoneOptions(displayTimezone) });
-  return <section className="bh-chart-section" aria-label="Build outcomes over time"><div className="bh-chart-title"><h2>Builds over time</h2><span>{data.granularity === 'hour' ? 'Hourly' : 'Daily'} · <TimezoneLabel /> · builds started</span></div>
+  const label = (row) => data.granularity === 'hour' ? new Date(row.time).toLocaleString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...timezoneOptions(displayTimezone) }) : new Date(row.time).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+  return <section className="bh-chart-section" aria-label="Build outcomes over time"><div className="bh-chart-title"><h2>Builds over time</h2><span>{data.granularity === 'hour' ? <>Hourly · <TimezoneLabel /></> : 'Daily · UTC day buckets'} · builds started</span></div>
     <div className="bh-legend" aria-label="Filter by outcome"><button type="button" className={!activeOutcome ? 'active' : ''} onClick={() => onOutcome('')}>All outcomes</button>{series.filter(([key]) => !['timeout', 'unknown'].includes(key) || data.summary.detailCounts?.[key] || activeOutcome === key).map(([key, name]) => <button key={key} type="button" aria-pressed={activeOutcome === key} className={activeOutcome === key ? 'active' : ''} onClick={() => onOutcome(activeOutcome === key ? '' : key)}><i className={`bh-dot bh-${key}`} />{name}<span>{count(data.summary.detailCounts?.[key])}</span></button>)}</div>
     <div className="bh-plot" onMouseLeave={() => setHovered(null)}>
       <svg viewBox="0 0 1200 245" role="group" aria-label={`${data.granularity === 'hour' ? 'Hourly' : 'Daily'} build outcomes. Select a time interval to drill down.`}>
@@ -37,7 +37,7 @@ export function OutcomeChart({ data, activeOutcome = '', onOutcome = () => {}, o
           {active && <line x1={chart.x[hovered]} x2={chart.x[hovered]} y1="0" y2={chart.height} className="bh-guide" />}
         </g>
       </svg>
-      {active && <div role="tooltip" className="bh-tooltip" style={{ left: `${Math.min(78, Math.max(2, (chart.x[hovered] + 58) / 12))}%` }}><strong><TimeDisplay value={active.time} /></strong><span>{count(active.total)} builds</span>{series.filter(([key]) => active.detailCounts?.[key]).map(([key, name]) => <span key={key}><i className={`bh-dot bh-${key}`} />{name}<b>{count(active.detailCounts[key])}</b></span>)}<small>Select to inspect {data.granularity === 'day' ? 'hours' : 'builds'}</small></div>}
+      {active && <div role="tooltip" className="bh-tooltip" style={{ left: `${Math.min(78, Math.max(2, (chart.x[hovered] + 58) / 12))}%` }}><strong><TimeDisplay value={data.granularity === 'day' ? bucketRange(active, data).after : active.time} />{data.granularity === 'day' && <> – <TimeDisplay value={bucketRange(active, data).before} /> <small>End exclusive</small></>}</strong><span>{count(active.total)} builds</span>{series.filter(([key]) => active.detailCounts?.[key]).map(([key, name]) => <span key={key}><i className={`bh-dot bh-${key}`} />{name}<b>{count(active.detailCounts[key])}</b></span>)}<small>Select to inspect {data.granularity === 'day' ? 'hours' : 'builds'}</small></div>}
     </div>
   </section>;
 }
@@ -105,7 +105,7 @@ function BuildHealthPage({ namespace, request, view = {}, embedded = false }) {
     if (data.granularity === 'day') setRange(next);
     else setSelection(next);
   };
-  const label = selection ? `${stamp(selection.after, timezoneOptions(displayTimezone))}–${new Date(selection.before).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...timezoneOptions(displayTimezone) })}` : range ? stamp(range.after, { hour: undefined, minute: undefined, ...timezoneOptions(displayTimezone) }) : 'Selected period';
+  const label = selection ? `${stamp(selection.after, timezoneOptions(displayTimezone))}–${new Date(selection.before).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...timezoneOptions(displayTimezone) })}` : range ? `${stamp(range.after, timezoneOptions(displayTimezone))} – ${stamp(range.before, timezoneOptions(displayTimezone))}` : 'Selected period';
   const selectTab = (value) => { setActiveTab(value); resetDetail(); setOpen(false); };
   const selectOutcome = (outcome) => { setFilters((current) => ({ ...current, outcome })); setDraft((current) => ({ ...current, outcome })); setPage(0); };
   const update = (key, value) => setDraft((current) => ({ ...current, [key]: value }));

@@ -320,7 +320,8 @@ requires the aggregate tenant scope; forwarded group headers are not trusted.
 
 Worker usage reads assigned-host and waiting-for-platform TaskRun labels from
 all configured, viewer-authorized ART tenants. It follows every continuation
-page, deduplicates TaskRun UIDs, and excludes completed tasks and cancelled
+page at one collection resource version across assigned/waiting selectors,
+deduplicates TaskRun UIDs, and excludes completed tasks and cancelled
 waiters. Allocated slots and waiting tasks are separate counts. A multi-arch
 PipelineRun can use multiple slots. These are TaskRun allocations, not counts
 of PipelineRuns or distinct VMs. Local Kubernetes tasks contribute to their

@@ -9,13 +9,14 @@ export function TimePreferencesProvider({ children }) {
   });
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    try { window.localStorage.setItem('art-pipelines-timezone', displayTimezone); } catch { /* Browser storage may be unavailable. */ }
-  }, [displayTimezone]);
-  useEffect(() => {
     const tick = () => { if (!document.hidden) setNow(Date.now()); };
     const timer = window.setInterval(tick, 60000);
     document.addEventListener('visibilitychange', tick);
-    const sync = (event) => { if (event.key === 'art-pipelines-timezone') setDisplayTimezone(event.newValue === 'UTC' ? 'UTC' : 'local'); };
+    const sync = (event) => {
+      if (event.key !== 'art-pipelines-timezone' && event.key !== null) return;
+      try { setDisplayTimezone(window.localStorage.getItem('art-pipelines-timezone') === 'UTC' ? 'UTC' : 'local'); }
+      catch { /* Keep the current display when storage cannot be read. */ }
+    };
     window.addEventListener('storage', sync);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); window.removeEventListener('storage', sync); };
   }, []);

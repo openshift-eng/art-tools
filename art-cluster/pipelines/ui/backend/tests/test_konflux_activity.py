@@ -94,6 +94,24 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         capacity.start()
         self.addCleanup(capacity.stop)
 
+    async def test_access_check_transport_failure_preserves_other_tenant_results(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=[httpx.ConnectTimeout("Timed out"), {}]))
+        good = {
+            "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
+            "active": 2,
+            "oldestPendingSeconds": None,
+            "builds": [],
+        }
+        with patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)) as read:
+            result = await activity.snapshot(gateway, ["art-acm-tenant", "art-openshift-tenant"])
+        self.assertEqual(result["summary"]["active"], 2)
+        self.assertEqual(result["coverage"], {"configured": 2, "available": 1, "complete": False})
+        self.assertEqual(
+            next(row for row in result["tenants"] if not row["available"])["error"],
+            "ART tenant access could not be verified",
+        )
+        read.assert_awaited_once()
+
     async def test_ordinary_snapshots_do_not_fetch_or_return_worker_usage_or_limits(self):
         gateway = MagicMock(kube_json=AsyncMock())
         result = {

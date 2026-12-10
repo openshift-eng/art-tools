@@ -365,6 +365,6 @@ export default function PipelineHealth({ namespace, request }) {
       const key = groupKey(item);
       return <BuildStatusRow key={key} item={item} namespace={namespace} expanded={expanded.has(key)} onToggle={() => toggle(key)} onExpand={() => expand(key)} request={request} refreshKey={refreshKey} />;
     })}</tbody></table></div>}
-    <p className="health-definition">Green requires a successful scan and image build, plus Bundle and every triggered FBC target for products with OLM operators. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 60} seconds while this page is in use.</>} All times use your browser’s local time.</p>
+    <p className="health-definition">Green requires a successful scan and image build, plus Bundle and every triggered FBC target for products with OLM operators. Current activity appears separately from the last completed result. Scans without builds do not replace E2E health. Expand a group to see target runs, retries, and earlier chains.{cache && <> Cached health refreshes in the background about every {cache.refreshIntervalSeconds || 60} seconds while this page is in use.</>} Displayed times follow the Time display setting in Preferences.</p>
   </FilterNamespace.Provider>;
 }

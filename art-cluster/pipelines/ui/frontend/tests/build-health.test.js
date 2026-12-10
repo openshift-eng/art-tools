@@ -31,6 +31,19 @@ test('the compact summary and area chart expose detailed outcomes and counts', a
   assert.doesNotMatch(chart, /NaN|Infinity|undefined/);
 });
 
+test('daily buckets keep their UTC calendar identity in a negative local offset', async () => {
+  const { OutcomeChart } = await components;
+  const previous = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  try {
+    const data = { ...sample, granularity: 'day', timeline: [{ time: '2026-12-08T00:00:00Z', total: 1, detailCounts: { success: 1 } }] };
+    const chart = renderToStaticMarkup(createElement(OutcomeChart, { data }));
+    assert.match(chart, /Daily · UTC day buckets/);
+    assert.match(chart, />Dec 8<\/text>/);
+    assert.doesNotMatch(chart, /Daily · Local/);
+  } finally { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; }
+});
+
 test('matching build links preserve tenant and exact build identity', async () => {
   const { BuildTable } = await components;
   const markup = renderToStaticMarkup(createElement(BuildTable, { data: sample, namespace: 'art-acm-tenant', label: 'Dec 8' }));

@@ -35,8 +35,13 @@ export function dateTimeInput(value, timezone = 'local') {
   return new Date(date.getTime() - (timezone === 'UTC' ? 0 : date.getTimezoneOffset() * 60000)).toISOString().slice(0, 16);
 }
 
-export function dateTimeInputUtc(value, timezone = 'local') {
+export function dateTimeInputUtc(value, timezone = 'local', original = '') {
   if (!value) return '';
   const date = new Date(`${value}${timezone === 'UTC' ? 'Z' : ''}`);
+  if (timezone !== 'UTC' && original) {
+    const previous = new Date(original);
+    const retained = new Date(new Date(`${value}Z`).getTime() + previous.getTimezoneOffset() * 60000);
+    if (dateTimeInput(retained, 'local') === value) return retained.toISOString().slice(0, 16);
+  }
   return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 16) : '';
 }
