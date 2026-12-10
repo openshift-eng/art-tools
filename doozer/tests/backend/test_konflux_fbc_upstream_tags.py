@@ -100,16 +100,7 @@ class TestFbcUpstreamTags(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.assembly = assembly
         metadata.runtime.group_config = {"vars": {"MAJOR": "4", "MINOR": "16"}}
         metadata.config.delivery.delivery_repo_names = [f"rhosdt/{repo_name}"]
-        build_repo = MagicMock(commit_hash="build-repo-commit", https_url="https://example.com/fbc.git", branch="test")
-        await self.builder._start_build(
-            metadata,
-            build_repo,
-            "quay.io/test/fbc:otel-fbc-1.0-1",
-            ["x86_64"],
-            self.logger,
-            upstream_commit=sha,
-        )
-        return self.client.start_pipeline_run_for_image_build.await_args.kwargs["build_params"].additional_tags
+        return self.builder._get_additional_tags(metadata, upstream_commit=sha)
 
     async def test_layered_product_has_searchable_sha_tag_and_preserves_existing_tag(self):
         self.assertEqual(
@@ -214,8 +205,18 @@ class TestFbcUpstreamTags(unittest.IsolatedAsyncioTestCase):
         self.builder.major_minor_override = (4, 16)
         # Use group arches here; target lookup itself is covered by existing tests.
         self.builder._get_build_arches = AsyncMock(return_value=["x86_64"])
+        self.builder._promote_image = AsyncMock()
         self.client.wait_for_pipelinerun.return_value = PipelineRunInfo(
-            {"metadata": {"name": "test-build"}, "status": {"conditions": [{"type": "Succeeded", "status": "True"}]}},
+            {
+                "metadata": {"name": "test-build"},
+                "status": {
+                    "conditions": [{"type": "Succeeded", "status": "True"}],
+                    "results": [
+                        {"name": "IMAGE_URL", "value": "quay.io/test/staging:fbc"},
+                        {"name": "IMAGE_DIGEST", "value": f"sha256:{DIGEST}"},
+                    ],
+                },
+            },
             {},
         )
         with TemporaryDirectory() as directory:
@@ -235,9 +236,11 @@ class TestFbcUpstreamTags(unittest.IsolatedAsyncioTestCase):
             )
             await self.builder.build(metadata)
             params = self.client.start_pipeline_run_for_image_build.await_args.kwargs
+            self.assertEqual(params["build_params"].additional_tags, [])
+            self.assertIn("apply-tags", params["build_params"].skip_tasks)
             self.assertEqual(params["commit_sha"], "build-repo-commit")
             self.assertEqual(
-                params["build_params"].additional_tags,
+                self.builder._promote_image.await_args.args[1][1:],
                 [
                     "rhosdt-0.158__v4.16__otel-operator",
                     "rhosdt-0.158__v4.16__otel-operator__1995bd1",
@@ -257,7 +260,7 @@ class TestFbcUpstreamTags(unittest.IsolatedAsyncioTestCase):
         params = self.client.start_pipeline_run_for_image_build.await_args.kwargs
         self.assertEqual(params["commit_sha"], "build-repo-commit")
         self.assertEqual(
-            params["build_params"].additional_tags,
+            self.builder._promote_image.await_args.args[1][1:],
             [
                 "rhosdt-0.158__v4.16__otel-operator__1995bd1",
                 f"sha-{SHA}__v4.16",

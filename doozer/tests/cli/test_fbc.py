@@ -758,7 +758,7 @@ class TestFbcSkipRebase(unittest.IsolatedAsyncioTestCase):
             {
                 "status": {
                     "results": [
-                        {"name": "IMAGE_URL", "value": "quay.io/test/image:test-fbc-1.0.0-previous"},
+                        {"name": "IMAGE_URL", "value": "quay.io/test/staging:test-fbc-1.0.0-previous"},
                         {"name": "IMAGE_DIGEST", "value": "sha256:abc123"},
                     ]
                 }
