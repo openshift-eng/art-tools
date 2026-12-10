@@ -69,6 +69,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             (2, 17): "acm-advisory-stage-auto-2-17",
             (5, 0): "acm-advisory-stage-auto-5-0",
             (5, 1): "acm-advisory-stage-auto-5-1",
+            (5, 2): "acm-advisory-stage-auto-5-2",
         },
         cpe_product_name="acm",
     ),
