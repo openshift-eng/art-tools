@@ -45,7 +45,7 @@ from artcommonlib.util import (
 )
 from elliottlib.util import chunk
 from opentelemetry import trace
-from tenacity import retry, stop_after_attempt, wait_fixed
+from tenacity import retry, stop_after_attempt, wait_exponential, wait_fixed
 
 from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.brew import KojiWrapperMetaReturn
@@ -439,6 +439,9 @@ def exchange_pullspec_tag_for_shasum(tag_pullspec: str, digest: str) -> str:
     output_pullspec: str = tag_pullspec.rsplit(":", 1)[0]
     # return a sha-based pullspec
     return output_pullspec + "@" + digest
+
+
+_MIRROR_CHUNK_CONCURRENCY = 4
 
 
 class GenPayloadCli:
@@ -1750,16 +1753,21 @@ class GenPayloadCli:
         # Ensure that all payload images have been mirrored before updating
         # the imagestream. Otherwise, the imagestream will fail to import the
         # image.
+        if self.runtime.build_system == 'konflux' and (self.apply or self.apply_multi_arch):
+            if self.payload_entries_for_arch or self.private_payload_entries_for_arch:
+                await self._login_konflux_registry()
+
         tasks = []
-        for arch, payload_entries in self.private_payload_entries_for_arch.items():
+        if self.private_payload_entries_for_arch:
             dest_repo = self.full_component_repo(repo_type=RepositoryType.PRIVATE)
-            tasks.append(self.mirror_payload_content(arch, payload_entries, dest_repo, True))
-        for arch, payload_entries in self.payload_entries_for_arch.items():
+            tasks.append(self.mirror_payload_content(self.private_payload_entries_for_arch, dest_repo, private=True))
+        if self.payload_entries_for_arch:
             dest_repo = self.full_component_repo(repo_type=RepositoryType.PUBLIC)
-            tasks.append(self.mirror_payload_content(arch, payload_entries, dest_repo))
+            tasks.append(self.mirror_payload_content(self.payload_entries_for_arch, dest_repo, private=False))
         await asyncio.gather(*tasks)
 
-        await asyncio.sleep(120)
+        if self.apply or self.apply_multi_arch:
+            await asyncio.sleep(120)
 
         # Updating public and private image streams
         # Skip single-arch imagestream updates in multi-model mode - only create multi-arch payload
@@ -1799,90 +1807,122 @@ class GenPayloadCli:
                     "not have group.multi_arch.enabled==true"
                 )
 
+    async def _login_konflux_registry(self):
+        cmd = [
+            'oc',
+            'registry',
+            'login',
+            '--registry',
+            'quay.io/redhat-user-workloads',
+        ]
+        if self.runtime.registry_config:
+            cmd.append(f'--registry-config={self.runtime.registry_config}')
+        await exectools.cmd_assert_async(cmd)
+
     async def mirror_payload_content(
-        self, arch: str, payload_entries: Dict[str, PayloadEntry], dest_repo: str, private: bool = False
-    ):
+        self,
+        entries_for_arch: Dict[str, Dict[str, PayloadEntry]],
+        dest_repo: str,
+        private: bool = False,
+    ) -> Dict[str, str]:
         """
-        Mirror an architecture's payload entries to the selected component repository.
+        Mirror all architectures' payload entries for a destination repository.
+
+        Deduplicates destinations across architectures and mirrors manifest lists
+        (and standalone images) in Phase 1 before child single-arch tags in Phase 2,
+        avoiding duplicate blob uploads and concurrent Quay push collisions.
         """
-
-        # Prevents writing the same destination twice (not supported by oc if in the same mirroring file):
-        mirror_src_for_dest: Dict[str, str] = dict()
-
-        # Login to the konflux registry
-        if self.runtime.build_system == 'konflux':
-            cmd = [
-                'oc',
-                'registry',
-                'login',
-                '--registry',
-                'quay.io/redhat-user-workloads',
-            ]
-            if self.runtime.registry_config:
-                cmd.append(f'--registry-config={self.runtime.registry_config}')
-            await exectools.cmd_assert_async(cmd)
+        # Phase 1: manifest lists and images without a manifest list (e.g. RHCOS).
+        # Phase 2: single-arch tags whose parent manifest list is mirrored in Phase 1.
+        ml_and_standalone: Dict[str, str] = {}
+        single_arch_with_ml: Dict[str, str] = {}
 
         mirror_rhcos = self.runtime.group_config.get('rhcos', {}).get('mirror_to_release_dev', False)
+        warned_mismatched: Set[str] = set()
 
-        for tag_name, payload_entry in payload_entries.items():
-            if payload_entry.image_meta and payload_entry.image_meta.distgit_key in self.mismatched_siblings:
-                self.logger.warning(
-                    f"Skipping mirroring of {payload_entry.image_meta.distgit_key} "
-                    f"due to mismatched sibling source commits."
-                )
-                continue
+        for payload_entries in entries_for_arch.values():
+            for tag_name, payload_entry in payload_entries.items():
+                if payload_entry.image_meta and payload_entry.image_meta.distgit_key in self.mismatched_siblings:
+                    dgk = payload_entry.image_meta.distgit_key
+                    if dgk not in warned_mismatched:
+                        warned_mismatched.add(dgk)
+                        self.logger.warning(f"Skipping mirroring of {dgk} due to mismatched sibling source commits.")
+                    continue
 
-            if not payload_entry.image_inspector:
-                if payload_entry.rhcos_build and mirror_rhcos:
-                    # Mirror RHCOS images from the Konflux tenant registry to openshift-release-dev
-                    src = payload_entry.dest_pullspec
-                    sha256 = src.split('@')[-1]
-                    mirror_dest = PayloadGenerator.get_mirroring_destination(sha256, dest_repo)
-                    mirror_src_for_dest[mirror_dest] = src
-                    # Use digest reference for IS spec entry so it survives status stripping
-                    # in the .ci reference release path (oc adm release new --from-image-stream-file)
-                    is_dest = f"{dest_repo}@{sha256}"
-                    payload_entries[tag_name] = payload_entry._replace(dest_pullspec=is_dest)
-                continue
+                if not payload_entry.image_inspector:
+                    if payload_entry.rhcos_build and mirror_rhcos:
+                        # Mirror RHCOS images from the Konflux tenant registry to openshift-release-dev
+                        src = payload_entry.dest_pullspec
+                        sha256 = src.split('@')[-1]
+                        mirror_dest = PayloadGenerator.get_mirroring_destination(sha256, dest_repo)
+                        ml_and_standalone[mirror_dest] = src
+                        # Use digest reference for IS spec entry so it survives status stripping
+                        # in the .ci reference release path (oc adm release new --from-image-stream-file)
+                        is_dest = f"{dest_repo}@{sha256}"
+                        payload_entries[tag_name] = payload_entry._replace(dest_pullspec=is_dest)
+                    continue
 
-            mirror_src_for_dest[payload_entry.dest_pullspec] = payload_entry.image_inspector.get_pullspec()
-            if payload_entry.dest_manifest_list_pullspec:
-                # For heterogeneous release payloads, if a component builds for all arches
-                # (without using -alt images), we can use the manifest list for the images directly from OSBS.
-                # This saves a significant amount of time compared to building the manifest list again.
-                mirror_src_for_dest[payload_entry.dest_manifest_list_pullspec] = (
-                    payload_entry.build_record_inspector.get_build_pullspec()
-                )
+                src_pullspec = payload_entry.image_inspector.get_pullspec()
+                if payload_entry.dest_manifest_list_pullspec:
+                    # For heterogeneous release payloads, if a component builds for all arches
+                    # (without using -alt images), we can use the manifest list for the images directly from OSBS.
+                    # This saves a significant amount of time compared to building the manifest list again.
+                    ml_and_standalone[payload_entry.dest_manifest_list_pullspec] = (
+                        payload_entry.build_record_inspector.get_build_pullspec()
+                    )
+                    if payload_entry.dest_pullspec != payload_entry.dest_manifest_list_pullspec:
+                        single_arch_with_ml[payload_entry.dest_pullspec] = src_pullspec
+                else:
+                    ml_and_standalone[payload_entry.dest_pullspec] = src_pullspec
 
-        @exectools.limit_concurrency(500)
-        @retry(reraise=True, stop=stop_after_attempt(10), wait=wait_fixed(60))
-        async def _mirror(file_path: Path, dest_src_pullspecs: List[Tuple[str, str]]):
-            # Save the default SRC=DEST input to a file for syncing by 'oc image mirror'
-            async with aiofiles.open(file_path, mode="w+", encoding="utf-8") as out_file:
-                for dest_pullspec, src_pullspec in dest_src_pullspecs:
-                    await out_file.write(f"{src_pullspec}={dest_pullspec}\n")
+        # Ensure no destination appears in both phases.
+        for dest in ml_and_standalone:
+            single_arch_with_ml.pop(dest, None)
 
-            if self.apply or self.apply_multi_arch:
-                self.logger.info(f"Mirroring images from {str(src_dest_path)}")
-                cmd = [
-                    'oc',
-                    'image',
-                    'mirror',
-                    '--keep-manifest-list',
-                    '--continue-on-error',
-                    f'--filename={str(src_dest_path)}',
-                ]
-                if self.runtime.build_system == 'konflux' and self.runtime.registry_config:
-                    cmd.append(f'--registry-config={self.runtime.registry_config}')
-                await asyncio.wait_for(exectools.cmd_assert_async(cmd), timeout=7200)
+        all_dest_to_src: Dict[str, str] = {**ml_and_standalone, **single_arch_with_ml}
 
-        # Mirror the images in chunks to avoid erroring out due to possible registry issues
+        should_mirror = bool(self.apply or self.apply_multi_arch)
+        label = 'private' if private else 'public'
         image_chunk_size = 50
-        i = 0
-        for pullspec_pair_chunk in chunk(list(mirror_src_for_dest.items()), image_chunk_size):
-            src_dest_path = self.output_path.joinpath(f"src_dest.{arch}-{'private' if private else 'public'}-{i}.txt")
-            await _mirror(src_dest_path, pullspec_pair_chunk)
-            i += 1
+        chunk_idx = 0
+        semaphore = asyncio.Semaphore(_MIRROR_CHUNK_CONCURRENCY)
+
+        async def _mirror_chunk(file_path: Path, dest_src_pullspecs: List[Tuple[str, str]]):
+            @retry(reraise=True, stop=stop_after_attempt(10), wait=wait_exponential(multiplier=2, min=5, max=30))
+            async def _run_with_retry():
+                # Save the default SRC=DEST input to a file for syncing by 'oc image mirror'
+                async with aiofiles.open(file_path, mode="w+", encoding="utf-8") as out_file:
+                    for dest_pullspec, src_pullspec in dest_src_pullspecs:
+                        await out_file.write(f"{src_pullspec}={dest_pullspec}\n")
+
+                if should_mirror:
+                    self.logger.info("Mirroring %d image(s) from %s", len(dest_src_pullspecs), file_path)
+                    cmd = [
+                        'oc',
+                        'image',
+                        'mirror',
+                        '--keep-manifest-list',
+                        '--continue-on-error',
+                        f'--filename={str(file_path)}',
+                    ]
+                    if self.runtime.build_system == 'konflux' and self.runtime.registry_config:
+                        cmd.append(f'--registry-config={self.runtime.registry_config}')
+                    await asyncio.wait_for(exectools.cmd_assert_async(cmd), timeout=7200)
+
+            async with semaphore:
+                await _run_with_retry()
+
+        for phase_map in (ml_and_standalone, single_arch_with_ml):
+            if not phase_map:
+                continue
+            phase_tasks = []
+            for pullspec_pair_chunk in chunk(list(phase_map.items()), image_chunk_size):
+                src_dest_path = self.output_path.joinpath(f"src_dest.{label}-{chunk_idx}.txt")
+                chunk_idx += 1
+                phase_tasks.append(_mirror_chunk(src_dest_path, pullspec_pair_chunk))
+            await asyncio.gather(*phase_tasks)
+
+        return all_dest_to_src
 
     async def generate_specific_payload_imagestreams(
         self,
