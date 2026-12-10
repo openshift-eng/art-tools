@@ -10,7 +10,7 @@ const bundled = await build({ configFile: false, logLevel: 'silent', plugins: [{
   resolveId(id) { if (id === 'react') return { id: import.meta.resolve('react'), external: true }; },
 }], build: { ssr: new URL('../src/WorkerUsage.jsx', import.meta.url).pathname, write: false } });
 const components = await import(`data:text/javascript;base64,${Buffer.from(bundled.output.find((item) => item.type === 'chunk').code).toString('base64')}`);
-const usage = { available: true, coverage: { configured: 14, available: 14, complete: true }, errors: [], assigned: 20, localAssigned: 4, waiting: 3, byPlatform: [
+const usage = { namespace: '', available: true, coverage: { configured: 14, available: 14, complete: true }, errors: [], assigned: 20, localAssigned: 4, waiting: 3, byPlatform: [
   { architecture: 'x86_64', platform: 'linux/x86_64', local: true, assigned: 4, waiting: 0, limit: null, kind: 'local' },
   { architecture: 'x86_64', platform: 'linux-m2xlarge/amd64', local: false, assigned: 10, waiting: 0, limit: 250, kind: 'cloud' },
   { architecture: 'x86_64', platform: 'linux-m4xlarge/amd64', local: false, assigned: 5, waiting: 0, limit: 20, kind: 'cloud' },
@@ -18,12 +18,27 @@ const usage = { available: true, coverage: { configured: 14, available: 14, comp
   { architecture: 'arm64', platform: 'linux/arm64', local: false, assigned: 0, waiting: 0, limit: 250, kind: 'cloud' },
 ] };
 
-test('only ART members on All tenants can display worker usage even if a payload is present', () => {
-  for (const [isArtMember, namespace] of [[false, ''], [true, 'art-acm-tenant'], [false, 'art-acm-tenant']]) {
-    assert.equal(canShowWorkerUsage(isArtMember, namespace), false);
-    assert.equal(renderToStaticMarkup(createElement(components.default, { usage, isArtMember, namespace })), '');
-  }
+test('selected tenants can show worker usage while shared ART scope remains restricted', () => {
+  assert.equal(canShowWorkerUsage(false, ''), false);
+  assert.equal(renderToStaticMarkup(createElement(components.default, { usage, isArtMember: false })), '');
+  for (const isArtMember of [true, false]) assert(canShowWorkerUsage(isArtMember, 'art-acm-tenant'));
   assert(canShowWorkerUsage(true, ''));
+  const tenantUsage = { ...usage, namespace: 'art-acm-tenant', coverage: { configured: 1, available: 1, complete: true } };
+  const markup = renderToStaticMarkup(createElement(components.default, { usage: tenantUsage, namespace: 'art-acm-tenant', tenantLabel: 'ACM / MCE' }));
+  assert.match(markup, /ACM \/ MCE worker usage/);
+  assert.match(markup, /Selected tenant only · art-acm-tenant/);
+  assert.doesNotMatch(markup, /ART usage of shared workers|14 \/ 14/);
+  const table = renderToStaticMarkup(createElement(components.WorkerPoolTable, { usage: tenantUsage, scopeLabel: 'Tenant' }));
+  assert.match(table, /Tenant assigned/);
+  assert.match(table, /Tenant share/);
+});
+
+test('worker data from another scope never appears during tenant switches', () => {
+  for (const [namespace, incoming] of [['art-acm-tenant', usage], ['art-quay-tenant', { ...usage, namespace: 'art-acm-tenant' }], ['', { ...usage, namespace: 'art-acm-tenant' }]]) {
+    const markup = renderToStaticMarkup(createElement(components.default, { usage: incoming, namespace, isArtMember: true }));
+    assert.doesNotMatch(markup, /24<\/b> assigned tasks|19<\/strong>|wu-tile/);
+    assert.match(markup, /Usage unavailable/);
+  }
 });
 
 test('architecture totals include all remote flavors and local tasks without combining capacity limits', () => {

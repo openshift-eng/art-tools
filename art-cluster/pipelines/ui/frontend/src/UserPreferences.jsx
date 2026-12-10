@@ -15,13 +15,16 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
       setError('That tenant is no longer available. Choose another tenant.');
       return;
     }
+    let tenantSaved = false;
     try {
       saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
+      tenantSaved = true;
       window.localStorage.setItem('art-pipelines-timezone', timezone);
       setDisplayTimezone(timezone);
       onSave(effectiveTenant, { tenantChanged: effectiveTenant !== defaultTenant });
     } catch {
-      setError('Your browser could not save this preference. Allow site storage and try again.');
+      if (tenantSaved) onSave(effectiveTenant, { partial: true });
+      setError(tenantSaved ? 'Default tenant saved. Your browser could not save the time preference. Allow site storage and try again.' : 'Your browser could not save this preference. Allow site storage and try again.');
     }
   };
   return <AccountDialog title="Preferences" titleId="preferences-title" className="preferences-dialog" onClose={onClose}>

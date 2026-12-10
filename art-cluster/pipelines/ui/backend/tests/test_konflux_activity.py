@@ -112,6 +112,73 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         )
         read.assert_awaited_once()
 
+    async def test_scoped_workers_only_read_the_selected_authorized_tenant(self):
+        gateway = MagicMock(kube_json=AsyncMock())
+        client = MagicMock()
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield client
+
+        good = {
+            "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
+            "active": 2,
+            "oldestPendingSeconds": None,
+            "builds": [],
+        }
+        usage = {
+            "available": True,
+            "byPlatform": [{"platform": "linux/x86_64", "local": True, "assigned": 3, "waiting": 0}],
+        }
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)),
+            patch.object(activity.konflux_workers, "read_tenant", new=AsyncMock(return_value=usage)) as read_workers,
+        ):
+            result = await activity.snapshot(
+                gateway,
+                ["art-acm-tenant", "art-openshift-tenant"],
+                include_worker_usage=True,
+                worker_namespace="art-acm-tenant",
+            )
+        read_workers.assert_awaited_once_with(client, "art-acm-tenant")
+        self.assertEqual(result["summary"]["active"], 4)
+        self.assertEqual(result["workerUsage"]["coverage"], {"configured": 1, "available": 1, "complete": True})
+        self.assertEqual(result["workerUsage"]["namespace"], "art-acm-tenant")
+        self.assertEqual(result["workerUsage"]["localAssigned"], 3)
+        self.assertNotIn(
+            "workerUsage", next(row for row in result["tenants"] if row["artNamespace"] == "art-openshift-tenant")
+        )
+
+    async def test_denied_worker_scope_never_reads_worker_credentials_or_other_tenants_workers(self):
+        async def authorize(_method, path, **_kwargs):
+            if "/art-acm-tenant/" in path:
+                raise UpstreamError(403, "Denied")
+            return {}
+
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=authorize))
+        good = {
+            "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
+            "active": 2,
+            "oldestPendingSeconds": None,
+            "builds": [],
+        }
+        with (
+            patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)),
+            patch.object(activity, "konflux_client") as connection,
+        ):
+            result = await activity.snapshot(
+                gateway,
+                ["art-acm-tenant", "art-openshift-tenant"],
+                include_worker_usage=True,
+                worker_namespace="art-acm-tenant",
+            )
+        connection.assert_not_called()
+        self.assertEqual(result["summary"]["active"], 2)
+        self.assertEqual(result["workerUsage"]["namespace"], "art-acm-tenant")
+        self.assertFalse(result["workerUsage"]["available"])
+        self.assertIsNone(result["workerUsage"]["assigned"])
+
     async def test_ordinary_snapshots_do_not_fetch_or_return_worker_usage_or_limits(self):
         gateway = MagicMock(kube_json=AsyncMock())
         result = {
@@ -292,6 +359,8 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_service_credentials_are_scoped_to_the_expected_verified_endpoint(self):
         for cluster in (
+            {"server": None},
+            {"server": 123},
             {"server": "https://unexpected.example"},
             {"server": activity.API_URL, "insecure-skip-tls-verify": True},
         ):
@@ -329,18 +398,55 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
-    async def test_worker_usage_requires_real_art_membership_and_all_tenants(self):
-        for query, groups, cookies, expected in [
-            ("?worker_usage=true", ["art-members"], {}, 200),
-            ("?worker_usage=true", ["art-acm-team-members"], {}, 403),
-            ("?worker_usage=true&namespace=art-acm-tenant", ["art-members"], {}, 400),
-            ("?worker_usage=true", ["art-members"], {api.IMPERSONATION_COOKIE: "art-acm-team-members"}, 403),
+    async def test_worker_usage_scope_requires_tenant_selection_or_real_art_membership(self):
+        for query, groups, cookies, expected, scope, names in [
+            ("?worker_usage=true", ["art-members"], {}, 200, None, ("art-acm-tenant", "art-openshift-tenant")),
+            ("?worker_usage=true", ["art-acm-team-members"], {}, 403, None, ()),
+            (
+                "?worker_usage=true&namespace=art-acm-tenant",
+                ["art-acm-team-members"],
+                {},
+                200,
+                "art-acm-tenant",
+                ("art-acm-tenant",),
+            ),
+            (
+                "?worker_usage=true&worker_namespace=art-acm-tenant",
+                ["art-acm-team-members"],
+                {},
+                200,
+                "art-acm-tenant",
+                ("art-acm-tenant", "art-openshift-tenant"),
+            ),
+            (
+                "?worker_usage=true&namespace=art-acm-tenant",
+                ["art-members"],
+                {api.IMPERSONATION_COOKIE: "art-acm-team-members"},
+                200,
+                "art-acm-tenant",
+                ("art-acm-tenant",),
+            ),
+            ("?worker_usage=true", ["art-members"], {api.IMPERSONATION_COOKIE: "art-acm-team-members"}, 403, None, ()),
+            ("?worker_usage=true&worker_namespace=unknown", ["art-members"], {}, 404, None, ()),
+            (
+                "?worker_usage=true&namespace=art-acm-tenant&worker_namespace=art-openshift-tenant",
+                ["art-members"],
+                {},
+                400,
+                None,
+                (),
+            ),
+            ("?worker_namespace=art-acm-tenant", ["art-members"], {}, 400, None, ()),
         ]:
             gateway = MagicMock(kube_json=AsyncMock(return_value={"groups": groups}))
-            gateway.__aenter__.return_value = gateway
+
+            @asynccontextmanager
+            async def scoped_gateway(_request):
+                yield gateway
+
             with (
-                patch.object(api, "Gateway", return_value=gateway),
-                patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+                patch.object(api, "request_gateway", scoped_gateway),
+                patch.object(api, "NAMESPACES", ("art-acm-tenant", "art-openshift-tenant")),
                 patch.object(
                     activity, "snapshot", new_callable=AsyncMock, return_value={"workerUsage": {}}
                 ) as snapshot,
@@ -352,10 +458,13 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                     cookies=cookies,
                 ) as client:
                     response = await client.get(f"/api/konflux-activity{query}")
-                self.assertEqual(response.status_code, expected)
-                self.assertEqual(response.headers["cache-control"], "no-store")
+                self.assertEqual(response.status_code, expected, query)
+                if expected != 404:
+                    self.assertEqual(response.headers["cache-control"], "no-store")
                 if expected == 200:
-                    snapshot.assert_awaited_once_with(gateway, ("art-acm-tenant",), include_worker_usage=True)
+                    snapshot.assert_awaited_once_with(gateway, names, include_worker_usage=True, worker_namespace=scope)
+                    if scope:
+                        gateway.kube_json.assert_not_awaited()
                 else:
                     snapshot.assert_not_awaited()
 

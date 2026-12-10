@@ -268,8 +268,9 @@ function App() {
       </div>
     </header>
     <ImpersonationBanner session={session} request={request} />
-    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant, { tenantChanged }) => {
+    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant, { tenantChanged, partial = false }) => {
       setDefaultTenant(tenant);
+      if (partial) return;
       if (tenantChanged) selectTenant(tenant);
       setPreferencesOpen(false);
       setPreferenceNotice({ message: 'Preferences saved.', autoDismiss: true });

@@ -1019,32 +1019,40 @@ async def build_health_statistics(
 
 @app.get("/api/konflux-activity")
 async def konflux_activity_snapshot(
-    request: Request, response: Response, namespace: str | None = None, worker_usage: bool = False
+    request: Request,
+    response: Response,
+    namespace: str | None = None,
+    worker_usage: bool = False,
+    worker_namespace: str | None = None,
 ):
     response.headers["Cache-Control"] = "no-store"
     names = selected_namespaces(namespace)
-    if worker_usage and namespace:
+    worker_scope = worker_namespace or namespace or None
+    if worker_scope:
+        selected_namespaces(worker_scope)
+    if worker_namespace and (not worker_usage or (namespace and namespace != worker_namespace)):
         raise HTTPException(
-            status_code=400,
-            detail="Worker usage is available only for All tenants",
-            headers={"Cache-Control": "no-store"},
+            status_code=400, detail="Worker usage must match the selected tenant", headers={"Cache-Control": "no-store"}
         )
-    if worker_usage and request.cookies.get(IMPERSONATION_COOKIE):
+    if worker_usage and not worker_scope and request.cookies.get(IMPERSONATION_COOKIE):
         raise HTTPException(
             status_code=403,
-            detail="Worker usage is available only to ART members",
+            detail="Shared ART worker usage is available only to ART members",
             headers={"Cache-Control": "no-store"},
         )
     async with request_gateway(request) as gateway:
         if worker_usage:
-            user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
-            if "art-members" not in user.get("groups", []):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Worker usage is available only to ART members",
-                    headers={"Cache-Control": "no-store"},
-                )
-            return await konflux_activity.snapshot(gateway, names, include_worker_usage=True)
+            if not worker_scope:
+                user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+                if "art-members" not in user.get("groups", []):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Shared ART worker usage is available only to ART members",
+                        headers={"Cache-Control": "no-store"},
+                    )
+            return await konflux_activity.snapshot(
+                gateway, names, include_worker_usage=True, worker_namespace=worker_scope
+            )
         return await konflux_activity.snapshot(gateway, names)
 
 

@@ -114,7 +114,11 @@ async def konflux_client(namespace):
         context = next(item["context"] for item in config["contexts"] if item["name"] == config["current-context"])
         cluster = next(item["cluster"] for item in config["clusters"] if item["name"] == context["cluster"])
         user = next(item["user"] for item in config["users"] if item["name"] == context["user"])
-        if cluster["server"].rstrip("/") != API_URL or cluster.get("insecure-skip-tls-verify"):
+        if (
+            not isinstance(cluster["server"], str)
+            or cluster["server"].rstrip("/") != API_URL
+            or cluster.get("insecure-skip-tls-verify")
+        ):
             raise ValueError("Unexpected or unverified Konflux endpoint")
         token = user.get("token")
         if not token and user.get("tokenFile"):
@@ -191,7 +195,7 @@ async def read_tenant(namespace, now):
     }
 
 
-async def snapshot(gateway, namespaces, *, include_worker_usage=False):
+async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None):
     now = datetime.now(timezone.utc)
     semaphore = asyncio.Semaphore(4)
 
@@ -246,7 +250,7 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False):
                     message = "Konflux returned invalid worker allocation data"
                 return {"available": False, "error": message}
 
-            if not include_worker_usage:
+            if not include_worker_usage or (worker_namespace and art_namespace != worker_namespace):
                 return await builds()
             result, usage = await asyncio.gather(builds(), workers())
             return {**result, "workerUsage": usage}
@@ -262,10 +266,17 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False):
     rows.sort(key=lambda row: (not row["available"], -(row.get("active") or 0), row["name"]))
     available = [row for row in rows if row["available"]]
     counts = {state: sum(row["counts"][state] for row in available) for state in ("Running", "Pending", "Cancelling")}
+    worker_rows = [row for row in rows if not worker_namespace or row["artNamespace"] == worker_namespace]
     return {
         "cluster": "kflux-ocp-p01",
         **(
-            {"capacity": capacity, "workerUsage": konflux_workers.summarize(rows, capacity)}
+            {
+                "capacity": capacity,
+                "workerUsage": {
+                    **konflux_workers.summarize(worker_rows, capacity),
+                    "namespace": worker_namespace or "",
+                },
+            }
             if include_worker_usage
             else {}
         ),

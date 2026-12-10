@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import BuildHealth from './BuildHealth';
 import { ActivitySummary, TenantBuilds } from './KonfluxActivity';
 import TimeDisplay from './TimeDisplay';
@@ -34,7 +34,9 @@ export function TenantSidebar({ namespaces, namespace, data, live, onSelect }) {
 export default function BuildHealthWorkspace({ namespace, namespaces, request, view, onSelectTenant, isArtMember = false }) {
   const tab = view.kind === 'konflux-activity' || view.healthView === 'live' ? 'live' : 'outcomes';
   const live = tab === 'live';
-  const { data, error, loading } = useKonfluxActivity(request, live, canShowWorkerUsage(isArtMember, namespace));
+  const [healthSearch, setHealthSearch] = useState(view.healthSearch);
+  useEffect(() => { setHealthSearch(view.healthSearch); }, [view.healthSearch]);
+  const { data, error, loading } = useKonfluxActivity(request, live, { includeWorkerUsage: canShowWorkerUsage(isArtMember, namespace), workerNamespace: namespace, namespace: namespaces.length === 1 ? namespace : '' });
   const row = data?.tenants.find((tenant) => tenant.artNamespace === namespace);
   const tenant = namespace ? row : data && {
     ...data.summary, name: 'All tenants', namespace: '', available: data.coverage.available > 0,
@@ -42,13 +44,13 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
     builds: data.tenants.filter((item) => item.available).flatMap((item) => item.builds.map((build) => ({ ...build, consoleUrl: item.consoleUrl, tenantName: item.name }))),
   };
   const title = namespace ? tenantName(namespace) : 'All accessible tenants';
-  const summaryData = namespace ? row && { coverage: { available: Number(row.available), complete: row.available }, summary: row, tenants: [row] } : data;
+  const summaryData = namespace ? row && { coverage: { configured: 1, available: Number(row.available), complete: row.available }, summary: row, tenants: [row] } : data;
   return <div className="build-health-workspace">
     <div className="bhw-heading"><h1>Build Health</h1><p>Build outcomes and current Konflux activity</p></div>
     <div className="bhw-workspace"><TenantSidebar namespaces={namespaces} namespace={namespace} data={data} live={live} onSelect={onSelectTenant} />
       <section className="bhw-pane" aria-label={`${title} build workspace`}>
         <div className="bhw-tenant-heading"><h2>{title}</h2><p>{live ? row?.namespace || (namespace === 'art-openshift-tenant' ? 'ocp-art-tenant' : namespace) || 'All monitored Konflux tenants' : namespace || 'All accessible ART tenants'}</p></div>
-        <div className="bhw-tabs" role="tablist" aria-label="Build Health sources">{[['outcomes', 'Build outcomes', 'Firestore · build records'], ['live', 'Live builds', 'Konflux API · PipelineRuns']].map(([key, name, source]) => <a key={key} id={`bhw-${key}-tab`} href={viewHref({ ...view, kind: 'build-health', healthView: key })} role="tab" aria-selected={tab === key} aria-controls="bhw-content" onClick={(event) => {
+        <div className="bhw-tabs" role="tablist" aria-label="Build Health sources">{[['outcomes', 'Build outcomes', 'Firestore · build records'], ['live', 'Live builds', 'Konflux API · PipelineRuns']].map(([key, name, source]) => <a key={key} id={`bhw-${key}-tab`} href={viewHref({ ...view, healthSearch, kind: 'build-health', healthView: key })} role="tab" aria-selected={tab === key} aria-controls="bhw-content" onClick={(event) => {
           if (!isPlainClick(event)) return;
           event.preventDefault();
           window.location.hash = viewHref({ ...parseHash(), kind: 'build-health', healthView: key });
@@ -58,12 +60,12 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
           {live ? <div className="konflux-activity">
             <div className="ka-toolbar"><span>Refreshes every 30s</span><span className="ka-updated" role="status">{data ? <>Last snapshot · <TimeDisplay value={data.fetchedAt} /></> : loading ? 'Reading Konflux…' : 'No snapshot available'}</span></div>
             {error && <div className="ka-error" role="alert">{error}{data && ' · Showing the previous snapshot.'} Retrying automatically.</div>}
-            {data && !data.coverage.complete && <div className="ka-warning" role="status">Incomplete coverage · {data.coverage.available} / {data.coverage.configured} tenants readable. Totals include readable tenants only; unavailable tenants are not counted as zero.</div>}
+            {summaryData && !summaryData.coverage.complete && <div className="ka-warning" role="status">Incomplete coverage · {summaryData.coverage.available} / {summaryData.coverage.configured} tenants readable. Totals include readable tenants only; unavailable tenants are not counted as zero.</div>}
             <ActivitySummary data={summaryData} />
-            <WorkerUsage key={namespace || 'all'} usage={data?.workerUsage} capacity={data?.capacity} loading={loading} isArtMember={isArtMember} namespace={namespace} />
+            <WorkerUsage key={`workers:${namespace || 'all'}`} usage={data?.workerUsage} capacity={data?.capacity} loading={loading} isArtMember={isArtMember} namespace={namespace} tenantLabel={title} />
             {tenant ? <TenantBuilds key={namespace} tenant={tenant} /> : data && <div className="ka-empty">No Konflux tenant mapping is configured for this tenant.</div>}
             <div className="ka-footnote"><span>Nonterminal build PipelineRuns · integration and release runs excluded</span><span>Running runs can still wait for worker pods</span></div>
-          </div> : <BuildHealth key={namespace} namespace={namespace} request={request} view={view} embedded />}
+          </div> : <BuildHealth key={namespace} namespace={namespace} request={request} view={view} onSearchChange={setHealthSearch} embedded />}
         </div>
       </section>
     </div>

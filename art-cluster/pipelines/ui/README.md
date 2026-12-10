@@ -309,14 +309,21 @@ PipelineRun counts once, including builds that target several architectures.
 Architecture and status filters combine with priority or creation-time sorting.
 The former `#/konflux-activity` URL opens the shared workspace on Live builds.
 
-Running remains a count of PipelineRuns. ART members viewing **All tenants** also
-see **ART usage of shared workers**, collapsed by default. Expanding the section
-shows architecture totals, including every remote flavor and local tasks, with
-remote/local subtotals. **Platform table** opens the per-flavor capacity
-drill-down. Other groups, impersonated sessions, and individual tenants
-receive no worker usage or configured capacity data. The optional
-`worker_usage=true` API parameter checks actual OpenShift ART membership and
-requires the aggregate tenant scope; forwarded group headers are not trusted.
+Running remains a count of PipelineRuns. Any viewer can expand the selected
+tenant's worker usage, including single-tenant users and impersonated tenant
+groups. ART members viewing **All tenants** additionally see the shared ART
+aggregate. Both views start collapsed and group every remote flavor and local
+task by architecture, with remote/local subtotals. **Platform table** keeps each
+pool's configured capacity ratio separate; shared limits are not tenant quotas.
+
+`worker_usage=true` adds worker data. With `namespace`, that data is scoped to the
+same authorized tenant. `worker_namespace` selects only the worker scope while
+retaining PipelineRun counts for the tenant sidebar. Only an unimpersonated,
+verified ART member may request unscoped ART-wide worker data; forwarded group
+headers are not trusted. Each tenant's access is verified before service reads.
+Responses identify the worker namespace, and the UI rejects stale worker data
+from another scope during tenant changes. Single-tenant sessions request only
+their tenant and need no All tenants option.
 
 Worker usage reads assigned-host and waiting-for-platform TaskRun labels from
 all configured, viewer-authorized ART tenants. It follows every continuation
@@ -354,7 +361,9 @@ snapshot, a missing tenant mapping, and an idle tenant. As an ART member, expand
 the worker dropdown, check that x86 includes all remote flavors and local tasks,
 then open the platform table and compare assigned/waiting counts and pool limits;
 verify that collapsing and refreshing preserve the chosen drill-down;
-confirm worker usage disappears for a selected tenant or impersonated group.
+confirm selected-tenant usage is available to tenant groups while ART-wide usage
+remains restricted. Switch tenants rapidly and verify that counts never appear
+under the wrong scope.
 Save and cancel timezone changes, reload a shared live URL, and inspect dark and narrow layouts.
 
 ## Embedded pipeline guidance

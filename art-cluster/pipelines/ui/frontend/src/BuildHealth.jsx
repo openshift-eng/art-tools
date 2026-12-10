@@ -59,7 +59,7 @@ export default function BuildHealth(props) {
   return <BuildHealthPage key={navigation.version} {...props} />;
 }
 
-function BuildHealthPage({ namespace, request, view = {}, embedded = false }) {
+function BuildHealthPage({ namespace, request, view = {}, embedded = false, onSearchChange }) {
   const { displayTimezone } = useTimePreferences();
   const saved = new URLSearchParams(view.healthSearch || '');
   const [activeTab, setActiveTab] = useState(() => saved.get('tab') === 'components' ? 'components' : 'overview');
@@ -88,8 +88,10 @@ function BuildHealthPage({ namespace, request, view = {}, embedded = false }) {
     return () => controller.abort();
   }, [namespace, params, request, revision]);
   useEffect(() => {
-    window.history.replaceState(null, '', viewHref({ kind: 'build-health', filterNamespace: namespace, healthSearch: viewSearch(filters, range, activeTab), ...(embedded ? { healthView: 'outcomes' } : {}) }));
-  }, [namespace, filters, range, activeTab]);
+    const healthSearch = viewSearch(filters, range, activeTab);
+    window.history.replaceState(null, '', viewHref({ kind: 'build-health', filterNamespace: namespace, healthSearch, ...(embedded ? { healthView: 'outcomes' } : {}) }));
+    onSearchChange?.(healthSearch);
+  }, [namespace, filters, range, activeTab, embedded, onSearchChange]);
   useEffect(() => {
     if (!needsDetails) { setDetails(null); setDetailError(''); return undefined; }
     const controller = new AbortController();

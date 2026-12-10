@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 
-export default function useKonfluxActivity(request, enabled, includeWorkerUsage = false) {
+export default function useKonfluxActivity(request, enabled, { includeWorkerUsage = false, workerNamespace = '', namespace = '' } = {}) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -13,7 +13,13 @@ export default function useKonfluxActivity(request, enabled, includeWorkerUsage 
       inFlight = true;
       setLoading(true);
       try {
-        const result = await request(`/api/konflux-activity${includeWorkerUsage ? '?worker_usage=true' : ''}`, { signal: controller.signal });
+        const params = new URLSearchParams();
+        if (namespace) params.set('namespace', namespace);
+        if (includeWorkerUsage) {
+          params.set('worker_usage', 'true');
+          if (workerNamespace && workerNamespace !== namespace) params.set('worker_namespace', workerNamespace);
+        }
+        const result = await request(`/api/konflux-activity${params.size ? `?${params}` : ''}`, { signal: controller.signal });
         if (!controller.signal.aborted) { setData(result); setError(''); }
       } catch (cause) {
         if (!controller.signal.aborted) setError(cause.message);
@@ -29,6 +35,6 @@ export default function useKonfluxActivity(request, enabled, includeWorkerUsage 
     const timer = window.setInterval(refresh, 30000);
     document.addEventListener('visibilitychange', onVisible);
     return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
-  }, [request, enabled, includeWorkerUsage]);
+  }, [request, enabled, includeWorkerUsage, workerNamespace, namespace]);
   return { data, error, loading };
 }
