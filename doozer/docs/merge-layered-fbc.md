@@ -31,10 +31,11 @@ assemblies that do not support 4.22, but fails if none support it. Explicit
 its single target from committed provenance when the option is omitted.
 
 Targets run with separate working directories, output files, source selections,
-and locks. Targets run serially by default to bound catalog-rendering memory;
-`--max-concurrent-targets=N` explicitly enables parallel target builds when
-sufficient memory is available. Production catalogs are streamed as JSON from
-a temporary file and only complete blobs for the selected packages are retained.
+and locks. Up to four targets build concurrently by default. Use
+`--max-concurrent-targets=N` to adjust the limit, or set it to `1` for serial
+execution to bound catalog-rendering memory. Production catalogs are streamed as
+JSON from a temporary file and only complete blobs for the selected packages are
+retained.
 Assembly names and snapshot
 revisions are committed in each output's provenance; group configuration reads
 use those same source snapshots. If one build fails, other targets finish and
