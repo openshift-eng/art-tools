@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -158,6 +159,110 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+    async def test_promote_homogeneous_payloads_in_parallel(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        first_started = asyncio.Event()
+        second_finished = asyncio.Event()
+        completed = []
+        release_infos = {"x86_64": {"digest": "fake:amd64"}, "aarch64": {"digest": "fake:arm64"}}
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            if arch == "x86_64":
+                first_started.set()
+                await asyncio.wait_for(second_finished.wait(), timeout=1)
+            else:
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+                second_finished.set()
+            completed.append(arch)
+            return release_infos[arch]
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        result = await pipeline._promote_homogeneous_payloads(
+            AssemblyTypes.STANDARD, "4.22.1", ["x86_64", "aarch64"], ["4.22.0"], [], {}, tag_stable=True
+        )
+
+        self.assertEqual(completed, ["aarch64", "x86_64"])
+        self.assertEqual(result, release_infos)
+        for arch in release_infos:
+            pipeline._promote_arch.assert_any_await(
+                AssemblyTypes.STANDARD, "4.22.1", arch, ["4.22.0"], [], {}, tag_stable=True
+            )
+
+    async def test_promote_homogeneous_payloads_cleans_up_siblings_on_failure(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        sibling_started = asyncio.Event()
+        sibling_cleaned_up = asyncio.Event()
+        failure = ValueError("Image stream is not found")
+        promotions = []
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            promotions.append(asyncio.current_task())
+            if arch == "x86_64":
+                await sibling_started.wait()
+                raise failure
+            sibling_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                sibling_cleaned_up.set()
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        with self.assertRaises(ValueError) as raised:
+            await asyncio.wait_for(
+                pipeline._promote_homogeneous_payloads(
+                    AssemblyTypes.STANDARD, "4.22.1", ["x86_64", "aarch64"], [], [], {}, tag_stable=True
+                ),
+                timeout=1,
+            )
+
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(sibling_cleaned_up.is_set())
+        self.assertTrue(all(task.done() for task in promotions))
+        self.assertTrue(promotions[1].cancelled())
+
+    async def test_promote_homogeneous_payloads_cleans_up_on_cancellation(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        started = {arch: asyncio.Event() for arch in ["x86_64", "aarch64"]}
+        cleaned_up = []
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            started[arch].set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cleaned_up.append(arch)
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        promotion = asyncio.create_task(
+            pipeline._promote_homogeneous_payloads(
+                AssemblyTypes.STANDARD, "4.22.1", list(started), [], [], {}, tag_stable=True
+            )
+        )
+        for event in started.values():
+            await asyncio.wait_for(event.wait(), timeout=1)
+        promotion.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(promotion, timeout=1)
+
+        self.assertCountEqual(cleaned_up, started)
 
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
     @patch("pyartcd.pipelines.promote.exectools.cmd_gather_async", return_value=(0, "{}", ""))
