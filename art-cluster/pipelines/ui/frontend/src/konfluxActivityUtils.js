@@ -50,6 +50,7 @@ export function validateSnapshot(data) {
 export function validateSharedLoad(data) {
   if (data?.scope !== 'tracked-art-tenants' || 'tenants' in data || !data.workerUsage || data.workerUsage.namespace !== '') throw new Error('Konflux returned invalid shared cluster load.');
   validateSnapshot({ ...data, tenants: [] });
+  if (data.capacity?.available && (!Number.isSafeInteger(data.capacity.minimum) || data.capacity.minimum < 0)) throw new Error('Konflux returned invalid shared cluster capacity.');
   return data;
 }
 

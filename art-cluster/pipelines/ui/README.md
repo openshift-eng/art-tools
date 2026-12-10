@@ -313,10 +313,13 @@ Running remains a count of PipelineRuns. Every authorized tenant group sees
 **Shared cluster load**, including single-tenant and impersonated sessions. Its
 running, pending, active and oldest-pending counts cover all configured tracked
 ART tenants, including the viewer's own work. This lets a team compare its own
-queue with shared demand without browsing other teams' builds. The shared worker
-dropdown starts collapsed and groups every remote flavor and local task by
-architecture. **Platform table** keeps pool capacity ratios separate; limits are
-shared cluster limits, not tenant quotas.
+queue with shared demand without browsing other teams' builds. The shared load
+dropdown starts collapsed and keeps the running-build ratio visible, for example
+**25 / 104 builds running**. Expanding it shows running, pending, active and
+oldest-pending counts. The denominator is the lowest configured limit across
+x86_64, arm64, ppc64le and s390x. x86 and ARM platform variants are grouped rather
+than added together. Each running PipelineRun counts once, including multi-arch
+builds. This is a shared build-capacity reference, not a tenant quota or idle-worker count.
 
 `/api/konflux-load?access_namespace=<ART tenant>` verifies the viewer's access to
 that configured ART tenant before reading shared Konflux totals with the mounted
@@ -348,12 +351,11 @@ of PipelineRun coverage; failed reads are never represented as zero usage.
 Each worker snapshot reads kflux-ocp-p01's `host-values.yaml` and inherited ring-2
 host configuration chart from `redhat-appstudio/infra-deployments` on GitHub.
 Static host concurrency is summed per platform. Rendered Linux cloud pools use
-their individual `max-instances` overrides or chart defaults. Capacity ratios
-appear only in the platform table; limits from different pools are never added
-together or applied to an aggregate architecture count. The table shows exact
-platform limits for pools with ART work,
-plus static pools. Source links identify both configuration files. Unknown pool
-limits stay unknown while allocation counts remain available. Other teams are
+their individual `max-instances` overrides or chart defaults. The shared build-capacity
+denominator takes the lowest architecture limit, using the lowest individual
+cloud-pool limit within x86 and ARM rather than summing variants. Unknown capacity
+stays unknown while build counts remain available. The tenant summary does not
+display individual architecture or worker-pool tiles. Other teams are
 excluded from usage and may occupy unfilled capacity. These values describe ART
 worker allocations against shared configured limits, not idle VMs, tenant quotas,
 or measured CPU utilization. Reads run on the same fixed 30-second refresh with
@@ -366,10 +368,9 @@ draft. Changing only Time display preserves the current tenant selection.
 Acceptance: switch tenants and then source tabs, compare each source's totals,
 check exact mixed architecture badges and filters, sort both directions, and open
 PipelineRun console links. Test partial coverage, failed refresh with a previous
-snapshot, a missing tenant mapping, and an idle tenant. As an ART member, expand
-the worker dropdown, check that x86 includes all remote flavors and local tasks,
-then open the platform table and compare assigned/waiting counts and pool limits;
-verify that collapsing and refreshing preserve the chosen drill-down;
+snapshot, a missing tenant mapping, and an idle tenant. Expand the shared load dropdown, compare the running count and capacity minimum,
+verify no architecture tiles appear, and confirm refreshing preserves its open state;
+check unknown capacity and partial build coverage remain explicit;
 confirm a single-tenant group sees its own build details alongside shared totals
 from all tracked ART tenants. Verify the aggregate response contains no other
 tenant names, run IDs or component details, and that direct cross-tenant detail
