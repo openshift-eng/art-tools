@@ -261,3 +261,72 @@ The header groups **CronJobs**, **Pipelines**, and **PipelineRuns** under
 **Builds**. Dropdown links retain the selected tenant
 and native open-in-new-tab behavior; arrow keys, Escape, Tab, and outside clicks
 operate the dropdowns.
+
+## Embedded pipeline guidance
+
+The MTA pilot covers all ten core layered-product Pipelines. Bundle and FBC
+builds are documented as downstream automation; ART members can also start them
+manually for recovery, troubleshooting, or targeted rebuilds. Guidance comes from
+the current Tekton Pipeline,
+including when rebuilding an older run. Native `spec.description` and
+`spec.params[].description` remain the summary and parameter help. Optional JSON
+in `metadata.annotations["art.openshift.io/pipeline-documentation"]` supplies:
+
+- `version`: `1`.
+- `summary`: optional structured text for named links in the detail summary; native
+  `spec.description` retains an equivalent plain-text summary for other clients.
+- `sections`: ordered objects with a plain-text `title`, optional `body`, and
+  optional `items`. Bodies and individual list items may be strings or ordered
+  arrays of strings and `{ "label": "ocp-shipment-data", "url": "https://host/project" }` links.
+  Bodies and Start/Rebuild guidance also accept `{ "strong": "important label" }`
+  emphasis segments. Named links use the existing `safeUrl()` validation; unsafe
+  targets display only their escaped label. The UI highlights the `What success means` section.
+- `beforeStart`: text or structured guidance displayed inside both Start and Rebuild.
+- `afterStart`: optional text or structured next-step guidance below the grouped fields.
+- `scope`: optional `{ "label": "Assembly", "value": "stream" }` display rows.
+- `parameterGroups`: ordered objects with `title`, `parameters` (existing names),
+  and optional `collapsed` boolean. Ungrouped parameters remain first. Unknown or
+  repeated names never remove or duplicate real fields. Rebuild values, required
+  fields, and validation errors expand groups so inputs remain accessible.
+
+Descriptions and annotation text must be product-neutral. Tenant-specific defaults,
+allowed values, and schedules stay in tenant configuration. The pilot's hourly
+schedule is documented in its scheduler annotation; update that text if its
+CronJob schedule changes. Do not copy hourly timing to other tenants without
+checking their CronJob. Plain HTTP(S) URLs reuse the existing incident linkifier
+and BuildHistory URL validator, rendering links in a new tab with
+`noopener noreferrer`. Targets containing credentials and non-HTTP(S) or malformed
+URLs stay plain text. HTML and other Markdown remain escaped text. Missing,
+malformed, or unsupported documentation falls back to the existing parameter-only
+presentation.
+Execution settings and submission payloads do not depend on documentation.
+
+### Testing the pilot
+
+Run the backend and frontend checks described under Development. Documentation
+coverage includes the detail/form API, invalid-annotation fallback, escaped text,
+parameter grouping, and preservation of previous run values. In art-config, run
+`python3 -m unittest discover -s tests -p 'test_*.py'` and
+`python3 -m yamllint --strict .`. Its pilot contract checks the actual parameter
+names and hourly CronJob against the embedded scheduler guidance.
+
+Before rollout, compare the ten manifests with their base revision after removing
+only the new annotation and description fields. Defaults, enums, tasks, scripts,
+service accounts, and scheduling must be identical. Build the UI image before
+syncing the MTA documentation manifests. Either order is backward compatible,
+but the new UI is needed to display the structured guidance.
+
+For visual acceptance, open each MTA Pipeline's Details and Start form, then cancel.
+Verify the approved wording, parameter help, real defaults, release group dropdown,
+optional groups, keyboard navigation, narrow layouts, and light/dark themes. Open
+Rebuild on an existing run and cancel: previous values should remain prefilled and
+advanced groups containing them should be open. Compare another tenant without
+the annotation to confirm the existing layout remains. Opening or cancelling these
+forms must not issue `POST /api/runs`.
+
+Use a local browser with intercepted API responses to test submission: serve the
+ten manifests through the real detail/form serializers, intercept `POST /api/runs`,
+and compare the values with the form before any request can reach the cluster.
+No live pipeline execution is needed for this documentation change. In particular,
+the scheduler has no dry-run input and can launch real work; release test mode
+creates a real MR. Any later live functional test is a separate operational action.

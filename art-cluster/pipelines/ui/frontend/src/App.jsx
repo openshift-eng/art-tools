@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
+import { DocumentationText, PipelineDocumentation, BeforeStarting, AfterStarting, ParameterFields } from './PipelineDocumentation';
 import BuildHistory from './BuildHistory';
 import BuildHealth from './BuildHealth';
 import NavigationGroups from './NavDropdown';
@@ -416,6 +417,10 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
   </>;
 }
 
+function PipelineParameters({ parameters }) {
+  return <div className="definition-list">{parameters.map((param) => <div key={param.name}><strong>{param.name}</strong><span><DocumentationText text={param.description || 'No description'} /></span><small>{param.type || 'string'} · {Object.hasOwn(param, 'default') ? 'Has default' : 'Required'}</small></div>)}</div>;
+}
+
 function PipelineDetail({ view, csrfToken }) {
   const [pipeline, setPipeline] = useState(null);
   const [activeTab, setActiveTab] = useState(view.tab);
@@ -429,9 +434,9 @@ function PipelineDetail({ view, csrfToken }) {
     <Button component="a" variant="link" className="back" href={viewHref({ kind: 'pipelines', filterNamespace: view.filterNamespace })}>← Pipelines</Button>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {!pipeline ? <div className="loading"><Spinner size="lg" /></div> : <>
-      <div className="page-heading detail-heading"><div><div className="eyebrow">{pipeline.namespace}</div><Title headingLevel="h1" size="2xl">{pipeline.name}</Title><p>{pipeline.description || 'Tekton Pipeline'}</p></div><Button variant="primary" onClick={() => setForm(true)}>Start pipeline</Button></div>
+      <div className="page-heading detail-heading"><div><div className="eyebrow">{pipeline.namespace}</div><Title headingLevel="h1" size="2xl">{pipeline.name}</Title><p className="pipeline-summary"><DocumentationText text={pipeline.documentation?.summary || pipeline.description || 'Tekton Pipeline'} /></p></div><Button variant="primary" onClick={() => setForm(true)}>Start pipeline</Button></div>
       <DetailTabs view={view} tabs={pipelineTabs} labels={{ details: 'Details', runs: 'PipelineRuns' }} activeTab={activeTab} onSelect={setActiveTab} ariaLabel="Pipeline views" />
-      {activeTab === 'details' ? <section className="panel"><h2>Parameters <span className="muted">{pipeline.parameters.length}</span></h2><div className="definition-list">{pipeline.parameters.map((param) => <div key={param.name}><strong>{param.name}</strong><span>{param.description || 'No description'}</span><small>{param.type || 'string'} · {Object.hasOwn(param, 'default') ? 'Has default' : 'Required'}</small></div>)}</div></section> : <Runs namespace={view.namespace} pipeline={view.name} filterNamespace={view.filterNamespace} embedded />}
+      {activeTab === 'details' ? <section className="panel"><PipelineDocumentation documentation={pipeline.documentation} />{pipeline.documentation ? <details className="pipeline-parameter-group"><summary>Parameters · {pipeline.parameters.length}</summary><PipelineParameters parameters={pipeline.parameters} /></details> : <><h2>Parameters <span className="muted">{pipeline.parameters.length}</span></h2><PipelineParameters parameters={pipeline.parameters} /></>}</section> : <Runs namespace={view.namespace} pipeline={view.name} filterNamespace={view.filterNamespace} embedded />}
       {form && <RunForm namespace={view.namespace} pipeline={view.name} csrfToken={csrfToken} onClose={() => setForm(false)} />}
     </>}
   </>;
@@ -663,10 +668,12 @@ function RunForm({ namespace, pipeline, sourceRun, csrfToken, onClose }) {
     {!form ? <div className="loading"><Spinner size="lg" /></div> : <form onSubmit={submit}>
       <div className="modal-body">
         {form.removedParameters.length > 0 && <Alert variant="warning" title={`These old parameters are no longer in the pipeline and will be omitted: ${form.removedParameters.join(', ')}`} className="notice" />}
-        {form.parameters.map((item) => <Field key={item.name} label={<>{item.name} <span className="origin">{item.source === 'run' ? 'Previous run' : item.source === 'default' ? 'Pipeline default' : 'Required'}</span></>} hint={item.description || (item.type !== 'string' ? `Enter a JSON ${item.type}` : '')}>
+        <BeforeStarting documentation={form.documentation} />
+        <ParameterFields parameters={form.parameters} documentation={form.documentation} showAll={Boolean(error)} renderField={(item) => <Field key={item.name} label={<>{item.name} <span className="origin">{item.source === 'run' ? 'Previous run' : item.source === 'default' ? 'Pipeline default' : 'Required'}</span></>} hint={<DocumentationText text={item.description || (item.type !== 'string' ? `Enter a JSON ${item.type}` : '')} />}>
           {item.enum?.length ? <select value={values[item.name] ?? ''} onChange={(event) => setValues({ ...values, [item.name]: event.target.value })} required={!item.enum.includes('')}>{!item.enum.includes('') && <option value="" disabled>Select a value</option>}{item.enum.map((option) => <option key={option} value={option}>{option}</option>)}</select> :
             <textarea rows={item.type === 'string' ? 2 : 5} value={values[item.name] ?? ''} onChange={(event) => setValues({ ...values, [item.name]: event.target.value })} required={item.source === 'required'} />}
-        </Field>)}
+        </Field>} />
+        <AfterStarting documentation={form.documentation} />
         {form.workspaceDefinitions.length > 0 && <Field label="Workspace bindings" hint="JSON array of Tekton workspace bindings; required workspace names must be present."><textarea rows={7} value={workspaces} onChange={(event) => setWorkspaces(event.target.value)} /></Field>}
         {error && <Alert variant="danger" title={error} className="notice" />}
       </div>
