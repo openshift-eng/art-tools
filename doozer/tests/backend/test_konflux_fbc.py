@@ -5247,7 +5247,9 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 '--recursive',
                 self.source,
                 f'{destination}:sha256-' + 'a' * 64,
-                '--registry-config',
+                '--from-registry-config',
+                str(self.auth_file),
+                '--to-registry-config',
                 str(self.auth_file),
             ],
         )

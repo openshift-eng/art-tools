@@ -2408,7 +2408,7 @@ class KonfluxFbcBuilder:
             ]
             auth_file = os.environ.get('QUAY_AUTH_FILE')
             if auth_file:
-                cmd.extend(['--registry-config', auth_file])
+                cmd.extend(['--from-registry-config', auth_file, '--to-registry-config', auth_file])
             await exectools.cmd_assert_async(cmd)
 
             # Tekton Chains also publishes legacy cosign signature/attestation tags,
