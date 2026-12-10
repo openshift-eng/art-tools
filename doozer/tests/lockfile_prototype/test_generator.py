@@ -739,6 +739,21 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
         self.assertIsNone(image_pullspec)
         self.assertEqual(config.context, {"bare": True})
 
+    def test_literal_normal_root_retains_image_context(self):
+        """
+        An explicit --installroot=/ still operates on the builder's RPMDB.
+        """
+        generator = self._make_generator()
+        image = "quay.io/test/base@sha256:abc123"
+        generator.downstream_parents = [image]
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text("FROM base\nRUN dnf --installroot=/ install nfs-utils\n")
+            asyncio.run(generator.generate_lockfile(self._make_mock_image_meta(), dest))
+        call = generator._resolver.resolve.await_args
+        self.assertEqual(call.kwargs["image_pullspec"], image)
+        self.assertIsNone(call.args[0].context)
+
     def test_mixed_install_stage_resolves_each_root_independently(self):
         """
         Normal installs retain the image RPM database while alternate roots
@@ -858,6 +873,161 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
             self.assertFalse((dest / "rpms.lock.yaml").exists())
             self.assertEqual({p.name for p in dest.iterdir()}, {"Dockerfile"})
         generator._resolver.resolve.assert_awaited_once()
+
+    def test_unavailable_normal_root_pin_uses_verified_rpmdb_and_retries_remaining_pins(self):
+        """
+        A missing inherited NEVRA does not discard unrelated packages from
+        the pin transaction; only a verified installed package can be omitted.
+        """
+        generator = self._make_generator()
+        image = "quay.io/test/base@sha256:abc123"
+        generator._resolver.get_installed_evrs = AsyncMock(
+            return_value={"x86_64": {"crypto-policies-scripts": {"20260714-1.el9"}}}
+        )
+        remaining = FAKE_LOCKFILE_DATA.model_copy(deep=True)
+        generator._resolver.resolve = AsyncMock(
+            side_effect=[
+                RuntimeError("dnf.exceptions.PackagesNotAvailableError: no package matched: crypto-policies-scripts"),
+                remaining,
+            ]
+        )
+        result = asyncio.run(
+            generator._pin_missing_dockerfile_packages(
+                LockfileData(),
+                ["crypto-policies-scripts", "nfs-utils"],
+                [],
+                ["x86_64"],
+                image,
+                "collector",
+                3,
+            )
+        )
+        configs = [call.args[0] for call in generator._resolver.resolve.await_args_list]
+        self.assertEqual(configs[0].reinstallPackages, ["crypto-policies-scripts", "nfs-utils"])
+        self.assertEqual(configs[1].reinstallPackages, ["nfs-utils"])
+        self.assertEqual({p.name for arch in result.arches for p in arch.packages}, {"nfs-utils"})
+        generator._resolver.get_installed_evrs.assert_awaited_once_with(image, ["x86_64"])
+
+    def test_unavailable_normal_root_pin_requires_inventory_for_the_failing_arch(self):
+        """
+        SBOM discovery, another architecture, and unavailable inventories
+        cannot establish that the failing architecture inherits an RPM.
+        """
+        for inventory in ({}, {"ppc64le": {"crypto-policies-scripts": {"1-1"}}}, {"x86_64": {}}):
+            with self.subTest(inventory=inventory):
+                generator = self._make_generator()
+                generator._resolver.get_installed_evrs = AsyncMock(return_value=inventory)
+                generator._resolver.resolve = AsyncMock(
+                    side_effect=RuntimeError(
+                        "dnf.exceptions.PackagesNotAvailableError: no package matched: crypto-policies-scripts"
+                    )
+                )
+                with self.assertRaisesRegex(RuntimeError, "required Dockerfile RPM pinning failed on x86_64"):
+                    asyncio.run(
+                        generator._pin_missing_dockerfile_packages(
+                            LockfileData(),
+                            ["crypto-policies-scripts"],
+                            [],
+                            ["x86_64"],
+                            "quay.io/test/base@sha256:abc123",
+                            "collector",
+                            3,
+                        )
+                    )
+                generator._resolver.resolve.assert_awaited_once()
+
+    def test_inherited_normal_root_package_does_not_block_installroot_dependency_resolution(self):
+        """
+        Reproduce the tested build: crypto policy scripts already exist in
+        the builder, while systemd and its dependencies need prefetched RPMs.
+        """
+        generator = self._make_generator()
+        meta = self._make_mock_image_meta()
+        arches = ["x86_64", "aarch64", "ppc64le", "s390x"]
+        meta.get_arches.return_value = arches
+        generator.downstream_parents = ["quay.io/test/base@sha256:abc123", "scratch"]
+        generator._container.get_installed_packages = AsyncMock(return_value=["systemd", "crypto-policies-scripts"])
+        generator._resolver.get_installed_evrs = AsyncMock(
+            return_value={arch: {"crypto-policies-scripts": {"20260714-1.el9"}} for arch in arches}
+        )
+
+        async def resolve(config, image_pullspec=None, **kwargs):
+            if config.reinstallPackages:
+                self.assertEqual(config.reinstallPackages, ["crypto-policies-scripts"])
+                raise RuntimeError(
+                    "dnf.exceptions.PackagesNotAvailableError: no package matched: crypto-policies-scripts"
+                )
+            names = ["systemd", "systemd-libs"] if config.context == {"bare": True} else []
+            return LockfileData(
+                arches=[
+                    ArchResult(
+                        arch=arch,
+                        packages=[
+                            PackageEntry(name=name, evr="1-1", repoid="baseos", url=f"https://repo/{arch}/{name}.rpm")
+                            for name in names
+                        ],
+                    )
+                    for arch in config.arches
+                ]
+            )
+
+        generator._resolver.resolve = AsyncMock(side_effect=resolve)
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text(
+                "FROM base\nRUN dnf --installroot=/mnt/rootfs install systemd\n"
+                "RUN dnf install crypto-policies-scripts\nFROM scratch\nCOPY --from=0 /mnt/rootfs/ /\n"
+            )
+            asyncio.run(generator.generate_lockfile(meta, dest))
+            lock = yaml.safe_load((dest / "rpms.lock.yaml").read_text())
+        self.assertEqual({arch["arch"] for arch in lock["arches"]}, set(arches))
+        for arch in lock["arches"]:
+            self.assertEqual({pkg["name"] for pkg in arch["packages"]}, {"systemd", "systemd-libs"})
+
+    def test_installroot_only_stage_preserves_versionlocked_normal_inventory(self):
+        """
+        Skipping the normal-root solver must still propagate a versionlocked
+        image or same-run parent's inventory through unchanged child stages.
+        """
+        for image in ("parent", "quay.io/test/base@sha256:abc123"):
+            with self.subTest(image=image):
+                generator = self._make_generator()
+                generator.downstream_parents = [image, "installed"]
+                inventory = {arch: {"glibc": {"2.34-1.el9"}} for arch in ["x86_64", "ppc64le"]}
+                generator._resolver.get_installed_evrs = AsyncMock(return_value=inventory)
+                meta = self._make_mock_image_meta()
+                with TemporaryDirectory() as tmpdir:
+                    dest = Path(tmpdir)
+                    (dest / "Dockerfile").write_text(
+                        "FROM parent AS installed\nRUN dnf versionlock add '*'\n"
+                        "RUN dnf --installroot=/rootfs install systemd\nFROM installed\nCMD true\n"
+                    )
+                    asyncio.run(generator.generate_lockfile(meta, dest, parent_inherited_rpms={0: inventory}))
+                self.assertEqual(generator.inherited_rpms, inventory)
+                stage_zero_calls = [
+                    call for call in generator._resolver.resolve.await_args_list if call.kwargs.get("stage_num") == 1
+                ]
+                self.assertTrue(stage_zero_calls)
+                for call in stage_zero_calls:
+                    self.assertIsNone(call.kwargs.get("image_pullspec"))
+                    self.assertEqual(call.args[0].context, {"bare": True})
+
+    def test_installroot_cannot_use_builder_inventory_after_unavailable_error(self):
+        """
+        The inherited-RPM fallback is restricted to image-backed pinning.
+        """
+        generator = self._make_generator()
+        generator.downstream_parents = ["quay.io/test/base@sha256:abc123"]
+        generator._resolver.get_installed_evrs = AsyncMock(return_value={"x86_64": {"systemd": {"252-1"}}})
+        generator._resolver.resolve = AsyncMock(
+            side_effect=RuntimeError("dnf.exceptions.PackagesNotAvailableError: no package matched: systemd")
+        )
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text("FROM base\nRUN dnf --installroot=/rootfs install systemd\n")
+            with self.assertRaisesRegex(RuntimeError, "required installroot RPM resolution failed"):
+                asyncio.run(generator.generate_lockfile(self._make_mock_image_meta(), dest))
+        generator._resolver.get_installed_evrs.assert_not_awaited()
 
     def test_pin_failure_does_not_write_incomplete_lockfile(self):
         """

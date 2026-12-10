@@ -609,6 +609,7 @@ class RpmLockfilePrototypeGenerator:
                 dockerfile_path,
                 entries,
                 no_rpms_stages,
+                bare_stages=set(),
             )
 
         lockfiles: list[LockfileData] = []
@@ -616,9 +617,8 @@ class RpmLockfilePrototypeGenerator:
         inherited: RpmInventory = {}
         for root, view in views.items():
             skipped = set(no_rpms_stages or ())
-            if root == "/":
-                skipped.update(alternate_stages - view.stages)
-            else:
+            inventory_only = alternate_stages - view.stages if root == "/" else set()
+            if root != "/":
                 skipped.update(set(range(total_stages)) - view.stages)
             view_entries = parse_view(view)
             with NamedTemporaryFile(mode="w", suffix=".Dockerfile", dir=dockerfile_path.parent) as file:
@@ -626,7 +626,7 @@ class RpmLockfilePrototypeGenerator:
                 file.flush()
                 path = Path(file.name)
                 view_cat, view_dynamic = await self._collect_package_inputs(
-                    path, view_entries, repo_list, arches, skipped
+                    path, view_entries, repo_list, arches, skipped | inventory_only
                 )
                 self.logger.info("%s: resolving RPM operations for root %s", distgit_key, root)
                 lockfiles.extend(
@@ -643,6 +643,7 @@ class RpmLockfilePrototypeGenerator:
                         view_entries,
                         skipped,
                         bare_stages=view.stages if root != "/" else set(),
+                        inventory_only_stages=inventory_only,
                     )
                 )
                 if root == "/":
@@ -664,6 +665,7 @@ class RpmLockfilePrototypeGenerator:
         entries: list[dict],
         no_rpms_stages: set[int] | None = None,
         bare_stages: set[int] | None = None,
+        inventory_only_stages: set[int] | None = None,
     ) -> list[LockfileData]:
         """
         Resolve RPM packages for each Dockerfile stage.
@@ -695,6 +697,14 @@ class RpmLockfilePrototypeGenerator:
                 preserved_stages[stage_num] = preserved_stages.get(base_stage, {})
             if stage_num in no_rpms_stages:
                 self.logger.info(f"{distgit_key}: stage {stage_num}: no_rpms=true in config, skipping RPM resolution")
+                continue
+
+            if stage_num in (inventory_only_stages or ()):
+                if stage_num in versionlocked:
+                    image_pullspec = await self._determine_stage_pullspec(stage_num, distgit_key)
+                    preserved_stages[stage_num] = await self._preserved_stage_inventory(
+                        stage_num, image_pullspec, arches, distgit_key
+                    )
                 continue
 
             if stage_num != final_stage_num:
@@ -730,17 +740,8 @@ class RpmLockfilePrototypeGenerator:
             upgrade_pkgs: list[str | ArchSpecificPackage] | None = None
             preserved: RpmInventory = {}
             if stage_num in versionlocked and not bare_context:
-                if image_pullspec:
-                    preserved = await self._resolver.get_installed_evrs(
-                        ContainerImageHelper._proxy_pullspec(image_pullspec), arches
-                    )
-                else:
-                    preserved = self.parent_inherited_rpms.get(stage_num, {})
-                if preserved.keys() >= set(arches):
-                    preserved = {arch: preserved[arch] for arch in arches}
-                    preserved_stages[stage_num] = preserved
-                elif preserved or image_pullspec:
-                    raise RuntimeError(f"{distgit_key}: stage {stage_num}: incomplete versionlocked RPM inventory")
+                preserved = await self._preserved_stage_inventory(stage_num, image_pullspec, arches, distgit_key)
+                preserved_stages[stage_num] = preserved
             if stage_num == final_stage_num and not bare_context:
                 if image_pullspec and stage_num not in versionlocked:
                     base_pkgs = await self._get_base_image_packages(stage_num, image_pullspec, distgit_key, arches)
@@ -855,6 +856,28 @@ class RpmLockfilePrototypeGenerator:
 
         self.inherited_rpms = preserved_stages.get(final_stage_num, {})
         return stage_lockfiles
+
+    async def _preserved_stage_inventory(
+        self,
+        stage_num: int,
+        image_pullspec: str | None,
+        arches: list[str],
+        distgit_key: str,
+    ) -> RpmInventory:
+        """
+        Retain a protected normal-root inventory even without RPM operations.
+        """
+        if image_pullspec:
+            preserved = await self._resolver.get_installed_evrs(
+                ContainerImageHelper._proxy_pullspec(image_pullspec), arches
+            )
+        else:
+            preserved = self.parent_inherited_rpms.get(stage_num, {})
+        if preserved.keys() >= set(arches):
+            return {arch: preserved[arch] for arch in arches}
+        if preserved or image_pullspec:
+            raise RuntimeError(f"{distgit_key}: stage {stage_num}: incomplete versionlocked RPM inventory")
+        return {}
 
     async def _get_base_image_packages(
         self,
@@ -1594,7 +1617,9 @@ class RpmLockfilePrototypeGenerator:
         These packages are already installed at the repo-latest version,
         so neither install (already present) nor upgrade (nothing newer)
         produced a lockfile entry. A targeted per-arch reinstall pins
-        them at their installed version. No upgradePackages is set here
+        them at their installed version when that version is available.
+        Otherwise, a confirmed inherited normal-root RPM needs no download.
+        No upgradePackages is set here
         to avoid EVR conflicts between reinstall and upgrade.
 
         Arg(s):
@@ -1629,20 +1654,40 @@ class RpmLockfilePrototypeGenerator:
                 f"{distgit_key}: stage {stage_num}: pinning {len(missing)} Dockerfile "
                 f"packages not captured by upgrade pass on {arch}: {missing}"
             )
-            in_yaml = build_rpms_in_yaml(
-                repo_list,
-                [arch],
-                missing,
-                reinstall_packages=missing,
-            )
-            try:
-                pin_result = await self._resolver.resolve(in_yaml, image_pullspec=resolver_pullspec)
-            except RuntimeError as e:
-                raise RuntimeError(
-                    f"{distgit_key}: stage {stage_num}: required Dockerfile RPM pinning failed "
-                    f"on {arch} for {missing}. Ensure the base image's installed RPM versions "
-                    f"are available in the configured repositories: {e}"
-                ) from e
+            pin_result = None
+            while missing:
+                in_yaml = build_rpms_in_yaml(
+                    repo_list,
+                    [arch],
+                    missing,
+                    reinstall_packages=missing,
+                )
+                try:
+                    pin_result = await self._resolver.resolve(in_yaml, image_pullspec=resolver_pullspec)
+                    break
+                except RuntimeError as e:
+                    # A normal install can legitimately use an inherited RPM
+                    # whose exact NEVRA is no longer in the configured repos.
+                    # Confirm it in the solver's RPMDB, never just the SBOM.
+                    unavailable = RpmResolver.parse_missing_packages(str(e)) & set(missing)
+                    if "dnf.exceptions.PackagesNotAvailableError:" in str(e) and unavailable:
+                        inventory = await self._resolver.get_installed_evrs(resolver_pullspec, [arch])
+                        inherited = inventory.get(arch, {})
+                        if all(inherited.get(name) for name in unavailable):
+                            self.logger.info(
+                                "%s: stage %s: using inherited normal-root RPMs on %s: %s",
+                                distgit_key,
+                                stage_num,
+                                arch,
+                                {name: sorted(inherited[name]) for name in sorted(unavailable)},
+                            )
+                            missing = [name for name in missing if name not in unavailable]
+                            continue
+                    raise RuntimeError(
+                        f"{distgit_key}: stage {stage_num}: required Dockerfile RPM pinning failed "
+                        f"on {arch} for {missing}. Ensure the base image's installed RPM versions "
+                        f"are available in the configured repositories: {e}"
+                    ) from e
 
             if pin_result and any(ae.packages for ae in pin_result.arches):
                 pinned = {pkg.name for ae in pin_result.arches for pkg in ae.packages}

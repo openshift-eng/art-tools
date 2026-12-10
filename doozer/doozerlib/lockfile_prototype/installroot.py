@@ -51,14 +51,19 @@ def _command_root(words: list) -> str:
     """
     Read an installroot from parsed words, including quoted paths with spaces.
     """
+    root = "/"
     for index, word in enumerate(words):
         if word.word.startswith("--installroot="):
-            return normpath(word.word.split("=", 1)[1])
+            root = word.word.split("=", 1)[1]
+            break
         if word.word == "--installroot":
             if index + 1 == len(words) or words[index + 1].word.startswith("-"):
                 raise ValueError("Missing --installroot argument")
-            return normpath(words[index + 1].word)
-    return "/"
+            root = words[index + 1].word
+            break
+    if not root.startswith("/") or any(token in root for token in ("$", "`")):
+        raise ValueError(f"Cannot partition unresolved installation root: {root!r}")
+    return normpath("/" + root.lstrip("/"))
 
 
 def split_installroot_views(
@@ -87,11 +92,14 @@ def split_installroot_views(
         offset, body = _strip_run_options(value)
         if body.lstrip().startswith("["):
             try:
-                body = shlex.join(json.loads(body))
-            except (ValueError, TypeError):
-                if "--installroot" in value:
-                    raise ValueError(f"Cannot partition installroot RUN in stage {stage}: {value}")
-                continue
+                arguments = json.loads(body)
+            except ValueError:
+                # Shell tests also start with '['; let bashlex parse them.
+                pass
+            else:
+                if not isinstance(arguments, list) or not all(isinstance(arg, str) for arg in arguments):
+                    raise ValueError(f"Cannot partition invalid exec-form RUN in stage {stage}: {value}")
+                body = shlex.join(arguments)
         try:
             nodes = bashlex.parse(body, strictmode=False)
         except (bashlex.errors.ParsingError, NotImplementedError):
@@ -114,7 +122,7 @@ def split_installroot_views(
                     root_stages.setdefault(root, set()).add(stage)
             elif (
                 words
-                and words[0].word in {"env", "sudo", "command"}
+                and words[0].word.rsplit("/", 1)[-1] in {"env", "sudo", "command", "nice", "timeout"}
                 and any(word.word.startswith("--installroot") for word in words)
             ):
                 raise ValueError(f"Cannot partition wrapped installroot command in stage {stage}: {value}")

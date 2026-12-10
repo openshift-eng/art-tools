@@ -132,3 +132,28 @@ def test_same_directory_name_is_independent_across_stages():
             stages[-1].append(entry["value"])
     assert "first" in stages[0][0] and "second" not in stages[0][0]
     assert "second" in stages[1][0] and "first" not in stages[1][0]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "[ -d /mnt/rootfs ] && dnf --installroot=/mnt/rootfs install systemd",
+        "[ ! -e /mnt/rootfs ] || dnf --installroot=/mnt/rootfs install systemd",
+    ],
+)
+def test_leading_shell_tests_are_not_mistaken_for_json_runs(command):
+    views = _views(f"FROM base\nRUN {command}\n")
+    assert "systemd" in views["/mnt/rootfs"].content
+    assert "systemd" not in views["/"].content
+
+
+@pytest.mark.parametrize("root", ["$ROOT", "${ROOT:-/}", "/mnt/$ROOT", "`pwd`", "relative"])
+def test_rejects_unresolved_or_nonabsolute_roots(root):
+    with pytest.raises(ValueError, match="unresolved installation root"):
+        _views(f'FROM base\nRUN dnf --installroot="{root}" install systemd\n')
+
+
+@pytest.mark.parametrize("wrapper", ["/usr/bin/env", "nice", "/usr/bin/nice", "timeout 10"])
+def test_rejects_wrappers_with_absolute_paths(wrapper):
+    with pytest.raises(ValueError, match="wrapped installroot"):
+        _views(f"FROM base\nRUN {wrapper} dnf --installroot=/mnt/rootfs install systemd\n")
