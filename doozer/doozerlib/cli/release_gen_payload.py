@@ -1422,8 +1422,8 @@ class GenPayloadCli:
     ) -> List[AssemblyIssue]:
         """
         For stream assemblies on the Konflux build path, attempt to resolve DTK/RHCOS
-        kernel mismatches by searching KonfluxDB for an older DTK build whose
-        kernel-devel RPM version matches the kernel installed in RHCOS.
+        kernel mismatches by searching KonfluxDB for an older DTK build from the
+        same assembly whose kernel-devel RPM version matches the kernel installed in RHCOS.
 
         Targeted assemblies already handle this in release_gen_assembly_targeted.py;
         this method brings the same capability to the stream (nightly) path.
@@ -1529,6 +1529,7 @@ class GenPayloadCli:
             where_filter: Dict[str, Any] = {
                 "name": dtk_key,
                 "group": group,
+                "assembly": self.runtime.assembly,
                 "outcome": str(KonfluxBuildOutcome.SUCCESS),
             }
             if el_target:
