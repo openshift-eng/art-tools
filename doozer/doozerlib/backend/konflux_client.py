@@ -812,7 +812,12 @@ class KonfluxClient:
         if not manifest.get("metadata", {}).get("resourceVersion"):
             # resourceVersion is required for replace
             manifest.setdefault("metadata", {})["resourceVersion"] = resource.metadata.resourceVersion
+        preserve_owner_references = "ownerReferences" not in manifest["metadata"]
         while True:
+            if preserve_owner_references:
+                # Replacing without ownerReferences would remove controller-managed ownership.
+                # Refresh them on conflict retries as well as the initial update.
+                manifest["metadata"]["ownerReferences"] = resource.to_dict()["metadata"].get("ownerReferences", [])
             try:
                 return await self._replace(manifest)
             except exceptions.ConflictError:
