@@ -501,6 +501,7 @@ class GenPayloadCli:
         self.privacy_modes: List[bool] = [False]
         # do we proceed with this payload after weighing issues against permits?
         self.payload_permitted = False
+        self._rpm_benchmark_cutoff: Optional[datetime] = None
         # Allows embargoed builds to be released
         self.embargo_permit_ack = embargo_permit_ack
         # Track mismatched siblings.
@@ -525,6 +526,14 @@ class GenPayloadCli:
         )
 
         self.validate_parameters()
+
+        benchmark_cutoff = os.getenv('DOOZER_RPM_INDEX_KONFLUX_CUTOFF')
+        if benchmark_cutoff:
+            if not self.moist_run or self.apply or self.apply_multi_arch or rt.build_system != 'konflux':
+                raise ValueError('The RPM index build cutoff requires a Konflux dry run')
+            self._rpm_benchmark_cutoff = datetime.fromisoformat(benchmark_cutoff)
+            rt.assembly_basis_event = self._rpm_benchmark_cutoff
+            self.logger.info('RPM index benchmark Konflux cutoff: %s', benchmark_cutoff)
 
         # Multi-model mode: use gen-assembly to create assembly definition, then build multi-arch payload
         if self.multi_model:
@@ -1285,8 +1294,11 @@ class GenPayloadCli:
                             default=None, el_target=v.image_meta.branch_el_target(), extra_pattern='*.p0.*'
                         )
                     else:
+                        lookup_options = {}
+                        if self._rpm_benchmark_cutoff:
+                            lookup_options['completed_before'] = self._rpm_benchmark_cutoff
                         public_build = await v.image_meta.get_latest_konflux_build(
-                            default=None, el_target=v.image_meta.branch_el_target(), embargoed=False
+                            default=None, el_target=v.image_meta.branch_el_target(), embargoed=False, **lookup_options
                         )
 
                     if not public_build:
@@ -1569,11 +1581,17 @@ class GenPayloadCli:
                 where_filter["el_target"] = el_target
 
             matching_record: Optional[KonfluxBuildRecord] = None
+            lookup_options = {}
+            if self._rpm_benchmark_cutoff:
+                lookup_options['end_search'] = self._rpm_benchmark_cutoff
             async for record in konflux_db.search_builds_by_fields(
                 where=where_filter,
                 array_contains={"installed_rpms": kernel_devel_nvr},
                 limit=5,  # fetch a few so we can skip embargoed ones
+                **lookup_options,
             ):
+                if self._rpm_benchmark_cutoff and record.end_time and record.end_time > self._rpm_benchmark_cutoff:
+                    continue
                 if record.embargoed:
                     logger.debug("Skipping embargoed DTK build %s", record.nvr)
                     continue

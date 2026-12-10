@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,6 +25,7 @@ async def benchmark_rpm_index(command, artifacts_dir, logger):
     metrics = {}
     inputs = {}
     revisions = {}
+    konflux_cutoff = datetime.now(timezone.utc).isoformat()
     with TemporaryDirectory(prefix='rpm-index-', dir=Path.cwd()) as temporary:
         root = Path(temporary)
         for variant, mode in (('baseline', 'prime'), ('indexed', 'reuse')):
@@ -35,6 +37,7 @@ async def benchmark_rpm_index(command, artifacts_dir, logger):
                 DOOZER_RPM_INDEX_DIR=str(root / 'index'),
                 DOOZER_RPM_INDEX_MODE=mode,
                 DOOZER_RPM_INDEX_RECEIPT=str(receipt),
+                DOOZER_RPM_INDEX_KONFLUX_CUTOFF=konflux_cutoff,
                 # Legacy RPM lookups choose the first candidate when EVRs tie.
                 # Give both child processes the same hash order for their sets.
                 PYTHONHASHSEED='0',
@@ -71,6 +74,7 @@ async def benchmark_rpm_index(command, artifacts_dir, logger):
     baseline = artifacts / 'baseline-assembly-report.yaml'
     indexed = artifacts / 'indexed-assembly-report.yaml'
     metrics.update(
+        konflux_cutoff=konflux_cutoff,
         reports_match=baseline.exists() and indexed.exists() and _report(baseline) == _report(indexed),
         identical_report_bytes=baseline.exists() and indexed.exists() and baseline.read_bytes() == indexed.read_bytes(),
         build_inputs_match=bool(inputs['baseline']) and inputs['baseline'] == inputs['indexed'],
