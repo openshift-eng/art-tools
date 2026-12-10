@@ -304,10 +304,16 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
     assert json.loads(p.output_file.read_text()) == result
 
 
-@pytest.mark.parametrize('concurrency,expected_peak', [(None, 1), (2, 2)])
+@pytest.mark.parametrize('concurrency,expected_peak', [(None, 4), (1, 1), (2, 2)])
 def test_failure_preserves_successes_waits_for_remaining_targets_and_limits_concurrency(
-    tmp_path, sources, concurrency, expected_peak
+    tmp_path, source_factory, concurrency, expected_peak
 ):
+    source_factory(
+        targets={
+            'quay-3.18': ['4.22', '4.21', '4.20'],
+            'quay-3.17': ['4.20', '4.19', '4.18'],
+        }
+    )
     active = 0
     peak = 0
     completed = []
@@ -336,7 +342,7 @@ def test_failure_preserves_successes_waits_for_remaining_targets_and_limits_conc
             asyncio.run(p.run())
     locks.assert_not_called()
     assert peak == expected_peak
-    assert set(completed) == {'4.20', '4.21', '4.22'}
+    assert set(completed) == {'4.18', '4.19', '4.20', '4.21', '4.22'}
     result = json.loads(p.output_file.read_text())
     assert result['failed_targets'] == ['4.21']
     assert result['results']['4.20']['status'] == 'Succeeded'
@@ -370,13 +376,13 @@ def test_rejects_invalid_target_concurrency(tmp_path, value):
         pipeline(tmp_path, max_concurrent_targets=value)
 
 
-def test_cli_target_concurrency_defaults_to_serial_and_rejects_zero():
+def test_cli_target_concurrency_defaults_to_four_and_rejects_zero():
     from click import BadParameter
     from pyartcd.cli import cli
 
     command = cli.commands['lp-unified-fbc']
     with command.make_context('lp-unified-fbc', []) as context:
-        assert context.params['max_concurrent_targets'] == 1
+        assert context.params['max_concurrent_targets'] == 4
     with command.make_context('lp-unified-fbc', ['--max-concurrent-targets=2']) as context:
         assert context.params['max_concurrent_targets'] == 2
     with pytest.raises(BadParameter):
