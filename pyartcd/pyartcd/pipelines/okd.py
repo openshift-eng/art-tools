@@ -251,8 +251,8 @@ class KonfluxOkdPipeline:
         try:
             await exectools.cmd_assert_async(cmd)
 
-        except ChildProcessError:
-            pass
+        except ChildProcessError as error:
+            tekton.record_pipeline_warning(f'Rebase command failed: {error}')
 
         finally:
             await self.handle_rebase_failures()
@@ -268,6 +268,7 @@ class KonfluxOkdPipeline:
         ]
 
         if self.rebase_failures:
+            tekton.record_pipeline_warning(f'Rebase failures: {", ".join(self.rebase_failures)}')
             self.logger.warning(
                 f'Following images failed to rebase and won\'t be built: {",".join(self.rebase_failures)}'
             )
@@ -407,8 +408,8 @@ class KonfluxOkdPipeline:
         try:
             await exectools.cmd_assert_async(cmd)
 
-        except ChildProcessError:
-            pass
+        except ChildProcessError as error:
+            tekton.record_pipeline_warning(f'Build command failed: {error}')
 
         finally:
             await self.handle_built_images()
@@ -417,6 +418,7 @@ class KonfluxOkdPipeline:
         record_log = self.parse_record_log()
         if not record_log:
             self.logger.error('record.log not found!')
+            tekton.record_pipeline_warning('record.log not found; image build results are unavailable')
             return
 
         self.built_images = [
@@ -440,6 +442,7 @@ class KonfluxOkdPipeline:
 
         failed_images = [entry['name'] for entry in record_log.get('image_build_okd', []) if int(entry['status'])]
         if failed_images:
+            tekton.record_pipeline_warning(f'Build failures: {", ".join(failed_images)}')
             if len(failed_images) <= 10:
                 util.update_run_description(f'Build failures: {", ".join(failed_images)}<br>')
             else:
@@ -759,8 +762,10 @@ class KonfluxOkdPipeline:
                         self.logger.info('Tagged %s %s into %s', image_name, info['go_arch'], arch_target)
                         updated_imagestreams.add(f'{info["namespace"]}/{info["is_name"]}')
                     except Exception as e:
+                        failed_tags.append(f"{image_name} ({info['go_arch']})")
                         self.logger.warning('Failed to tag %s %s into imagestream: %s', image_name, info['go_arch'], e)
                 else:
+                    failed_tags.append(f"{image_name} ({info['go_arch']})")
                     self.logger.warning(
                         'Skipping %s imagestream tag for %s: could not resolve %s pullspec and no pod placeholder available',
                         info['go_arch'],
@@ -777,6 +782,7 @@ class KonfluxOkdPipeline:
 
         if failed_tags:
             failure_msg = f'Imagestream update failures: {", ".join(failed_tags)}'
+            tekton.record_pipeline_warning(failure_msg)
             util.update_run_description(f'{failure_msg}<br>')
             self.logger.warning(failure_msg)
 
@@ -879,12 +885,17 @@ class KonfluxOkdPipeline:
 
         state = self.load_state_yaml()
         if state.get('status') != STATE_PASS:
+            if tekton.is_tekton_context():
+                tekton.record_pipeline_warning(f"OKD execution finished with status {state.get('status', 'unknown')}")
+                return
             sys.exit(1)
 
-        # Exit with non-zero status if there were rebase failures
-        # This will cause Jenkins to mark the build as UNSTABLE (yellow)
+        # Keep Jenkins' nonzero exit behavior; Tekton has already recorded the warning.
         if self.rebase_failures:
             self.logger.warning(f'Pipeline completed but {len(self.rebase_failures)} image(s) failed to rebase')
+            if tekton.is_tekton_context():
+                tekton.record_pipeline_warning(f'Rebase failures: {", ".join(self.rebase_failures)}')
+                return
             sys.exit(1)
 
     def load_state_yaml(self) -> dict:
@@ -942,6 +953,7 @@ class KonfluxOkdPipeline:
 @click.option('--ci-kubeconfig', default=None, help='Kubeconfig for app.ci imagestream operations only')
 @pass_runtime
 @click_coroutine
+@tekton.with_pipeline_warnings("art.openshift.io/okd-warning")
 async def okd(
     runtime: Runtime,
     image_build_strategy: str,

@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import MagicMock, patch
 
@@ -131,3 +132,90 @@ def test_pipeline_timeout_is_forwarded_without_changing_default():
         assert json.loads(oc.call_args.kwargs['input'])['spec']['timeouts'] == {'pipeline': '24h0m0s'}
         tekton.start_pipeline_run('okd', {'version': '5.2'})
         assert 'timeouts' not in json.loads(oc.call_args.kwargs['input'])['spec']
+
+
+class TestPipelineWarnings:
+    @pytest.fixture(autouse=True)
+    def context(self, monkeypatch):
+        monkeypatch.setenv('TASKRUN_NAME', 'task')
+        monkeypatch.setenv('TEKTON_PIPELINERUN_NAME', 'okd-123')
+        monkeypatch.setenv('TASKRUN_NAMESPACE', 'art-openshift-tenant')
+
+    def test_reported_failures_and_exceptions_are_accumulated(self):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            tekton.record_pipeline_warning('Rebase failures: cli')
+            tekton.record_pipeline_warning('Build failures: installer')
+            raise ConnectionError('imagestream connection unavailable')
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate:
+            asyncio.run(command())
+        warning = annotate.call_args.args[0]['art.openshift.io/okd-warning']
+        assert 'Rebase failures: cli' in warning
+        assert 'Build failures: installer' in warning
+        assert 'ConnectionError: imagestream connection unavailable' in warning
+        assert annotate.call_args.kwargs == {'strict': True}
+
+    def test_success_without_failures_does_not_annotate(self):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            return 'done'
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate:
+            assert asyncio.run(command()) == 'done'
+        annotate.assert_not_called()
+
+    @pytest.mark.parametrize('error', [ConnectionError('disconnected'), SystemExit(1)])
+    def test_errors_become_warnings_in_tekton(self, error):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            raise error
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate:
+            asyncio.run(command())
+        assert type(error).__name__ in annotate.call_args.args[0]['art.openshift.io/okd-warning']
+
+    @pytest.mark.parametrize('error', [ConnectionError('disconnected'), SystemExit(1)])
+    def test_jenkins_preserves_existing_failure_behavior(self, monkeypatch, error):
+        monkeypatch.delenv('TASKRUN_NAME')
+
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            raise error
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate, pytest.raises(type(error)):
+            asyncio.run(command())
+        annotate.assert_not_called()
+
+    def test_failure_to_persist_warning_is_fatal(self):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            raise ConnectionError('build service unavailable')
+
+        with (
+            patch.object(tekton.subprocess, 'run', return_value=MagicMock(returncode=1, stderr='Forbidden')),
+            pytest.raises(RuntimeError, match='Failed to annotate PipelineRun'),
+        ):
+            asyncio.run(command())
+
+    def test_warning_context_does_not_leak_between_commands(self):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command(message):
+            tekton.record_pipeline_warning(message)
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate:
+            asyncio.run(command('first'))
+            asyncio.run(command('second'))
+            tekton.record_pipeline_warning('outside command')
+        assert annotate.call_count == 2
+        assert annotate.call_args.args[0] == {'art.openshift.io/okd-warning': 'second'}
+
+    @pytest.mark.parametrize('error', [SystemExit(0), asyncio.CancelledError()])
+    def test_normal_exit_and_cancellation_are_not_warnings(self, error):
+        @tekton.with_pipeline_warnings('art.openshift.io/okd-warning')
+        async def command():
+            raise error
+
+        with patch.object(tekton, 'annotate_current_pipelinerun') as annotate, pytest.raises(type(error)):
+            asyncio.run(command())
+        annotate.assert_not_called()

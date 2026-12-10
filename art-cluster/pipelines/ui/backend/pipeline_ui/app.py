@@ -28,7 +28,7 @@ from .health import health_order, health_run
 from .health_cache import HealthCache, encode_rows
 from .health_history import load_namespace_health
 from .health_shared import SharedHealthCache
-from .messages import lp_rebase_warning, status_message
+from .messages import pipeline_warning, status_message
 from .rebuild import (
     REBUILT_FROM_ANNOTATION,
     REBUILT_FROM_NAME_ANNOTATION,
@@ -297,7 +297,7 @@ def run_summary(run: dict, source: str) -> dict:
     reason = condition.get("reason") or "Unknown"
     if condition.get("status") == "Unknown":
         reason = "Running"
-    warning = lp_rebase_warning(run)
+    warning = pipeline_warning(run)
     return {
         "namespace": metadata.get("namespace"),
         "name": metadata.get("name"),
