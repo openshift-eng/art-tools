@@ -3,7 +3,7 @@ import test from 'node:test';
 import { hasReleaseStatus, isPlainClick, navigateRow, parseHash, pipelineTabs, runTabs, viewHref } from '../src/navigation.js';
 
 test('list routes preserve the tenant and accept existing URLs', () => {
-  for (const kind of ['pipelines', 'runs', 'cronjobs', 'health', 'release-status', 'build-health']) {
+  for (const kind of ['pipelines', 'runs', 'cronjobs', 'health', 'release-status', 'build-health', 'konflux-activity']) {
     for (const filterNamespace of ['', 'art-acm-tenant']) {
       assert.deepEqual(parseHash(viewHref({ kind, filterNamespace })), { kind, filterNamespace });
     }
@@ -109,4 +109,10 @@ test('ReleaseStatus follows pipeline capability for existing and future tenants'
   assert.equal(hasReleaseStatus(items, 'other-tenant'), false);
   assert.equal(hasReleaseStatus([{ name: 'custom-release-from-fbc', namespace: 'other-tenant' }]), false);
   assert.deepEqual(parseHash('#/releases?namespace=new-product-tenant'), { kind: 'release-status', filterNamespace: 'new-product-tenant' });
+});
+test('Build Health source and historical drill-down survive shared links', () => {
+  for (const healthView of ['live', 'outcomes']) {
+    const view = { kind: 'build-health', filterNamespace: 'art-acm-tenant', healthView, healthSearch: 'days=7&group=acm-2.17&tab=components' };
+    assert.deepEqual(parseHash(viewHref(view)), view);
+  }
 });

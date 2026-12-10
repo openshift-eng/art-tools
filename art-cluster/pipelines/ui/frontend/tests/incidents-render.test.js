@@ -164,14 +164,14 @@ test('resolved incidents display their close time and can be reopened by admins'
     }],
   }));
 
-  assert.match(markup, /Closed <time dateTime="2026-10-14T10:00:00Z">/);
+  assert.match(markup, /Closed <time[^>]*dateTime="2026-10-14T10:00:00Z"/);
   assert.match(markup, /Reopen incident/);
   assert.doesNotMatch(markup, /Close incident/);
   assert.match(markup, /Resolved issue/);
   assert.match(markup, /Incident history/);
   assert.match(markup, /No active incidents/);
   assert.match(markup, /<span>2h<\/span>/);
-  assert.match(markup, /Deleted <time dateTime="2026-10-14T11:00:00Z">/);
+  assert.match(markup, /Deleted <time[^>]*dateTime="2026-10-14T11:00:00Z"/);
   assert.match(markup, /Removed from active incidents/);
   assert.match(markup, /aria-expanded="true"[^>]*><span class="incident-title">Removed from active incidents/);
   assert.ok(markup.indexOf('Removed from active incidents') < markup.indexOf('Resolved issue'));

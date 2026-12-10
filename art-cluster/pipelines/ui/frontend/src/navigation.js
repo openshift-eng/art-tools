@@ -1,6 +1,6 @@
 export const pipelineTabs = ['details', 'runs'];
 export const runTabs = ['details', 'components', 'logs', 'events', 'parameters', 'tasks'];
-const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history', 'build-health'];
+const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history', 'build-health', 'konflux-activity'];
 
 export function withTenantFilter(view, namespaces) {
   if (namespaces?.length !== 1 || view.filterNamespace === namespaces[0]) return view;
@@ -13,7 +13,10 @@ export function parseHash(hash = window.location.hash) {
   const kind = route === 'releases' ? 'release-status' : route;
   const params = new URLSearchParams(search);
   const filterNamespace = params.get('namespace') || '';
-  if (kind === 'build-health' && params.has('search')) return { kind, filterNamespace, healthSearch: params.get('search') };
+  if (kind === 'build-health') return { kind, filterNamespace,
+    ...(params.has('search') ? { healthSearch: params.get('search') } : {}),
+    ...(params.has('view') ? { healthView: params.get('view') === 'live' ? 'live' : 'outcomes' } : {}),
+  };
   if (kind === 'build-history') return { kind, filterNamespace, historySearch: params.get('search') || '', recordId: params.get('record') || '', buildType: ['image', 'bundle', 'fbc'].includes(params.get('type')) ? params.get('type') : 'image' };
   if (kind === 'cronjob' && namespace && name) {
     return { kind, namespace: decodeURIComponent(namespace), name: decodeURIComponent(name), filterNamespace };
@@ -38,6 +41,7 @@ export function viewHref(view) {
     if (view.tab) params.set('tab', view.tab);
   }
   if (view.kind === 'build-health' && view.healthSearch) params.set('search', view.healthSearch);
+  if (view.kind === 'build-health' && view.healthView) params.set('view', view.healthView);
   if (view.kind === 'build-history') {
     if (view.historySearch) params.set('search', view.historySearch);
     if (view.recordId) {

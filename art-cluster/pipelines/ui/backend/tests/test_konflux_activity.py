@@ -1,0 +1,370 @@
+import unittest
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+import yaml
+from pipeline_ui import app as api
+from pipeline_ui import konflux_activity as activity
+from pipeline_ui.cluster import UpstreamError
+
+NOW = datetime(2026, 12, 10, 3, tzinfo=timezone.utc)
+
+
+def run(name="build", state=None, started=None, **extra):
+    return {
+        "metadata": {"name": name, "uid": name, "creationTimestamp": "2026-12-10T02:30:00Z"},
+        "status": {
+            "conditions": [{"type": "Succeeded", "status": state}],
+            **({"startTime": started} if started else {}),
+        },
+        **extra,
+    }
+
+
+class ClassificationTests(unittest.TestCase):
+    def test_requested_architectures_normalize_worker_platforms_and_preserve_exact_subsets(self):
+        for platforms, expected in [
+            (
+                ["linux-d160-m2xlarge/amd64", "linux-d160-m2xlarge/arm64", "linux/ppc64le", "linux/s390x"],
+                ["x86_64", "arm64", "ppc64le", "s390x"],
+            ),
+            (["linux/x86_64", "linux/ppc64le"], ["x86_64", "ppc64le"]),
+            (["linux/amd64", "linux/x86_64"], ["x86_64"]),
+            (["linux/aarch64"], ["arm64"]),
+            (["linux/riscv64"], ["riscv64"]),
+            ([None, {}, "", "linux/"], []),
+            ("linux/x86_64", []),
+            ([], []),
+        ]:
+            candidate = run(spec={"params": [{"name": "build-platforms", "value": platforms}]})
+            self.assertEqual(activity.active_build(candidate, NOW)["architectures"], expected)
+        self.assertEqual(activity.active_build(run(), NOW)["architectures"], [])
+
+    def test_kueue_priority_label_is_reported_without_guessing_missing_values(self):
+        for value, expected in [
+            ("build-priority-1", 1),
+            ("build-priority-10", 10),
+            ("custom-priority", None),
+            ("", None),
+        ]:
+            candidate = run()
+            candidate["metadata"]["labels"] = {"kueue.x-k8s.io/priority-class": value}
+            build = activity.active_build(candidate, NOW)
+            self.assertEqual(build["priority"], expected)
+            self.assertEqual(build["priorityClass"], value)
+
+    def test_terminal_runs_are_excluded_even_without_completion_time(self):
+        for state in ("True", "False"):
+            self.assertIsNone(activity.active_build(run(state=state), NOW))
+        self.assertIsNone(activity.active_build(run(status={"completionTime": NOW.isoformat()}), NOW))
+
+    def test_missing_status_is_pending_and_uses_creation_time(self):
+        build = activity.active_build(run(status={}), NOW)
+        self.assertEqual((build["status"], build["ageSeconds"]), ("Pending", 1800))
+
+    def test_succeeded_condition_is_selected_by_type_and_pending_reason_is_preserved(self):
+        value = run(started="2026-12-10T02:45:00Z")
+        value["status"]["conditions"] = [
+            {"type": "Other", "status": "False"},
+            {"type": "Succeeded", "status": "Unknown"},
+        ]
+        build = activity.active_build(value, NOW)
+        self.assertEqual((build["status"], build["ageSeconds"]), ("Running", 900))
+        value["status"]["conditions"][1]["reason"] = "Pending"
+        self.assertEqual(activity.active_build(value, NOW)["status"], "Pending")
+
+    def test_cancelling_is_active_but_not_pending_or_running(self):
+        self.assertEqual(activity.active_build(run(spec={"status": "Cancelled"}), NOW)["status"], "Cancelling")
+
+    def test_invalid_dates_do_not_invent_wait_times(self):
+        value = run()
+        value["metadata"]["creationTimestamp"] = "invalid"
+        self.assertIsNone(activity.active_build(value, NOW)["ageSeconds"])
+
+
+class ReadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        capacity = patch.object(
+            activity.konflux_capacity, "read_capacity", new=AsyncMock(return_value={"available": False})
+        )
+        capacity.start()
+        self.addCleanup(capacity.stop)
+
+    async def test_ordinary_snapshots_do_not_fetch_or_return_worker_usage_or_limits(self):
+        gateway = MagicMock(kube_json=AsyncMock())
+        result = {
+            "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
+            "active": 1,
+            "oldestPendingSeconds": None,
+            "builds": [],
+        }
+        with (
+            patch.object(activity, "read_tenant", new=AsyncMock(return_value=result)),
+            patch.object(activity.konflux_workers, "read_tenant", new_callable=AsyncMock) as workers,
+            patch.object(activity.konflux_capacity, "read_capacity", new_callable=AsyncMock) as capacity,
+        ):
+            snapshot = await activity.snapshot(gateway, ["art-acm-tenant"])
+        workers.assert_not_awaited()
+        capacity.assert_not_awaited()
+        self.assertNotIn("workerUsage", snapshot)
+        self.assertNotIn("capacity", snapshot)
+
+    async def test_worker_coverage_is_independent_of_build_coverage(self):
+        gateway = MagicMock(kube_json=AsyncMock())
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield MagicMock()
+
+        good = {
+            "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
+            "active": 2,
+            "oldestPendingSeconds": None,
+            "builds": [],
+        }
+        usage = {
+            "available": True,
+            "byPlatform": [{"platform": "linux/s390x", "local": False, "assigned": 3, "waiting": 0}],
+        }
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(
+                activity, "read_tenant", new=AsyncMock(side_effect=[good, UpstreamError(503, "Build read failed")])
+            ),
+            patch.object(
+                activity.konflux_workers,
+                "read_tenant",
+                new=AsyncMock(side_effect=[UpstreamError(503, "Worker read failed"), usage]),
+            ),
+        ):
+            result = await activity.snapshot(
+                gateway, ["art-acm-tenant", "art-openshift-tenant"], include_worker_usage=True
+            )
+        self.assertEqual(result["summary"]["active"], 2)
+        self.assertEqual(result["coverage"]["available"], 1)
+        self.assertEqual(result["workerUsage"]["assigned"], 3)
+        self.assertEqual(result["workerUsage"]["coverage"], {"configured": 2, "available": 1, "complete": False})
+        self.assertEqual(result["workerUsage"]["errors"], [{"name": "ACM / MCE", "error": "Worker read failed"}])
+
+    async def test_denied_art_tenant_never_reads_worker_credentials(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(403, "Denied")))
+        with patch.object(activity, "konflux_client") as connection:
+            result = await activity.snapshot(gateway, ["art-acm-tenant"], include_worker_usage=True)
+        connection.assert_not_called()
+        self.assertFalse(result["workerUsage"]["available"])
+        self.assertIsNone(result["workerUsage"]["assigned"])
+
+    async def read(self, pages):
+        client = MagicMock()
+        client.get = AsyncMock(side_effect=[httpx.Response(200, json=page) for page in pages])
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield client
+
+        with patch.object(activity, "konflux_client", connection):
+            result = await activity.read_tenant("ocp-art-tenant", NOW)
+        return result, client
+
+    async def test_all_pages_are_counted_with_uid_deduplication_and_completed_runs_excluded(self):
+        first = run("one", "Unknown", started="2026-12-10T02:45:00Z")
+        second = run("two", "Unknown")
+        result, client = await self.read(
+            [
+                {"items": [first, run("done", "True")], "metadata": {"continue": "next"}},
+                {"items": [first, second], "metadata": {}},
+            ]
+        )
+        self.assertEqual(result["active"], 2)
+        self.assertEqual(result["counts"], {"Running": 1, "Pending": 1, "Cancelling": 0})
+        self.assertEqual(result["oldestPendingSeconds"], 1800)
+        self.assertEqual(result["builds"][0]["name"], "two")
+        self.assertEqual(client.get.call_args_list[1].kwargs["params"]["continue"], "next")
+        self.assertEqual(client.get.call_args.kwargs["params"]["labelSelector"], activity.BUILD_SELECTOR)
+
+    async def test_repeated_pagination_is_reported_instead_of_hanging(self):
+        with self.assertRaises(UpstreamError):
+            await self.read([{"metadata": {"continue": "same"}}, {"metadata": {"continue": "same"}}])
+
+    async def test_all_active_details_are_available_for_priority_and_time_sorting(self):
+        result, _client = await self.read([{"items": [run(str(index)) for index in range(1003)]}])
+        self.assertEqual(result["active"], 1003)
+        self.assertEqual(len(result["builds"]), 1003)
+        self.assertFalse(result["detailsTruncated"])
+
+    async def test_partial_failure_discards_incomplete_tenant_counts(self):
+        gateway = MagicMock(kube_json=AsyncMock())
+        good = {
+            "counts": {"Running": 2, "Pending": 3, "Cancelling": 0},
+            "active": 5,
+            "oldestPendingSeconds": 9,
+            "builds": [],
+        }
+        with patch.object(
+            activity, "read_tenant", new_callable=AsyncMock, side_effect=[good, UpstreamError(503, "Unavailable")]
+        ):
+            result = await activity.snapshot(gateway, ["art-openshift-tenant", "art-acm-tenant"])
+        self.assertEqual(result["summary"]["active"], 5)
+        self.assertEqual(result["coverage"], {"configured": 2, "available": 1, "complete": False})
+        failed = next(row for row in result["tenants"] if not row["available"])
+        self.assertNotIn("counts", failed)
+        self.assertEqual(result["tenants"][0]["namespace"], "ocp-art-tenant")
+        self.assertEqual(
+            result["tenants"][0]["consoleUrl"],
+            f"{activity.CONSOLE_URL}/k8s/ns/ocp-art-tenant/tekton.dev~v1~PipelineRun",
+        )
+
+    async def test_denied_art_tenant_never_uses_service_credentials_and_honors_impersonation_gateway(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(403, "Denied")))
+        with patch.object(activity, "read_tenant", new_callable=AsyncMock) as read:
+            result = await activity.snapshot(gateway, ["art-acm-tenant"])
+        read.assert_not_awaited()
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertNotIn("builds", result["tenants"][0])
+
+    async def test_expired_art_session_propagates_for_existing_login_recovery(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(401, "Expired")))
+        with self.assertRaises(UpstreamError) as error:
+            await activity.snapshot(gateway, ["art-acm-tenant"])
+        self.assertEqual(error.exception.status, 401)
+
+    async def test_no_readable_tenants_have_unknown_totals(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(403, "Denied")))
+        result = await activity.snapshot(gateway, ["art-acm-tenant"])
+        self.assertIsNone(result["summary"]["active"])
+        self.assertEqual(result["summary"]["counts"], dict.fromkeys(("Running", "Pending", "Cancelling")))
+
+
+class CredentialsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config"
+            path.write_text(
+                yaml.safe_dump(
+                    {
+                        "current-context": "monitor",
+                        "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                        "clusters": [
+                            {
+                                "name": "konflux",
+                                "cluster": {"server": activity.API_URL, "certificate-authority-data": "dGVzdC1jYQ=="},
+                            }
+                        ],
+                        "users": [{"name": "reader", "user": {"token": "test-secret"}}],
+                    }
+                )
+            )
+            context = MagicMock(verify_flags=0)
+            with (
+                patch.dict(
+                    "os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": str(path), "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}
+                ),
+                patch.object(activity.ssl, "create_default_context", return_value=context) as tls,
+                patch.object(activity.httpx, "AsyncClient") as client,
+            ):
+                async with activity.konflux_client("art-acm-tenant"):
+                    pass
+            tls.assert_called_once_with(cadata="test-ca")
+            self.assertTrue(context.verify_flags & activity.ssl.VERIFY_X509_PARTIAL_CHAIN)
+            self.assertIs(client.call_args.kwargs["verify"], context)
+
+    async def test_service_credentials_are_scoped_to_the_expected_verified_endpoint(self):
+        for cluster in (
+            {"server": "https://unexpected.example"},
+            {"server": activity.API_URL, "insecure-skip-tls-verify": True},
+        ):
+            with TemporaryDirectory() as directory:
+                path = Path(directory) / "config"
+                path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "current-context": "monitor",
+                            "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                            "clusters": [{"name": "konflux", "cluster": cluster}],
+                            "users": [{"name": "reader", "user": {"token": "test-secret"}}],
+                        }
+                    )
+                )
+                with (
+                    patch.dict(
+                        "os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": str(path), "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}
+                    ),
+                    patch.object(activity.httpx, "AsyncClient") as client,
+                ):
+                    with self.assertRaises(UpstreamError) as error:
+                        async with activity.konflux_client("art-acm-tenant"):
+                            self.fail("An unexpected cluster was accepted")
+                    self.assertEqual(error.exception.status, 503)
+                    self.assertNotIn("test-secret", error.exception.message)
+                    client.assert_not_called()
+
+    async def test_missing_credentials_are_reported_without_a_network_call(self):
+        with patch.dict("os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": "", "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}):
+            with self.assertRaises(UpstreamError) as error:
+                async with activity.konflux_client("art-acm-tenant"):
+                    self.fail("Missing credentials were accepted")
+            self.assertEqual(error.exception.status, 503)
+
+
+class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_usage_requires_real_art_membership_and_all_tenants(self):
+        for query, groups, cookies, expected in [
+            ("?worker_usage=true", ["art-members"], {}, 200),
+            ("?worker_usage=true", ["art-acm-team-members"], {}, 403),
+            ("?worker_usage=true&namespace=art-acm-tenant", ["art-members"], {}, 400),
+            ("?worker_usage=true", ["art-members"], {api.IMPERSONATION_COOKIE: "art-acm-team-members"}, 403),
+        ]:
+            gateway = MagicMock(kube_json=AsyncMock(return_value={"groups": groups}))
+            gateway.__aenter__.return_value = gateway
+            with (
+                patch.object(api, "Gateway", return_value=gateway),
+                patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+                patch.object(
+                    activity, "snapshot", new_callable=AsyncMock, return_value={"workerUsage": {}}
+                ) as snapshot,
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app),
+                    base_url="https://test",
+                    headers={"x-forwarded-access-token": "viewer", "x-forwarded-groups": "art-members"},
+                    cookies=cookies,
+                ) as client:
+                    response = await client.get(f"/api/konflux-activity{query}")
+                self.assertEqual(response.status_code, expected)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                if expected == 200:
+                    snapshot.assert_awaited_once_with(gateway, ("art-acm-tenant",), include_worker_usage=True)
+                else:
+                    snapshot.assert_not_awaited()
+
+    async def test_route_requires_login_and_only_uses_configured_namespaces(self):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
+            response = await client.get("/api/konflux-activity")
+            self.assertEqual(response.status_code, 401)
+            with patch.object(api, "NAMESPACES", ("art-acm-tenant",)):
+                response = await client.get(
+                    "/api/konflux-activity?namespace=unconfigured", headers={"x-forwarded-access-token": "viewer"}
+                )
+                self.assertEqual(response.status_code, 404)
+
+    async def test_route_passes_viewer_gateway_and_disables_caching(self):
+        gateway = MagicMock()
+        gateway.__aenter__.return_value = gateway
+        with (
+            patch.object(api, "Gateway", return_value=gateway),
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+            patch.object(activity, "snapshot", new_callable=AsyncMock, return_value={"tenants": []}) as snapshot,
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app),
+                base_url="https://test",
+                headers={"x-forwarded-access-token": "viewer"},
+            ) as client:
+                response = await client.get("/api/konflux-activity?namespace=art-acm-tenant")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        snapshot.assert_awaited_once_with(gateway, ("art-acm-tenant",))

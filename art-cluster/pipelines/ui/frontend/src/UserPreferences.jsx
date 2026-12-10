@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { saveDefaultTenant } from './preferences.js';
 import AccountDialog from './AccountDialog';
+import TimeDisplay, { useTimePreferences } from './TimeDisplay';
 
 export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose, loading = false }) {
+  const { displayTimezone, setDisplayTimezone, now } = useTimePreferences();
+  const [timezone, setTimezone] = useState(displayTimezone);
   const [tenant, setTenant] = useState(null);
   const effectiveTenant = namespaces.length === 1 ? namespaces[0] : tenant ?? defaultTenant;
   const [error, setError] = useState('');
@@ -14,7 +17,8 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
     }
     try {
       saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
-      onSave(effectiveTenant);
+      setDisplayTimezone(timezone);
+      onSave(effectiveTenant, { tenantChanged: effectiveTenant !== defaultTenant });
     } catch {
       setError('Your browser could not save this preference. Allow site storage and try again.');
     }
@@ -27,6 +31,14 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
             <option value="">All accessible tenants</option>
             {namespaces.map((name) => <option key={name} value={name}>{name}</option>)}
           </select> : <span aria-labelledby="default-tenant-label">{loading ? 'Loading tenants…' : namespaces.length === 1 ? effectiveTenant : 'No accessible tenants'}</span>}
+        </label>
+        <label className="field time-preference"><span className="field-label" id="time-display-label">Time display</span>
+          <select value={timezone} onChange={(event) => setTimezone(event.target.value)} aria-labelledby="time-display-label">
+            <option value="local">Local time · {Intl.DateTimeFormat().resolvedOptions().timeZone}</option>
+            <option value="UTC">UTC · Coordinated Universal Time</option>
+          </select>
+          <span className="field-hint">Applies to all pages. Timestamps include relative ages.</span>
+          <span className="time-preference-preview">Preview <TimeDisplay value={now - 7200000} displayTimezone={timezone} /></span>
         </label>
         {error && <p className="preferences-error" role="alert">{error}</p>}
       </div>

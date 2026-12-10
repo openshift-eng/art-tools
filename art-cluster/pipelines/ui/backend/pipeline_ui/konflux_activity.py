@@ -1,0 +1,282 @@
+"""Fresh, tenant-authorized reads of build PipelineRuns on Konflux."""
+
+import asyncio
+import base64
+import os
+import re
+import ssl
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+import httpx
+import yaml
+
+from . import konflux_capacity, konflux_workers
+from .cluster import UpstreamError
+
+API_URL = "https://api.kflux-ocp-p01.7ayg.p1.openshiftapps.com:6443"
+CONSOLE_URL = "https://console-openshift-console.apps.kflux-ocp-p01.7ayg.p1.openshiftapps.com"
+BUILD_SELECTOR = "pipelines.appstudio.openshift.io/type=build"
+# ART orchestration namespaces and Konflux build namespaces are distinct.
+TENANTS = {
+    "art-openshift-tenant": ("ocp-art-tenant", "OpenShift"),
+    "art-acm-tenant": ("art-acm-tenant", "ACM / MCE"),
+    "art-coo-tenant": ("art-coo-tenant", "Cluster Observability"),
+    "art-kueue-tenant": ("art-kueue-tenant", "Kueue"),
+    "art-installer-agent-tenant": ("art-installer-agent-tenant", "Agent Installer"),
+    "art-logging-tenant": ("art-logging-tenant", "Logging"),
+    "art-mta-tenant": ("art-mta-tenant", "Migration Toolkit for Applications"),
+    "art-mtc-tenant": ("art-mtc-tenant", "Migration Toolkit for Containers"),
+    "art-oadp-tenant": ("art-oadp-tenant", "OADP"),
+    "art-oap-tenant": ("art-oap-tenant", "cert-manager / ESO / Zero Trust"),
+    "art-oc-mirror-tenant": ("art-oc-mirror-tenant", "oc-mirror / Mirror GUI"),
+    "art-osus-tenant": ("art-osus-tenant", "OpenShift Update Service"),
+    "art-quay-tenant": ("art-quay-tenant", "Quay / Mirror Registry"),
+    "art-rhosdt-tenant": ("art-rhosdt-tenant", "Distributed Tracing"),
+}
+
+
+def timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def target_architectures(run):
+    platforms = next(
+        (
+            param.get("value")
+            for param in run.get("spec", {}).get("params", [])
+            if param.get("name") == "build-platforms"
+        ),
+        [],
+    )
+    if not isinstance(platforms, list):
+        return []
+    aliases = {"amd64": "x86_64", "aarch64": "arm64"}
+    targets = set()
+    for platform in platforms:
+        if isinstance(platform, str) and platform.strip():
+            arch = platform.strip().rsplit("/", 1)[-1]
+            if arch:
+                targets.add(aliases.get(arch, arch))
+    order = {name: index for index, name in enumerate(("x86_64", "arm64", "ppc64le", "s390x"))}
+    return sorted(targets, key=lambda name: (order.get(name, len(order)), name))
+
+
+def active_build(run, now):
+    metadata, status = run.get("metadata", {}), run.get("status") or {}
+    condition = next((item for item in status.get("conditions") or [] if item.get("type") == "Succeeded"), {})
+    if status.get("completionTime") or condition.get("status") in ("True", "False"):
+        return None
+    spec_status = run.get("spec", {}).get("status", "")
+    state = "Running" if status.get("startTime") else "Pending"
+    if spec_status == "PipelineRunPending" or condition.get("reason") == "Pending":
+        state = "Pending"
+    if metadata.get("deletionTimestamp") or spec_status in ("Cancelled", "CancelledRunFinally", "StoppedRunFinally"):
+        state = "Cancelling"
+    created = metadata.get("creationTimestamp")
+    since = created if state == "Pending" else status.get("startTime") or created
+    started = timestamp(since)
+    priority_class = metadata.get("labels", {}).get("kueue.x-k8s.io/priority-class", "")
+    priority = re.fullmatch(r"build-priority-([1-9]|10)", priority_class)
+    return {
+        "name": metadata.get("name", ""),
+        "uid": metadata.get("uid") or metadata.get("name"),
+        "status": state,
+        "component": metadata.get("labels", {}).get("appstudio.openshift.io/component", ""),
+        "application": metadata.get("labels", {}).get("appstudio.openshift.io/application", ""),
+        "created": created,
+        "started": status.get("startTime"),
+        "ageSeconds": max(0, int((now - started).total_seconds())) if started else None,
+        "reason": condition.get("reason", ""),
+        "priorityClass": priority_class,
+        "priority": int(priority[1]) if priority else None,
+        "architectures": target_architectures(run),
+    }
+
+
+@asynccontextmanager
+async def konflux_client(namespace):
+    directory = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG_DIR", "")
+    path = Path(directory) / namespace if directory else None
+    if path is None or not path.is_file():
+        configured = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG", "")
+        path = Path(configured) if configured else None
+    if path is None:
+        raise UpstreamError(503, "Konflux connection is not configured")
+    try:
+        config = yaml.safe_load(path.read_text())
+        context = next(item["context"] for item in config["contexts"] if item["name"] == config["current-context"])
+        cluster = next(item["cluster"] for item in config["clusters"] if item["name"] == context["cluster"])
+        user = next(item["user"] for item in config["users"] if item["name"] == context["user"])
+        if cluster["server"].rstrip("/") != API_URL or cluster.get("insecure-skip-tls-verify"):
+            raise ValueError("Unexpected or unverified Konflux endpoint")
+        token = user.get("token")
+        if not token and user.get("tokenFile"):
+            token = (path.parent / user["tokenFile"]).read_text().strip()
+        if not token:
+            raise ValueError("A service account token is required")
+        ca_file = os.getenv("KONFLUX_ACTIVITY_CA_FILE", "")
+        ca = cluster.get("certificate-authority-data")
+        verify = (
+            ssl.create_default_context(cafile=ca_file)
+            if ca_file
+            else ssl.create_default_context(cadata=base64.b64decode(ca).decode())
+            if ca
+            else ssl.create_default_context()
+        )
+        if cluster.get("certificate-authority"):
+            verify.load_verify_locations(str(path.parent / cluster["certificate-authority"]))
+        if ca_file or ca or cluster.get("certificate-authority"):
+            # Match Kubernetes clients: an explicit kubeconfig CA is a trust anchor.
+            verify.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, yaml.YAMLError):
+        raise UpstreamError(503, "Konflux service credentials could not be loaded") from None
+    async with httpx.AsyncClient(
+        base_url=API_URL,
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        verify=verify,
+        timeout=30,
+    ) as client:
+        yield client
+
+
+async def read_tenant(namespace, now):
+    builds = {}
+    counts = {"Running": 0, "Pending": 0, "Cancelling": 0}
+    oldest = None
+    async with konflux_client(namespace) as client:
+        continuation = ""
+        seen = set()
+        while True:
+            params = {"limit": 200, "labelSelector": BUILD_SELECTOR}
+            if continuation:
+                params["continue"] = continuation
+            response = await client.get(
+                f"/apis/tekton.dev/v1/namespaces/{quote(namespace)}/pipelineruns", params=params
+            )
+            if response.status_code in (401, 403):
+                raise UpstreamError(503, "Konflux service credentials do not allow reading this tenant")
+            if response.is_error:
+                raise UpstreamError(502, f"Konflux returned HTTP {response.status_code}; retry this snapshot")
+            data = response.json()
+            for run in data.get("items", []):
+                build = active_build(run, now)
+                if build:
+                    builds[build["uid"]] = build
+            continuation = data.get("metadata", {}).get("continue", "")
+            if not continuation:
+                break
+            if continuation in seen:
+                raise UpstreamError(502, "Konflux returned a repeated continuation token")
+            seen.add(continuation)
+    for build in builds.values():
+        counts[build["status"]] += 1
+        if build["status"] == "Pending" and build["ageSeconds"] is not None:
+            oldest = max(oldest or 0, build["ageSeconds"])
+    ordered = sorted(
+        builds.values(), key=lambda build: (build["status"] != "Pending", -(build["ageSeconds"] or 0), build["name"])
+    )
+    return {
+        "counts": counts,
+        "active": sum(counts.values()),
+        "oldestPendingSeconds": oldest,
+        "builds": ordered,
+        "detailsTruncated": False,
+    }
+
+
+async def snapshot(gateway, namespaces, *, include_worker_usage=False):
+    now = datetime.now(timezone.utc)
+    semaphore = asyncio.Semaphore(4)
+
+    async def collect(art_namespace):
+        namespace, name = TENANTS[art_namespace]
+        row = {
+            "namespace": namespace,
+            "artNamespace": art_namespace,
+            "name": name,
+            "consoleUrl": f"{CONSOLE_URL}/k8s/ns/{quote(namespace)}/tekton.dev~v1~PipelineRun",
+        }
+        async with semaphore:
+            try:
+                await gateway.kube_json(
+                    "GET", f"/apis/tekton.dev/v1/namespaces/{art_namespace}/pipelineruns", params={"limit": 1}
+                )
+            except UpstreamError as error:
+                if error.status == 401:
+                    raise
+                return {
+                    **row,
+                    "available": False,
+                    "error": "You do not have access to this ART tenant"
+                    if error.status == 403
+                    else "ART tenant access could not be verified",
+                }
+
+            async def builds():
+                try:
+                    async with asyncio.timeout(90):
+                        result = await read_tenant(namespace, now)
+                    return {**row, **result, "available": True}
+                except UpstreamError as error:
+                    message = error.message
+                except (httpx.RequestError, TimeoutError):
+                    message = "Konflux could not be reached; retry this snapshot"
+                except (ValueError, KeyError, TypeError):
+                    message = "Konflux returned an invalid response"
+                return {**row, "available": False, "error": message}
+
+            async def workers():
+                try:
+                    async with asyncio.timeout(60), konflux_client(namespace) as client:
+                        return await konflux_workers.read_tenant(client, namespace)
+                except UpstreamError as error:
+                    message = error.message
+                except (httpx.RequestError, TimeoutError):
+                    message = "Konflux worker allocations could not be reached"
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    message = "Konflux returned invalid worker allocation data"
+                return {"available": False, "error": message}
+
+            if not include_worker_usage:
+                return await builds()
+            result, usage = await asyncio.gather(builds(), workers())
+            return {**result, "workerUsage": usage}
+
+    selected = [namespace for namespace in dict.fromkeys(namespaces) if namespace in TENANTS]
+    capacity = None
+    if include_worker_usage:
+        rows, capacity = await asyncio.gather(
+            asyncio.gather(*(collect(namespace) for namespace in selected)), konflux_capacity.read_capacity()
+        )
+    else:
+        rows = await asyncio.gather(*(collect(namespace) for namespace in selected))
+    rows.sort(key=lambda row: (not row["available"], -(row.get("active") or 0), row["name"]))
+    available = [row for row in rows if row["available"]]
+    counts = {state: sum(row["counts"][state] for row in available) for state in ("Running", "Pending", "Cancelling")}
+    return {
+        "cluster": "kflux-ocp-p01",
+        **(
+            {"capacity": capacity, "workerUsage": konflux_workers.summarize(rows, capacity)}
+            if include_worker_usage
+            else {}
+        ),
+        "fetchedAt": datetime.now(timezone.utc).isoformat(),
+        "startedAt": now.isoformat(),
+        "tenants": rows,
+        "coverage": {"configured": len(rows), "available": len(available), "complete": len(available) == len(rows)},
+        "summary": {
+            "counts": counts if available else dict.fromkeys(counts),
+            "active": sum(counts.values()) if available else None,
+            "oldestPendingSeconds": max(
+                (row["oldestPendingSeconds"] for row in available if row["oldestPendingSeconds"] is not None),
+                default=None,
+            ),
+        },
+    }

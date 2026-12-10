@@ -7,7 +7,10 @@ const colors = { Succeeded: 'green', Failed: 'red', Running: 'blue', Cancelled: 
 const symbols = { Succeeded: '✓', Failed: '✕', Running: '◷', Cancelled: '⊘', Warning: '!' };
 const FilterNamespace = React.createContext('');
 const groupKey = (item) => `${item.namespace}/${item.group}/${item.assembly}`;
-const date = (value) => value ? new Date(value).toLocaleString() : '—';
+import TimeDisplay, { useTimePreferences } from './TimeDisplay';
+import { formatTime, formatRelativeTime, timezoneName } from './timeUtils';
+
+const date = (value) => <TimeDisplay value={value} />;
 
 function HealthStatus({ status, children }) {
   return <Label color={colors[status] || 'grey'}><span className="health-symbol" aria-hidden="true">{symbols[status] || '—'}</span>{children || status}</Label>;
@@ -178,7 +181,7 @@ function ChainRail({ chain, onExpand, recoveryStages = [] }) {
 function E2EResult({ item }) {
   const result = item.lastCompletedChain;
   const timeLabel = { Failed: 'Failure at', Cancelled: 'Cancelled at', Warning: 'Warning at', Succeeded: 'Completed at' };
-  const time = result?.completed && `${timeLabel[result.status]} ${date(result.completed)}`;
+  const time = result?.completed && <>{timeLabel[result.status]} {date(result.completed)}</>;
   return <>
     <HealthStatus status={item.health}>{item.health === 'Succeeded' ? 'E2E green' : item.health === 'Unknown' ? 'No confirmed E2E' : `E2E ${item.health.toLowerCase()}`}</HealthStatus>
     <span className="health-subline">{item.incompleteHistory ? 'History unavailable in part' : time || (result ? 'Result time unavailable' : 'No completed build chain')}</span>
@@ -284,12 +287,13 @@ export function ChainHistory({ item, request }) {
 export function HealthFreshness({ cache, updated, loading, onRefresh }) {
   if (cache?.warming) return <span className="count">Preparing health…</span>;
   const refreshing = Boolean(loading || cache?.refreshing);
-  return <span className="health-freshness"><span className="count">{updated ? `${cache ? 'Data as of' : 'Updated'} ${new Date(updated).toLocaleTimeString()}` : 'Loading health…'}</span><button type="button" className="health-refresh" disabled={refreshing} aria-busy={refreshing} onClick={onRefresh}>{refreshing ? 'Refreshing…' : 'Refresh'}</button><HealthCacheWarning cache={cache} updated={updated} /></span>;
+  return <span className="health-freshness"><span className="count">{updated ? <>{cache ? 'Data as of' : 'Updated'} <TimeDisplay value={updated} /></> : 'Loading health…'}</span><button type="button" className="health-refresh" disabled={refreshing} aria-busy={refreshing} onClick={onRefresh}>{refreshing ? 'Refreshing…' : 'Refresh'}</button><HealthCacheWarning cache={cache} updated={updated} /></span>;
 }
 
 export function HealthCacheWarning({ cache, updated }) {
+  const { displayTimezone, now } = useTimePreferences();
   if (!cache?.stale) return null;
-  const message = `Cached health is out of date${updated ? ` (${new Date(updated).toLocaleString()})` : ''}. ${cache.refreshing ? 'Refreshing in the background.' : 'Use Refresh to retry.'}`;
+  const message = `Cached health is out of date${updated ? ` (${formatTime(updated, displayTimezone)} ${timezoneName(updated, displayTimezone)}; ${formatRelativeTime(updated, now)})` : ''}. ${cache.refreshing ? 'Refreshing in the background.' : 'Use Refresh to retry.'}`;
   return <span className="health-cache-stale" role="status" title={message} aria-label={message}>Stale data</span>;
 }
 

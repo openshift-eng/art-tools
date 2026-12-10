@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Label, Spinner } from '@patternfly/react-core';
 import { viewHref } from './navigation';
+import TimeDisplay from './TimeDisplay';
 import { filterReleases, groupReleaseItems, releaseAttention, releaseColor, releaseStages } from './releaseStatusUtils';
 import './releaseWorkspace.css';
 import './releaseStatus.css';
 
-const formatDate = (value) => value ? new Date(value).toLocaleString() : 'Unknown';
+const formatDate = (value) => <TimeDisplay value={value} fallback="Unknown" />;
 const workspaceTabs = ['Overview', 'Shipments', 'Validations', 'Approvals', 'Activity'];
 
 export function ReleaseBadge({ status }) {
@@ -155,7 +156,7 @@ export function ReleaseSelector({ items, selected, onSelect, search, onSearch, s
           <small>{index === 0 ? 'Latest record' : 'Previous record'}{!item.mr && ` · ${item.preparation.attempts[0]?.name || 'Unknown run'}`}</small>
           <span className={`live-choice-status ${releaseColor(attention)}`}><i aria-hidden="true" />{attention}</span>
           {!item.mr && <small>MR not linked</small>}
-          <time>{formatDate(item.updated)}</time>
+          <span>{formatDate(item.updated)}</span>
         </button>;
       });
       return <section key={group.id} className="live-selector-version"><h2 className="live-selector-group">{group.name}</h2>{rows[0]}{rows.length > 1 && <details className="live-selector-history" open={Boolean(search) || status !== 'all' || group.items.slice(1).some((item) => item.id === selected)}><summary>Previous attempts<span>{rows.length - 1}</span></summary>{rows.slice(1)}</details>}</section>;
@@ -167,7 +168,7 @@ export function ReleaseSelector({ items, selected, onSelect, search, onSearch, s
 export function ReleaseRefreshControl({ loading, detailLoading, incomplete, updated, observedAt, hasData, onRefresh }) {
   const busy = loading || detailLoading;
   const label = loading ? 'Refreshing releases…' : detailLoading ? 'Refreshing GitLab…' : incomplete ? 'Refresh incomplete · Retry' : updated ? 'Updated' : 'Refresh';
-  const note = busy ? hasData ? 'Showing last observed data' : 'Loading release data' : incomplete ? 'Some sources could not be refreshed' : observedAt ? `Last observed ${formatDate(observedAt)}` : 'No source snapshot';
+  const note = busy ? hasData ? 'Showing last observed data' : 'Loading release data' : incomplete ? 'Some sources could not be refreshed' : observedAt ? <>Last observed {formatDate(observedAt)}</> : 'No source snapshot';
   return <div className="live-refresh-control">
     <Button variant="secondary" className={`live-release-refresh${!busy && updated && !incomplete ? ' complete' : ''}${!busy && incomplete ? ' incomplete' : ''}`} isDisabled={busy} aria-busy={Boolean(busy)} onClick={onRefresh} icon={busy ? <Spinner size="sm" aria-hidden="true" /> : <span aria-hidden="true">{updated && !incomplete ? '✓' : '↻'}</span>}>{label}</Button>
     <small role="status">{note}</small>

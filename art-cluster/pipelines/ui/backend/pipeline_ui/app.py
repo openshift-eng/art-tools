@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import build_health, build_history, loki
+from . import build_health, build_history, konflux_activity, loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .documentation import pipeline_documentation
@@ -1015,6 +1015,37 @@ async def build_health_statistics(
     response.headers["Cache-Control"] = "no-store"
     groups = await history_groups(request, filters.namespace)
     return await build_health.statistics(filters, groups)
+
+
+@app.get("/api/konflux-activity")
+async def konflux_activity_snapshot(
+    request: Request, response: Response, namespace: str | None = None, worker_usage: bool = False
+):
+    response.headers["Cache-Control"] = "no-store"
+    names = selected_namespaces(namespace)
+    if worker_usage and namespace:
+        raise HTTPException(
+            status_code=400,
+            detail="Worker usage is available only for All tenants",
+            headers={"Cache-Control": "no-store"},
+        )
+    if worker_usage and request.cookies.get(IMPERSONATION_COOKIE):
+        raise HTTPException(
+            status_code=403,
+            detail="Worker usage is available only to ART members",
+            headers={"Cache-Control": "no-store"},
+        )
+    async with request_gateway(request) as gateway:
+        if worker_usage:
+            user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+            if "art-members" not in user.get("groups", []):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Worker usage is available only to ART members",
+                    headers={"Cache-Control": "no-store"},
+                )
+            return await konflux_activity.snapshot(gateway, names, include_worker_usage=True)
+        return await konflux_activity.snapshot(gateway, names)
 
 
 @app.get("/api/build-history")

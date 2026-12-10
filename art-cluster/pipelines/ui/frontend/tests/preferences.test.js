@@ -90,7 +90,7 @@ test('Preferences offers all tenants only to multi-tenant users', async () => {
   for (const defaultTenant of ['', 'removed-tenant', 'art-acm-tenant']) {
     const single = render(['art-acm-tenant'], defaultTenant);
     assert.match(single, /art-acm-tenant/);
-    assert.doesNotMatch(single, /<select|All accessible tenants|disabled=""/);
+    assert.doesNotMatch(single, /<select[^>]+aria-labelledby="default-tenant-label"|All accessible tenants|disabled=""/);
   }
   const multiple = render(['art-acm-tenant', 'art-quay-tenant'], 'art-quay-tenant');
   assert.doesNotMatch(multiple, /default-tenant-hint|preferences-description|Your links still take priority|Saved for your account/);
@@ -99,9 +99,12 @@ test('Preferences offers all tenants only to multi-tenant users', async () => {
   const none = render([]);
   assert.match(none, /No accessible tenants/);
   assert.match(none, /disabled="">Save preferences/);
-  assert.doesNotMatch(none, /<select|All accessible tenants/);
+  assert.doesNotMatch(none, /<select[^>]+aria-labelledby="default-tenant-label"|All accessible tenants/);
   const loading = renderToStaticMarkup(createElement(PreferencesDialog, { namespaces: [], defaultTenant: '', loading: true }));
   assert.match(loading, /Loading tenants…/);
   assert.match(loading, /disabled="">Save preferences/);
   assert.doesNotMatch(loading, /No accessible tenants|All accessible tenants/);
+  assert.match(multiple, /Time display/);
+  assert.match(multiple, /UTC · Coordinated Universal Time/);
+  assert.match(multiple, /Timestamps include relative ages/);
 });

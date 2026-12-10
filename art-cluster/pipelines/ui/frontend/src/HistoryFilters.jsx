@@ -1,7 +1,10 @@
 import React from 'react';
 import { Button } from '@patternfly/react-core';
+import { useTimePreferences, TimezoneLabel } from './TimeDisplay';
+import { dateTimeInput, dateTimeInputUtc } from './timeUtils';
 
 export default function HistoryFilters({ form, groups, groupsLoading, loading, hasResults, isArtMember = false, onUpdate, onAssemblyChoice, onToggleOutcome, onToggleType, onTimeRange, onSubmit, onFilter, onReset }) {
+  const { displayTimezone } = useTimePreferences();
   return <aside className="panel history-filters" aria-label="Build search filters">
     <div className="history-filter-heading"><h2>Search filters</h2></div>
     <form id="build-history-filters" onSubmit={onSubmit}>
@@ -25,10 +28,10 @@ export default function HistoryFilters({ form, groups, groupsLoading, loading, h
           <input type="checkbox" checked={form.build_type.includes(value)} onChange={() => onToggleType(value)} />{label}
         </label>)}
       </div><small className="muted">None selected includes all build types.</small></fieldset>
-      <label className="field"><span>Build time <small className="muted">UTC</small></span><select value={form.period} onChange={(event) => onTimeRange(event.target.value)}>
+      <label className="field"><span>Build time <small className="muted"><TimezoneLabel /></small></span><select value={form.period} onChange={(event) => onTimeRange(event.target.value)}>
         <option value="24h">Last 24 hours</option><option value="7d">Last 7 days</option><option value="30d">Last 30 days</option><option value="custom">Custom range</option>
       </select></label>
-      {form.period === 'custom' && <div className="history-custom-dates">{[['after', 'From'], ['before', 'To']].map(([key, label]) => <label className="field" key={key}><span>{label} (UTC)</span><input required type="datetime-local" value={form[key]} onChange={(event) => onUpdate(key, event.target.value)} /></label>)}</div>}
+      {form.period === 'custom' && <div className="history-custom-dates">{[['after', 'From'], ['before', 'To']].map(([key, label]) => <label className="field" key={key}><span>{label} (<TimezoneLabel />)</span><input required type="datetime-local" value={dateTimeInput(form[key] ? `${form[key]}:00Z` : '', displayTimezone)} onChange={(event) => onUpdate(key, dateTimeInputUtc(event.target.value, displayTimezone))} /></label>)}</div>}
       {isArtMember && <fieldset className="history-art-filters"><legend>ART filters</legend>
         <label className="field"><span>Hermetic</span><select value={form.hermetic} onChange={(event) => onUpdate('hermetic', event.target.value)}>
           <option value="true">Yes</option><option value="false">No</option><option value="both">Both</option>
