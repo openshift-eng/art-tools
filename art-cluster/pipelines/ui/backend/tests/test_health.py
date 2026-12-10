@@ -182,6 +182,17 @@ class HealthTests(unittest.TestCase):
         raw['status']['conditions'][0].update(status='False', reason='Failed')
         self.assertEqual(health_run(raw, {'status': 'Failed'})['status'], 'Failed')
 
+    def test_okd_warning_survives_health_normalization(self):
+        for pipeline in ('okd', 'okd-scan'):
+            raw = {
+                'metadata': {'annotations': {'art.openshift.io/okd-warning': 'Build failures: cli'}},
+                'spec': {'pipelineRef': {'name': pipeline}},
+                'status': {'conditions': [{'type': 'Succeeded', 'status': 'True', 'reason': 'Succeeded'}]},
+            }
+            self.assertEqual(health_run(raw, {'status': 'Warning'})['status'], 'Warning')
+            raw['status']['conditions'][0].update(status='False', reason='Failed')
+            self.assertEqual(health_run(raw, {'status': 'Failed'})['status'], 'Failed')
+
     def test_every_stage_and_fbc_target_must_succeed(self):
         runs = complete_chain()
         result = build_health(runs)[0]

@@ -4,7 +4,7 @@ import base64
 import json
 from collections import defaultdict
 
-from .messages import lp_rebase_warning
+from .messages import pipeline_warning
 
 PIPELINES = ("layered-products-scan", "build-layered-products", "olm-bundle-konflux", "build-fbc")
 LABEL_PREFIX = "art.openshift.io/"
@@ -38,7 +38,7 @@ def health_run(run: dict, summary: dict) -> dict:
     outcome = {"True": "Succeeded", "Unknown": "Running", "False": "Failed"}.get(condition.get("status"), "Unknown")
     if outcome == "Failed" and "cancel" in (condition.get("reason") or "").lower():
         outcome = "Cancelled"
-    if lp_rebase_warning(run):
+    if pipeline_warning(run):
         outcome = "Warning"
     try:
         retry_sources = json.loads(annotations.get(f"{LABEL_PREFIX}rebuilt-from-uids", "[]"))

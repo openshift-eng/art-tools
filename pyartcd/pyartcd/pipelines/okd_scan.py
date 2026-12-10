@@ -216,6 +216,7 @@ class OkdScanPipeline:
 )
 @pass_runtime
 @click_coroutine
+@tekton.with_pipeline_warnings("art.openshift.io/okd-warning")
 async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str, data_gitref: str, image_list: str):
     """
     Scan OKD image sources for changes and trigger builds when needed.

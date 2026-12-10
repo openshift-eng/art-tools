@@ -488,6 +488,28 @@ class TestTektonScanEntryPoint(unittest.IsolatedAsyncioTestCase):
         pipeline.return_value.run.assert_awaited_once()
         jenkins.init_jenkins.assert_not_called()
 
+    async def test_scan_exception_becomes_reported_warning(self):
+        import inspect
+
+        from pyartcd.pipelines.okd_scan import okd_scan
+
+        runtime = MagicMock(spec=Runtime)
+        runtime.dry_run = True
+        with (
+            patch.dict('os.environ', {'TASKRUN_NAME': 'task', 'TEKTON_PIPELINERUN_NAME': 'scan-123'}),
+            patch('pyartcd.pipelines.okd_scan.OkdScanPipeline') as pipeline,
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+        ):
+            pipeline.return_value.run = AsyncMock(side_effect=ConnectionError('source lookup unavailable'))
+            callback = inspect.unwrap(okd_scan.callback, stop=inspect.iscoroutinefunction)
+            await callback(runtime, '5.2', 'stream', 'data', '', 'ironic')
+        self.assertEqual(
+            annotate.call_args.args[0],
+            {
+                'art.openshift.io/okd-warning': 'ConnectionError: source lookup unavailable',
+            },
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,9 +3,13 @@ import logging
 import os
 import re
 import subprocess
+from contextvars import ContextVar
+from functools import wraps
 from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+_warning_context: ContextVar[Optional[tuple[str, list[str]]]] = ContextVar('pipeline_warnings', default=None)
 
 ART_PIPELINES_UI_URL = "https://art-pipelines-ui-art-pipelines-ui.apps.artc2023.pc3z.p1.openshiftapps.com"
 ARTC2023_CONSOLE_URL = "https://console-openshift-console.apps.artc2023.pc3z.p1.openshiftapps.com"
@@ -62,14 +66,16 @@ def _parse_created_name(oc_stdout: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-def annotate_current_pipelinerun(annotations: dict) -> None:
+def annotate_current_pipelinerun(annotations: dict, *, strict: bool = False) -> None:
     """Annotate the current PipelineRun with the given key-value pairs.
 
     Silently skips if not running inside a Tekton context or if the
-    PipelineRun name is unavailable.
+    PipelineRun name is unavailable. ``strict`` propagates annotation errors.
     """
     pr_name = get_current_pipelinerun_name()
     if not pr_name:
+        if strict:
+            raise RuntimeError('PipelineRun name is required to record a warning')
         return
     ns = _get_namespace()
     for key, value in annotations.items():
@@ -82,9 +88,53 @@ def annotate_current_pipelinerun(annotations: dict) -> None:
                 timeout=30,
             )
             if result.returncode != 0:
+                if strict:
+                    raise RuntimeError(f'Failed to annotate PipelineRun {ns}/{pr_name}: {result.stderr}')
                 logger.debug("Failed to annotate pipelinerun %s with %s=%s: %s", pr_name, key, value, result.stderr)
         except Exception:
+            if strict:
+                raise
             logger.debug("Failed to annotate pipelinerun %s with %s=%s", pr_name, key, value, exc_info=True)
+
+
+def record_pipeline_warning(message: str) -> None:
+    """Persist a warning for the active command's Tekton warning handler."""
+    context = _warning_context.get()
+    if context is None:
+        return
+    annotation_key, warnings = context
+    if message not in warnings:
+        warnings.append(message)
+    logger.warning('%s', message)
+    annotate_current_pipelinerun({annotation_key: '\n'.join(warnings)}, strict=True)
+
+
+def with_pipeline_warnings(annotation_key: str):
+    """Convert reported command errors to annotated warnings inside Tekton only.
+
+    Annotation errors remain fatal so an unreported failure cannot look successful.
+    Cancellation and process termination retain Tekton's native status.
+    """
+
+    def decorate(command):
+        @wraps(command)
+        async def run(*args, **kwargs):
+            if not is_tekton_context():
+                return await command(*args, **kwargs)
+            token = _warning_context.set((annotation_key, []))
+            try:
+                return await command(*args, **kwargs)
+            except (Exception, SystemExit) as error:
+                if isinstance(error, SystemExit) and error.code in (None, 0):
+                    raise
+                logger.exception('Pipeline command completed with an error')
+                record_pipeline_warning(f'{type(error).__name__}: {error}')
+            finally:
+                _warning_context.reset(token)
+
+        return run
+
+    return decorate
 
 
 def start_pipeline_run(

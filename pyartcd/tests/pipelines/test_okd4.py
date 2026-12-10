@@ -38,6 +38,23 @@ class TestKonfluxOkdPipeline(IsolatedAsyncioTestCase):
 
         self.mock_runtime.new_slack_client = MagicMock(return_value=mock_slack_client)
 
+    def make_pipeline(self):
+        return KonfluxOkdPipeline(
+            runtime=self.mock_runtime,
+            image_build_strategy='only',
+            image_list='cli',
+            assembly='test',
+            data_path='https://github.com/openshift-eng/ocp-build-data',
+            data_gitref='',
+            version='5.2',
+            ignore_locks=False,
+            plr_template='',
+            lock_identifier='test-lock',
+            build_priority='auto',
+            imagestream_namespace='origin',
+            ci_kubeconfig='/credentials/app-ci',
+        )
+
 
 class TestGetPayloadTagName(IsolatedAsyncioTestCase):
     def setUp(self):
@@ -1343,23 +1360,6 @@ class TestRebaseFailCounters(IsolatedAsyncioTestCase):
 
 
 class TestOkdTekton(TestKonfluxOkdPipeline):
-    def make_pipeline(self):
-        return KonfluxOkdPipeline(
-            runtime=self.mock_runtime,
-            image_build_strategy='only',
-            image_list='cli',
-            assembly='test',
-            data_path='https://github.com/openshift-eng/ocp-build-data',
-            data_gitref='',
-            version='5.2',
-            ignore_locks=False,
-            plr_template='',
-            lock_identifier='test-lock',
-            build_priority='auto',
-            imagestream_namespace='origin',
-            ci_kubeconfig='/credentials/app-ci',
-        )
-
     async def test_tekton_initialization_does_not_use_jenkins(self):
         pipeline = self.make_pipeline()
         with (
@@ -1456,3 +1456,94 @@ class TestOkdTekton(TestKonfluxOkdPipeline):
                 'origin',
                 None,
             )
+
+
+class TestOkdWarningOutcome(TestKonfluxOkdPipeline):
+    async def _run_command(self, pipeline):
+        import inspect
+
+        from pyartcd.pipelines.okd import okd
+
+        with (
+            patch.dict(
+                'os.environ',
+                {
+                    'TASKRUN_NAME': 'task',
+                    'TEKTON_PIPELINERUN_NAME': 'okd-123',
+                    'TASKRUN_NAMESPACE': 'art-openshift-tenant',
+                },
+            ),
+            patch('pyartcd.pipelines.okd.KonfluxOkdPipeline', return_value=pipeline),
+            patch('pyartcd.pipelines.okd.util.update_run_description'),
+            patch('pyartcd.tekton.annotate_current_pipelinerun') as annotate,
+        ):
+            callback = inspect.unwrap(okd.callback, stop=inspect.iscoroutinefunction)
+            await callback(
+                self.mock_runtime,
+                'only',
+                'cli',
+                'stream',
+                'data',
+                '',
+                '5.2',
+                True,
+                '',
+                'auto',
+                'origin',
+                '/credentials/app-ci',
+            )
+        return annotate
+
+    async def test_partial_builds_publish_successes_and_record_all_failures(self):
+        from pyartcd import tekton
+
+        pipeline = self.make_pipeline()
+        pipeline.initialize = AsyncMock()
+        pipeline.update_imagestreams = AsyncMock()
+        record = {
+            'image_build_okd': [
+                {'name': 'cli', 'nvrs': 'cli-1-1', 'status': '0', 'image_pullspec': 'quay.io/cli@sha256:abc'},
+                {'name': 'installer', 'status': '-1'},
+            ]
+        }
+
+        async def build():
+            pipeline.rebase_failures = ['rebase-failure']
+            tekton.record_pipeline_warning('Rebase failures: rebase-failure')
+            await pipeline.handle_built_images()
+
+        pipeline.rebase_and_build_images = AsyncMock(side_effect=build)
+        with (
+            patch.object(pipeline, 'parse_record_log', return_value=record),
+            patch.object(pipeline, 'load_state_yaml', return_value={'status': 'failure'}),
+            patch('pyartcd.pipelines.okd.update_build_fail_counters', new_callable=AsyncMock),
+        ):
+            annotate = await self._run_command(pipeline)
+        pipeline.update_imagestreams.assert_awaited_once()
+        self.assertEqual([image['name'] for image in pipeline.built_images], ['cli'])
+        warning = annotate.call_args.args[0]['art.openshift.io/okd-warning']
+        self.assertIn('Rebase failures: rebase-failure', warning)
+        self.assertIn('Build failures: installer', warning)
+
+    async def test_unexpected_crash_warns_and_stops_publishing(self):
+        pipeline = self.make_pipeline()
+        pipeline.initialize = AsyncMock()
+        pipeline.rebase_and_build_images = AsyncMock(side_effect=ConnectionError('Konflux unavailable'))
+        pipeline.update_imagestreams = AsyncMock()
+        annotate = await self._run_command(pipeline)
+        pipeline.update_imagestreams.assert_not_awaited()
+        self.assertIn(
+            'ConnectionError: Konflux unavailable', annotate.call_args.args[0]['art.openshift.io/okd-warning']
+        )
+
+    async def test_missing_build_records_warn_instead_of_silently_passing(self):
+        pipeline = self.make_pipeline()
+        pipeline.initialize = AsyncMock()
+        pipeline.rebase_and_build_images = pipeline.handle_built_images
+        pipeline.update_imagestreams = AsyncMock()
+        with (
+            patch.object(pipeline, 'parse_record_log', return_value=None),
+            patch.object(pipeline, 'load_state_yaml', return_value={'status': 'success'}),
+        ):
+            annotate = await self._run_command(pipeline)
+        self.assertIn('record.log not found', annotate.call_args.args[0]['art.openshift.io/okd-warning'])
