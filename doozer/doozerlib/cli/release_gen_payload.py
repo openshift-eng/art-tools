@@ -1422,11 +1422,8 @@ class GenPayloadCli:
     ) -> List[AssemblyIssue]:
         """
         For stream assemblies on the Konflux build path, attempt to resolve DTK/RHCOS
-        kernel mismatches by searching KonfluxDB for an older DTK build from the
-        same assembly whose kernel-devel RPM version matches the kernel installed in RHCOS.
-
-        Targeted assemblies already handle this in release_gen_assembly_targeted.py;
-        this method brings the same capability to the stream (nightly) path.
+        kernel mismatches by searching KonfluxDB for a DTK build in the same
+        assembly with the development RPMs required by the kernels shipped by RHCOS.
 
         :param consistency_issues: Issues found by find_rhcos_payload_rpm_inconsistencies
         :param rhcos_build: The RHCOS build inspector for the current payload
@@ -1443,8 +1440,8 @@ class GenPayloadCli:
         normalized = PayloadGenerator.normalize_rhcos_consistency_config(cross_payload_requirements)
         dtk_distgit_keys: Set[str] = set()
         for _stream_name, stream_config in normalized.items():
-            for distgit_key in stream_config:
-                if 'driver-toolkit' in distgit_key:
+            for distgit_key, packages in stream_config.items():
+                if "driver-toolkit" in distgit_key and {"kernel", "kernel-rt"}.intersection(packages):
                     dtk_distgit_keys.add(distgit_key)
 
         if not dtk_distgit_keys:
@@ -1461,27 +1458,9 @@ class GenPayloadCli:
 
         non_dtk_issues = [issue for issue in consistency_issues if issue not in dtk_issues]
 
-        # Build the RHCOS kernel version-release index by stream.  We use
-        # 'kernel-core' — the RPM carrying the actual kernel binary — rather
-        # than the 'kernel' meta-package, because 'kernel-core' is what RHCOS
-        # actually installs and what the consistency checker compares against.
-        rhcos_kernel_vrs: Dict[str, str] = {}
-        for rpm in rhcos_build.get_os_metadata_rpm_list():
-            name, _, version, release, _, repo_name = rpm
-            # Skip extension RPMs — they may carry a newer kernel than the
-            # base OS actually boots, causing a no-op DTK swap.
-            if name == 'kernel-core' and 'extensions' not in repo_name:
-                stream = (
-                    "rhel-coreos-10" if repo_name in COREOS_RHEL10_STREAMS else PayloadGenerator.RHCOS_DEFAULT_STREAM
-                )
-                rhcos_kernel_vrs[stream] = f"{version}-{release}"
+        rhcos_rpms = rhcos_build.get_os_metadata_rpm_list()
 
-        if not rhcos_kernel_vrs:
-            logger.warning("Could not determine RHCOS kernel version; skipping DTK mismatch resolution")
-            return consistency_issues
-
-        # For each DTK distgit_key that had a mismatch, search KonfluxDB for a
-        # build whose installed_rpms include the matching kernel-devel.
+        # Search for a DTK with the development RPMs needed by this RHCOS build.
         group = f"openshift-{self.runtime.group_config.vars.MAJOR}.{self.runtime.group_config.vars.MINOR}"
         payload_bri = assembly_inspector.get_group_release_images()
 
@@ -1494,31 +1473,30 @@ class GenPayloadCli:
 
         resolved_keys: Set[str] = set()
         for dtk_key in dtk_keys_with_issues:
-            # Determine which stream this DTK belongs to
-            dtk_stream = None
-            for stream_name, stream_config in normalized.items():
-                if dtk_key in stream_config:
-                    dtk_stream = stream_name
-                    break
-
-            if not dtk_stream or dtk_stream not in rhcos_kernel_vrs:
+            requirements = [
+                pair
+                for stream, stream_config in normalized.items()
+                for pair in PayloadGenerator.dtk_kernel_requirements(
+                    (rpm for rpm in rhcos_rpms if PayloadGenerator.rhcos_rpm_stream(rpm[-1]) == stream),
+                    stream_config.get(dtk_key, []),
+                )
+            ]
+            if not requirements:
                 continue
 
-            kernel_vr = rhcos_kernel_vrs[dtk_stream]
-            kernel_devel_nvr = f"kernel-devel-{kernel_vr}"
-
+            # BigQuery can search for one array value. Check all variants and
+            # versions before choosing a candidate or changing the payload.
+            kernel_devel_nvr = requirements[0][1]
             # Derive the el_target from the image metadata so we match the
             # correct RHEL version (e.g. el9 vs el10 for driver-toolkit-rhel10).
             dtk_image_meta = self.runtime.image_map.get(dtk_key)
             el_target = f"el{dtk_image_meta.branch_el_target()}" if dtk_image_meta else ""
 
             logger.info(
-                "DTK mismatch detected for '%s' (el_target=%s): searching KonfluxDB "
-                "for a DTK build with %s (RHCOS kernel: %s)",
+                "DTK mismatch detected for '%s' (el_target=%s): searching KonfluxDB for a DTK build with %s",
                 dtk_key,
                 el_target,
                 kernel_devel_nvr,
-                kernel_vr,
             )
 
             # Build the query filter.  Only string/enum columns belong in
@@ -1544,8 +1522,10 @@ class GenPayloadCli:
                 if record.embargoed:
                     logger.debug("Skipping embargoed DTK build %s", record.nvr)
                     continue
+                if PayloadGenerator.dtk_kernel_mismatch(requirements, record.installed_rpms or []):
+                    continue
                 matching_record = record
-                break  # first non-embargoed match wins
+                break
 
             if not matching_record:
                 logger.warning(
@@ -1560,11 +1540,11 @@ class GenPayloadCli:
             old_nvr = old_bri.get_nvr() if old_bri else "unknown"
             new_bri = KonfluxBuildRecordInspector(self.runtime, matching_record)
             logger.info(
-                "Swapping DTK build for '%s': %s -> %s (matches RHCOS kernel %s)",
+                "Swapping DTK build for '%s': %s -> %s (includes %s)",
                 dtk_key,
                 old_nvr,
                 matching_record.nvr,
-                kernel_vr,
+                kernel_devel_nvr,
             )
 
             # Build replacement entries for every arch BEFORE mutating any
@@ -2816,6 +2796,87 @@ class PayloadGenerator:
         return inconsistencies
 
     RHCOS_DEFAULT_STREAM = "rhel-coreos"
+    DTK_KERNEL_FLAVORS = {
+        f"{flavor}-{suffix}": flavor
+        for flavor in ("kernel", "kernel-rt")
+        for suffix in ("core", "modules", "modules-core", "modules-extra")
+    }
+
+    @classmethod
+    def rhcos_rpm_stream(cls, repo_name: str) -> str:
+        return "rhel-coreos-10" if repo_name in COREOS_RHEL10_STREAMS else cls.RHCOS_DEFAULT_STREAM
+
+    @classmethod
+    def dtk_kernel_requirements(
+        cls, rhcos_rpms: Iterable[list], configured_packages: Iterable[str]
+    ) -> List[Tuple[str, str]]:
+        """Pair RHCOS kernel and module RPMs with the DTK development RPM they need."""
+        configured_packages = set(configured_packages)
+        if not configured_packages.intersection({"kernel", "kernel-rt"}):
+            return []
+
+        requirements = set()
+        for name, _, version, release, arch, repo_name in rhcos_rpms:
+            flavor = cls.DTK_KERNEL_FLAVORS.get(name)
+            if not flavor:
+                continue
+            if flavor == "kernel-rt":
+                # DTK supplies RT development RPMs on x86_64. Older releases
+                # with a separately versioned .rt build opt in via kernel-rt.
+                if arch != "x86_64" or (".rt" in release and "kernel-rt" not in configured_packages):
+                    continue
+            elif "kernel" not in configured_packages or (name == "kernel-core" and "extensions" in repo_name):
+                # The base OS determines the standard boot kernel.
+                continue
+
+            requirements.add((f"{name}-{version}-{release}", f"{flavor}-devel-{version}-{release}"))
+
+        return sorted(requirements)
+
+    @staticmethod
+    def dtk_kernel_mismatch(
+        requirements: Iterable[Tuple[str, str]], installed_rpms: Iterable[str]
+    ) -> Optional[Tuple[str, str, Set[str]]]:
+        """Return the first RHCOS RPM whose matching DTK development RPM is missing or ambiguous."""
+        installed_by_name: Dict[str, Set[str]] = {}
+        for nvr in installed_rpms:
+            installed_by_name.setdefault(nvr.rsplit("-", 2)[0], set()).add(nvr)
+        for rhcos_nvr, required_nvr in requirements:
+            found = installed_by_name.get(required_nvr.rsplit("-", 2)[0], set())
+            if found != {required_nvr}:
+                return rhcos_nvr, required_nvr, found
+        return None
+
+    def validate_dtk_kernel_consistency(
+        self,
+        distgit_key: str,
+        bri: BuildRecordInspector,
+        rhcos_build: RHCOSBuildInspector,
+        requirements: List[Tuple[str, str]],
+    ) -> Optional[AssemblyIssue]:
+        if not requirements:
+            return None
+        if self.runtime.build_system == "konflux":
+            installed_rpms = bri.get_build_obj().installed_rpms or []
+        else:
+            image = bri.get_image_inspector(rhcos_build.brew_arch)
+            installed_rpms = (
+                [f"{rpm['name']}-{rpm['version']}-{rpm['release']}" for rpm in image.get_installed_rpm_dicts()]
+                if image
+                else []
+            )
+
+        mismatch = self.dtk_kernel_mismatch(requirements, installed_rpms)
+        if mismatch:
+            rhcos_nvr, required_nvr, found = mismatch
+            actual = ", ".join(sorted(found)) if found else "no matching development RPM"
+            return AssemblyIssue(
+                f"{rhcos_build} has {rhcos_nvr}, which requires {required_nvr} in "
+                f"'{distgit_key}' build {bri.get_nvr()}. DTK RPMs found: {actual}",
+                distgit_key,
+                AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT,
+            )
+        return None
 
     @staticmethod
     def normalize_rhcos_consistency_config(
@@ -2852,6 +2913,8 @@ class PayloadGenerator:
         """
         Compares designated brew packages installed in designated payload members with the RPMs
         in an RHCOS build, ensuring that both have the same version installed.
+        For DTK and kernel packages, compare RHCOS kernel and module RPMs with
+        the corresponding development RPMs actually installed in DTK.
 
         This is a little more tricky with RHCOS than other payload content because RHCOS metadata
         supplies only the installed RPMs, not the package NVRs that brew metadata supplies for
@@ -2868,22 +2931,21 @@ class PayloadGenerator:
 
         # Build per-stream RPM index. One RHCOSBuildInspector carries both RHEL9
         # (rhel-coreos) and RHEL10 (rhel-coreos-10) RPMs tagged by repo_name.
-        rhcos_rpm_vrs_by_stream: Dict[str, Dict[str, str]] = {}
+        rhcos_rpms_by_stream: Dict[str, List[list]] = {}
         for rpm in primary_rhcos_build.get_os_metadata_rpm_list():
-            name, _, version, release, _, repo_name = rpm
-            stream = "rhel-coreos-10" if repo_name in COREOS_RHEL10_STREAMS else self.RHCOS_DEFAULT_STREAM
-            rhcos_rpm_vrs_by_stream.setdefault(stream, {})[name] = f"{version}-{release}"
+            rhcos_rpms_by_stream.setdefault(self.rhcos_rpm_stream(rpm[-1]), []).append(rpm)
 
         logger.debug(f"Running payload consistency checks against {primary_rhcos_build}")
         for stream_name, consistency_config in stream_requirements.items():
-            rhcos_rpm_vrs = rhcos_rpm_vrs_by_stream.get(stream_name)
-            if rhcos_rpm_vrs is None:
+            rhcos_rpms = rhcos_rpms_by_stream.get(stream_name)
+            if rhcos_rpms is None:
                 logger.debug(
                     f"RHCOS build {primary_rhcos_build} has no '{stream_name}' RPM metadata; "
                     f"skipping consistency checks for {list(consistency_config.keys())}"
                 )
                 continue
 
+            rhcos_rpm_vrs = {name: f"{version}-{release}" for name, _, version, release, _, _ in rhcos_rpms}
             for distgit_key, consistent_pkgs in consistency_config.items():
                 bbii = payload_bri.get(distgit_key)
                 if not bbii:
@@ -2896,6 +2958,13 @@ class PayloadGenerator:
                         )
                     )
                     continue
+                if "driver-toolkit" in distgit_key and {"kernel", "kernel-rt"}.intersection(consistent_pkgs):
+                    requirements = self.dtk_kernel_requirements(rhcos_rpms, consistent_pkgs)
+                    issues.append(
+                        self.validate_dtk_kernel_consistency(distgit_key, bbii, primary_rhcos_build, requirements)
+                    )
+                    consistent_pkgs = [pkg for pkg in consistent_pkgs if pkg not in {"kernel", "kernel-rt"}]
+
                 for pkg in consistent_pkgs:
                     issues.append(
                         self.validate_pkg_consistency_req(
@@ -3009,13 +3078,7 @@ class PayloadGenerator:
         required_vr = "-".join([build["version"], build["release"]])
         logger.debug(f"{payload_tag_nvr} {pkg} has RPMs {rpm_names} at version {required_vr}")
         for name in rpm_names:
-            # Skip the aarch64 64k-page kernel subpackages (kernel-64k-core, kernel-64k-modules,
-            # kernel-64k-devel, ...). On aarch64 the kernel SRPM also produces these kernel-64k-*
-            # subpackages, and RHCOS may ship them from a DIFFERENT kernel build than the base
-            # kernel-* RPMs. A single DTK build cannot satisfy both the base kernel and the 64k
-            # kernel, so comparing them here would flag a spurious consistency failure that the
-            # DTK-swap resolver cannot resolve. Match the "-64k-" infix (not a bare "64") so the
-            # check keys off the RPM name only and is not confused by "64k" appearing elsewhere.
+            # The 64k kernel subpackages can come from a separate build on aarch64.
             if name.startswith("kernel") and "-64k-" in name:
                 continue
             vr = rhcos_rpm_vrs.get(name)

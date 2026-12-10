@@ -99,9 +99,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
-        flat_config = {"driver-toolkit": ["kernel"]}
+        flat_config = {"test-image": ["kernel"]}
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
@@ -125,14 +125,14 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "6.12.0", "100.el10", "x86_64", "rhel-coreos-10"),
         ]
-        payload_bri = {"driver-toolkit-rhel10": MagicMock()}
+        payload_bri = {"test-image-rhel10": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
         nested_config = {
-            "rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]},
+            "rhel-coreos-10": {"test-image-rhel10": ["kernel"]},
         }
         mismatch_issue = AssemblyIssue(
-            "RHCOS and 'driver-toolkit-rhel10' should use the same build of package 'kernel'",
-            "driver-toolkit-rhel10",
+            "RHCOS and 'test-image-rhel10' should use the same build of package 'kernel'",
+            "test-image-rhel10",
             AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT,
         )
 
@@ -161,10 +161,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rhcos_build.get_os_metadata_rpm_list.return_value = [
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit-rhel10": MagicMock()}
+        payload_bri = {"test-image-rhel10": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
         nested_config = {
-            "rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]},
+            "rhel-coreos-10": {"test-image-rhel10": ["kernel"]},
         }
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
@@ -185,13 +185,13 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
             payload_bri,
-            {"driver-toolkit": ["kernel"]},
+            {"test-image": ["kernel"]},
         )
 
         self.assertEqual([], issues)
@@ -205,8 +205,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rgp_cli.PayloadGenerator,
         "validate_pkg_consistency_req",
         return_value=AssemblyIssue(
-            "RHCOS and 'driver-toolkit' should use the same build of package 'kernel'",
-            "driver-toolkit",
+            "RHCOS and 'test-image' should use the same build of package 'kernel'",
+            "test-image",
             AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT,
         ),
     )
@@ -217,13 +217,13 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rhcos_build.get_os_metadata_rpm_list.return_value = [
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
             payload_bri,
-            {"driver-toolkit": ["kernel"]},
+            {"test-image": ["kernel"]},
         )
 
         self.assertEqual(1, len(issues))
@@ -290,6 +290,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhcos-coreos-extensions"),
+            ("kernel-rt-core", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhcos-coreos-extensions"),
         ]
 
         assembly_inspector = MagicMock()
@@ -308,7 +309,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             assembly="stream",
             nvr="driver-toolkit-container-v4.17.0-999",
             outcome=KonfluxBuildOutcome.SUCCESS,
-            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"],
+            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4", "kernel-rt-devel-5.14.0-427.50.1.el9_4"],
             image_pullspec="quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:matching",
             embargoed=False,
             el_target="el9",
@@ -320,6 +321,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         async def mock_search(*args, **kwargs):
             captured_kwargs.update(kwargs)
+            yield KonfluxBuildRecord(installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"])
             yield matching_record
 
         mock_konflux_db.search_builds_by_fields = mock_search
@@ -338,7 +340,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         # The DTK issue should be resolved (no issues returned from re-check)
         self.assertEqual([], result)
         # The payload_bri should have been updated
-        self.assertNotEqual(payload_bri["driver-toolkit"], old_bri)
+        self.assertIs(payload_bri["driver-toolkit"].get_build_obj(), matching_record)
 
         # Verify the query included el_target but NOT embargoed (boolean
         # columns crash search_builds_by_fields's String-typed Column logic;
@@ -842,124 +844,127 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(1, len(result))
         self.assertEqual("some-image", result[0].component)
 
-    # --- aarch64 kernel-64k consistency exclusion tests ---
+    def test_dtk_compares_devel_to_boot_kernel_and_extensions(self):
+        rt_release = "427.170.1.el9_4"
+        standard_release = "427.168.1.el9_4"
+        for test_name, extension, dtk_rpms, expected_failure in (
+            (
+                "userspace",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                None,
+            ),
+            (
+                "standard kernel mismatch",
+                ("python3-perf", "427.169.1.el9_4"),
+                ["kernel-devel-5.14.0-427.167.1.el9_4", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                f"kernel-devel-5.14.0-{standard_release}",
+            ),
+            (
+                "RT extension kernel mismatch",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", "kernel-rt-devel-5.14.0-427.167.1.el9_4"],
+                f"kernel-rt-devel-5.14.0-{rt_release}",
+            ),
+            (
+                "missing RT development RPM",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}"],
+                f"kernel-rt-devel-5.14.0-{rt_release}",
+            ),
+            (
+                "extension modules mismatch",
+                ("kernel-modules-extra", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                "kernel-devel-5.14.0-427.169.1.el9_4",
+            ),
+            (
+                "duplicate devel versions",
+                ("python3-perf", "427.169.1.el9_4"),
+                [
+                    f"kernel-devel-5.14.0-{standard_release}",
+                    "kernel-devel-5.14.0-427.167.1.el9_4",
+                    f"kernel-rt-devel-5.14.0-{rt_release}",
+                ],
+                f"kernel-devel-5.14.0-{standard_release}",
+            ),
+        ):
+            with self.subTest(test_name):
+                rhcos_build = MagicMock(brew_arch="x86_64")
+                rhcos_build.get_os_metadata_rpm_list.return_value = [
+                    ("kernel-core", 0, "5.14.0", standard_release, "x86_64", "rhel-coreos"),
+                    ("kernel-rt-core", 0, "5.14.0", rt_release, "x86_64", "rhcos-coreos-extensions"),
+                    (extension[0], 0, "5.14.0", extension[1], "x86_64", "rhcos-coreos-extensions"),
+                ]
+                bri = MagicMock(spec=KonfluxBuildRecordInspector)
+                bri.get_build_obj.return_value.installed_rpms = dtk_rpms
+                pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
 
-    def _make_bri_for_kernel_consistency(self, build_id=12345):
-        """Build a mock BuildRecordInspector for a driver-toolkit image that installs a single
-        kernel build (5.14.0-427.116.1.el9_4). On aarch64 the kernel SRPM produces both the base
-        kernel-* RPMs and the kernel-64k-* 64k-page variants, so get_rpms_in_pkg_build returns both.
-        """
+                issues = pg.find_rhcos_payload_rpm_inconsistencies(
+                    rhcos_build, {"driver-toolkit": bri}, {"driver-toolkit": ["kernel"]}
+                )
+
+                if expected_failure:
+                    self.assertEqual(1, len(issues))
+                    self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issues[0].code)
+                    self.assertIn(expected_failure, issues[0].msg)
+                else:
+                    self.assertEqual([], issues)
+
+    def test_dtk_only_checks_separate_legacy_rt_build_when_configured(self):
+        rpm_list = [
+            ("kernel-core", 0, "4.18.0", "372.32.1.el8_6", "x86_64", "rhel-coreos"),
+            ("kernel-rt-core", 0, "4.18.0", "372.32.1.rt7.189.el8_6", "x86_64", "rhcos-coreos-extensions"),
+        ]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
+        rhcos_build = MagicMock(brew_arch="x86_64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = rpm_list
+        bri = MagicMock(spec=KonfluxBuildRecordInspector)
+        bri.get_build_obj.return_value.installed_rpms = ["kernel-devel-4.18.0-372.32.1.el8_6"]
+
+        payload = {"driver-toolkit": bri}
+        self.assertEqual(
+            [], pg.find_rhcos_payload_rpm_inconsistencies(rhcos_build, payload, {"driver-toolkit": ["kernel"]})
+        )
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, payload, {"driver-toolkit": ["kernel", "kernel-rt"]}
+        )
+        self.assertEqual(1, len(issues))
+        self.assertIn("requires kernel-rt-devel-4.18.0-372.32.1.rt7.189.el8_6", issues[0].msg)
+
+    def test_dtk_uses_arch_specific_brew_rpm_inventory_and_skips_64k(self):
+        rhcos_build = MagicMock(brew_arch="aarch64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = [
+            ("kernel-core", 0, "5.14.0", "427.168.1.el9_4", "aarch64", "rhel-coreos"),
+            ("kernel-64k-core", 0, "5.14.0", "427.169.1.el9_4", "aarch64", "rhcos-coreos-extensions"),
+        ]
         bri = MagicMock(spec=BrewBuildRecordInspector)
-        bri.runtime = MagicMock()
-        bri.get_nvr.return_value = "driver-toolkit-container-v4.17.0-1234"
-
-        # Only the base 'kernel' RPM has name == pkg ('kernel'), so duplicate detection sees one build.
-        bri.get_all_installed_rpm_dicts.return_value = [
-            {"nvr": "kernel-5.14.0-427.116.1.el9_4.aarch64"},
-            {"nvr": "kernel-core-5.14.0-427.116.1.el9_4.aarch64"},
-            {"nvr": "kernel-64k-core-5.14.0-427.116.1.el9_4.aarch64"},
+        bri.get_image_inspector.return_value.get_installed_rpm_dicts.return_value = [
+            {"name": "kernel-devel", "version": "5.14.0", "release": "427.168.1.el9_4"},
         ]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="brew"))
 
-        build = {
-            "name": "kernel",
-            "version": "5.14.0",
-            "release": "427.116.1.el9_4",
-            "build_id": build_id,
-            "nvr": "kernel-5.14.0-427.116.1.el9_4",
-        }
-        bri.get_all_installed_package_build_dicts.return_value = {"kernel": build}
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, {"driver-toolkit": bri}, {"driver-toolkit": ["kernel"]}
+        )
 
-        # The kernel SRPM produces base kernel RPMs plus the aarch64 64k-page variants.
-        bri.get_rpms_in_pkg_build.return_value = [
-            {"name": "kernel"},
-            {"name": "kernel-core"},
-            {"name": "kernel-modules-core"},
-            {"name": "kernel-64k"},
-            {"name": "kernel-64k-core"},
-            {"name": "kernel-64k-modules-core"},
+        bri.get_image_inspector.assert_called_once_with("aarch64")
+        self.assertEqual([], issues)
+
+    def test_dtk_uses_the_configured_rhel_stream(self):
+        rhcos_build = MagicMock(brew_arch="x86_64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = [
+            ("kernel-core", 0, "5.14.0", "427.168.1.el9_4", "x86_64", "rhel-coreos"),
+            ("kernel-core", 0, "6.12.0", "100.el10", "x86_64", "rhel-coreos-10"),
         ]
-        return bri
+        bri = MagicMock(spec=KonfluxBuildRecordInspector)
+        bri.get_build_obj.return_value.installed_rpms = ["kernel-devel-6.12.0-100.el10"]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
 
-    def test_validate_pkg_consistency_req_ignores_kernel_64k_mismatch(self):
-        """A kernel-64k-* mismatch in RHCOS must be IGNORED: RHCOS may ship the aarch64 64k-page
-        kernel variants from a different build than the base kernel, and a single DTK cannot satisfy
-        both, so comparing them would be a spurious consistency failure."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # Base kernel RPMs match the DTK build; only the 64k variant differs.
-        rhcos_rpm_vrs = {
-            "kernel": "5.14.0-427.116.1.el9_4",
-            "kernel-core": "5.14.0-427.116.1.el9_4",
-            "kernel-64k-core": "5.14.0-427.50.1.el9_4",  # mismatch, must be skipped
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, {"driver-toolkit-rhel10": bri}, {"rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]}}
         )
-        self.assertIsNone(issue)
-
-    def test_validate_pkg_consistency_req_reports_base_kernel_mismatch(self):
-        """A base kernel-core mismatch in RHCOS must still be reported as a consistency failure."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # The base kernel-core differs from the DTK build -> real inconsistency.
-        rhcos_rpm_vrs = {
-            "kernel-core": "5.14.0-427.50.1.el9_4",  # mismatch, must be reported
-            "kernel-64k-core": "5.14.0-427.50.1.el9_4",
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
-        )
-        self.assertIsNotNone(issue)
-        self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issue.code)
-        self.assertEqual("driver-toolkit", issue.component)
-        self.assertIn("kernel-core", issue.msg)
-
-    def test_validate_pkg_consistency_req_skip_keys_off_name_not_version(self):
-        """The 64k skip must key off the RPM NAME (the "-64k-" infix), not its version-release.
-        A base kernel RPM whose name lacks "-64k-" (e.g. kernel-core) must still be reported as a
-        mismatch even when its RHCOS version-release string happens to contain "64k"."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # kernel-core's name has no "-64k-", so it must NOT be skipped. Its RHCOS VR literally
-        # contains "-64k-" and differs from the DTK build's required_vr (5.14.0-427.116.1.el9_4):
-        # the "64k" in the VR must not trigger a skip.
-        rhcos_rpm_vrs = {
-            "kernel-core": "5.14.0-64k.1",  # name lacks -64k-, VR differs -> must be reported
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
-        )
-        self.assertIsNotNone(issue)
-        self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issue.code)
-        self.assertEqual("driver-toolkit", issue.component)
-        self.assertIn("kernel-core", issue.msg)
+        self.assertEqual([], issues)
 
     # test parameter validation
     def test_parameter_validation(self):
