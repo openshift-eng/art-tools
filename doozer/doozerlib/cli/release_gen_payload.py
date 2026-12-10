@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import sys
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -58,6 +59,7 @@ from doozerlib.cli import cli, click_coroutine, pass_runtime
 from doozerlib.cli.release_gen_assembly import GenAssemblyCli
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.image import ImageMetadata
+from doozerlib.repodata import OutdatedRPMFinder
 from doozerlib.rhcos import RHCOSBuildInspector
 from doozerlib.runtime import Runtime
 from doozerlib.util import (
@@ -574,7 +576,33 @@ class GenPayloadCli:
             )
             self.logger.info("Multi-model mode: skipping assembly consistency checks")
         else:
+            validation_start = time.monotonic()
             assembly_report: Dict = await self.generate_assembly_report(assembly_inspector)
+            if os.getenv('DOOZER_RPM_INDEX_RECEIPT'):
+                payloads = {
+                    visibility: {
+                        arch: {tag: entry.dest_pullspec for tag, entry in entries.items()}
+                        for arch, entries in payload_entries.items()
+                    }
+                    for visibility, payload_entries in (
+                        ('public', self.payload_entries_for_arch),
+                        ('private', self.private_payload_entries_for_arch),
+                    )
+                }
+                self.output_path.joinpath('rpm-index-inputs.json').write_text(
+                    json.dumps(
+                        {
+                            'validation_seconds': round(time.monotonic() - validation_start, 2),
+                            'payloads': payloads,
+                            'builds': {
+                                component: inspector.get_nvr() if inspector else None
+                                for component, inspector in assembly_inspector.get_group_release_images().items()
+                            },
+                        },
+                        sort_keys=True,
+                    ),
+                    encoding='utf-8',
+                )
 
         self.logger.info('\n%s', yaml.dump(assembly_report, default_flow_style=False, indent=2))
         with self.output_path.joinpath("assembly-report.yaml").open(mode="w") as report_file:
@@ -1111,6 +1139,11 @@ class GenPayloadCli:
 
         if self.runtime.build_system == 'brew':
             results = [await inspector.find_non_latest_rpms() for _, inspector in images]
+        elif os.getenv('DOOZER_RPM_INDEX_DIR') and os.getenv('DOOZER_RPM_INDEX_MODE', 'reuse') == 'reuse':
+            finder = OutdatedRPMFinder(reuse_candidates=True)
+            results = await asyncio.gather(
+                *(inspector.find_non_latest_rpms(self.package_rpm_finder, finder) for _, inspector in images)
+            )
         else:  # konflux
             results = await asyncio.gather(
                 *(inspector.find_non_latest_rpms(self.package_rpm_finder) for _, inspector in images)

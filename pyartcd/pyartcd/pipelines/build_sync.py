@@ -27,6 +27,7 @@ from opentelemetry import trace
 from pyartcd import constants, jenkins, locks
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.jenkins import get_build_url
+from pyartcd.pipelines.rpm_index_benchmark import benchmark_rpm_index
 from pyartcd.runtime import GroupRuntime, Runtime
 from pyartcd.util import branch_arches, load_releases_config
 
@@ -529,6 +530,9 @@ class BuildSyncPipeline:
             cmd.extend([f'--exclude-arch={arch}' for arch in self.exclude_arches])
         if self.runtime.dry_run:
             cmd.extend(['--skip-gc-tagging', '--moist-run'])
+            if self.assembly == 'stream' and self.version in ('5.1', '5.2'):
+                await benchmark_rpm_index(cmd, GEN_PAYLOAD_ARTIFACTS_OUT_DIR, self.logger)
+                return
         await exectools.cmd_assert_async(cmd, env=os.environ.copy())
 
         if self.private_only:

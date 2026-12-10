@@ -1,15 +1,18 @@
 import asyncio
 import gzip
+import hashlib
 import lzma
 import threading
 import weakref
 from io import BytesIO, StringIO
+from tempfile import TemporaryDirectory
 from typing import Optional
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
 
 import defusedxml.ElementTree as ET
 from aiohttp import ClientResponseError, RequestInfo
+from doozerlib import repodata_cache
 from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.repodata import (
     OutdatedRPMFinder,
@@ -916,6 +919,32 @@ data:
 
 
 class TestRepodataLoader(IsolatedAsyncioTestCase):
+    def test_shared_index_round_trip_and_invalidation(self):
+        rpm = Rpm.from_nevra('pkg-0:1.2.3-4.el9.x86_64')
+        rpm.requires.append('libcrypto')
+        module = RpmModule('app', 'stable', 1, 'ctx', 'x86_64', {rpm.nevra})
+        with TemporaryDirectory() as directory:
+            path = repodata_cache.cache_path(directory, 'https://example.com/repo', 'sha256:primary', 'sha256:modules')
+            repodata_cache.write_index(path, {'rpm': rpm, 'module': module})
+            saved = repodata_cache.read_index(path)
+            self.assertEqual(saved['rpm']['requires'], ['libcrypto'])
+            self.assertEqual(saved['module']['rpms'], [rpm.nevra])
+            for inputs in (
+                ('https://example.com/other', 'sha256:primary', 'sha256:modules'),
+                ('https://example.com/repo', 'sha256:new-primary', 'sha256:modules'),
+                ('https://example.com/repo', 'sha256:primary', 'sha256:new-modules'),
+            ):
+                self.assertFalse(repodata_cache.cache_path(directory, *inputs).exists())
+
+    def test_shared_index_verifies_download(self):
+        body = b'compressed metadata'
+        digest = hashlib.sha256(body).hexdigest()
+        stream = BytesIO(body)
+        repodata_cache.verify_checksum(stream, f'sha256:{digest}')
+        self.assertEqual(stream.read(), body)
+        with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
+            repodata_cache.verify_checksum(BytesIO(b'wrong'), f'sha256:{digest}')
+
     PRIMARY_XML = b'''<metadata xmlns="http://linux.duke.edu/metadata/common"
         xmlns:rpm="http://linux.duke.edu/metadata/rpm">
         <package type="rpm"><name>example</name><arch>x86_64</arch>
@@ -1220,6 +1249,18 @@ data:
 
 
 class TestOutdatedRPMFinder(IsolatedAsyncioTestCase):
+    def test_cached_candidates_preserve_order_and_dependency_checks(self):
+        installed = [Rpm.from_nevra(nevra).to_dict() for nevra in ('pkg-0:1-1.x86_64', 'bind9.18-0:1-1.x86_64')]
+        first = Rpm.from_nevra('pkg-0:2-1.x86_64')
+        second = Rpm.from_nevra(first.nevra)
+        second.requires.append('bind')
+        repos = [Repodata('first', [first]), Repodata('second', [second])]
+        finder = OutdatedRPMFinder(reuse_candidates=True)
+        self.assertEqual(finder.find_non_latest_rpms(installed, repos), [])
+        expected = [(installed[0]['nevra'], first.nevra, 'first')]
+        self.assertEqual(finder.find_non_latest_rpms(installed, repos[::-1]), expected)
+        self.assertEqual(finder.find_non_latest_rpms(installed, repos[::-1]), expected)
+
     async def test_find_non_latest_rpms_with_no_repos(self):
         installed_rpms = [
             "a-0:1.0.0-el8.x86_64",

@@ -718,7 +718,9 @@ class KonfluxBuildRecordInspector(BuildRecordInspector):
         return self._build_record.commitish
 
     @limit_concurrency(limit=4)
-    async def find_non_latest_rpms(self, package_rpm_finder: PackageRpmFinder):
+    async def find_non_latest_rpms(
+        self, package_rpm_finder: PackageRpmFinder, candidate_finder: Optional[OutdatedRPMFinder] = None
+    ):
         meta = self.get_image_meta()
         logger = meta.logger or self.runtime.logger
 
@@ -761,7 +763,7 @@ class KonfluxBuildRecordInspector(BuildRecordInspector):
             # against the repo repodata. Without this, noarch packages (e.g.
             # ca-certificates, tzdata) would be silently skipped.
             arch_rpms = installed_rpms_for_arch.get(arch, []) + installed_rpms_for_arch.get('noarch', [])
-            non_latest_rpms = OutdatedRPMFinder().find_non_latest_rpms(
+            non_latest_rpms = (candidate_finder or OutdatedRPMFinder()).find_non_latest_rpms(
                 arch_rpms, repodatas, logger=cast(logging.Logger, logger)
             )
             if non_latest_rpms:

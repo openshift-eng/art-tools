@@ -3,10 +3,12 @@ import gzip
 import io
 import logging
 import lzma
+import os
 import re
 import tempfile
 import time
 import xml.etree.ElementTree
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from logging import Logger
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -27,6 +29,8 @@ from tenacity import (
     wait_exponential,
     wait_fixed,
 )
+
+from doozerlib import repodata_cache
 
 LOGGER = logutil.get_logger(__name__)
 NAMESPACES = {
@@ -449,7 +453,9 @@ class RepodataLoader:
         return rpms
 
     @staticmethod
-    async def _fetch_primary_rpms(session: aiohttp.ClientSession, url: str, repo_name: str = 'repository') -> List[Rpm]:
+    async def _fetch_primary_rpms(
+        session: aiohttp.ClientSession, url: str, repo_name: str = 'repository', checksum: Optional[str] = None
+    ) -> List[Rpm]:
         # Spool compressed bytes to disk so neither the download nor the
         # decompressed XML needs to fit in memory.
         with tempfile.TemporaryFile() as compressed:
@@ -466,6 +472,8 @@ class RepodataLoader:
                 time.monotonic() - download_start,
             )
             compressed.seek(0)
+            if checksum:
+                await asyncio.to_thread(repodata_cache.verify_checksum, compressed, checksum)
             if url.endswith('.gz'):
                 uncompressed = gzip.GzipFile(fileobj=compressed)
             elif url.endswith('.xz'):
@@ -483,7 +491,9 @@ class RepodataLoader:
                 return rpms
 
     @staticmethod
-    async def _fetch_remote_compressed(session: aiohttp.ClientSession, url: Optional[str]):
+    async def _fetch_remote_compressed(
+        session: aiohttp.ClientSession, url: Optional[str], checksum: Optional[str] = None
+    ):
         if not url:
             return b''
         data = io.BytesIO()
@@ -491,6 +501,8 @@ class RepodataLoader:
             resp.raise_for_status()
             data = io.BytesIO(await resp.read())
         data.seek(0)
+        if checksum:
+            repodata_cache.verify_checksum(data, checksum)
 
         if url.endswith('.gz'):
             with gzip.GzipFile(fileobj=data) as uncompressed:
@@ -564,6 +576,38 @@ class RepodataLoader:
                 if modules_size_element is not None:
                     modules_size = int(modules_size_element.text)
 
+            cache_dir = os.getenv('DOOZER_RPM_INDEX_DIR')
+            primary_digest = repodata_cache.metadata_checksum(primary_data_element, NAMESPACES)
+            module_digest = (
+                repodata_cache.metadata_checksum(modules_data_element, NAMESPACES)
+                if modules_data_element is not None
+                else None
+            )
+            index_path = None
+            cache_mode = os.getenv('DOOZER_RPM_INDEX_MODE', 'reuse')
+            if cache_dir and primary_digest and (modules_url is None or module_digest):
+                index_path = repodata_cache.cache_path(cache_dir, repo_url, primary_digest, module_digest)
+                if cache_mode == 'reuse':
+                    try:
+                        data = await asyncio.to_thread(repodata_cache.read_index, index_path)
+                        cached = Repodata(
+                            repo_name,
+                            [Rpm(**rpm) for rpm in data['primary_rpms']],
+                            [RpmModule(**(module | {'rpms': set(module['rpms'])})) for module in data['modules']],
+                            data['default_streams'],
+                            modules_checksum,
+                            modules_size,
+                            modules_url,
+                        )
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        LOGGER.warning('Cannot read cached RPM index for %s: %s', repo_name, error)
+                    else:
+                        LOGGER.info('Reused parsed RPM index for %s (%d RPMs)', repo_name, len(cached.primary_rpms))
+                        repodata_cache.record_revision(repo_name, repo_url, primary_digest, module_digest, reused=True)
+                        return cached
+
             @retry(
                 reraise=True,
                 stop=stop_after_attempt(5),
@@ -582,9 +626,11 @@ class RepodataLoader:
             async def fetch_metadata(fetch, url: Optional[str], *args):
                 return await fetch(session, url, *args)
 
+            primary_args = (repo_name, primary_digest) if index_path else (repo_name,)
+            modules_args = (module_digest,) if index_path else ()
             primary_rpms, modules_bytes = await asyncio.gather(
-                fetch_metadata(self._fetch_primary_rpms, primary_url, repo_name),
-                fetch_metadata(self._fetch_remote_compressed, modules_url),
+                fetch_metadata(self._fetch_primary_rpms, primary_url, *primary_args),
+                fetch_metadata(self._fetch_remote_compressed, modules_url, *modules_args),
             )
 
         yaml = YAML(typ='safe')
@@ -596,10 +642,28 @@ class RepodataLoader:
             modules_size=modules_size,
             modules_url=modules_url,
         )
+        if index_path:
+            try:
+                await asyncio.to_thread(
+                    repodata_cache.write_index,
+                    index_path,
+                    {
+                        'primary_rpms': repodata.primary_rpms,
+                        'modules': repodata.modules,
+                        'default_streams': repodata.default_streams,
+                    },
+                )
+            except OSError as error:
+                LOGGER.warning('Cannot save RPM index for %s: %s', repo_name, error)
+        repodata_cache.record_revision(repo_name, repo_url, primary_digest, module_digest, reused=False)
         return repodata
 
 
 class OutdatedRPMFinder:
+    def __init__(self, reuse_candidates: bool = False):
+        self._reuse_candidates = reuse_candidates
+        self._candidate_indexes = OrderedDict()
+
     # Regex to detect a versioned-variant suffix on a package name.
     #
     # Matches real version suffixes like:
@@ -723,32 +787,7 @@ class OutdatedRPMFinder:
                 candidate_non_modular_rpms[rpm.name] = (repo, rpm)
         return candidate_non_modular_rpms
 
-    def find_non_latest_rpms(
-        self, rpms_to_check: List[Dict], repodatas: List[Repodata], logger: Optional[Logger] = None
-    ) -> List[Tuple[str, str, str]]:
-        """
-        Finds non-latest rpms.
-
-        :param rpms_to_check: a list of RPMs to check
-        :param repodata: a list of YUM repos.
-        :return: Returns a list of outdated rpms in the form of (installed_rpm, latest_rpm, repo_name)
-        """
-        # Determine which repos are enabled for the image
-        logger = logger or logutil.get_logger(__name__)
-
-        # archive_rpms holds all rpms to examine
-        archive_rpms = {rpm['name']: rpm for rpm in rpms_to_check}  # rpm_name => rpm dict
-
-        # To correctly detect outdated rpms coming from modular repos, we need to know which modules are enabled during image build.
-        # However, this is no Brew API or any other easy way to know that.
-        # To work around this limitation, the following approach is used:
-        # 1. List all module streams and their modular rpms in enabled repos.
-        # 2. For each installed rpm, check if the rpm is contained by a module stream.
-        # 3. If yes, we will consider that module stream is "enabled" for this image.
-        # This approach is not perfect, but it should be good enough for our use cases.
-
-        logger.info("Determining which module streams are enabled")
-        # Populate dicts to hold all modules and all modular rpms
+    def _build_candidate_index(self, repodatas):
         all_modules: Dict[
             str, Dict[int, List[Tuple[str, RpmModule]]]
         ] = {}  # module_name_stream => version => [(repo_name, module_object)]
@@ -762,6 +801,38 @@ class OutdatedRPMFinder:
                 )
                 for nevra in module.rpms:
                     all_modular_rpms.setdefault(nevra, {}).setdefault(repodata.name, {})[module.nsvca] = module
+
+        all_non_modular_rpms = {}
+        for repodata in repodatas:
+            for rpm in repodata.primary_rpms:
+                if rpm.nevra not in all_modular_rpms:
+                    all_non_modular_rpms[rpm.nevra] = (repodata.name, rpm)
+
+        return all_modules, all_modular_rpms, self._find_candidate_non_modular_rpms(all_non_modular_rpms)
+
+    def _candidate_index(self, repodatas):
+        if not self._reuse_candidates:
+            return self._build_candidate_index(repodatas)
+        # Preserve repo precedence for equal NEVRAs. The retained references keep
+        # object IDs unique for the lifetime of the index entry.
+        key = tuple(map(id, repodatas))
+        if key not in self._candidate_indexes:
+            self._candidate_indexes[key] = (tuple(repodatas), self._build_candidate_index(repodatas))
+            if len(self._candidate_indexes) > 32:
+                self._candidate_indexes.popitem(last=False)
+        self._candidate_indexes.move_to_end(key)
+        return self._candidate_indexes[key][1]
+
+    def find_non_latest_rpms(
+        self, rpms_to_check: List[Dict], repodatas: List[Repodata], logger: Optional[Logger] = None
+    ) -> List[Tuple[str, str, str]]:
+        """Return (installed RPM, latest RPM, repo name) for outdated packages."""
+        logger = logger or logutil.get_logger(__name__)
+        archive_rpms = {rpm['name']: rpm for rpm in rpms_to_check}
+
+        # Infer enabled module streams from the RPMs actually installed in the image.
+        logger.info("Determining which module streams are enabled")
+        all_modules, all_modular_rpms, candidate_non_modular_rpms = self._candidate_index(repodatas)
 
         # Populate a dict to hold enabled module streams
         enabled_streams: Dict[str, Set[str]] = {}  # module_stream => {context}
@@ -778,17 +849,6 @@ class OutdatedRPMFinder:
             logger.info("Looks like no module streams are enabled")
         else:
             candidate_modular_rpms = self._find_candidate_modular_rpms(all_modules, enabled_streams)
-
-        # Populate a dict to hold all non-modular rpms
-        all_non_modular_rpms: Dict[str, Tuple[str, Rpm]] = {}  # rpm_nvera => (repo_name, rpm_object)
-        for repodata in repodatas:
-            for rpm in repodata.primary_rpms:
-                if rpm.nevra in all_modular_rpms:
-                    continue  # It is a modular rpm
-                all_non_modular_rpms[rpm.nevra] = (repodata.name, rpm)
-
-        # fetch all visible non-modular rpms that are latest among all configured repos
-        candidate_non_modular_rpms = self._find_candidate_non_modular_rpms(all_non_modular_rpms)
 
         # Compare archive rpms to all candidate rpms
         results: List[Tuple[str, str, str]] = []
