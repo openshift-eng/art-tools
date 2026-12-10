@@ -741,7 +741,11 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
             patch.object(activity, "konflux_client", connection),
             patch.object(activity, "read_tenant", new=AsyncMock(side_effect=builds)) as read,
             patch.object(activity.konflux_workers, "read_tenant", new=AsyncMock(side_effect=workers)),
-            patch.object(activity.konflux_capacity, "read_capacity", new=AsyncMock(return_value={"available": False})),
+            patch.object(
+                activity.konflux_capacity,
+                "read_capacity",
+                new=AsyncMock(return_value={"available": True, "minimum": 104, "byArchitecture": []}),
+            ),
         ):
             shared = await activity.shared_load(gateway, "art-acm-tenant", names)
             self.assertEqual(read.await_count, 2)
@@ -750,6 +754,7 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(shared["workerUsage"]["localAssigned"], 10)
             self.assertEqual(shared["coverage"], {"configured": 2, "available": 2, "complete": True})
             self.assertEqual(shared["scope"], "tracked-art-tenants")
+            self.assertEqual(shared["capacity"], {"available": True, "minimum": 104})
             self.assertNotIn("tenants", shared)
             raw = json.dumps(shared)
             for private in (

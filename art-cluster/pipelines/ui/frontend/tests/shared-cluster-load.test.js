@@ -19,7 +19,8 @@ test('every tenant sees shared running and pending counts without workload drill
   assert.match(markup, /Across all tracked ART tenants/);
   assert.match(markup, /Running<\/span><strong>112/);
   assert.match(markup, /Pending<\/span><strong>241/);
-  assert.match(markup, /120<\/b> assigned tasks/);
+  assert.match(markup, /<details class="scl-disclosure">/);
+  assert.doesNotMatch(markup, /Shared worker usage|assigned tasks|Platform table|all flavors/);
   assert.match(markup, /build details stay within your tenant access/);
   assert.doesNotMatch(markup, /Selected tenant only|PipelineRun\//);
 });
@@ -52,4 +53,24 @@ test('malformed coverage errors fail a refresh before replacing its previous sna
   }
   const partial = { ...data, workerUsage: { ...data.workerUsage, errors: [{ name: 'Coverage', error: '1 worker read unavailable' }] } };
   assert.equal(validateSharedLoad(partial), partial);
+});
+
+
+test('shared running builds use the configured minimum once, without summing architecture variants', () => {
+  const current = { ...data, summary: { ...data.summary, active: 25, counts: { Running: 25, Pending: 0, Cancelling: 0 } }, capacity: { available: true, minimum: 104 } };
+  assert.equal(validateSharedLoad(current), current);
+  const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: current }));
+  assert.match(markup, /25 <span class="scl-denominator">\/ 104/);
+  assert.match(markup, /24% of shared build capacity/);
+  assert.match(markup, /max="104" value="25"/);
+  assert.doesNotMatch(markup, /x86_64|arm64|ppc64le|s390x|Shared worker usage/);
+});
+
+test('unknown capacity is explicit and never replaced with a hardcoded denominator', () => {
+  const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data }));
+  assert.match(markup, /Configured capacity is unavailable/);
+  assert.doesNotMatch(markup, /104|<progress/);
+  for (const minimum of [undefined, null, -1, 1.5, '104', Infinity]) {
+    assert.throws(() => validateSharedLoad({ ...data, capacity: { available: true, minimum } }), /invalid shared cluster capacity/);
+  }
 });

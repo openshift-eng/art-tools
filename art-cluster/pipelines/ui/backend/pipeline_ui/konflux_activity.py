@@ -310,6 +310,7 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
         },
         "capacity": {
             "available": bool(capacity.get("available")),
+            **({"minimum": capacity["minimum"]} if capacity.get("available") else {}),
             **{key: capacity[key] for key in ("sourceUrl", "templateUrl") if key in capacity},
         },
     }
