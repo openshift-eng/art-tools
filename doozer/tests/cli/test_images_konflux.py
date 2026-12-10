@@ -24,6 +24,7 @@ from doozerlib.cli.images_konflux import (
     KonfluxBundleCli,
     KonfluxRebaseCli,
     _filter_okd_excluded_metas,
+    images_konflux_bundle,
 )
 from doozerlib.exceptions import DoozerFatalError, ParentRebaseFailedError
 from doozerlib.image import ImageMetadata
@@ -291,14 +292,16 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         builder._konflux_client.token_refresh_loop = mock.AsyncMock()
         builder._konflux_client.delete_git_auth_secret = mock.AsyncMock()
         builder._konflux_client.cleanup_stale_git_auth_secrets = mock.AsyncMock()
-        for visibility in (BuildVisibility.PUBLIC, BuildVisibility.PRIVATE):
-            with self.subTest(visibility=visibility):
+        for visibility, priority in ((BuildVisibility.PUBLIC, "7"), (BuildVisibility.PRIVATE, "2")):
+            with self.subTest(visibility=visibility, priority=priority):
+                self.bundle_cli.build_priority = priority
                 self.bundle_cli.stream_visibility = visibility
                 self.bundle_cli.private_source_repo = (
                     "https://github.com/example/private" if visibility is BuildVisibility.PRIVATE else None
                 )
                 await self.bundle_cli.run()
                 self.assertEqual(builder_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
+                self.assertEqual(builder_class.call_args.kwargs["build_priority"], priority)
                 self.assertEqual(rebaser_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
 
     async def test_stream_reuses_matching_visibility_bundle_in_art_images(self):
@@ -1743,3 +1746,17 @@ class TestKonfluxBuildCliBuildArgs(unittest.TestCase):
         option = next(p for p in images_konflux_build.params if p.name == "build_args")
         self.assertEqual(option.opts, ["--build-arg"])
         self.assertTrue(option.multiple)
+
+
+class TestBundlePriorityOptions(unittest.TestCase):
+    def test_background_release_and_emergency_priorities(self):
+        for options, expected in (([], '7'), (['--build-priority=2'], '2'), (['--build-priority=1'], '1')):
+            with self.subTest(expected=expected):
+                with images_konflux_bundle.make_context('bundle', options, obj=mock.Mock(local=False)) as context:
+                    self.assertEqual(context.params['build_priority'], expected)
+
+    def test_rejects_invalid_priorities(self):
+        for priority in ('0', '11', 'auto'):
+            with self.subTest(priority=priority):
+                with self.assertRaises(click.BadParameter):
+                    images_konflux_bundle.make_context('bundle', [f'--build-priority={priority}'])

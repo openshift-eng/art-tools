@@ -598,6 +598,7 @@ class TestPrepareReleaseLPBundleScoping(unittest.TestCase):
         mock_cmd.assert_called_once()
         cmd = mock_cmd.call_args[0][0]
         self.assertIn("--force", cmd)
+        self.assertIn("--build-priority=2", cmd)
         self.assertIn("loki-rhel9-operator-container-6.0.15-1.assembly.stream.el9", cmd)
         self.assertIn("loki-rhel9-operator-metadata-container-6.0.15-2", bundle_nvrs)
         # The old stale bundle should not be in the result

@@ -20,7 +20,7 @@ from artcommonlib import util as artlib_util
 from artcommonlib.assembly import AssemblyTypes, assembly_config_struct, assembly_type
 from artcommonlib.build_visibility import is_private_fix_pullspec
 from artcommonlib.conforma import resolve_stage_policy
-from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO, KONFLUX_RELEASE_BUILD_PRIORITY
+from artcommonlib.constants import KONFLUX_BACKGROUND_BUILD_PRIORITY, KONFLUX_PRIVATE_FBC_REPO
 from artcommonlib.konflux.konflux_build_record import (
     Engine,
     KonfluxBuildOutcome,
@@ -89,7 +89,7 @@ async def load_csv_from_bundle(bundle_build: KonfluxBundleBuildRecord, manifests
 PRODUCTION_INDEX_PULLSPEC_FORMAT = "registry.redhat.io/redhat/redhat-operator-index:v{major}.{minor}"
 BASE_IMAGE_RHEL9_PULLSPEC_FORMAT = "registry.redhat.io/openshift{major}/ose-operator-registry-rhel9:v{major}.{minor}"
 BASE_IMAGE_RHEL8_PULLSPEC_FORMAT = "registry.redhat.io/openshift{major}/ose-operator-registry:v{major}.{minor}"
-FBC_BUILD_PRIORITY = "3"
+FBC_BUILD_PRIORITY = str(KONFLUX_BACKGROUND_BUILD_PRIORITY)
 LIFECYCLE_SCHEMA = "io.openshift.operators.lifecycles.v1alpha1"
 
 
@@ -471,7 +471,7 @@ class KonfluxFbcFragmentMerger:
         plr_template: Optional[str] = None,
         major_minor_override: Optional[Tuple[int, int]] = None,
         logger: logging.Logger | None = None,
-        build_priority: str = str(KONFLUX_RELEASE_BUILD_PRIORITY),
+        build_priority: str = FBC_BUILD_PRIORITY,
     ):
         """
         Initialize the KonfluxFbcFragmentMerger.

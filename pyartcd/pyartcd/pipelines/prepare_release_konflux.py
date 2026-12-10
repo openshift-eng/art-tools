@@ -1068,6 +1068,7 @@ class PrepareReleaseKonfluxPipeline:
         cmd = self._doozer_base_command + [
             f'--assembly={self.assembly}',
             "beta:images:konflux:bundle",
+            f"--build-priority={KONFLUX_RELEASE_BUILD_PRIORITY}",
             "--force",
             f'--konflux-kubeconfig={kubeconfig}',
             "--output=json",
