@@ -1,11 +1,13 @@
 import json
+from inspect import unwrap
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from artcommonlib.model import Model
 from artcommonlib.release_util import get_patch_from_release
 from artcommonlib.rpm_utils import parse_nvr
 from elliottlib import constants
-from elliottlib.cli.find_bugs_golang_cli import FindBugsGolangCli
+from elliottlib.cli.find_bugs_golang_cli import FindBugsGolangCli, find_bugs_golang_cli
 from elliottlib.exceptions import ElliottFatalError
 from semver.version import Version
 
@@ -28,6 +30,56 @@ def _make_cli(**overrides):
     )
     defaults.update(overrides)
     return FindBugsGolangCli(**defaults)
+
+
+class TestPayloadLookup(IsolatedAsyncioTestCase):
+    async def test_analysis_uses_encoded_hotfix_tags_and_preserves_other_pullspecs(self):
+        releases = Model(
+            {
+                'releases': {
+                    '5.0.1': {'assembly': {'type': 'standard', 'basis': {'event': 1}}},
+                    'art26861': {'assembly': {'type': 'custom', 'basis': {'assembly': '5.0.1'}}},
+                    'from-time': {
+                        'assembly': {
+                            'type': 'custom',
+                            'basis': {'time': '2026-12-03T00:00:00Z', 'patch_version': 1},
+                        }
+                    },
+                }
+            }
+        )
+        repo = 'quay.io/openshift-release-dev/ocp-release'
+        for assembly, override, expected in [
+            ('art26861', None, f'{repo}:5.0.1_assembly.art26861-x86_64'),
+            ('5.0.1', None, f'{repo}:5.0.1-x86_64'),
+            ('from-time', None, f'{repo}:5.0.1-assembly.from-time-x86_64'),
+            ('art26861', 'example.com/custom@sha256:abc', 'example.com/custom@sha256:abc'),
+            ('stream', None, None),
+        ]:
+            with self.subTest(assembly=assembly, override=override):
+                runtime = MagicMock(group='openshift-5.0', assembly=assembly)
+                runtime.get_releases_config.return_value = releases
+                with patch('elliottlib.cli.find_bugs_golang_cli.FindBugsGolangCli') as cli_class:
+                    cli_class.return_value.run = AsyncMock()
+                    await unwrap(find_bugs_golang_cli.callback)(
+                        runtime=runtime,
+                        pullspec=override,
+                        cve_ids=(),
+                        tracker_ids=(),
+                        analyze=True,
+                        fixed_in_nvrs=(),
+                        update_tracker=False,
+                        force_update_tracker=False,
+                        components=[],
+                        art_jira=None,
+                        exclude_bug_statuses=None,
+                        jql_filter=None,
+                        dry_run=True,
+                        output_format=None,
+                        rpms_only=False,
+                    )
+                self.assertEqual(cli_class.call_args.kwargs['pullspec'], expected)
+                cli_class.return_value.run.assert_awaited_once()
 
 
 class TestChangelogParsingFlag(IsolatedAsyncioTestCase):
