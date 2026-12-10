@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import traceback
 from datetime import datetime, timedelta, timezone
@@ -441,7 +442,25 @@ def exchange_pullspec_tag_for_shasum(tag_pullspec: str, digest: str) -> str:
     return output_pullspec + "@" + digest
 
 
+_SHA256_TAG_RE = re.compile(r"^sha256-([0-9a-f]{64})$")
 _MIRROR_CHUNK_CONCURRENCY = 4
+
+
+def _same_registry_org(repo_a: str, repo_b: str) -> bool:
+    """Return True if two registry repos are distinct repos in the same registry/org."""
+    if not repo_a or not repo_b or repo_a == repo_b:
+        return False
+    parts_a = repo_a.split("/")
+    parts_b = repo_b.split("/")
+    return len(parts_a) >= 3 and len(parts_b) >= 3 and parts_a[:-1] == parts_b[:-1]
+
+
+def _to_digest_pullspec(repo: str, tag: str) -> str:
+    """Convert a sha256-<hex> pseudo-tag into an immutable @sha256:<hex> pullspec."""
+    match = _SHA256_TAG_RE.match(tag)
+    if match:
+        return f"{repo}@sha256:{match.group(1)}"
+    return f"{repo}:{tag}"
 
 
 class GenPayloadCli:
@@ -1753,18 +1772,29 @@ class GenPayloadCli:
         # Ensure that all payload images have been mirrored before updating
         # the imagestream. Otherwise, the imagestream will fail to import the
         # image.
+        # Mirror public first so non-embargoed images in the private repository
+        # can mount blobs server-side within the same Quay organization.
+        public_repo = self.full_component_repo(repo_type=RepositoryType.PUBLIC)
+        private_repo = self.full_component_repo(repo_type=RepositoryType.PRIVATE)
+        public_dest_to_src: Dict[str, str] = {}
+
         if self.runtime.build_system == 'konflux' and (self.apply or self.apply_multi_arch):
             if self.payload_entries_for_arch or self.private_payload_entries_for_arch:
                 await self._login_konflux_registry()
 
-        tasks = []
-        if self.private_payload_entries_for_arch:
-            dest_repo = self.full_component_repo(repo_type=RepositoryType.PRIVATE)
-            tasks.append(self.mirror_payload_content(self.private_payload_entries_for_arch, dest_repo, private=True))
         if self.payload_entries_for_arch:
-            dest_repo = self.full_component_repo(repo_type=RepositoryType.PUBLIC)
-            tasks.append(self.mirror_payload_content(self.payload_entries_for_arch, dest_repo, private=False))
-        await asyncio.gather(*tasks)
+            public_dest_to_src = await self.mirror_payload_content(
+                self.payload_entries_for_arch, public_repo, private=False
+            )
+
+        if self.private_payload_entries_for_arch:
+            reuse_from = (public_repo, public_dest_to_src) if public_dest_to_src else None
+            await self.mirror_payload_content(
+                self.private_payload_entries_for_arch,
+                private_repo,
+                private=True,
+                reuse_from_repo=reuse_from,
+            )
 
         if self.apply or self.apply_multi_arch:
             await asyncio.sleep(120)
@@ -1824,13 +1854,15 @@ class GenPayloadCli:
         entries_for_arch: Dict[str, Dict[str, PayloadEntry]],
         dest_repo: str,
         private: bool = False,
+        reuse_from_repo: Optional[Tuple[str, Dict[str, str]]] = None,
     ) -> Dict[str, str]:
         """
         Mirror all architectures' payload entries for a destination repository.
 
-        Deduplicates destinations across architectures and mirrors manifest lists
+        Deduplicates destinations across architectures, mirrors manifest lists
         (and standalone images) in Phase 1 before child single-arch tags in Phase 2,
-        avoiding duplicate blob uploads and concurrent Quay push collisions.
+        and mounts non-embargoed private images server-side from the public repository
+        when both share the same registry organization.
         """
         # Phase 1: manifest lists and images without a manifest list (e.g. RHCOS).
         # Phase 2: single-arch tags whose parent manifest list is mirrored in Phase 1.
@@ -1880,6 +1912,30 @@ class GenPayloadCli:
             single_arch_with_ml.pop(dest, None)
 
         all_dest_to_src: Dict[str, str] = {**ml_and_standalone, **single_arch_with_ml}
+
+        # When mirroring the private repo after the public repo in the same Quay org,
+        # rewrite non-embargoed entries whose exact source was already mirrored publicly
+        # so Quay performs a zero-byte server-side cross-repo blob mount.
+        if reuse_from_repo:
+            source_repo, source_dest_to_src = reuse_from_repo
+            if _same_registry_org(source_repo, dest_repo):
+                dest_prefix = f"{dest_repo}:"
+                reused_count = 0
+                for phase_map in (ml_and_standalone, single_arch_with_ml):
+                    for dest_pullspec, orig_src in list(phase_map.items()):
+                        if not dest_pullspec.startswith(dest_prefix):
+                            continue
+                        tag = dest_pullspec[len(dest_prefix) :]
+                        if source_dest_to_src.get(f"{source_repo}:{tag}") == orig_src:
+                            phase_map[dest_pullspec] = _to_digest_pullspec(source_repo, tag)
+                            reused_count += 1
+                if reused_count:
+                    self.logger.info(
+                        "Reusing %d already-public image(s) from %s for same-org mount into %s",
+                        reused_count,
+                        source_repo,
+                        dest_repo,
+                    )
 
         should_mirror = bool(self.apply or self.apply_multi_arch)
         label = 'private' if private else 'public'
