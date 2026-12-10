@@ -248,6 +248,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertEqual(kwargs['data_path'], 'https://github.com/test/custom-build-data')
         self.assertEqual(kwargs['data_gitref'], 'custom-policy')
         self.assertEqual(kwargs["assembly"], "1.4.5")
+        self.assertEqual(kwargs["build_priority"], "2")
         self.assertEqual(kwargs["operator_nvrs_by_target"], {"4.19": [operator_nvr], "4.20": [operator_nvr]})
         self.assertTrue(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])

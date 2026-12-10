@@ -4477,7 +4477,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
 
         build_record = self.db.add_build.call_args[0][0]
         self.assertEqual(build_record.build_variant, BuildVariant.COO)
-        self.assertEqual(build_record.build_priority, 3)
+        self.assertEqual(build_record.build_priority, 7)
 
     async def test_start_build(self):
         metadata = MagicMock(spec=ImageMetadata)
@@ -4529,7 +4529,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
                 fetch_tags=False,
                 skip_checks=False,
                 skip_fips_check=False,
-                build_priority='3',
+                build_priority='7',
             ),
         )
         self.assertEqual(result, (pplr, "https://example.com/pipelinerun/test-pipeline-run-name"))
@@ -4929,7 +4929,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
                 hermetic=True,
                 fetch_tags=False,
                 dockerfile='catalog.Dockerfile',
-                build_priority='3',
+                build_priority='7',
             ),
         )
         self.assertEqual(result, (pplr, "https://example.com/pipelinerun/test-pipeline-run-name"))
@@ -4984,7 +4984,7 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
                 hermetic=True,
                 fetch_tags=False,
                 dockerfile='catalog.Dockerfile',
-                build_priority='3',
+                build_priority='7',
             ),
         )
         self.assertEqual(result, (pplr, "https://example.com/pipelinerun/test-pipeline-run-name"))
@@ -5225,8 +5225,8 @@ class TestKonfluxFbcFragmentMerger(unittest.IsolatedAsyncioTestCase):
         build_repo = MagicMock(https_url="https://example.com/fbc.git", branch="test-branch", commit_hash="deadbeef")
         self.merger.group_config = {"arches": ["x86_64"]}
         self.kube_client.get_component.return_value = None
-        self.assertEqual(self.merger.build_priority, "2")
-        for priority in ("2", "3"):
+        self.assertEqual(self.merger.build_priority, "7")
+        for priority in ("7", "2", "1"):
             with self.subTest(priority=priority):
                 self.merger.build_priority = priority
                 await self.merger._start_build(build_repo, "quay.io/example/fbc:test")

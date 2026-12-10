@@ -14,7 +14,7 @@ from artcommonlib import bigquery, exectools, firestore
 from artcommonlib import constants as artlib_constants
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
-from artcommonlib.build_priority import BuildPriorityPolicy
+from artcommonlib.build_priority import BuildPriorityPolicy, resolve_image_build_priority
 from artcommonlib.build_visibility import is_release_embargoed
 from artcommonlib.image_version import (
     compare_image_nvr,
@@ -368,8 +368,7 @@ class KonfluxImageBuilder:
                 )
                 logger.info(f"Auto-resolved build priority for {metadata.distgit_key}: {build_priority}")
             else:
-                # If it's a specific number (1-10), use it directly
-                build_priority = self._config.build_priority
+                build_priority = resolve_image_build_priority(self._config.build_priority, emergency_override=True)
                 logger.info(f"Using explicit build priority for {metadata.distgit_key}: {build_priority}")
 
             for attempt in range(build_attempts):

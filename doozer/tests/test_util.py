@@ -564,8 +564,8 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
     def test_explicit_overrides_ignore_parent_status(self):
         cases = [
             # (override_type, override_value, expected)
-            ("image_config", 7, "7"),
-            ("group_config", 8, "8"),
+            ("image_config", 7, "6"),
+            ("group_config", 8, "6"),
         ]
         for override_type, value, expected in cases:
             with self.subTest(f"{override_type}={value} on parent"):
@@ -576,7 +576,7 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
     def test_golang_group_overrides_parent_status(self):
         for children in (self.is_leaf, self.is_parent):
             metadata = self._make_metadata(children=children)
-            self.assertEqual(util.get_konflux_build_priority(metadata, "golang-1.22"), "2")
+            self.assertEqual(util.get_konflux_build_priority(metadata, "golang-1.22"), "3")
 
     def test_golang_builders_bypass_enabled_and_disabled_policies(self):
         for enabled in (True, False):
@@ -591,7 +591,7 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
                 with self.subTest(enabled=enabled, parent=bool(children)):
                     metadata = self._make_metadata(children=children)
                     metadata.runtime.product = 'ocp'
-                    self.assertEqual(util.get_konflux_build_priority(metadata, 'golang-1.26', policy), '2')
+                    self.assertEqual(util.get_konflux_build_priority(metadata, 'golang-1.26', policy), '3')
 
     def test_enabled_policy_overrides_image_and_group_priorities(self):
         metadata = self._make_metadata(children=self.is_parent, image_config_priority=7, group_config_priority=8)
@@ -602,11 +602,11 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
                 'rules': [{'product': 'ocp', 'versions': ['4.20'], 'priority': 2}],
             }
         )
-        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '2')
+        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '3')
         policy.enabled = False
-        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '7')
+        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '6')
         metadata.config.konflux.get.return_value = None
-        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '8')
+        self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20', policy), '6')
 
     def test_okd_policy_overrides_group_priority_when_enabled(self):
         metadata = self._make_metadata(children=self.is_leaf, group_config_priority=8)
@@ -622,9 +622,15 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
             }
         )
 
-        self.assertEqual(util.get_konflux_build_priority(metadata, 'okd-5.0', policy), '9')
+        self.assertEqual(util.get_konflux_build_priority(metadata, 'okd-5.0', policy), '6')
         policy.enabled = False
-        self.assertEqual(util.get_konflux_build_priority(metadata, 'okd-5.0', policy), '8')
+        self.assertEqual(util.get_konflux_build_priority(metadata, 'okd-5.0', policy), '6')
+
+    def test_config_cannot_assign_emergency_priority(self):
+        for override in ('image_config_priority', 'group_config_priority'):
+            with self.subTest(override=override):
+                metadata = self._make_metadata(children=self.is_leaf, **{override: 1})
+                self.assertEqual(util.get_konflux_build_priority(metadata, 'openshift-4.20'), '3')
 
     def test_priority_never_goes_below_1(self):
         metadata = self._make_metadata(children=self.is_parent, phase="pre-release")

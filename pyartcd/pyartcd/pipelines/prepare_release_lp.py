@@ -437,6 +437,7 @@ class PrepareReleaseLPPipeline:
 
         cmd = self._doozer_base_command + [
             'beta:images:konflux:bundle',
+            f'--build-priority={KONFLUX_RELEASE_BUILD_PRIORITY}',
             '--force',
             *self._konflux_build_args(),
             '--output=json',

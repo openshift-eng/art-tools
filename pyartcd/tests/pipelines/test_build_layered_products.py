@@ -680,7 +680,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertFalse(any(arg.startswith('--exclude=') for arg in cmd))
         self.assertIn('--build-priority=3', cmd)
 
-    async def test_enabled_policy_replaces_layered_product_fixed_priority(self):
+    async def test_enabled_policy_cannot_promote_images_into_release_tier(self):
         self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=2)
         with (
             patch('pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock) as cmd,
@@ -693,8 +693,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 BuildStrategy.ALL, None, [], 'oadp', KONFLUX_DEFAULT_IMAGE_REPO, BuildVariant.OADP
             )
         self.policy_loader.assert_awaited_once_with()
-        self.assertIn('--build-priority=2', cmd.call_args.args[0])
-        self.assertNotIn('--build-priority=3', cmd.call_args.args[0])
+        self.assertIn('--build-priority=3', cmd.call_args.args[0])
+        self.assertNotIn('--build-priority=2', cmd.call_args.args[0])
 
     async def test_policy_failure_does_not_submit_layered_product_builds(self):
         self.policy_loader.side_effect = ValueError('invalid priority policy')

@@ -24,6 +24,7 @@ from artcommonlib.build_visibility import (
     is_nvr_embargoed,
 )
 from artcommonlib.conforma import resolve_stage_policy
+from artcommonlib.constants import KONFLUX_BACKGROUND_BUILD_PRIORITY
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -46,7 +47,7 @@ from doozerlib.source_resolver import SourceResolution, SourceResolver
 _LOGGER = logging.getLogger(__name__)
 
 
-BUNDLE_BUILD_PRIORITY = "4"
+BUNDLE_BUILD_PRIORITY = str(KONFLUX_BACKGROUND_BUILD_PRIORITY)
 
 # Characters that can appear inside a pullspec (registry/repo:tag or registry/repo@sha256:...)
 _PULLSPEC_CHARS = frozenset(string.ascii_letters + string.digits + "/:@._-")
@@ -1420,6 +1421,7 @@ class KonfluxOlmBundleBuilder:
         record_logger: Optional[RecordLogger] = None,
         logger: logging.Logger = _LOGGER,
         private_source_repo: str | None = None,
+        build_priority: str = BUNDLE_BUILD_PRIORITY,
     ) -> None:
         self.base_dir = base_dir
         self.group = group
@@ -1431,6 +1433,7 @@ class KonfluxOlmBundleBuilder:
         self.konflux_context = konflux_context
         self.image_repo = image_repo
         self.private_source_repo = private_source_repo
+        self.build_priority = build_priority
         self.skip_checks = skip_checks
         self.skip_tasks = tuple(skip_tasks)
         self.pipelinerun_template_url = pipelinerun_template_url
@@ -1746,7 +1749,7 @@ class KonfluxOlmBundleBuilder:
                 hermetic=True,
                 fetch_tags=False,
                 artifact_type="operatorbundle",
-                build_priority=BUNDLE_BUILD_PRIORITY,
+                build_priority=self.build_priority,
             ),
         )
         if git_auth_secret:
@@ -1812,7 +1815,7 @@ class KonfluxOlmBundleBuilder:
                 'build_id': pipelinerun_name,
                 'build_pipeline_url': build_pipeline_url,
                 'pipeline_commit': 'n/a',  # TODO: populate this
-                'build_priority': int(BUNDLE_BUILD_PRIORITY),
+                'build_priority': int(self.build_priority),
                 'bundle_package_name': bundle_package_name,
                 'bundle_csv_name': bundle_csv_name,
                 'operator_nvr': operator_nvr,

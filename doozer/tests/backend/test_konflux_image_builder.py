@@ -331,12 +331,12 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         metadata.is_golang_builder.assert_called_once_with()
 
-    async def _assert_build_validates_slsa(self, group_name, variant):
+    async def _assert_build_validates_slsa(self, group_name, variant, expected_priority="5"):
         self.builder._config.group_name = group_name
         metadata = self._metadata()
         metadata.runtime.variant = variant
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
-        dest_dir.mkdir(parents=True)
+        dest_dir.mkdir(parents=True, exist_ok=True)
 
         build_repo = MagicMock()
         build_repo.local_dir = dest_dir
@@ -373,7 +373,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(self.builder, "_parse_dockerfile", return_value=("test-uuid", "test-component", "1.0", "1")),
             patch.object(self.builder, "_wait_for_parent_members", new=AsyncMock(return_value=[])),
-            patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)),
+            patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)) as mock_start,
             patch.object(self.builder, "update_konflux_db", new=AsyncMock(return_value=MagicMock(record_id="1"))),
             patch.object(self.builder, "_validate_build_attestation_and_signature", new=AsyncMock()) as mock_validate,
             patch.object(
@@ -387,6 +387,13 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             await self.builder.build(metadata)
 
         mock_validate.assert_awaited_once_with("quay.io/test/image@sha256:testdigest", "test-image")
+        self.assertEqual(mock_start.await_args.kwargs["build_priority"], expected_priority)
+
+    async def test_build_bounds_explicit_priority_except_emergencies(self):
+        for requested, expected in (("1", "1"), ("2", "3"), ("10", "6")):
+            with self.subTest(requested=requested):
+                self.builder._config.build_priority = requested
+                await self._assert_build_validates_slsa("openshift-4.20", BuildVariant.OCP, expected)
 
     async def test_build_uses_definitive_pullspec_for_attestation_validation(self):
         await self._assert_build_validates_slsa("openshift-4.17", BuildVariant.OCP)

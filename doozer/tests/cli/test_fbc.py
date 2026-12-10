@@ -180,7 +180,7 @@ class TestFbcRebaseAndBuildCli(unittest.IsolatedAsyncioTestCase):
 
         mock_rebaser.rebase.assert_called_once()
         mock_builder.build.assert_called_once()
-        self.assertEqual(mock_builder_class.call_args.kwargs["build_priority"], "3")
+        self.assertEqual(mock_builder_class.call_args.kwargs["build_priority"], "7")
 
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcImporter")
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcBuilder")
@@ -672,7 +672,7 @@ class TestFbcPriorityOptions(unittest.TestCase):
             (fbc_rebase_and_build, ["--version=4.18.0", "--release=1", "--message=test"]),
         )
         for command, args in commands:
-            for extra_args, expected in (([], "3"), (["--build-priority=2"], "2")):
+            for extra_args, expected in (([], "7"), (["--build-priority=2"], "2"), (["--build-priority=1"], "1")):
                 with self.subTest(command=command.name, expected=expected):
                     with command.make_context(command.name, args + extra_args, obj=mock.Mock(local=False)) as context:
                         self.assertEqual(context.params["build_priority"], expected)
@@ -691,7 +691,7 @@ class TestFbcMergePriority(unittest.IsolatedAsyncioTestCase):
         runtime = mock.Mock(group="openshift-4.18", working_dir="/tmp")
         runtime.group_config = Model({"vars": {"MAJOR": 4, "MINOR": 18}})
         mock_merger_class.return_value = mock.AsyncMock()
-        for options, expected in (({}, "3"), ({"build_priority": "2"}, "2")):
+        for options, expected in (({}, "7"), ({"build_priority": "2"}, "2")):
             with self.subTest(priority=expected):
                 cli = FbcMergeCli(
                     runtime=runtime,

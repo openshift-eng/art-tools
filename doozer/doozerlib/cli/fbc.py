@@ -438,7 +438,7 @@ class FbcMergeCli:
     type=click.Choice([str(priority) for priority in range(1, 11)]),
     default=FBC_BUILD_PRIORITY,
     show_default=True,
-    help='Kueue build priority, from 1 (highest) to 10 (lowest).',
+    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
 )
 @click.argument("fragments", nargs=-1, required=False)
 @click_coroutine
@@ -1089,7 +1089,7 @@ class FbcRebaseAndBuildCli:
     type=click.Choice([str(priority) for priority in range(1, 11)]),
     default=FBC_BUILD_PRIORITY,
     show_default=True,
-    help='Kueue build priority, from 1 (highest) to 10 (lowest).',
+    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
 )
 @click.argument('operator_nvrs', nargs=-1, required=False)
 @click.option(

@@ -2061,10 +2061,24 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 hermetic=True,
                 fetch_tags=False,
                 artifact_type="operatorbundle",
-                build_priority="4",
+                build_priority="7",
             ),
         )
         self.assertEqual(url, "https://example.com/pipelinerun")
+
+    async def test_start_build_release_and_emergency_priorities(self):
+        self.konflux_client.get_component.return_value = None
+        self.konflux_client.resource_url = MagicMock(return_value='https://example.com/pipelinerun')
+        self.konflux_client.start_pipeline_run_for_image_build.return_value = MagicMock()
+        for priority in ('2', '1'):
+            with self.subTest(priority=priority):
+                self.builder.build_priority = priority
+                repo = MagicMock(commit_hash='commit', branch='release', https_url='https://example.com/repo.git')
+                metadata = MagicMock()
+                metadata.runtime.group = 'openshift-4.20'
+                await self.builder._start_build(metadata, repo, 'quay.io/example/bundle:test', self.konflux_namespace)
+                params = self.konflux_client.start_pipeline_run_for_image_build.await_args.kwargs['build_params']
+                self.assertEqual(params.build_priority, priority)
 
     async def test_start_build_reuses_component_for_revision_only_changes(self):
         metadata = MagicMock()
@@ -2206,6 +2220,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
             }
         )
 
+        self.builder.build_priority = '2'
         await self.builder._update_konflux_db(
             metadata,
             build_repo,
@@ -2232,7 +2247,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
         self.assertEqual(build_record.engine, Engine.KONFLUX)
         self.assertEqual(build_record.outcome, KonfluxBuildOutcome.SUCCESS)
         self.assertEqual(build_record.build_variant, BuildVariant.OADP)
-        self.assertEqual(build_record.build_priority, 4)
+        self.assertEqual(build_record.build_priority, 2)
         self.assertEqual(build_record.art_job_url, 'n/a')
         self.assertEqual(build_record.build_id, "test-pipelinerun")
         self.assertEqual(build_record.build_pipeline_url, "https://example.com/pipelinerun")

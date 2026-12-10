@@ -10,17 +10,17 @@ its SHA256 digest. It does not change already submitted PipelineRuns.
 enabled: false
 rules:
   - product: okd
-    priority: 8
+    priority: 6
   - product: ocp
     versions: ["4.19", "4.20", "4.21", "4.22", "5.0"]
-    priority: 2
+    priority: 3
   - product: ocp
     priority: 4
-default_priority: 3
+default_priority: 4
 ```
 
-With this example enabled, OKD uses priority 8, the listed development-cutoff
-OCP streams use priority 2, layered products use priority 3, and remaining OCP
+With this example enabled, OKD uses priority 6, the listed development-cutoff
+OCP streams use priority 3, layered products use priority 4, and remaining OCP
 streams use priority 4. The stream list is maintained explicitly; this does not
 read a release calendar or automatically promote future streams. All other
 products use `default_priority`. OKD's priority can be changed centrally
@@ -33,13 +33,12 @@ unless an image-specific priority is set. An explicit numeric
 `--build-priority` takes precedence over the central policy.
 The OKD Jenkins job passes `--build-priority=auto` to `artcd okd`. Direct
 `artcd okd` invocations must request `auto` to use the central policy; their
-default remains priority 10. Doozer image builds default to `auto`.
+default requests priority 10, which is bounded to priority 6. Doozer image builds
+default to `auto`.
 
-Golang builders bypass policy loading and resolution, retaining their existing
-priority 2 default regardless of `enabled`. Release FBCs continue to request
-priority 2 directly through release preparation. Neither category needs a rule
-or depends on this policy being enabled. Explicit overrides keep their existing
-behavior for these builds.
+Golang builders bypass policy loading and resolution, using a
+priority 3 default regardless of `enabled`. Release bundles and FBCs request
+priority 2 directly through release preparation, independently of this policy.
 
 Rules are evaluated in order; the first match wins. Use canonical product IDs
 (for example, `ocp` or `rhacm2`). `versions` is an optional list of major/minor
@@ -48,6 +47,11 @@ Version selection uses the product version at the end of the group name.
 A rule without version constraints matches every version of that product.
 Policy priorities must be integers from 2 (highest allowed) to 10 (lowest).
 Priority 1 is reserved and rejected in both rules and `default_priority`.
+Resolved image priorities from the central policy, image/group configuration,
+and numeric CLI options are bounded to 3-6, with a warning when adjusted.
+For example, an existing policy value of 2 resolves to 3, and 8 resolves to 6.
+An explicit image CLI `--build-priority=1` is the emergency exception; automatic
+configuration cannot select priority 1.
 
 When `enabled: false`, or when the file is absent, Doozer resolves automatic
 priorities from image/group overrides and builder/lifecycle/dependency defaults;
@@ -59,9 +63,27 @@ Deploy the tooling before enabling the policy. Set `enabled: true` for an
 incident and restore `false` afterward. Operators can reorder rules or place a
 product-specific exception first when exploitability calls for a different
 order. Changes take effect on subsequent invocations. Build dependencies are
-still submitted in their existing order. Bundle/FBC release priorities and
-Brew builds are outside this image-build policy.
+still submitted in their existing order. Bundle/FBC priorities and Brew builds
+are outside this image-build policy.
 
 Kueue admission still depends on the deployed priority classes, queue/cohort
 configuration, quotas, and available hardware. This policy does not impose a
 barrier requiring an entire product to finish before another starts.
+
+## Release and background builds
+
+Lower numbers have higher priority. Normal workflows use these tiers:
+
+| Priority | Workload |
+| --- | --- |
+| 1 | Explicit emergency override only |
+| 2 | Bundles and FBCs required by release preparation |
+| 3-6 | Images, including Golang and layered products |
+| 7 | Other bundles and FBCs, including stream/test and stage catalog merges |
+
+Bundle and FBC commands (including `beta:fbc:merge`) default to priority 7 and
+accept a numeric `--build-priority` override. Release preparation explicitly
+passes `--build-priority=2`, including layered product FBC refreshes and every
+OCP target in a multi-target build. Priority follows the caller's intent, not
+the assembly name. Reused completed builds are not rebuilt just to change
+priority. Already submitted PipelineRuns keep their priority.

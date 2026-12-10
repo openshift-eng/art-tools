@@ -1235,6 +1235,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(errors[0]["operator"], "test-operator")
         self.assertEqual(errors[0]["error"], "build failed")
         mock_cmd_gather_async.assert_awaited_once()
+        self.assertIn("--build-priority=2", mock_cmd_gather_async.await_args.args[0])
         cmd = mock_cmd_gather_async.await_args.args[0]
         self.assertIn(f"--assembly={self.assembly}", cmd)
         self.assertIn("--force", cmd)

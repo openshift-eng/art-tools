@@ -20,7 +20,7 @@ import yaml
 from artcommonlib import constants, exectools
 from artcommonlib.arch_util import GO_ARCHES, brew_arch_for_go_arch, go_arch_for_brew_arch, go_suffix_for_arch
 from artcommonlib.assembly import AssemblyTypes
-from artcommonlib.build_priority import BuildPriorityPolicy
+from artcommonlib.build_priority import BuildPriorityPolicy, resolve_image_build_priority
 from artcommonlib.format_util import red_print
 from artcommonlib.model import Missing, Model
 from artcommonlib.release_util import split_el_suffix_in_release
@@ -486,12 +486,12 @@ def get_konflux_build_priority(metadata, group, policy: BuildPriorityPolicy | No
     if policy is not None and 'golang' not in group:
         priority = policy.priority_for(metadata.runtime.product, group)
         if priority is not None:
-            return priority
+            return resolve_image_build_priority(priority)
 
     phase = metadata.runtime.group_config.software_lifecycle.phase
 
     def higher_by(val: int) -> str:
-        new_priority = str(max(1, constants.KONFLUX_DEFAULT_BUILD_PRIORITY - val))
+        new_priority = resolve_image_build_priority(constants.KONFLUX_DEFAULT_BUILD_PRIORITY - val)
         logger.info(f"Using phase-based priority for {metadata.distgit_key}: {new_priority} (phase: {phase})")
         return new_priority
 
@@ -499,13 +499,13 @@ def get_konflux_build_priority(metadata, group, policy: BuildPriorityPolicy | No
     image_config_priority = metadata.config.konflux.get("build_priority")
     if image_config_priority:
         logger.info(f"Using image config priority for {metadata.distgit_key}: {image_config_priority}")
-        return str(image_config_priority)
+        return resolve_image_build_priority(image_config_priority)
 
     # 2. Group config priority
     group_config_priority = metadata.runtime.group_config.konflux.get("build_priority")
     if group_config_priority:
         logger.info(f"Using group config priority for {metadata.distgit_key}: {group_config_priority}")
-        return str(group_config_priority)
+        return resolve_image_build_priority(group_config_priority)
 
     # 3. Golang builder images are high priority since they block other builds.
     if 'golang' in group:
