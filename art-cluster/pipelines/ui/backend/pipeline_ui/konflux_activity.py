@@ -255,16 +255,26 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
 
 async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
     """Share aggregate ART load after verifying access to one configured ART tenant."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SNAPSHOT_TIMEOUT if deadline is None else deadline
+    timeout_message = "Shared cluster authorization exceeded the snapshot deadline"
+    if loop.time() >= deadline:
+        raise UpstreamError(503, timeout_message)
     try:
-        access = await gateway.kube_json(
-            "GET", f"/apis/tekton.dev/v1/namespaces/{quote(access_namespace)}/pipelineruns", params={"limit": 1}
-        )
+        async with asyncio.timeout_at(deadline):
+            access = await gateway.kube_json(
+                "GET", f"/apis/tekton.dev/v1/namespaces/{quote(access_namespace)}/pipelineruns", params={"limit": 1}
+            )
+    except TimeoutError:
+        raise UpstreamError(503, timeout_message) from None
     except UpstreamError as error:
         if error.status in (401, 403):
             raise
         raise UpstreamError(503, "Shared cluster access could not be verified") from None
     except (httpx.RequestError, ValueError):
         raise UpstreamError(503, "Shared cluster access could not be verified") from None
+    if loop.time() >= deadline:
+        raise UpstreamError(503, timeout_message)
     if not isinstance(access, dict) or not isinstance(access.get("items"), list):
         raise UpstreamError(502, "Shared cluster access could not be verified")
     data = await _snapshot(None, namespaces, include_worker_usage=True, deadline=deadline, shared_summary=True)

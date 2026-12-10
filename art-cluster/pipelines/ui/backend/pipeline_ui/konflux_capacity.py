@@ -84,9 +84,14 @@ async def read_capacity():
     metadata = {"sourceUrl": SOURCE_URL, "templateUrl": TEMPLATE_URL}
     try:
         async with httpx.AsyncClient(timeout=6, headers={"Cache-Control": "no-cache"}) as client:
-            values, template = await asyncio.gather(
-                client.get(f"{RAW}/{VALUES_PATH}"), client.get(f"{RAW}/{TEMPLATE_PATH}")
-            )
+            requests = [asyncio.create_task(client.get(f"{RAW}/{path}")) for path in (VALUES_PATH, TEMPLATE_PATH)]
+            try:
+                values, template = await asyncio.gather(*requests)
+            except BaseException:
+                for request in requests:
+                    request.cancel()
+                await asyncio.gather(*requests, return_exceptions=True)
+                raise
             values.raise_for_status()
             template.raise_for_status()
             result = parse_capacity(yaml.safe_load(values.text), template.text)

@@ -30,7 +30,15 @@ export function validateSnapshot(data) {
   const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
   const coverage = (value) => object(value) && Number.isInteger(value.configured) && Number.isInteger(value.available) && typeof value.complete === 'boolean';
   const counts = (value) => object(value) && ['Running', 'Pending', 'Cancelling'].every((key) => value[key] === null || Number.isFinite(value[key]));
-  const tenant = (value) => object(value) && typeof value.artNamespace === 'string' && typeof value.available === 'boolean' && (!value.available || (Number.isFinite(value.active) && counts(value.counts) && Array.isArray(value.builds) && value.builds.every((build) => object(build) && typeof build.name === 'string' && ['Running', 'Pending', 'Cancelling'].includes(build.status) && (build.architectures == null || (Array.isArray(build.architectures) && build.architectures.every((arch) => typeof arch === 'string'))))));
+  const optionalText = (value) => value == null || typeof value === 'string';
+  const build = (value) => object(value) && typeof value.name === 'string' && ['Running', 'Pending', 'Cancelling'].includes(value.status)
+    && ['uid', 'reason', 'component', 'application', 'priorityClass', 'tenantName', 'consoleUrl', 'created', 'started'].every((key) => optionalText(value[key]))
+    && (value.priority == null || Number.isFinite(value.priority))
+    && (value.architectures == null || (Array.isArray(value.architectures) && value.architectures.every((arch) => typeof arch === 'string')));
+  const tenant = (value) => object(value) && typeof value.artNamespace === 'string' && typeof value.available === 'boolean'
+    && ['name', 'namespace', 'consoleUrl', 'error'].every((key) => optionalText(value[key]))
+    && (value.builds === undefined || (Array.isArray(value.builds) && value.builds.every(build)))
+    && (!value.available || (Number.isFinite(value.active) && counts(value.counts) && Array.isArray(value.builds)));
   const usage = data?.workerUsage;
   if (!object(data) || !Array.isArray(data.tenants) || !data.tenants.every(tenant) || !coverage(data.coverage) || !object(data.summary) || !counts(data.summary.counts) || (data.coverage.available > 0 && !Number.isFinite(data.summary.active))
     || (usage != null && (!object(usage) || typeof usage.namespace !== 'string' || typeof usage.available !== 'boolean' || !coverage(usage.coverage) || !Array.isArray(usage.byPlatform) || !usage.byPlatform.every((row) => object(row) && typeof row.platform === 'string' && typeof row.architecture === 'string' && Number.isFinite(row.assigned) && Number.isFinite(row.waiting)) || (!Array.isArray(usage.errors) || !usage.errors.every((row) => object(row) && typeof row.name === 'string' && typeof row.error === 'string'))))) {
@@ -59,7 +67,9 @@ export async function requestSnapshot(request, path, signal, timeoutMs = 120000,
   });
   try {
     signal.throwIfAborted();
-    return validate(await Promise.race([request(path, { signal: attempt.signal }), deadline]));
+    const result = await Promise.race([request(path, { signal: attempt.signal }), deadline]);
+    signal.throwIfAborted();
+    return validate(result);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', cancel);

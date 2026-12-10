@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from unittest.mock import patch
 
@@ -106,3 +107,23 @@ class CapacityReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_or_malformed_source_formats_do_not_publish_a_partial_total(self):
         result = await self.read(lambda request: httpx.Response(200, text="not: [valid yaml"))
         self.assertFalse(result["available"])
+
+    async def test_failed_get_cancels_and_joins_sibling_before_client_closes(self):
+        for failed_path in (capacity.VALUES_PATH, capacity.TEMPLATE_PATH):
+            started, cleaned = asyncio.Event(), asyncio.Event()
+
+            async def handler(request):
+                if request.url.path.endswith(failed_path):
+                    await started.wait()
+                    raise httpx.ConnectError("Unavailable", request=request)
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaned.set()
+
+            with self.subTest(failed=failed_path):
+                async with asyncio.timeout(5):
+                    result = await self.read(handler)
+                self.assertFalse(result["available"])
+                self.assertTrue(cleaned.is_set())

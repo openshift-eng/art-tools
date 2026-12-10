@@ -80,3 +80,27 @@ test('readable snapshots require finite totals and supported build statuses', as
   ]) assert.throws(() => validateSnapshot(invalid), /invalid snapshot/);
   for (const status of ['Running', 'Pending', 'Cancelling']) assert(validateSnapshot({ ...data, tenants: [{ ...tenant, builds: [{ name: 'build', status }] }] }));
 });
+
+
+test('unavailable tenant builds and supplied display text are validated before publication', async () => {
+  const { validateSnapshot } = await import('../src/konfluxActivityUtils.js');
+  for (const builds of [{}, 'invalid', null, [null], [{ name: 'bad', status: 'Unexpected' }]]) {
+    assert.throws(() => validateSnapshot({ ...data, tenants: [{ ...tenant, available: false, builds }] }), /invalid snapshot/);
+  }
+  assert(validateSnapshot({ ...data, tenants: [{ artNamespace: 'art-acm-tenant', available: false, error: 'Unavailable' }] }));
+  for (const key of ['reason', 'component', 'application', 'priorityClass', 'tenantName', 'consoleUrl', 'created', 'started', 'uid']) {
+    assert.throws(() => validateSnapshot({ ...data, tenants: [{ ...tenant, builds: [{ name: 'bad', status: 'Running', [key]: {} }] }] }), /invalid snapshot/);
+  }
+  for (const reason of [undefined, null, '', 'Running']) assert(validateSnapshot({ ...data, tenants: [{ ...tenant, builds: [{ name: 'valid', status: 'Running', reason }] }] }));
+});
+
+test('a caller abort queued after a successful response prevents validation and publication', async () => {
+  const { requestSnapshot } = await import('../src/konfluxActivityUtils.js');
+  const controller = new AbortController();
+  let validated = false;
+  await assert.rejects(requestSnapshot(() => {
+    queueMicrotask(() => controller.abort());
+    return Promise.resolve(data);
+  }, '/snapshot', controller.signal, 100, (value) => { validated = true; return value; }), { name: 'AbortError' });
+  assert.equal(validated, false);
+});

@@ -806,6 +806,50 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
                     )
                 read.assert_not_awaited()
 
+    async def test_expired_shared_cutoff_never_starts_authorization_or_service_reads(self):
+        gateway = MagicMock(kube_json=AsyncMock())
+        with patch.object(activity, "_snapshot", new_callable=AsyncMock) as read:
+            with self.assertRaises(UpstreamError) as error:
+                await activity.shared_load(
+                    gateway, "art-acm-tenant", ["art-acm-tenant"], deadline=asyncio.get_running_loop().time() - 1
+                )
+            self.assertEqual(error.exception.status, 503)
+        gateway.kube_json.assert_not_awaited()
+        read.assert_not_awaited()
+
+    async def test_shared_probe_timeout_is_cancelled_before_service_collection(self):
+        started, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def probe(*_args, **_kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        deadline = asyncio.get_running_loop().time() + 60
+        timeout = asyncio.timeout(None)
+        with (
+            patch.object(activity.asyncio, "timeout_at", return_value=timeout) as timeout_at,
+            patch.object(activity, "_snapshot", new_callable=AsyncMock) as read,
+        ):
+            task = asyncio.create_task(
+                activity.shared_load(
+                    MagicMock(kube_json=AsyncMock(side_effect=probe)),
+                    "art-acm-tenant",
+                    ["art-acm-tenant"],
+                    deadline=deadline,
+                )
+            )
+            await asyncio.wait_for(started.wait(), 5)
+            timeout.reschedule(asyncio.get_running_loop().time() - 1)
+            with self.assertRaises(UpstreamError) as error:
+                await asyncio.wait_for(task, 5)
+            self.assertEqual(error.exception.status, 503)
+            timeout_at.assert_called_once_with(deadline)
+            self.assertTrue(cleaned.is_set())
+            read.assert_not_awaited()
+
 
 class CredentialsTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
