@@ -81,8 +81,8 @@ async def read_tenant(client, namespace):
             for task in data["items"]:
                 metadata = task.get("metadata") or {}
                 uid = metadata.get("uid") or metadata.get("name")
-                if not uid:
-                    raise ValueError("TaskRun identity is missing")
+                if not isinstance(uid, str) or not uid.strip():
+                    raise ValueError("TaskRun identity is missing or invalid")
                 records[uid] = task
             continuation = data.get("metadata", {}).get("continue", "")
             if not isinstance(continuation, str):

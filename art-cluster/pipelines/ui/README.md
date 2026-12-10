@@ -327,8 +327,10 @@ errors. It includes only counts, coverage, aggregate platform pools, and public
 capacity source links. Teams outside the tracked ART set are excluded.
 
 Detailed `/api/konflux-activity` responses retain per-tenant viewer authorization.
-The UI requests those details only for its visible tenant scope. No All tenants
-option is required to see shared load. Legacy selected `worker_usage` requests
+Single-namespace sessions request only their namespace. Multi-namespace sessions
+request the configured tenant list for sidebar counts; per-tenant authorization
+determines which rows include build details, and the selected tenant is displayed
+locally. No All tenants option is required to see shared load. Legacy selected `worker_usage` requests
 remain tenant-scoped; unscoped detailed worker snapshots remain ART-only. The UI
 uses the separate aggregate endpoint for shared context for every group.
 

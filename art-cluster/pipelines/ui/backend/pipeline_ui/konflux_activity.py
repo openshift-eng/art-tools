@@ -183,6 +183,8 @@ async def read_tenant(namespace, now):
             for run in data["items"]:
                 build = active_build(run, now)
                 if build:
+                    if not isinstance(build["uid"], str) or not build["uid"].strip():
+                        raise ValueError("PipelineRun identity is missing or invalid")
                     builds[build["uid"]] = build
             continuation = data.get("metadata", {}).get("continue", "")
             if not isinstance(continuation, str):
@@ -315,9 +317,11 @@ async def _snapshot(
                 return {**row, "available": False, "error": timeout_error}
             if not shared_summary:
                 try:
-                    await gateway.kube_json(
+                    access = await gateway.kube_json(
                         "GET", f"/apis/tekton.dev/v1/namespaces/{art_namespace}/pipelineruns", params={"limit": 1}
                     )
+                    if not isinstance(access, dict) or not isinstance(access.get("items"), list):
+                        raise ValueError("Invalid ART access response")
                 except UpstreamError as error:
                     if error.status == 401:
                         raise
@@ -339,6 +343,8 @@ async def _snapshot(
             authorized.add(art_namespace)
 
             async def builds():
+                if loop.time() >= deadline:
+                    return {**row, "available": False, "error": timeout_error}
                 try:
                     async with asyncio.timeout(90):
                         result = await read_tenant(namespace, now)
@@ -352,6 +358,8 @@ async def _snapshot(
                 return {**row, "available": False, "error": message}
 
             async def workers():
+                if loop.time() >= deadline:
+                    return {"available": False, "error": timeout_error}
                 try:
                     async with asyncio.timeout(60), konflux_client(namespace) as client:
                         return await konflux_workers.read_tenant(client, namespace)

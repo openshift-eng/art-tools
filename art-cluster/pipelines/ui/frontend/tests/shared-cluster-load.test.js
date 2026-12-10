@@ -35,3 +35,9 @@ test('incomplete shared coverage remains explicit and unknown totals never look 
   assert.match(markup, /Running<\/span><strong>—/);
   assert.doesNotMatch(markup, /Running<\/span><strong>0/);
 });
+
+test('shared active counts explain cancelling builds when present', () => {
+  const current = { ...data, summary: { active: 1, counts: { Running: 0, Pending: 0, Cancelling: 1 } } };
+  const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: current }));
+  assert.match(markup, /1 cancelling included/);
+});

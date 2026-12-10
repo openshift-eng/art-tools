@@ -133,6 +133,19 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             result["byPlatform"], [{"platform": "linux/ppc64le", "local": False, "assigned": 1, "waiting": 0}]
         )
 
+    async def test_active_worker_entries_require_a_usable_identity(self):
+        for identity in (None, True, 42, {}, ["invalid"], "   "):
+            candidate = task("one")
+            candidate["metadata"].pop("name")
+            candidate["metadata"]["uid"] = identity
+            page = {"items": [candidate], "metadata": {"resourceVersion": "snapshot"}}
+            empty = {"items": [], "metadata": {"resourceVersion": "snapshot"}}
+            client = MagicMock(
+                get=AsyncMock(side_effect=[httpx.Response(200, json=page), httpx.Response(200, json=empty)])
+            )
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                await workers.read_tenant(client, "art-acm-tenant")
+
 
 class SummaryTests(unittest.TestCase):
     def test_platform_limits_do_not_cross_pools_and_local_workers_never_get_a_vm_limit(self):

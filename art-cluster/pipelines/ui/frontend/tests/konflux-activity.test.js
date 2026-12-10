@@ -70,3 +70,13 @@ test('view cleanup cancels an outstanding request without waiting for its deadli
   controller.abort();
   await assert.rejects(pending, { name: 'AbortError' });
 });
+
+test('readable snapshots require finite totals and supported build statuses', async () => {
+  const { validateSnapshot } = await import('../src/konfluxActivityUtils.js');
+  for (const invalid of [
+    { ...data, tenants: [{ ...tenant, active: undefined }] },
+    { ...data, summary: { ...tenant, active: undefined } },
+    ...[undefined, 'Unexpected', null].map((status) => ({ ...data, tenants: [{ ...tenant, builds: [{ name: 'build', status }] }] })),
+  ]) assert.throws(() => validateSnapshot(invalid), /invalid snapshot/);
+  for (const status of ['Running', 'Pending', 'Cancelling']) assert(validateSnapshot({ ...data, tenants: [{ ...tenant, builds: [{ name: 'build', status }] }] }));
+});

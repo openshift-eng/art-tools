@@ -99,7 +99,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(capacity.stop)
 
     async def test_access_check_transport_failure_preserves_other_tenant_results(self):
-        gateway = MagicMock(kube_json=AsyncMock(side_effect=[httpx.ConnectTimeout("Timed out"), {}]))
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=[httpx.ConnectTimeout("Timed out"), {"items": []}]))
         good = {
             "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
             "active": 2,
@@ -117,7 +117,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         read.assert_awaited_once()
 
     async def test_scoped_workers_only_read_the_selected_authorized_tenant(self):
-        gateway = MagicMock(kube_json=AsyncMock())
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
         client = MagicMock()
 
         @asynccontextmanager
@@ -158,7 +158,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         async def authorize(_method, path, **_kwargs):
             if "/art-acm-tenant/" in path:
                 raise UpstreamError(403, "Denied")
-            return {}
+            return {"items": []}
 
         gateway = MagicMock(kube_json=AsyncMock(side_effect=authorize))
         good = {
@@ -184,7 +184,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result["workerUsage"]["assigned"])
 
     async def test_ordinary_snapshots_do_not_fetch_or_return_worker_usage_or_limits(self):
-        gateway = MagicMock(kube_json=AsyncMock())
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
         result = {
             "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
             "active": 1,
@@ -203,7 +203,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("capacity", snapshot)
 
     async def test_worker_coverage_is_independent_of_build_coverage(self):
-        gateway = MagicMock(kube_json=AsyncMock())
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
 
         @asynccontextmanager
         async def connection(_namespace):
@@ -288,7 +288,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["detailsTruncated"])
 
     async def test_partial_failure_discards_incomplete_tenant_counts(self):
-        gateway = MagicMock(kube_json=AsyncMock())
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
         good = {
             "counts": {"Running": 2, "Pending": 3, "Cancelling": 0},
             "active": 5,
@@ -324,7 +324,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error.exception.status, 401)
 
     async def test_invalid_access_json_preserves_other_tenants_without_service_reads(self):
-        gateway = MagicMock(kube_json=AsyncMock(side_effect=[ValueError("Invalid JSON"), {}]))
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=[ValueError("Invalid JSON"), {"items": []}]))
         good = {
             "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
             "active": 1,
@@ -350,7 +350,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
                 await started.wait()
                 await worker_started.wait()
                 raise UpstreamError(401, "Expired")
-            return {}
+            return {"items": []}
 
         async def blocked_read(*_args):
             started.set()
@@ -393,38 +393,46 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             "available": True,
             "byPlatform": [{"platform": "linux/x86_64", "local": True, "assigned": 3, "waiting": 0}],
         }
+        wait = asyncio.wait
         for slow_builds in (True, False):
-            cleaned = asyncio.Event()
+            started, completed, cleaned = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
             async def blocked(*_args):
+                started.set()
                 try:
                     await asyncio.Event().wait()
                 finally:
                     cleaned.set()
+
+            async def ready(*_args):
+                completed.set()
+                return usage if slow_builds else good
+
+            async def cutoff(tasks, **_kwargs):
+                await asyncio.wait_for(started.wait(), 5)
+                await asyncio.wait_for(completed.wait(), 5)
+                return await wait(tasks, timeout=0, return_when=asyncio.FIRST_EXCEPTION)
 
             @asynccontextmanager
             async def connection(_namespace):
                 yield MagicMock()
 
             with (
-                patch.object(activity, "SNAPSHOT_TIMEOUT", 0.05),
+                patch.object(activity.asyncio, "wait", side_effect=cutoff),
                 patch.object(activity, "konflux_client", connection),
-                patch.object(
-                    activity,
-                    "read_tenant",
-                    new=AsyncMock(side_effect=blocked) if slow_builds else AsyncMock(return_value=good),
-                ),
+                patch.object(activity, "read_tenant", new=AsyncMock(side_effect=blocked if slow_builds else ready)),
                 patch.object(
                     activity.konflux_workers,
                     "read_tenant",
-                    new=AsyncMock(return_value=usage) if slow_builds else AsyncMock(side_effect=blocked),
+                    new=AsyncMock(side_effect=ready if slow_builds else blocked),
                 ),
             ):
                 result = await activity.snapshot(
-                    MagicMock(kube_json=AsyncMock()),
+                    MagicMock(kube_json=AsyncMock(return_value={"items": []})),
                     ["art-acm-tenant"],
                     include_worker_usage=True,
                     worker_namespace="art-acm-tenant",
+                    deadline=float("inf"),
                 )
             self.assertTrue(cleaned.is_set())
             self.assertEqual(result["coverage"]["complete"], not slow_builds)
@@ -439,15 +447,19 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_deadline_preserves_completed_rows_and_drains_queued_reads(self):
         selected = list(activity.TENANTS)[:6]
         entered, cleaned = [], []
+        ready = asyncio.Event()
         good = {
             "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
             "active": 1,
             "builds": [],
             "oldestPendingSeconds": None,
         }
+        wait = asyncio.wait
 
         async def read(namespace, _now):
             entered.append(namespace)
+            if len(entered) == 5:
+                ready.set()
             if namespace == activity.TENANTS[selected[0]][0]:
                 return good
             try:
@@ -455,16 +467,70 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cleaned.append(namespace)
 
+        async def cutoff(tasks, **_kwargs):
+            await asyncio.wait_for(ready.wait(), 5)
+            return await wait(tasks, timeout=0, return_when=asyncio.FIRST_EXCEPTION)
+
         with (
-            patch.object(activity, "SNAPSHOT_TIMEOUT", 0.05),
+            patch.object(activity.asyncio, "wait", side_effect=cutoff),
             patch.object(activity, "read_tenant", new=AsyncMock(side_effect=read)),
         ):
-            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), selected)
+            result = await activity.snapshot(
+                MagicMock(kube_json=AsyncMock(return_value={"items": []})), selected, deadline=float("inf")
+            )
         self.assertEqual(result["coverage"], {"configured": 6, "available": 1, "complete": False})
         self.assertEqual(result["summary"]["active"], 1)
         self.assertEqual(len(entered), 5)
         self.assertEqual(len(cleaned), 4)
         self.assertTrue(all("deadline" in row["error"] for row in result["tenants"] if not row["available"]))
+
+    async def test_each_child_rechecks_cutoff_after_it_has_been_queued(self):
+        loop = asyncio.get_running_loop()
+        clock = [loop.time()]
+        deadline = clock[0] + 0.01
+        gather = activity.gather_owned
+
+        async def delayed(*coroutines):
+            clock[0] = deadline + 0.01
+            return await gather(*coroutines)
+
+        with (
+            patch.object(loop, "time", side_effect=lambda: clock[0]),
+            patch.object(activity, "gather_owned", side_effect=delayed),
+            patch.object(activity, "read_tenant", new_callable=AsyncMock) as read,
+            patch.object(activity, "konflux_client") as credentials,
+        ):
+            result = await activity.snapshot(
+                MagicMock(kube_json=AsyncMock(return_value={"items": []})),
+                ["art-acm-tenant"],
+                include_worker_usage=True,
+                deadline=deadline,
+            )
+        read.assert_not_awaited()
+        credentials.assert_not_called()
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertFalse(result["workerUsage"]["coverage"]["complete"])
+
+    async def test_malformed_detailed_access_response_never_reads_service_credentials(self):
+        for access in ({}, [], None, {"items": None}):
+            with (
+                self.subTest(access=access),
+                patch.object(activity, "read_tenant", new_callable=AsyncMock) as read,
+                patch.object(activity, "konflux_client") as credentials,
+            ):
+                result = await activity.snapshot(
+                    MagicMock(kube_json=AsyncMock(return_value=access)), ["art-acm-tenant"], include_worker_usage=True
+                )
+            read.assert_not_awaited()
+            credentials.assert_not_called()
+            self.assertFalse(result["coverage"]["complete"])
+
+    async def test_active_builds_without_usable_identity_do_not_produce_complete_counts(self):
+        for identity in (None, True, 42, {}, ["invalid"], "   "):
+            candidate = run()
+            candidate["metadata"] = {"uid": identity, "creationTimestamp": "2026-12-10T02:30:00Z"}
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                await self.read([{"items": [candidate, candidate]}])
 
     async def test_authorization_finishing_after_cutoff_never_dispatches_service_reads(self):
         for worker_usage in (False, True):
@@ -474,7 +540,7 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
 
             async def access(*_args, **_kwargs):
                 clock[0] = deadline + 0.01
-                return {}
+                return {"items": []}
 
             with (
                 self.subTest(workers=worker_usage),
@@ -496,7 +562,9 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_mapping_is_an_explicit_unavailable_tenant(self):
         with patch.object(activity, "read_tenant", new_callable=AsyncMock) as read:
-            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), ["art-new-tenant"])
+            result = await activity.snapshot(
+                MagicMock(kube_json=AsyncMock(return_value={"items": []})), ["art-new-tenant"]
+            )
         read.assert_not_awaited()
         self.assertEqual(result["coverage"], {"configured": 1, "available": 0, "complete": False})
         self.assertIn("mapping", result["tenants"][0]["error"])
@@ -520,7 +588,9 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             patch.object(activity, "datetime", Clock),
             patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)),
         ):
-            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), ["art-acm-tenant"])
+            result = await activity.snapshot(
+                MagicMock(kube_json=AsyncMock(return_value={"items": []})), ["art-acm-tenant"]
+            )
         self.assertEqual(result["summary"]["oldestPendingSeconds"], 40)
         self.assertEqual(result["tenants"][0]["oldestPendingSeconds"], 40)
         self.assertEqual(result["fetchedAt"], (NOW + timedelta(seconds=50)).isoformat())
@@ -928,6 +998,23 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             if expected == 503:
                 self.assertIn("impersonation is temporarily unavailable", response.json()["detail"])
                 self.assertNotIn("secret", response.json()["detail"])
+
+    async def test_membership_json_decode_error_is_a_sanitized_no_store_upstream_error(self):
+        @asynccontextmanager
+        async def gateway(_request):
+            yield MagicMock(kube_json=AsyncMock(side_effect=ValueError("secret malformed JSON")))
+
+        with (
+            patch.object(api, "request_gateway", gateway),
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+            patch.object(activity, "snapshot", new_callable=AsyncMock) as snapshot,
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
+                response = await client.get("/api/konflux-activity?worker_usage=true")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.json()["detail"], "ART membership could not be verified")
+        snapshot.assert_not_awaited()
 
     async def test_request_budget_includes_gateway_setup_and_membership_check(self):
         loop = asyncio.get_running_loop()

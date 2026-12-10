@@ -1047,7 +1047,10 @@ async def konflux_activity_snapshot(
                 options = {"deadline": deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE}
                 if worker_usage:
                     if not worker_scope:
-                        user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+                        try:
+                            user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+                        except ValueError:
+                            raise UpstreamError(502, "ART membership could not be verified") from None
                         groups = user.get("groups") if isinstance(user, dict) else None
                         if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
                             raise UpstreamError(502, "ART membership could not be verified")
