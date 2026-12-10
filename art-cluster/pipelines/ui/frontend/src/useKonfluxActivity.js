@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
+import { requestSnapshot } from './konfluxActivityUtils';
 
 export default function useKonfluxActivity(request, enabled, { includeWorkerUsage = false, workerNamespace = '', namespace = '' } = {}) {
-  const [data, setData] = useState(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(false);
+  const scope = JSON.stringify([enabled, includeWorkerUsage, workerNamespace, namespace]);
+  const [state, setState] = useState({ scope: '', data: null, error: '', loading: false });
   useEffect(() => {
     if (!enabled) return undefined;
     const controller = new AbortController();
@@ -11,7 +11,7 @@ export default function useKonfluxActivity(request, enabled, { includeWorkerUsag
     const refresh = async () => {
       if (document.hidden || inFlight || controller.signal.aborted) return;
       inFlight = true;
-      setLoading(true);
+      setState((previous) => ({ ...(previous.scope === scope ? previous : { scope, data: null, error: '' }), loading: true }));
       try {
         const params = new URLSearchParams();
         if (namespace) params.set('namespace', namespace);
@@ -19,15 +19,12 @@ export default function useKonfluxActivity(request, enabled, { includeWorkerUsag
           params.set('worker_usage', 'true');
           if (workerNamespace && workerNamespace !== namespace) params.set('worker_namespace', workerNamespace);
         }
-        const result = await request(`/api/konflux-activity${params.size ? `?${params}` : ''}`, { signal: controller.signal });
-        if (!controller.signal.aborted) { setData(result); setError(''); }
+        const result = await requestSnapshot(request, `/api/konflux-activity${params.size ? `?${params}` : ''}`, controller.signal);
+        if (!controller.signal.aborted) setState({ scope, data: result, error: '', loading: false });
       } catch (cause) {
-        if (!controller.signal.aborted) setError(cause.message);
+        if (!controller.signal.aborted) setState((previous) => ({ ...previous, error: cause.message, loading: false }));
       } finally {
         inFlight = false;
-        if (!controller.signal.aborted) {
-          setLoading(false);
-        }
       }
     };
     const onVisible = () => { if (!document.hidden) refresh(); };
@@ -35,6 +32,6 @@ export default function useKonfluxActivity(request, enabled, { includeWorkerUsag
     const timer = window.setInterval(refresh, 30000);
     document.addEventListener('visibilitychange', onVisible);
     return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
-  }, [request, enabled, includeWorkerUsage, workerNamespace, namespace]);
-  return { data, error, loading };
+  }, [request, enabled, includeWorkerUsage, workerNamespace, namespace, scope]);
+  return state.scope === scope ? state : { data: null, error: '', loading: enabled };
 }

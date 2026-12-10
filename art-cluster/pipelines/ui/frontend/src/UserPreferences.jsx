@@ -7,21 +7,24 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
   const { displayTimezone, setDisplayTimezone, now } = useTimePreferences();
   const [timezone, setTimezone] = useState(displayTimezone);
   const [tenant, setTenant] = useState(null);
+  const originalTenant = useRef(defaultTenant);
   const effectiveTenant = namespaces.length === 1 ? namespaces[0] : tenant ?? defaultTenant;
   const [error, setError] = useState('');
   const save = (event) => {
     event.preventDefault();
-    if (effectiveTenant && !namespaces.includes(effectiveTenant)) {
+    if (tenant !== null && effectiveTenant && !namespaces.includes(effectiveTenant)) {
       setError('That tenant is no longer available. Choose another tenant.');
       return;
     }
     let tenantSaved = false;
     try {
-      saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
-      tenantSaved = true;
+      if (tenant !== null) {
+        saveDefaultTenant(window.localStorage, user, cluster, effectiveTenant);
+        tenantSaved = true;
+      }
       window.localStorage.setItem('art-pipelines-timezone', timezone);
       setDisplayTimezone(timezone);
-      onSave(effectiveTenant, { tenantChanged: effectiveTenant !== defaultTenant });
+      onSave(tenant === null ? defaultTenant : effectiveTenant, { tenantChanged: tenant !== null && effectiveTenant !== originalTenant.current });
     } catch {
       if (tenantSaved) onSave(effectiveTenant, { partial: true });
       setError(tenantSaved ? 'Default tenant saved. Your browser could not save the time preference. Allow site storage and try again.' : 'Your browser could not save this preference. Allow site storage and try again.');

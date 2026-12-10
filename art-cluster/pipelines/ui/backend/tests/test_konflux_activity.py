@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -35,7 +36,9 @@ class ClassificationTests(unittest.TestCase):
             (["linux/x86_64", "linux/ppc64le"], ["x86_64", "ppc64le"]),
             (["linux/amd64", "linux/x86_64"], ["x86_64"]),
             (["linux/aarch64"], ["arm64"]),
-            (["linux/riscv64"], ["riscv64"]),
+            (["linux/riscv64"], []),
+            (["linux-m2xlarge-arm64", "arm64", "aarch64"], ["arm64"]),
+            (["unknown-vm"], []),
             ([None, {}, "", "linux/"], []),
             ("linux/x86_64", []),
             ([], []),
@@ -317,6 +320,48 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             await activity.snapshot(gateway, ["art-acm-tenant"])
         self.assertEqual(error.exception.status, 401)
 
+    async def test_invalid_access_json_preserves_other_tenants_without_service_reads(self):
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=[ValueError("Invalid JSON"), {}]))
+        good = {
+            "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
+            "active": 1,
+            "builds": [],
+            "oldestPendingSeconds": None,
+        }
+        with patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)) as read:
+            result = await activity.snapshot(gateway, ["art-acm-tenant", "art-quay-tenant"])
+        self.assertEqual(result["summary"]["active"], 1)
+        self.assertEqual(result["coverage"]["available"], 1)
+        self.assertEqual(
+            next(r for r in result["tenants"] if not r["available"])["error"], "ART tenant access could not be verified"
+        )
+        self.assertEqual(read.await_args.args[0], "art-quay-tenant")
+        read.assert_awaited_once()
+
+    async def test_fatal_access_error_cancels_and_awaits_sibling_reads(self):
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def access(_method, path, **_kwargs):
+            if "art-quay-tenant" in path:
+                await started.wait()
+                raise UpstreamError(401, "Expired")
+            return {}
+
+        async def blocked_read(*_args):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=access))
+        with patch.object(activity, "read_tenant", new=AsyncMock(side_effect=blocked_read)):
+            with self.assertRaises(UpstreamError) as error:
+                await activity.snapshot(gateway, ["art-acm-tenant", "art-quay-tenant"], include_worker_usage=True)
+        self.assertEqual(error.exception.status, 401)
+        self.assertTrue(cancelled.is_set())
+
     async def test_no_readable_tenants_have_unknown_totals(self):
         gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(403, "Denied")))
         result = await activity.snapshot(gateway, ["art-acm-tenant"])
@@ -346,7 +391,12 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
             context = MagicMock(verify_flags=0)
             with (
                 patch.dict(
-                    "os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": str(path), "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}
+                    "os.environ",
+                    {
+                        "KONFLUX_ACTIVITY_KUBECONFIG": str(path),
+                        "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "",
+                        "KONFLUX_ACTIVITY_CA_FILE": "",
+                    },
                 ),
                 patch.object(activity.ssl, "create_default_context", return_value=context) as tls,
                 patch.object(activity.httpx, "AsyncClient") as client,
@@ -378,7 +428,12 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
                 )
                 with (
                     patch.dict(
-                        "os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": str(path), "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}
+                        "os.environ",
+                        {
+                            "KONFLUX_ACTIVITY_KUBECONFIG": str(path),
+                            "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "",
+                            "KONFLUX_ACTIVITY_CA_FILE": "",
+                        },
                     ),
                     patch.object(activity.httpx, "AsyncClient") as client,
                 ):
@@ -389,8 +444,49 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("test-secret", error.exception.message)
                     client.assert_not_called()
 
+    async def test_invalid_user_entries_are_sanitized_and_token_files_remain_supported(self):
+        for user in (None, [], "invalid", {"token": 123}, {"tokenFile": "token"}):
+            with self.subTest(user=user), TemporaryDirectory() as directory:
+                path = Path(directory) / "config"
+                (Path(directory) / "token").write_text("test-secret\n")
+                path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "current-context": "monitor",
+                            "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                            "clusters": [{"name": "konflux", "cluster": {"server": activity.API_URL}}],
+                            "users": [{"name": "reader", "user": user}],
+                        }
+                    )
+                )
+                with (
+                    patch.dict(
+                        "os.environ",
+                        {
+                            "KONFLUX_ACTIVITY_KUBECONFIG": str(path),
+                            "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "",
+                            "KONFLUX_ACTIVITY_CA_FILE": "",
+                        },
+                    ),
+                    patch.object(activity.httpx, "AsyncClient") as client,
+                ):
+                    if isinstance(user, dict) and "tokenFile" in user:
+                        async with activity.konflux_client("art-acm-tenant"):
+                            pass
+                        self.assertEqual(client.call_args.kwargs["headers"]["Authorization"], "Bearer test-secret")
+                    else:
+                        with self.assertRaises(UpstreamError) as error:
+                            async with activity.konflux_client("art-acm-tenant"):
+                                self.fail("Invalid user was accepted")
+                        self.assertEqual(error.exception.status, 503)
+                        self.assertNotIn("test-secret", error.exception.message)
+                        client.assert_not_called()
+
     async def test_missing_credentials_are_reported_without_a_network_call(self):
-        with patch.dict("os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG": "", "KONFLUX_ACTIVITY_KUBECONFIG_DIR": ""}):
+        with patch.dict(
+            "os.environ",
+            {"KONFLUX_ACTIVITY_KUBECONFIG": "", "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "", "KONFLUX_ACTIVITY_CA_FILE": ""},
+        ):
             with self.assertRaises(UpstreamError) as error:
                 async with activity.konflux_client("art-acm-tenant"):
                     self.fail("Missing credentials were accepted")

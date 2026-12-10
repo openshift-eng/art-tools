@@ -389,10 +389,13 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
     if (submitted.status) params.set('status', submitted.status);
     if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
     if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+    const controller = new AbortController();
     setLoading(true);
-    request(`/api/runs?${params}`)
-      .then((data) => { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); })
-      .catch((cause) => setError(cause.message)).finally(() => setLoading(false));
+    request(`/api/runs?${params}`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); } })
+      .catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [namespace, pipeline, page, submitted]);
   const searchRuns = (event) => {
     event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until, timezone: displayTimezone });
@@ -406,6 +409,7 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
       <input type="date" value={until} onChange={(event) => setUntil(event.target.value)} aria-label={`To date (${displayTimezone === 'UTC' ? 'UTC' : 'Local'})`} />
       <Button type="submit" variant="primary">Search</Button>
     </form>
+    {(submitted.since || submitted.until) && <p className="field-hint">Applied date filter: {submitted.timezone === 'UTC' ? 'UTC' : 'Local'}{submitted.timezone !== displayTimezone ? ' · Search again to apply the current time preference.' : ''}</p>}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${warnings.map((item) => item.namespace).join(', ')})`} className="notice" />}
     {loading ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>

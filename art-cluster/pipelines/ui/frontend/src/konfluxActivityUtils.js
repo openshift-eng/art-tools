@@ -25,3 +25,37 @@ export function sortTenantNamespaces(namespaces, tenants = []) {
   const activity = new Map(tenants.filter((tenant) => tenant.available).map((tenant) => [tenant.artNamespace, tenant.active]));
   return [...namespaces].sort((left, right) => (activity.get(right) ?? -1) - (activity.get(left) ?? -1) || left.localeCompare(right));
 }
+
+export function validateSnapshot(data) {
+  const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const coverage = (value) => object(value) && Number.isInteger(value.configured) && Number.isInteger(value.available) && typeof value.complete === 'boolean';
+  const counts = (value) => object(value) && ['Running', 'Pending', 'Cancelling'].every((key) => value[key] === null || Number.isFinite(value[key]));
+  const tenant = (value) => object(value) && typeof value.artNamespace === 'string' && typeof value.available === 'boolean' && (!value.available || (counts(value.counts) && Array.isArray(value.builds) && value.builds.every((build) => object(build) && typeof build.name === 'string' && (build.architectures == null || (Array.isArray(build.architectures) && build.architectures.every((arch) => typeof arch === 'string'))))));
+  const usage = data?.workerUsage;
+  if (!object(data) || !Array.isArray(data.tenants) || !data.tenants.every(tenant) || !coverage(data.coverage) || !object(data.summary) || !counts(data.summary.counts)
+    || (usage != null && (!object(usage) || typeof usage.namespace !== 'string' || typeof usage.available !== 'boolean' || !coverage(usage.coverage) || !Array.isArray(usage.byPlatform) || !usage.byPlatform.every((row) => object(row) && typeof row.platform === 'string' && typeof row.architecture === 'string' && Number.isFinite(row.assigned) && Number.isFinite(row.waiting)) || !Array.isArray(usage.errors)))) {
+    throw new Error('Konflux returned an invalid snapshot. Retrying automatically.');
+  }
+  return data;
+}
+
+export async function requestSnapshot(request, path, signal, timeoutMs = 120000) {
+  const attempt = new AbortController();
+  let timer;
+  let cancel;
+  const deadline = new Promise((resolve, reject) => {
+    cancel = () => { attempt.abort(); reject(new DOMException('Snapshot cancelled', 'AbortError')); };
+    signal.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => {
+      attempt.abort();
+      reject(new Error('Konflux snapshot timed out. Retrying automatically.'));
+    }, timeoutMs);
+  });
+  try {
+    signal.throwIfAborted();
+    return validateSnapshot(await Promise.race([request(path, { signal: attempt.signal }), deadline]));
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
+}

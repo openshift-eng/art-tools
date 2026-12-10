@@ -45,3 +45,28 @@ test('all-tenant PipelineRun links use each build’s Konflux tenant and the Kub
   assert(markup.includes(`href="${consoleUrl}/${name}"`));
   assert.doesNotMatch(markup, /\/pipelines\/ns\/|undefined/);
 });
+
+test('snapshot validation rejects malformed data and accepts an empty readable scope', async () => {
+  const { validateSnapshot } = await import('../src/konfluxActivityUtils.js');
+  const empty = { tenants: [], coverage: { configured: 0, available: 0, complete: true }, summary: { counts: { Running: null, Pending: null, Cancelling: null } } };
+  assert.equal(validateSnapshot(empty), empty);
+  for (const invalid of [{}, null, { ...empty, tenants: [{}] }, { ...empty, summary: {} }, { ...empty, workerUsage: {} }]) assert.throws(() => validateSnapshot(invalid), /invalid snapshot/);
+});
+
+test('snapshot deadlines abort stalled attempts and allow the next request', async () => {
+  const { requestSnapshot } = await import('../src/konfluxActivityUtils.js');
+  const controller = new AbortController();
+  let signal;
+  await assert.rejects(requestSnapshot((_path, options) => { signal = options.signal; return new Promise(() => {}); }, '/snapshot', controller.signal, 5), /timed out/);
+  assert.equal(signal.aborted, true);
+  const result = { ...data, tenants: [tenant] };
+  assert.equal(await requestSnapshot(async () => result, '/snapshot', controller.signal, 100), result);
+});
+
+test('view cleanup cancels an outstanding request without waiting for its deadline', async () => {
+  const { requestSnapshot } = await import('../src/konfluxActivityUtils.js');
+  const controller = new AbortController();
+  const pending = requestSnapshot(() => new Promise(() => {}), '/snapshot', controller.signal, 10000);
+  controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+});

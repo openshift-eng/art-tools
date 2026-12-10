@@ -57,13 +57,13 @@ def target_architectures(run):
     )
     if not isinstance(platforms, list):
         return []
-    aliases = {"amd64": "x86_64", "aarch64": "arm64"}
     targets = set()
     for platform in platforms:
         if isinstance(platform, str) and platform.strip():
-            arch = platform.strip().rsplit("/", 1)[-1]
-            if arch:
-                targets.add(aliases.get(arch, arch))
+            normalized = konflux_workers.normalize_platform(platform)
+            arch = konflux_workers.architecture(normalized)
+            if arch != "unreported":
+                targets.add(arch)
     order = {name: index for index, name in enumerate(("x86_64", "arm64", "ppc64le", "s390x"))}
     return sorted(targets, key=lambda name: (order.get(name, len(order)), name))
 
@@ -120,10 +120,12 @@ async def konflux_client(namespace):
             or cluster.get("insecure-skip-tls-verify")
         ):
             raise ValueError("Unexpected or unverified Konflux endpoint")
+        if not isinstance(user, dict):
+            raise ValueError("Invalid Konflux user entry")
         token = user.get("token")
         if not token and user.get("tokenFile"):
             token = (path.parent / user["tokenFile"]).read_text().strip()
-        if not token:
+        if not isinstance(token, str) or not token:
             raise ValueError("A service account token is required")
         ca_file = os.getenv("KONFLUX_ACTIVITY_CA_FILE", "")
         ca = cluster.get("certificate-authority-data")
@@ -222,7 +224,7 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
                     if error.status == 403
                     else "ART tenant access could not be verified",
                 }
-            except httpx.RequestError:
+            except (httpx.RequestError, ValueError):
                 return {**row, "available": False, "error": "ART tenant access could not be verified"}
 
             async def builds():
@@ -257,12 +259,19 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
 
     selected = [namespace for namespace in dict.fromkeys(namespaces) if namespace in TENANTS]
     capacity = None
+    tasks = [asyncio.create_task(collect(namespace)) for namespace in selected]
     if include_worker_usage:
-        rows, capacity = await asyncio.gather(
-            asyncio.gather(*(collect(namespace) for namespace in selected)), konflux_capacity.read_capacity()
-        )
-    else:
-        rows = await asyncio.gather(*(collect(namespace) for namespace in selected))
+        tasks.append(asyncio.create_task(konflux_capacity.read_capacity()))
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    rows = results[: len(selected)]
+    if include_worker_usage:
+        capacity = results[-1]
     rows.sort(key=lambda row: (not row["available"], -(row.get("active") or 0), row["name"]))
     available = [row for row in rows if row["available"]]
     counts = {state: sum(row["counts"][state] for row in available) for state in ("Running", "Pending", "Cancelling")}

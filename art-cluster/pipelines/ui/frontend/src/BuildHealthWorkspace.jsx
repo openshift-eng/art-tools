@@ -50,7 +50,13 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
     <div className="bhw-workspace"><TenantSidebar namespaces={namespaces} namespace={namespace} data={data} live={live} onSelect={onSelectTenant} />
       <section className="bhw-pane" aria-label={`${title} build workspace`}>
         <div className="bhw-tenant-heading"><h2>{title}</h2><p>{live ? row?.namespace || (namespace === 'art-openshift-tenant' ? 'ocp-art-tenant' : namespace) || 'All monitored Konflux tenants' : namespace || 'All accessible ART tenants'}</p></div>
-        <div className="bhw-tabs" role="tablist" aria-label="Build Health sources">{[['outcomes', 'Build outcomes', 'Firestore · build records'], ['live', 'Live builds', 'Konflux API · PipelineRuns']].map(([key, name, source]) => <a key={key} id={`bhw-${key}-tab`} href={viewHref({ ...view, healthSearch, kind: 'build-health', healthView: key })} role="tab" aria-selected={tab === key} aria-controls="bhw-content" onClick={(event) => {
+        <div className="bhw-tabs" role="tablist" aria-label="Build Health sources">{[['outcomes', 'Build outcomes', 'Firestore · build records'], ['live', 'Live builds', 'Konflux API · PipelineRuns']].map(([key, name, source]) => <a key={key} id={`bhw-${key}-tab`} href={viewHref({ ...view, healthSearch, kind: 'build-health', healthView: key })} role="tab" tabIndex={tab === key ? 0 : -1} onKeyDown={(event) => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === 'Home' ? 'outcomes' : event.key === 'End' ? 'live' : key === 'live' ? 'outcomes' : 'live';
+          document.getElementById(`bhw-${next}-tab`)?.focus();
+          window.location.hash = viewHref({ ...parseHash(), kind: 'build-health', healthView: next });
+        }} aria-selected={tab === key} aria-controls="bhw-content" onClick={(event) => {
           if (!isPlainClick(event)) return;
           event.preventDefault();
           window.location.hash = viewHref({ ...parseHash(), kind: 'build-health', healthView: key });
