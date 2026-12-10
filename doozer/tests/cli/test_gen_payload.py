@@ -1,6 +1,8 @@
 import asyncio
 import io
+import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Dict, List
 from unittest import IsolatedAsyncioTestCase
@@ -1680,7 +1682,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         )
         gpcli.payload_entries_for_arch = {"x86_64": {"x86_entries": payload_entry_test}}
 
-        gpcli.mirror_payload_content = AsyncMock(return_value={"eggs_pullspec": "eggs_src"})
+        gpcli.mirror_payload_content = AsyncMock(return_value=({"eggs_pullspec": "eggs_src"}, {"eggs_pullspec"}))
         gpcli.generate_specific_payload_imagestreams = AsyncMock()
         gpcli.sync_heterogeneous_payloads = AsyncMock()
 
@@ -1709,7 +1711,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         )
         gpcli_apply.payload_entries_for_arch = {"x86_64": {"a": entry}, "aarch64": {"a": entry}}
         gpcli_apply.private_payload_entries_for_arch = {"x86_64": {"a": entry}, "aarch64": {"a": entry}}
-        gpcli_apply.mirror_payload_content = AsyncMock(return_value={})
+        gpcli_apply.mirror_payload_content = AsyncMock(return_value=({}, set()))
         gpcli_apply.generate_specific_payload_imagestreams = AsyncMock()
 
         with (
@@ -1720,9 +1722,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         login_mock.assert_awaited_once()
         self.assertEqual(login_mock.await_args.args[0][:3], ["oc", "registry", "login"])
         self.assertEqual(gpcli_apply.mirror_payload_content.await_count, 2)
-        sleep_mock.assert_awaited_once_with(120)
+        sleep_mock.assert_not_awaited()
 
-        # When not applying (dry-run / unviable): skip login and skip 120s sleep
+        # When not applying (dry-run / unviable): skip login and skip sleep
         gpcli_dry = rgp_cli.GenPayloadCli(
             runtime,
             organization="openshift-release-dev",
@@ -1732,7 +1734,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             apply_multi_arch=False,
         )
         gpcli_dry.payload_entries_for_arch = {"x86_64": {"a": entry}}
-        gpcli_dry.mirror_payload_content = AsyncMock(return_value={})
+        gpcli_dry.mirror_payload_content = AsyncMock(return_value=({}, set()))
         gpcli_dry.generate_specific_payload_imagestreams = AsyncMock()
 
         with (
@@ -1768,8 +1770,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         async def fake_mirror(entries_for_arch, dest_repo, private=False, reuse_from_repo=None):
             call_order.append((private, dest_repo, reuse_from_repo))
             if not private:
-                return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"}
-            return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1": "src1"}
+                return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"}, set()
+            return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1": "src1"}, set()
 
         gpcli.mirror_payload_content = AsyncMock(side_effect=fake_mirror)
         gpcli.generate_specific_payload_imagestreams = AsyncMock()
@@ -1957,6 +1959,198 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 ]
             ),
         )
+
+    @patch("aiofiles.open")
+    @patch("artcommonlib.exectools.cmd_assert_async")
+    async def test_mirror_payload_content_skips_already_mirrored_tags(self, exec_mock, open_mock):
+        """Destinations confirmed present in the registry are skipped before invoking oc image mirror."""
+        gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=MagicMock(build_system='konflux'))
+        dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        existing_dest = f"{dest_repo}:sha256-{'1' * 64}"
+        missing_dest = f"{dest_repo}:sha256-{'2' * 64}"
+
+        entries = {
+            "x86_64": {
+                "old": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=existing_dest,
+                    image_inspector=Mock(get_pullspec=lambda: "src_old"),
+                ),
+                "new": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=missing_dest,
+                    image_inspector=Mock(get_pullspec=lambda: "src_new"),
+                ),
+            }
+        }
+
+        buffer = io.StringIO()
+        open_mock.return_value.__aenter__.return_value.write = AsyncMock(side_effect=lambda s: buffer.write(s))
+        exec_mock.return_value = None
+
+        with patch(
+            "doozerlib.cli.release_gen_payload._find_existing_registry_tags",
+            new_callable=AsyncMock,
+            return_value={existing_dest},
+        ):
+            all_map, mirrored = await gpcli.mirror_payload_content(entries, dest_repo)
+
+        self.assertEqual(buffer.getvalue().splitlines(), [f"src_new={missing_dest}"])
+        self.assertEqual(mirrored, {missing_dest})
+        self.assertEqual(set(all_map.keys()), {existing_dest, missing_dest})
+        exec_mock.assert_awaited_once()
+
+    @patch("aiofiles.open")
+    @patch("artcommonlib.exectools.cmd_assert_async")
+    async def test_mirror_payload_content_retry_re_filters_existing_tags(self, exec_mock, open_mock):
+        """On retry of a failed chunk, already-mirrored tags are filtered out so only failed tags are retried."""
+        gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=MagicMock(build_system='konflux'))
+        dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        dest1 = f"{dest_repo}:sha256-{'1' * 64}"
+        dest2 = f"{dest_repo}:sha256-{'2' * 64}"
+        entries = {
+            "x86_64": {
+                "a": rgp_cli.PayloadEntry(
+                    issues=[], dest_pullspec=dest1, image_inspector=Mock(get_pullspec=lambda: "src1")
+                ),
+                "b": rgp_cli.PayloadEntry(
+                    issues=[], dest_pullspec=dest2, image_inspector=Mock(get_pullspec=lambda: "src2")
+                ),
+            }
+        }
+
+        attempts_written: List[List[str]] = []
+
+        def fake_open(*args, **kwargs):
+            lines: List[str] = []
+            attempts_written.append(lines)
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(
+                return_value=MagicMock(write=AsyncMock(side_effect=lambda s: lines.append(s.strip())))
+            )
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+
+        open_mock.side_effect = fake_open
+        exec_mock.side_effect = [ChildProcessError("transient quay 500"), None]
+
+        with (
+            patch(
+                "doozerlib.cli.release_gen_payload._find_existing_registry_tags",
+                new_callable=AsyncMock,
+                side_effect=[set(), {dest1}],
+            ),
+            patch("tenacity.nap.time.sleep"),
+            patch("asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await gpcli.mirror_payload_content(entries, dest_repo)
+
+        self.assertEqual(len(attempts_written), 2)
+        self.assertEqual(sorted(attempts_written[0]), sorted([f"src1={dest1}", f"src2={dest2}"]))
+        self.assertEqual(attempts_written[1], [f"src2={dest2}"])
+
+    async def test_wait_for_mirrored_images_behavior(self):
+        dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        tag = f"{dest_repo}:sha256-{'a' * 64}"
+
+        gpcli_dry = rgp_cli.GenPayloadCli(runtime=MagicMock(registry_config="/tmp/auth.json"), apply=False)
+        with patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            await gpcli_dry._wait_for_mirrored_images({dest_repo: {tag}})
+        sleep_mock.assert_not_awaited()
+
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(registry_config="/tmp/auth.json"), apply=True)
+        with patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
+            await gpcli._wait_for_mirrored_images({})
+        sleep_mock.assert_not_awaited()
+
+        with (
+            patch(
+                "doozerlib.cli.release_gen_payload._find_existing_registry_tags",
+                new_callable=AsyncMock,
+                side_effect=[set(), {tag}],
+            ) as head_mock,
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
+        ):
+            await gpcli._wait_for_mirrored_images({dest_repo: {tag}})
+        self.assertEqual(head_mock.await_count, 2)
+        self.assertEqual(
+            [c.args[0] for c in sleep_mock.await_args_list],
+            [rgp_cli._POST_MIRROR_VERIFY_INTERVAL_SECONDS, rgp_cli._POST_MIRROR_SETTLE_SECONDS],
+        )
+
+        with (
+            patch(
+                "doozerlib.cli.release_gen_payload._find_existing_registry_tags",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
+        ):
+            await gpcli._wait_for_mirrored_images({dest_repo: {tag}})
+        sleep_mock.assert_awaited_once_with(rgp_cli._POST_MIRROR_VERIFY_TIMEOUT_SECONDS)
+
+    async def test_find_existing_registry_tags_bearer_auth_and_digest_verification(self):
+        dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        ok_hex = "a" * 64
+        mismatch_hex = "b" * 64
+        missing_hex = "c" * 64
+        ok_pullspec = f"{dest_repo}:sha256-{ok_hex}"
+        mismatch_pullspec = f"{dest_repo}:sha256-{mismatch_hex}"
+        missing_pullspec = f"{dest_repo}:sha256-{missing_hex}"
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as auth_file:
+            json.dump(
+                {
+                    "auths": {
+                        "quay.io": {"auth": "generic"},
+                        "https://quay.io/openshift-release-dev/": {"auth": "org_specific"},
+                    }
+                },
+                auth_file,
+            )
+            auth_file.flush()
+
+            self.assertEqual(rgp_cli._load_registry_basic_auth(dest_repo, auth_file.name), "org_specific")
+
+            def make_resp(status, headers=None, json_data=None):
+                resp = MagicMock()
+                resp.status = status
+                resp.headers = headers or {}
+                resp.json = AsyncMock(return_value=json_data or {})
+                cm = MagicMock()
+                cm.__aenter__ = AsyncMock(return_value=resp)
+                cm.__aexit__ = AsyncMock(return_value=False)
+                return cm
+
+            def fake_head(url, headers=None):
+                if "Authorization" not in (headers or {}):
+                    return make_resp(
+                        401,
+                        headers={
+                            "WWW-Authenticate": 'Bearer realm="https://quay.io/v2/auth",service="quay.io",scope="repository:openshift-release-dev/ocp-v5.0-art-dev:pull"'
+                        },
+                    )
+                if url.endswith(f"sha256-{ok_hex}"):
+                    return make_resp(200, headers={"Docker-Content-Digest": f"sha256:{ok_hex}"})
+                if url.endswith(f"sha256-{mismatch_hex}"):
+                    return make_resp(200, headers={"Docker-Content-Digest": f"sha256:{'f' * 64}"})
+                return make_resp(404)
+
+            fake_session = MagicMock()
+            fake_session.head = MagicMock(side_effect=fake_head)
+            fake_session.get = MagicMock(return_value=make_resp(200, json_data={"token": "tok123"}))
+            session_cm = MagicMock()
+            session_cm.__aenter__ = AsyncMock(return_value=fake_session)
+            session_cm.__aexit__ = AsyncMock(return_value=False)
+
+            with patch("doozerlib.cli.release_gen_payload.aiohttp.ClientSession", return_value=session_cm):
+                found = await rgp_cli._find_existing_registry_tags(
+                    dest_repo, [ok_pullspec, mismatch_pullspec, missing_pullspec], auth_file.name
+                )
+
+        self.assertEqual(found, {ok_pullspec})
+        fake_session.get.assert_called_once()
+        self.assertEqual(fake_session.get.call_args.kwargs["headers"], {"Authorization": "Basic org_specific"})
 
     @patch("aiofiles.open")
     @patch("artcommonlib.exectools.cmd_assert_async")
