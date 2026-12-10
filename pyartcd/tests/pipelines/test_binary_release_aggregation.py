@@ -185,6 +185,7 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
                 with dockerfile.open("a") as stream:
                     stream.write(f"\nFROM --platform=linux/amd64 {parents['amd64']} AS amd64\n")
         elif "beta:binaries:konflux:build" in argv:
+            self.assertIn("--build-priority=2", argv)
             self.assertIn("--konflux-namespace=art-oc-mirror-tenant", argv)
             self.assertIn("--konflux-kubeconfig=/test/oc-mirror-kubeconfig", argv)
             self.assertIn(f"--image-repo={IMAGE_REPO}", argv)
@@ -210,6 +211,14 @@ class TestBuildAggregate(IsolatedAsyncioTestCase):
         self.published_info.assert_called_once_with(
             f"{BASE_REPO}:{SOURCE_NVR}", registry_config="/test/registry-auth", strict=False
         )
+
+    async def test_build_only_aggregation_keeps_release_priority(self):
+        self.pipeline.build_only = True
+        self.assertEqual(await self.pipeline.build_aggregate(self.source), AGGREGATE_NVR)
+        build = next(
+            call.args[0] for call in self.commands.await_args_list if 'beta:binaries:konflux:build' in call.args[0]
+        )
+        self.assertIn('--build-priority=2', build)
 
     async def test_publishes_the_selected_source_on_demand(self):
         self.published_info.side_effect = [None, _published_manifests()]

@@ -109,7 +109,7 @@ async def binaries_konflux_rebase(
     type=str,
     metavar='PRIORITY',
     default='auto',
-    help='Kueue build priority: "auto" or a number 1-10 (1 is highest).',
+    help='Kueue priority: "auto" uses image priority rules (3-6); explicitly use 2 for release preparation or 1 for emergencies.',
 )
 @click.option(
     '--build-arg',
