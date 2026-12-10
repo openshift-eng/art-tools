@@ -68,11 +68,17 @@ async def read_tenant(client, namespace):
             if response.is_error:
                 raise UpstreamError(502, "Konflux worker allocations could not be read")
             data = response.json()
-            version = data.get("metadata", {}).get("resourceVersion")
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("items"), list)
+                or not isinstance(data.get("metadata"), dict)
+            ):
+                raise UpstreamError(502, "Konflux returned an invalid worker allocation page")
+            version = data["metadata"].get("resourceVersion")
             if not isinstance(version, str) or not version or (resource_version and version != resource_version):
                 raise UpstreamError(502, "Konflux returned an inconsistent worker allocation snapshot")
             resource_version = version
-            for task in data.get("items", []):
+            for task in data["items"]:
                 metadata = task.get("metadata") or {}
                 uid = metadata.get("uid") or metadata.get("name")
                 if not uid:

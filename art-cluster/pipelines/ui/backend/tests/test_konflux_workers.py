@@ -89,17 +89,37 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["byPlatform"][0]["waiting"], 1)
 
     async def test_repeated_pagination_denied_and_inconsistent_reads_fail_the_whole_tenant(self):
-        initial = httpx.Response(200, json={"metadata": {"resourceVersion": "1"}})
+        initial = httpx.Response(200, json={"items": [], "metadata": {"resourceVersion": "1"}})
         for responses in (
             [httpx.Response(403)],
-            [httpx.Response(200, json={"metadata": {"continue": "same", "resourceVersion": "1"}})] * 2,
-            [initial, httpx.Response(200, json={"metadata": {"resourceVersion": "2"}})],
+            [httpx.Response(200, json={"items": [], "metadata": {"continue": "same", "resourceVersion": "1"}})] * 2,
+            [initial, httpx.Response(200, json={"items": [], "metadata": {"resourceVersion": "2"}})],
             [initial, httpx.Response(410)],
             [httpx.Response(200, json={})],
         ):
             client = MagicMock(get=AsyncMock(side_effect=responses))
             with self.assertRaises(UpstreamError):
                 await workers.read_tenant(client, "art-acm-tenant")
+
+    async def test_missing_items_on_a_continuation_page_is_not_a_complete_worker_read(self):
+        first = {"items": [task("one")], "metadata": {"resourceVersion": "snapshot", "continue": "next"}}
+        for malformed in (
+            {"metadata": {"resourceVersion": "snapshot"}},
+            {"items": None, "metadata": {"resourceVersion": "snapshot"}},
+            [],
+        ):
+            client = MagicMock(
+                get=AsyncMock(side_effect=[httpx.Response(200, json=first), httpx.Response(200, json=malformed)])
+            )
+            with self.subTest(page=malformed), self.assertRaises(UpstreamError):
+                await workers.read_tenant(client, "art-acm-tenant")
+        empty = {"items": [], "metadata": {"resourceVersion": "snapshot"}}
+        client = MagicMock(
+            get=AsyncMock(side_effect=[httpx.Response(200, json=empty), httpx.Response(200, json=empty)])
+        )
+        result = await workers.read_tenant(client, "art-acm-tenant")
+        self.assertTrue(result["available"])
+        self.assertEqual(result["byPlatform"], [])
 
 
 class SummaryTests(unittest.TestCase):
