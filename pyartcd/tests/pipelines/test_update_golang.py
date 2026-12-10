@@ -1041,6 +1041,151 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, r"--tag-builds.*\(1\.23\).*\(1\.22\)"):
             pipeline._should_process_rpm_builds("openshift-4.16", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"}, "1.23")
 
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    def test_bump_go_latest_rejects_go_extra_as_rpm_buildroot(self, mock_konflux_db):
+        """--bump-go-latest must not move the RPM buildroot to a version already used as GO_EXTRA"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.25.14-4.el9"],
+            art_jira="ART-1234",
+            tag_builds=True,
+            bump_go_latest=True,
+        )
+
+        with self.assertRaisesRegex(ValueError, r"1\.25 is GO_EXTRA on openshift-4\.21"):
+            pipeline._should_process_rpm_builds("openshift-4.21", {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"}, "1.25")
+
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    def test_bump_go_latest_go_extra_without_tag_builds_skips_rpms(self, mock_konflux_db):
+        """Without --tag-builds, a GO_EXTRA match just skips RPM buildroot processing"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.25.14-4.el9"],
+            art_jira="ART-1234",
+            tag_builds=False,
+            bump_go_latest=True,
+        )
+
+        self.assertFalse(
+            pipeline._should_process_rpm_builds("openshift-4.21", {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"}, "1.25")
+        )
+
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    def test_bump_go_latest_rejects_downgrade(self, mock_konflux_db):
+        """--bump-go-latest must not lower the RPM buildroot version"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.23.9-1.el9"],
+            art_jira="ART-1234",
+            tag_builds=True,
+            bump_go_latest=True,
+        )
+
+        with self.assertRaisesRegex(ValueError, "cannot lower"):
+            pipeline._should_process_rpm_builds("openshift-4.21", {"GO_LATEST": "1.24"}, "1.23")
+
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    def test_bump_go_latest_new_major_still_permitted(self, mock_konflux_db):
+        """--bump-go-latest still permits a genuinely new RPM buildroot version"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.27.0-1.el9"],
+            art_jira="ART-1234",
+            tag_builds=True,
+            bump_go_latest=True,
+        )
+
+        self.assertTrue(
+            pipeline._should_process_rpm_builds("openshift-4.21", {"GO_LATEST": "1.26", "GO_EXTRA": "1.25"}, "1.27")
+        )
+
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    async def test_tag_build_refuses_unvalidated_buildroot(self, mock_konflux_db):
+        """tag_build must refuse to tag when no RPM buildroot has been validated this run"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.16",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.20.12-2.el8"],
+            art_jira="ART-1234",
+            tag_builds=True,
+        )
+        pipeline.koji_session = Mock()
+
+        with self.assertRaises(RuntimeError):
+            await pipeline.tag_build(8, "golang-1.20.12-2.el8")
+
+        pipeline.koji_session.tagBuild.assert_not_called()
+
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    async def test_tag_build_refuses_mismatched_major_minor(self, mock_konflux_db):
+        """tag_build must refuse to tag an NVR whose golang version differs from the validated buildroot"""
+        mock_runtime = Mock(
+            dry_run=False,
+            working_dir=Path("/tmp/working"),
+        )
+        mock_runtime.new_slack_client.return_value = Mock()
+
+        pipeline = UpdateGolangPipeline(
+            runtime=mock_runtime,
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=["golang-1.25.14-4.el9"],
+            art_jira="ART-1234",
+            tag_builds=True,
+        )
+        pipeline.koji_session = Mock()
+        pipeline._rpm_buildroot_major_minor = "1.24"
+
+        with self.assertRaises(RuntimeError):
+            await pipeline.tag_build(9, "golang-1.25.14-4.el9")
+
+        pipeline.koji_session.tagBuild.assert_not_called()
+
     @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
@@ -1111,6 +1256,43 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
                 self.assertEqual(
                     streams["rhel-9-golang-1.25"]["image"], new_builder if not error and tag_builds else extra_builder
                 )
+
+    @patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
+    @patch.dict(os.environ, {"BUILD_ID": ""})
+    async def test_run_421_go_extra_with_bump_go_latest_never_tags(self, mock_konflux_db, move_bugs, mock_kinit):
+        """Replay golang-builder #913: --bump-go-latest must never tag golang into a
+        y-stream RPM buildroot that is already using that version as GO_EXTRA."""
+        go_nvrs = ["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6"]
+        pipeline = UpdateGolangPipeline(
+            runtime=self._make_test_runtime(),
+            ocp_version="4.21",
+            cves=None,
+            force_update_tracker=False,
+            go_nvrs=go_nvrs,
+            art_jira="ART-25957",
+            tag_builds=True,
+            bump_go_latest=True,
+            build_system="konflux",
+            skip_pr=True,
+        )
+        versions = {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"}
+        group = {"vars": versions.copy()}
+        streams = {}
+        pipeline._get_upstream_ocp_build_data_repo = Mock(return_value=Mock())
+        pipeline._load_yaml_from_repo = Mock(side_effect=[{"assemblies": {"enabled": True}}, group, streams])
+        pipeline.process_build = AsyncMock(return_value=True)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value={})
+
+        with self.assertRaisesRegex(ValueError, r"1\.25 is GO_EXTRA on openshift-4\.21"):
+            await pipeline.run()
+
+        pipeline.process_build.assert_not_awaited()
+        pipeline._build_golang_plashets.assert_not_awaited()
+        self.assertIsNone(pipeline._rpm_buildroot_major_minor)
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     def test_brew_login_when_logged_out(self, mock_konflux_db):
@@ -1766,6 +1948,7 @@ repos:
         pipeline.koji_session.logged_in = True
         # Mock listTags to return empty list (no module tags for this test)
         pipeline.koji_session.listTags.return_value = []
+        pipeline._rpm_buildroot_major_minor = "1.20"
 
         await pipeline.tag_build(8, "golang-1.20.12-2.el8")
 
@@ -1795,6 +1978,7 @@ repos:
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = True
+        pipeline._rpm_buildroot_major_minor = "1.20"
 
         await pipeline.tag_build(9, "golang-1.20.12-2.el9")
 
@@ -1828,6 +2012,7 @@ repos:
             {"nvr": "go-toolset-1.20.12-1.module_el8"},
             {"nvr": "golang-1.20.12-2.el8"},
         ]
+        pipeline._rpm_buildroot_major_minor = "1.20"
 
         # Mock get_module_tag to return a module tag
         with patch.object(pipeline, 'get_module_tag', return_value='module-go-toolset-rhel8-123'):
