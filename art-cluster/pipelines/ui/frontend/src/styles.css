@@ -107,6 +107,7 @@ button { cursor: pointer; }
 .page-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; margin-bottom: 25px; }
 .page-heading h1 { margin: 5px 0 7px; color: var(--ui-text); font-size: 36.25px; font-weight: 700; letter-spacing: -.045em; line-height: 1.1; }
 .page-heading p { color: var(--ui-muted); margin: 0; font-size: 15px; }
+.page-heading .pipeline-summary { font-size: 17px; line-height: 1.5; overflow-wrap: anywhere; }
 .eyebrow { color: var(--ui-red); font-size: 12.5px; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; }
 .count { color: var(--ui-muted); font-size: 13.75px; white-space: nowrap; }
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; padding: 0 0 13px; border-bottom: 1px solid var(--ui-line); margin-bottom: 14px; }
@@ -414,6 +415,7 @@ button { cursor: pointer; }
   .page-heading { align-items: flex-start; }
   .count { display: none; }
   .detail-heading { display: block; }
+  .detail-heading > button { margin-top: 18px; }
   .detail-actions { margin-top: 18px; }
   .run-details-grid { grid-template-columns: 1fr; gap: 0; }
   .run-detail-column + .run-detail-column .run-detail-field:first-child { border-top: 1px solid var(--ui-line); padding-top: 13px; }
@@ -476,3 +478,17 @@ button { cursor: pointer; }
 .account-dialog .pf-v6-c-button { border-radius: 5px; font-size: 13.75px; }
 .account-dialog .pf-m-primary { background: var(--ui-link); color: var(--ui-surface); }
 .preferences-error, .account-dialog-error { color: var(--ui-red); overflow-wrap: anywhere; }
+
+/* Pipeline guidance is plain text from the current Tekton definition. */
+.pipeline-guidance { padding: 16px 0; border-bottom: 1px solid var(--ui-line); }
+.pipeline-guidance h2, .pipeline-guidance h3 { font-weight: 600; font-size: 18px; margin: 0 0 8px; }
+.pipeline-guidance p { margin: 0; line-height: 1.55; white-space: pre-line; overflow-wrap: anywhere; }
+.pipeline-guidance ul { margin: 0; padding-left: 23px; line-height: 1.6; }
+.pipeline-guidance-info { background: var(--ui-blue-bg); border: 1px solid var(--ui-line); border-left: 4px solid var(--ui-link); padding: 16px; margin: 16px 0; }
+.pipeline-parameter-group { border-top: 1px solid var(--ui-line); padding: 16px 0; }
+.pipeline-parameter-group summary { cursor: pointer; font-weight: 700; padding-bottom: 10px; }
+.pipeline-parameter-group h3 { font-size: 17px; margin: 0 0 14px; }
+.pipeline-scope { margin: 0; }
+.pipeline-scope > div { display: flex; gap: 20px; padding: 9px 0; border-bottom: 1px solid var(--ui-line); }
+.pipeline-scope dt { flex: 0 0 125px; font-weight: 600; }
+.pipeline-scope dd { margin: 0; overflow-wrap: anywhere; }

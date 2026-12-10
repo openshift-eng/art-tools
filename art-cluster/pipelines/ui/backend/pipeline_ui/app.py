@@ -23,6 +23,7 @@ from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_valida
 from . import build_health, build_history, loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
+from .documentation import pipeline_documentation
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
 from .health import health_order, health_run
 from .health_cache import HealthCache, encode_rows
@@ -1143,6 +1144,7 @@ async def pipeline_detail(request: Request, namespace: str, name: str):
         pipeline = await gateway.pipeline(namespace, name)
     return {
         **pipeline_summary(pipeline),
+        "documentation": pipeline_documentation(pipeline),
         "parameters": pipeline.get("spec", {}).get("params", []),
         "workspaces": pipeline.get("spec", {}).get("workspaces", []),
         "resourceVersion": pipeline["metadata"]["resourceVersion"],
