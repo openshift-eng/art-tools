@@ -1743,6 +1743,57 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         login_mock.assert_not_awaited()
         sleep_mock.assert_not_awaited()
 
+    async def test_sync_payloads_orders_public_before_private(self):
+        runtime = MagicMock(
+            build_system="konflux",
+            registry_config="/tmp/auth.json",
+            group_config=Model(dict(multi_arch=dict(enabled=False))),
+        )
+        gpcli = rgp_cli.GenPayloadCli(
+            runtime,
+            organization="openshift-release-dev",
+            repository="ocp-v5.0-art-dev",
+            private_repository="ocp-v5.0-art-dev-priv",
+            apply=True,
+        )
+        pub_entry = rgp_cli.PayloadEntry(issues=[], dest_pullspec="quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1")
+        priv_entry = rgp_cli.PayloadEntry(
+            issues=[], dest_pullspec="quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1"
+        )
+        gpcli.payload_entries_for_arch = {"x86_64": {"a": pub_entry}, "aarch64": {"a": pub_entry}}
+        gpcli.private_payload_entries_for_arch = {"x86_64": {"a": priv_entry}, "aarch64": {"a": priv_entry}}
+
+        call_order = []
+
+        async def fake_mirror(entries_for_arch, dest_repo, private=False, reuse_from_repo=None):
+            call_order.append((private, dest_repo, reuse_from_repo))
+            if not private:
+                return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"}
+            return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1": "src1"}
+
+        gpcli.mirror_payload_content = AsyncMock(side_effect=fake_mirror)
+        gpcli.generate_specific_payload_imagestreams = AsyncMock()
+
+        with (
+            patch("artcommonlib.exectools.cmd_assert_async", new_callable=AsyncMock),
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await gpcli.sync_payloads()
+
+        self.assertEqual(len(call_order), 2)
+        self.assertEqual(call_order[0], (False, "quay.io/openshift-release-dev/ocp-v5.0-art-dev", None))
+        self.assertEqual(
+            call_order[1],
+            (
+                True,
+                "quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv",
+                (
+                    "quay.io/openshift-release-dev/ocp-v5.0-art-dev",
+                    {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"},
+                ),
+            ),
+        )
+
     @patch("aiofiles.open")
     @patch("artcommonlib.exectools.cmd_assert_async")
     async def test_mirror_payload_content(self, exec_mock, open_mock):
@@ -1853,6 +1904,56 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 [
                     f"quay.io/redhat-user-workloads/art@sha256:{'b' * 64}={x86_dest}",
                     f"quay.io/redhat-user-workloads/art@sha256:{'c' * 64}={arm_dest}",
+                ]
+            ),
+        )
+
+    @patch("aiofiles.open")
+    @patch("artcommonlib.exectools.cmd_assert_async")
+    async def test_mirror_payload_content_reuses_public_repo_for_same_org_mount(self, exec_mock, open_mock):
+        """Non-embargoed private images mount from the public repo in the same org; embargoed ones keep original source."""
+        gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=MagicMock(build_system='konflux'))
+        pub_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        priv_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv"
+        pub_hex = "1" * 64
+        emb_hex = "2" * 64
+        pub_src = f"quay.io/redhat-user-workloads/art@sha256:{pub_hex}"
+        emb_src = f"quay.io/redhat-user-workloads/art@sha256:{emb_hex}"
+
+        priv_entries = {
+            "x86_64": {
+                "public_comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f"{priv_repo}:sha256-{pub_hex}",
+                    image_inspector=Mock(get_pullspec=lambda: pub_src),
+                ),
+                "embargoed_comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f"{priv_repo}:sha256-{emb_hex}",
+                    image_inspector=Mock(get_pullspec=lambda: emb_src),
+                ),
+            }
+        }
+
+        buffer = io.StringIO()
+        open_mock.return_value.__aenter__.return_value.write = AsyncMock(side_effect=lambda s: buffer.write(s))
+        exec_mock.return_value = None
+
+        public_dest_to_src = {f"{pub_repo}:sha256-{pub_hex}": pub_src}
+        await gpcli.mirror_payload_content(
+            priv_entries,
+            priv_repo,
+            private=True,
+            reuse_from_repo=(pub_repo, public_dest_to_src),
+        )
+
+        lines = sorted(buffer.getvalue().splitlines())
+        self.assertEqual(
+            lines,
+            sorted(
+                [
+                    f"{pub_repo}@sha256:{pub_hex}={priv_repo}:sha256-{pub_hex}",
+                    f"{emb_src}={priv_repo}:sha256-{emb_hex}",
                 ]
             ),
         )
