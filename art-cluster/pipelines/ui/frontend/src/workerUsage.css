@@ -1,0 +1,50 @@
+.worker-usage { margin: 17px 0; border: 1px solid var(--ui-line); border-radius: 5px; background: var(--ui-surface); font-size: 12px; }
+.wu-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 9px 18px; padding: 16px; background: var(--ui-subtle); list-style: none; }
+.wu-heading::-webkit-details-marker { display: none; }
+.wu-chevron { width: 16px; height: 16px; flex-shrink: 0; color: var(--ui-muted); transform: rotate(-90deg); }
+.worker-usage[open] > .wu-heading .wu-chevron { transform: rotate(0deg); }
+.wu-heading-title { flex: 1; min-width: 190px; }
+.wu-heading-counts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 15px; color: var(--ui-muted); font-size: 11px; }
+.wu-heading-counts b { color: var(--ui-text); font-size: 14px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.wu-content { border-top: 1px solid var(--ui-line); }
+.wu-heading h2 { margin: 0; font-size: 14px; font-weight: 550; }
+.wu-heading p { margin: 4px 0 0; color: var(--ui-muted); font-size: 11px; }
+.wu-waiting { color: var(--ui-warning-text); font-size: 11px; }
+.wu-waiting b { font-size: 16px; font-weight: 550; margin-right: 4px; }
+.wu-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wu-tile { min-width: 0; padding: 16px; border-bottom: 1px solid var(--ui-line); }
+.wu-tile:nth-child(odd) { border-right: 1px solid var(--ui-line); }
+.wu-tile h3 { margin: 0 0 10px; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 9px; font-size: 12px; font-weight: 550; }
+.wu-tile h3 small { color: var(--ui-muted); font-size: 11px; font-weight: 400; }
+.wu-used { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px; font-variant-numeric: tabular-nums; }
+.wu-used strong { font-size: 28px; font-weight: 550; letter-spacing: -.025em; }
+.wu-used > span { font-size: 12px; color: var(--ui-muted); }
+.wu-used > small { margin-left: auto; font-size: 11px; color: var(--ui-muted); }
+.wu-tile > p { color: var(--ui-muted); font-size: 11px; margin: 1px 0 12px; }
+.wu-track { height: 6px; width: 100%; overflow: hidden; background: var(--ui-control); opacity: .85; }
+.wu-track > span { height: 100%; display: block; background: var(--ui-link); }
+.wu-pool { font-size: 11px; overflow-wrap: anywhere; }
+.wu-tile > .wu-pool { display: block; color: var(--ui-muted); margin-top: 9px; }
+.wu-tile-footer { font-size: 11px; color: var(--ui-body); padding-top: 8px; }
+.wu-actions { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 14px; color: var(--ui-muted); font-size: 11px; }
+.wu-actions button { display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: var(--ui-link); font: inherit; }
+.wu-overview { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 22px; padding: 14px 16px; color: var(--ui-muted); font-size: 11px; }
+.wu-overview b { font-size: 23px; font-weight: 550; color: var(--ui-text); }
+.wu-table-scroll { overflow-x: auto; }
+.wu-table { width: 100%; min-width: 660px; border-collapse: collapse; font-size: 11px; }
+.wu-table th { text-align: left; font-weight: 500; color: var(--ui-muted); background: var(--ui-subtle); white-space: nowrap; padding: 10px 8px; border-block: 1px solid var(--ui-line); }
+.wu-table td { padding: 10px 8px; border-bottom: 1px solid var(--ui-line); }
+.wu-table tbody tr:last-child td { border-bottom: 0; }
+.wu-table .wu-pool { min-width: 170px; max-width: 240px; }
+.wu-table small { display: block; color: var(--ui-muted); margin-top: 4px; font-size: 11px; }
+.wu-number { text-align: right; font-variant-numeric: tabular-nums; }
+.wu-share { min-width: 90px; font-variant-numeric: tabular-nums; }
+.wu-share .wu-track { height: 4px; margin-top: 6px; }
+.wu-table-note { padding: 0 16px; color: var(--ui-muted); font-size: 11px; }
+.wu-content > footer { padding: 13px 16px; border-top: 1px solid var(--ui-line); color: var(--ui-muted); font-size: 11px; }
+.wu-content > footer p { margin: 0; }
+.wu-content > footer p + p { margin-top: 6px; }
+.wu-empty { padding: 24px 16px; color: var(--ui-muted); font-size: 12px; }
+.wu-warning { padding: 12px 16px; background: var(--ui-warning-bg); color: var(--ui-warning-text); font-size: 12px; }
+@media (max-width: 600px) { .wu-tile { padding: 12px; } .wu-tile h3 { min-height: 37px; } }
+@media (pointer: coarse) { .wu-actions button { min-height: 44px; } }

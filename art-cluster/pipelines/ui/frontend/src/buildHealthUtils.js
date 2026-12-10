@@ -42,7 +42,7 @@ export function duration(seconds) {
 }
 export function count(value) { return new Intl.NumberFormat().format(value || 0); }
 export function stamp(value, options = {}) {
-  return value ? new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC', ...options }) : '—';
+  return value ? new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', ...options }) : '—';
 }
 export function bucketRange(row, data) {
   const start = Math.max(Date.parse(row.time), Date.parse(data.after));

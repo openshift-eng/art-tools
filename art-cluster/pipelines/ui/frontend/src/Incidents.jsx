@@ -1,6 +1,7 @@
 import React, { useId, useState } from 'react';
 import { Alert, Button, Label, Title } from '@patternfly/react-core';
 import { incidentActivityTime, linkifyText, sortIncidentsNewestFirst } from './incidentUtils';
+import TimeDisplay from './TimeDisplay';
 
 const statusLabels = {
   investigating: 'Investigating',
@@ -22,10 +23,7 @@ export function buildIncidentPayload(form, isUpdate) {
 
 function formatDate(value) {
   if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(undefined, {
-    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
-  });
+  return <TimeDisplay value={value} />;
 }
 
 function formatDuration({ started, resolvedAt }) {
@@ -61,11 +59,7 @@ function IncidentRow({ incident, expanded, onToggle, canManage, onEdit, onClose,
 
   return <li className={`incident-row severity-${incident.severity}`}>
     <div className="incident-date">
-      {activity ? <time dateTime={timestamp}>
-        <strong>{activity.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</strong>
-        <span>{activity.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}</span>
-        <span>{activity.getFullYear()}</span>
-      </time> : 'Date unavailable'}
+      {activity ? <TimeDisplay value={timestamp} /> : 'Date unavailable'}
     </div>
     <div className={`incident-entry${expanded ? ' is-expanded' : ''}`}>
       <button type="button" className="incident-summary" aria-expanded={expanded} aria-controls={detailsId} onClick={onToggle}>
@@ -85,14 +79,14 @@ function IncidentRow({ incident, expanded, onToggle, canManage, onEdit, onClose,
           <a key={`${link.label}-${link.url}`} href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>
         )}</div>}
         <div className="incident-meta">
-          {started && <span>Started <time dateTime={incident.started}>{started}</time></span>}
-          {updated && <span>Last updated <time dateTime={incident.updated}>{updated}</time></span>}
-          {resolved && <span>Closed <time dateTime={incident.resolvedAt}>{resolved}</time></span>}
-          {deleted && <span>Deleted <time dateTime={incident.deletedAt}>{deleted}</time></span>}
+          {started && <span>Started {started}</span>}
+          {updated && <span>Last updated {updated}</span>}
+          {resolved && <span>Closed {resolved}</span>}
+          {deleted && <span>Deleted {deleted}</span>}
         </div>
         {history.length > 0 && <ol className="incident-history" role="list" aria-label="Incident updates">
           {history.map((entry, index) => <li key={`${entry.timestamp}-${index}`}>
-            <time dateTime={entry.timestamp || undefined}>{formatDate(entry.timestamp) || 'Time unavailable'}</time>
+            <span>{formatDate(entry.timestamp) || 'Time unavailable'}</span>
             <div className="incident-history-note">
               <strong><LinkedText value={entry.note} /></strong>
               {entry.details && <p><LinkedText value={entry.details} /></p>}

@@ -143,8 +143,8 @@ test('custom ranges remain visible and preserve UTC bounds in shared searches', 
   assert.equal(params.get('after'), '2026-12-06T00:00:00Z');
   assert.equal(params.get('before'), '2026-12-07T00:00:00Z');
   const html = renderToStaticMarkup(createElement(component, { namespace: 'art-acm-tenant', view: { historySearch: search }, request: () => {} }));
-  assert.match(html, /From \(UTC\)/);
-  assert.match(html, /To \(UTC\)/);
+  assert.match(html, /From \(Local\)/);
+  assert.match(html, /To \(Local\)/);
   assert.match(html, /datetime-local/);
 });
 

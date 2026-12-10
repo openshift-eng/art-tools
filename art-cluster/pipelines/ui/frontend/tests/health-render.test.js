@@ -125,7 +125,8 @@ test('failed Images leaves successful Bundle and FBC recovery results in the exp
   const html = renderRow(chain);
   const [summary, details] = html.split('</tr>');
   assert.match(summary, /E2E failed/);
-  assert.ok(summary.includes('Failure at ' + new Date(completed).toLocaleString()));
+  assert.match(summary, /Failure at /);
+  assert.ok(summary.includes(`dateTime="${completed}"`));
   assert.match(summary, /health-failed[^>]*>.*?Images<\/a>/);
   assert.match(summary, /class="health-rail-node">[^]*?Bundle[^]*?class="health-rail-node">[^]*?FBC/);
   assert.equal((summary.match(/health-rail-node health-succeeded/g) || []).length, 1);
@@ -165,7 +166,9 @@ test('the E2E result labels an outcome timestamp and handles missing completion 
   const failedAt = '2026-12-07T00:16:43Z';
   const item = { health: 'Failed', lastCompletedChain: { status: 'Failed', completed: failedAt } };
   const html = renderToStaticMarkup(createElement(E2EResult, { item }));
-  assert.ok(html.includes('Failure at ' + new Date(failedAt).toLocaleString()));
+  assert.match(html, /Failure at /);
+  assert.ok(html.includes(`dateTime="${failedAt}"`));
+  assert.match(html, /global-relative-time/);
   item.lastCompletedChain.completed = null;
   assert.match(renderToStaticMarkup(createElement(E2EResult, { item })), /Result time unavailable/);
 });

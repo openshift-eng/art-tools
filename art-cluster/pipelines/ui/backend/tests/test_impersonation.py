@@ -134,6 +134,33 @@ class ImpersonationTests(unittest.IsolatedAsyncioTestCase):
             response = await self.client.get(path)
             self.assertEqual(response.status_code, 403, path)
 
+    async def test_shared_and_detail_routes_reject_malformed_original_identity_without_delegating(self):
+        self.client.cookies.set(api.IMPERSONATION_COOKIE, GROUP)
+        paths = (f"/api/konflux-activity?namespace={NAMESPACE}", f"/api/konflux-load?access_namespace={NAMESPACE}")
+        for identity in (None, [], {"groups": None}, {"groups": "not-art-members"}, {"groups": ["art-members", None]}):
+            self.original.kube_json.return_value = identity
+            for path in paths:
+                with self.subTest(identity=identity, path=path):
+                    self.gateway.reset_mock()
+                    response = await self.client.get(path)
+                    self.assertEqual(response.status_code, 502)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.assertEqual(response.json()["detail"], "Original user membership could not be verified")
+                    self.gateway.assert_called_once_with("viewer-token")
+        for error, expected in (
+            (ValueError("sensitive upstream content"), 502),
+            (cluster.UpstreamError(401, "Expired"), 401),
+        ):
+            self.original.kube_json.side_effect = error
+            for path in paths:
+                with self.subTest(error=type(error).__name__, path=path):
+                    self.gateway.reset_mock()
+                    response = await self.client.get(path)
+                    self.assertEqual(response.status_code, expected)
+                    self.assertNotIn("sensitive upstream content", response.text)
+                    self.assertEqual(response.headers["cache-control"], "no-store")
+                    self.gateway.assert_called_once_with("viewer-token")
+
     async def test_invalid_cookie_cannot_select_an_unconfigured_group(self):
         self.client.cookies.set(api.IMPERSONATION_COOKIE, "system:masters")
         response = await self.client.get("/api/namespaces")

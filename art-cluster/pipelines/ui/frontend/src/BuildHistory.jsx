@@ -3,47 +3,14 @@ import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
 import { viewHref } from './navigation';
 import { downloadJson, matchesBuild, outcomeName, safeUrl, stageResults } from './buildHistoryUtils';
 import HistoryFilters from './HistoryFilters';
+import TimeDisplay, { useTimePreferences } from './TimeDisplay';
+export { formatTime, formatRelativeTime } from './timeUtils';
 import './buildHistory.css';
 
 const columns = [['name', 'Name'], ['outcome', 'Outcome'], ['type', 'Type'], ['nvr', 'NVR'], ['source_repo', 'Source'], ['assembly', 'Assembly'], ['group', 'Group'], ['start_time', 'Time'], ['stages', 'Pipelines'], ['links', 'Links']];
 const color = (value) => ({ Success: 'green', Failure: 'red', Cancelled: 'orange', Pending: 'blue' }[outcomeName(value)] || 'grey');
 const dateInput = (date) => date.toISOString().slice(0, 16);
-export function formatTime(value, displayTimezone = 'local') {
-  if (!value) return '—';
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return '—';
-  const zone = displayTimezone === 'UTC' ? { timeZone: 'UTC' } : {};
-  const day = date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', ...zone });
-  const time = date.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', ...zone });
-  return `${day} · ${time}`;
-}
-
-export function formatRelativeTime(value, now = Date.now()) {
-  if (!value) return '';
-  const seconds = (new Date(value).getTime() - Number(now)) / 1000;
-  if (!Number.isFinite(seconds)) return '';
-  if (Math.abs(seconds) < 60) return 'just now';
-  for (const [unit, size] of [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]]) {
-    if (Math.abs(seconds) >= size) return new Intl.RelativeTimeFormat(undefined, { numeric: 'always' }).format(Math.trunc(seconds / size), unit);
-  }
-  return '';
-}
-
-export function BuildTime({ value, displayTimezone = 'local', now }) {
-  const date = new Date(value);
-  const valid = value && Number.isFinite(date.getTime());
-  const relative = formatRelativeTime(value, now);
-  return <time dateTime={valid ? value : undefined} title={valid ? date.toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'long', ...(displayTimezone === 'UTC' ? { timeZone: 'UTC' } : {}) }) : undefined}>
-    {formatTime(value, displayTimezone)}{relative && <small className="muted history-relative-time">({relative})</small>}
-  </time>;
-}
-
-function TimezoneSwitch({ value, onChange }) {
-  return <div className="history-timezone" role="group" aria-label="Display time zone">
-    <button type="button" aria-pressed={value === 'local'} title="Show browser-local time" onClick={() => onChange('local')}>Local</button>
-    <button type="button" aria-pressed={value === 'UTC'} title="Show UTC time" onClick={() => onChange('UTC')}>UTC</button>
-  </div>;
-}
+export const BuildTime = TimeDisplay;
 
 export function defaults(search = '', isArtMember = false) {
   const params = new URLSearchParams(search);
@@ -119,10 +86,10 @@ function PackageList({ title, items = [] }) {
 
 function DetailField({ label, value }) {
   if (value === null || value === undefined || value === '') return null;
-  return <div><dt>{label}</dt><dd>{typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd></div>;
+  return <div><dt>{label}</dt><dd>{React.isValidElement(value) ? value : typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd></div>;
 }
 
-export function BuildRecord({ build, displayTimezone = 'local' }) {
+export function BuildRecord({ build, displayTimezone }) {
   return <>
     <div className="page-heading history-build-heading"><div className="history-build-identity"><div className="eyebrow">{build.group} / {build.type}</div><Title headingLevel="h1" size="2xl">{build.name}</Title><p className="history-detail-nvr" title={build.nvr}>{build.nvr}</p></div>
       <div className="history-actions"><Label color={color(build.outcome)}>{build.outcome}</Label><Button variant="secondary" className="history-download" onClick={() => downloadJson(build, `${build.record_id}.json`)}>Download JSON</Button></div>
@@ -130,7 +97,7 @@ export function BuildRecord({ build, displayTimezone = 'local' }) {
     <section className="panel"><h2>Build details</h2><dl className="history-details">{[
       ['Group', build.group], ['Assembly', build.assembly],
       ['Engine', build.engine], ['Hermetic', build.hermetic], ['Version', build.version], ['Release', build.release],
-      ['Started', formatTime(build.start_time, displayTimezone)], ['Completed', formatTime(build.end_time, displayTimezone)],
+      ['Started', <TimeDisplay value={build.start_time} displayTimezone={displayTimezone} />], ['Completed', <TimeDisplay value={build.end_time} displayTimezone={displayTimezone} />],
       ['Image pullspec', build.image_pullspec], ['Image tag', build.image_tag], ['Source commit', build.commitish],
     ].map(([label, value]) => <DetailField key={label} label={label} value={value} />)}</dl>
       <div className="history-actions"><ExternalLink href={build.source_repo}>Source repository</ExternalLink><ExternalLink href={build.art_job_url}>ART job</ExternalLink><BuildStages build={build} /></div>
@@ -141,7 +108,7 @@ export function BuildRecord({ build, displayTimezone = 'local' }) {
   </>;
 }
 
-function BuildDetail({ namespace, view, request, displayTimezone, onTimezoneChange }) {
+function BuildDetail({ namespace, view, request, displayTimezone }) {
   const [build, setBuild] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -152,7 +119,7 @@ function BuildDetail({ namespace, view, request, displayTimezone, onTimezoneChan
     return () => controller.abort();
   }, [namespace, view.recordId, view.buildType, request]);
   return <>
-    <div className="history-detail-toolbar"><Button variant="link" component="a" className="back" href={viewHref({ kind: 'build-history', filterNamespace: namespace, historySearch: view.historySearch })}>← BuildHistory</Button><TimezoneSwitch value={displayTimezone} onChange={onTimezoneChange} /></div>
+    <div className="history-detail-toolbar"><Button variant="link" component="a" className="back" href={viewHref({ kind: 'build-history', filterNamespace: namespace, historySearch: view.historySearch })}>← BuildHistory</Button></div>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {!error && !build && <div className="loading"><Spinner aria-label="Loading build" /></div>}
     {build && <BuildRecord build={build} displayTimezone={displayTimezone} />}
@@ -160,17 +127,7 @@ function BuildDetail({ namespace, view, request, displayTimezone, onTimezoneChan
 }
 
 export default function BuildHistory({ namespace, view, request, isArtMember = false }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 60000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const [displayTimezone, setDisplayTimezone] = useState(() => {
-    try { return window.localStorage.getItem('art-build-history-timezone') === 'UTC' ? 'UTC' : 'local'; } catch { return 'local'; }
-  });
-  useEffect(() => {
-    try { window.localStorage.setItem('art-build-history-timezone', displayTimezone); } catch { /* Browser storage may be unavailable. */ }
-  }, [displayTimezone]);
+  const { now, displayTimezone } = useTimePreferences();
   const [form, setForm] = useState(() => defaults(view.historySearch, isArtMember));
   const [groups, setGroups] = useState([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
@@ -233,7 +190,7 @@ export default function BuildHistory({ namespace, view, request, isArtMember = f
     if (view.historySearch === historySearch) { refresh.current += 1; setRevision(refresh.current); }
     else window.location.hash = viewHref({ kind: 'build-history', filterNamespace: namespace, historySearch });
   };
-  if (view.recordId) return <BuildDetail namespace={namespace} view={view} request={request} displayTimezone={displayTimezone} onTimezoneChange={setDisplayTimezone} />;
+  if (view.recordId) return <BuildDetail namespace={namespace} view={view} request={request} displayTimezone={displayTimezone} />;
   return <>
     <div className="page-heading"><div><div className="eyebrow">{namespace || 'All accessible tenants'}</div><Title headingLevel="h1" size="2xl">BuildHistory</Title><p>Search builds, trace sources, and inspect pipeline results {namespace ? 'for this product' : 'across your accessible tenants'}.</p></div><span className="count">{rows.length} results{localFilter && ` / ${result?.items.length || 0} fetched`}</span></div>
     <p className="history-availability" role="note">For builds before Dec 7, 2026, use <ExternalLink href="https://art-build-history-art-build-history.apps.artc2023.pc3z.p1.openshiftapps.com/">ART Build History</ExternalLink>.</p>
@@ -253,7 +210,7 @@ export default function BuildHistory({ namespace, view, request, isArtMember = f
         {result?.truncated && <Alert variant="warning" isInline className="notice" title={`Showing the newest ${result.limit} builds. Narrow your filters to see more specific results.`} />}
         {localFilter && <Alert variant="info" isInline className="notice" title="Filtering fetched results only. Fetch builds to search outside this snapshot." />}
         {loading ? <div className="loading"><Spinner aria-label="Fetching build records" /></div> : !result ? <div className="empty"><h2>Explore your build history</h2><p>{groupsLoading ? 'Loading product groups…' : groupError ? 'Enabled groups could not be loaded. Reload to retry.' : !groups.length ? 'No build groups are configured for this tenant.' : 'Choose filters and select Fetch builds to search this product’s build history.'}</p></div> : !rows.length ? <div className="empty">No matching builds. Adjust your filters or date range.</div> : <>
-          <div className="table-wrap history-table-scroll" role="region" aria-label="Scrollable build history" tabIndex={0}><table className="data-table history-table"><thead><tr>{columns.filter(([key]) => visible.includes(key)).map(([key, label]) => <th key={key} title={key === 'start_time' ? displayTimezone === 'UTC' ? 'Times are shown in UTC.' : "Times are shown in your browser's local timezone." : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>{['stages', 'links'].includes(key) ? label : <div className={key === 'start_time' ? 'history-time-header' : undefined}><button onClick={() => { setSort({ key, descending: sort.key === key ? !sort.descending : false }); setPage(0); }}>{label}{sort.key === key && (sort.descending ? ' ↓' : ' ↑')}</button>{key === 'start_time' && <TimezoneSwitch value={displayTimezone} onChange={setDisplayTimezone} />}</div>}</th>)}</tr></thead><tbody>{rows.slice(page * 50, (page + 1) * 50).map((build) => {
+          <div className="table-wrap history-table-scroll" role="region" aria-label="Scrollable build history" tabIndex={0}><table className="data-table history-table"><thead><tr>{columns.filter(([key]) => visible.includes(key)).map(([key, label]) => <th key={key} title={key === 'start_time' ? displayTimezone === 'UTC' ? 'Times are shown in UTC.' : "Times are shown in your browser's local timezone." : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>{['stages', 'links'].includes(key) ? label : <div className={key === 'start_time' ? 'history-time-header' : undefined}><button onClick={() => { setSort({ key, descending: sort.key === key ? !sort.descending : false }); setPage(0); }}>{label}{sort.key === key && (sort.descending ? ' ↓' : ' ↑')}</button></div>}</th>)}</tr></thead><tbody>{rows.slice(page * 50, (page + 1) * 50).map((build) => {
             const detailView = { kind: 'build-history', filterNamespace: namespace, historySearch: view.historySearch, recordId: build.record_id, buildType: build.type };
             const href = viewHref(detailView);
             const cells = {

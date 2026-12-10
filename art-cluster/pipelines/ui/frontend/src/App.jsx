@@ -4,7 +4,8 @@ import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
 import { DocumentationText, PipelineDocumentation, BeforeStarting, AfterStarting, ParameterFields } from './PipelineDocumentation';
 import BuildHistory from './BuildHistory';
-import BuildHealth from './BuildHealth';
+import BuildHealthWorkspace from './BuildHealthWorkspace';
+import TimeDisplay, { useTimePreferences } from './TimeDisplay';
 import NavigationGroups from './NavDropdown';
 import { PreferencesDialog } from './UserPreferences';
 import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
@@ -38,7 +39,7 @@ function DetailTabs({ view, tabs, labels, activeTab, onSelect, ariaLabel }) {
 }
 
 function formatDate(value) {
-  return value ? new Date(value).toLocaleString() : '—';
+  return <TimeDisplay value={value} />;
 }
 
 function formatDuration(started, completed, now) {
@@ -242,7 +243,7 @@ function App() {
 
   const selectTenant = (tenant) => {
     const current = parseHash();
-    const next = { ...(['build-history', 'build-health'].includes(current.kind) && namespace !== tenant ? { kind: current.kind } : current), filterNamespace: tenant };
+    const next = { ...(['build-history', 'build-health'].includes(current.kind) && namespace !== tenant ? { kind: current.kind, ...(current.kind === 'build-health' ? { healthView: current.healthView } : {}) } : current), filterNamespace: tenant };
     window.history.replaceState(null, '', viewHref(next));
     setView(next);
   };
@@ -254,7 +255,7 @@ function App() {
         <span className="brand-mark">ART</span><span>Pipelines</span><span className="beta-badge">Beta</span>
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
-        <NavigationGroups kind={view.kind} namespace={namespace} />
+        <NavigationGroups kind={view.kind === 'konflux-activity' ? 'build-health' : view.kind} namespace={namespace} />
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
@@ -267,11 +268,12 @@ function App() {
       </div>
     </header>
     <ImpersonationBanner session={session} request={request} />
-    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant) => {
+    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant, { tenantChanged, partial = false }) => {
       setDefaultTenant(tenant);
-      selectTenant(tenant);
+      if (partial) return;
+      if (tenantChanged) selectTenant(tenant);
       setPreferencesOpen(false);
-      setPreferenceNotice({ message: 'Preferences saved. Your default tenant is now applied.', autoDismiss: true });
+      setPreferenceNotice({ message: 'Preferences saved.', autoDismiss: true });
     }} />}
     <main className="content">
       {authenticationError ? (
@@ -285,7 +287,7 @@ function App() {
         {view.kind === 'runs' && <Runs namespace={namespace} />}
         {view.kind === 'cronjobs' && <CronJobs namespace={namespace} request={request} formatDate={formatDate} />}
         {view.kind === 'cronjob' && <CronJobDetail view={view} request={request} formatDate={formatDate} Status={Status} />}
-        {view.kind === 'build-health' && <BuildHealth key={namespace} namespace={namespace} request={request} view={view} />}
+        {['build-health', 'konflux-activity'].includes(view.kind) && <BuildHealthWorkspace namespace={namespace} namespaces={namespaces} request={request} view={view} onSelectTenant={selectTenant} isArtMember={session?.isArtMember === true && !session?.impersonatingGroup} />}
         {view.kind === 'build-history' && <BuildHistory key={`${namespace}:${session?.isArtMember === true}`} namespace={namespace} view={view} request={request} isArtMember={session?.isArtMember === true} />}
         {view.kind === 'health' && <PipelineHealth namespace={namespace} request={request} />}
         {view.kind === 'release-status' && (showReleaseStatus ? <ReleaseStatus namespace={namespace} request={request} /> : <div className="empty">{releaseCapability?.namespace !== namespace ? 'Checking release pipeline availability…' : releaseCapability.error || 'ReleaseStatus is available for tenants with a release-from-fbc pipeline.'}</div>)}
@@ -362,6 +364,7 @@ function Pipelines({ namespace }) {
 }
 
 function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = namespace }) {
+  const { displayTimezone } = useTimePreferences();
   const [items, setItems] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -384,25 +387,29 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
     if (pipeline) params.set('pipeline', pipeline);
     if (submitted.search) params.set('q', submitted.search);
     if (submitted.status) params.set('status', submitted.status);
-    if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00`).toISOString());
-    if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59`).toISOString());
+    if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+    if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+    const controller = new AbortController();
     setLoading(true);
-    request(`/api/runs?${params}`)
-      .then((data) => { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); })
-      .catch((cause) => setError(cause.message)).finally(() => setLoading(false));
+    request(`/api/runs?${params}`, { signal: controller.signal })
+      .then((data) => { if (!controller.signal.aborted) { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); } })
+      .catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [namespace, pipeline, page, submitted]);
   const searchRuns = (event) => {
-    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until });
+    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until, timezone: displayTimezone });
   };
   return <>
     {embedded ? <div className="embedded-runs-heading"><h2>PipelineRuns</h2><span className="count">{total} runs</span></div> : <div className="page-heading"><div><div className="eyebrow">EXECUTION HISTORY</div><Title headingLevel="h1" size="2xl">PipelineRuns</Title><p>Find runs, inspect logs, or rebuild with new values.</p></div><span className="count">{total} runs</span></div>}
     <form className="toolbar run-filters" onSubmit={searchRuns}>
       <input className="search-input" placeholder={pipeline ? 'Search run names' : 'Pipeline or run name'} value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search runs" />
       <select value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Status"><option value="">All statuses</option>{['Succeeded', 'Warning', 'Failed', 'Running', 'Cancelled', 'PipelineRunTimeout'].map((item) => <option key={item}>{item}</option>)}</select>
-      <input type="date" value={since} onChange={(event) => setSince(event.target.value)} aria-label="From date" />
-      <input type="date" value={until} onChange={(event) => setUntil(event.target.value)} aria-label="To date" />
+      <input type="date" value={since} onChange={(event) => setSince(event.target.value)} aria-label={`From date (${displayTimezone === 'UTC' ? 'UTC' : 'Local'})`} />
+      <input type="date" value={until} onChange={(event) => setUntil(event.target.value)} aria-label={`To date (${displayTimezone === 'UTC' ? 'UTC' : 'Local'})`} />
       <Button type="submit" variant="primary">Search</Button>
     </form>
+    {(submitted.since || submitted.until) && <p className="field-hint">Applied date filter: {submitted.timezone === 'UTC' ? 'UTC' : 'Local'}{submitted.timezone !== displayTimezone ? ' · Search again to apply the current time preference.' : ''}</p>}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${warnings.map((item) => item.namespace).join(', ')})`} className="notice" />}
     {loading ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>

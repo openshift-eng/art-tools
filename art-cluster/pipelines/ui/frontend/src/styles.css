@@ -492,3 +492,14 @@ button { cursor: pointer; }
 .pipeline-scope > div { display: flex; gap: 20px; padding: 9px 0; border-bottom: 1px solid var(--ui-line); }
 .pipeline-scope dt { flex: 0 0 125px; font-weight: 600; }
 .pipeline-scope dd { margin: 0; overflow-wrap: anywhere; }
+
+.global-timezone { display: inline-flex; flex-shrink: 0; align-items: center; padding: 2px; border: 1px solid #52616b; border-radius: 5px; background: #26343e; }
+.global-timezone button { background: transparent; color: #bac6ce; border: 0; border-radius: 3px; font: inherit; font-size: 12px; padding: 7px 9px; }
+.global-timezone button[aria-pressed='true'] { background: #465b6b; color: #fff; }
+.global-timezone button:focus-visible { outline: 2px solid #91c9ff; outline-offset: 2px; }
+.global-timestamp { display: inline-flex; flex-direction: column; vertical-align: middle; max-width: 100%; font-variant-numeric: tabular-nums; }
+.global-timezone-label { color: var(--ui-muted); font-size: 11px; }
+.global-timestamp .global-relative-time { display: block; margin-top: 2px; font-size: 11px; color: var(--ui-muted); font-weight: 400; }
+.ka-sort { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ui-muted); }
+.ka-sort select { font: inherit; color: var(--ui-text); background: var(--ui-surface); border: 1px solid var(--ui-control); border-radius: 4px; padding: 6px 8px; }
+@media (max-width: 700px) { .topbar-right { flex-wrap: wrap; justify-content: flex-end; gap: 8px; } }

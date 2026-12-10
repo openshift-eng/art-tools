@@ -20,7 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import build_health, build_history, loki
+from . import build_health, build_history, konflux_activity, loki
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .documentation import pipeline_documentation
@@ -246,7 +246,10 @@ def impersonation_groups() -> tuple[str, ...]:
 
 
 def check_impersonation(user: dict, group: str):
-    if "art-members" not in user.get("groups", []):
+    groups = user.get("groups", []) if isinstance(user, dict) else None
+    if not isinstance(groups, list) or not all(isinstance(item, str) for item in groups):
+        raise UpstreamError(502, "Original user membership could not be verified")
+    if "art-members" not in groups:
         raise HTTPException(status_code=403, detail="Only ART members can impersonate tenant groups")
     if group not in impersonation_groups():
         raise HTTPException(status_code=403, detail="This tenant group is not available for impersonation")
@@ -262,7 +265,10 @@ async def request_gateway(request: Request):
         return
     # Always verify the original OAuth identity, never forwarded user/group headers.
     async with Gateway(token) as identity_gateway:
-        user = await identity_gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+        try:
+            user = await identity_gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+        except ValueError:
+            raise UpstreamError(502, "Original user identity could not be verified") from None
     check_impersonation(user, group)
     try:
         delegate_token = Path(os.environ["IMPERSONATION_TOKEN_FILE"]).read_text().strip()
@@ -1015,6 +1021,83 @@ async def build_health_statistics(
     response.headers["Cache-Control"] = "no-store"
     groups = await history_groups(request, filters.namespace)
     return await build_health.statistics(filters, groups)
+
+
+@app.get("/api/konflux-activity")
+async def konflux_activity_snapshot(
+    request: Request,
+    response: Response,
+    namespace: str | None = None,
+    worker_usage: bool = False,
+    worker_namespace: str | None = None,
+):
+    response.headers["Cache-Control"] = "no-store"
+    names = selected_namespaces(namespace)
+    worker_scope = worker_namespace or namespace or None
+    if worker_scope:
+        selected_namespaces(worker_scope)
+    if worker_namespace and (not worker_usage or (namespace and namespace != worker_namespace)):
+        raise HTTPException(
+            status_code=400, detail="Worker usage must match the selected tenant", headers={"Cache-Control": "no-store"}
+        )
+    if worker_usage and not worker_scope and request.cookies.get(IMPERSONATION_COOKIE):
+        raise HTTPException(
+            status_code=403,
+            detail="Shared ART worker usage is available only to ART members",
+            headers={"Cache-Control": "no-store"},
+        )
+    deadline = asyncio.get_running_loop().time() + konflux_activity.SNAPSHOT_TIMEOUT
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with request_gateway(request) as gateway:
+                options = {"deadline": deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE}
+                if worker_usage:
+                    if not worker_scope:
+                        try:
+                            user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+                        except ValueError:
+                            raise UpstreamError(502, "ART membership could not be verified") from None
+                        groups = user.get("groups") if isinstance(user, dict) else None
+                        if not isinstance(groups, list) or not all(isinstance(group, str) for group in groups):
+                            raise UpstreamError(502, "ART membership could not be verified")
+                        if "art-members" not in groups:
+                            raise HTTPException(
+                                status_code=403,
+                                detail="Shared ART worker usage is available only to ART members",
+                                headers={"Cache-Control": "no-store"},
+                            )
+                    options.update(include_worker_usage=True, worker_namespace=worker_scope)
+                try:
+                    return await konflux_activity.snapshot(gateway, names, **options)
+                except UpstreamError as error:
+                    if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
+                        raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
+                    raise
+    except TimeoutError:
+        raise UpstreamError(503, "Live build snapshot exceeded its request deadline") from None
+
+
+@app.get("/api/konflux-load")
+async def konflux_shared_load(request: Request, response: Response, access_namespace: str):
+    response.headers["Cache-Control"] = "no-store"
+    allowed_namespace(access_namespace)
+    deadline = asyncio.get_running_loop().time() + konflux_activity.SNAPSHOT_TIMEOUT
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with request_gateway(request) as gateway:
+                try:
+                    return await konflux_activity.shared_load(
+                        gateway,
+                        access_namespace,
+                        NAMESPACES,
+                        deadline=deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE,
+                    )
+                except UpstreamError as error:
+                    if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
+                        raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
+                    raise
+    except TimeoutError:
+        raise UpstreamError(503, "Shared cluster load exceeded its request deadline") from None
 
 
 @app.get("/api/build-history")

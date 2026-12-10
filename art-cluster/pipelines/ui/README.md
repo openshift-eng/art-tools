@@ -18,6 +18,31 @@ Every impersonated request verifies the original OAuth token against OpenShift a
 
 Testing plan: run the backend and frontend suites and frontend production build. In hackspace, sign in as an ART member, impersonate ACM and Quay in turn, and confirm only the selected group's accessible tenants appear. Check Pipelines, PipelineRuns, BuildStatus, BuildHistory, ReleaseStatus, CronJobs, archived/live logs, and a direct URL for another tenant. Confirm **Stop impersonating** restores ART access across open tabs. With an LP account, confirm no menu or banner is rendered and direct impersonation requests or forged cookies return 403. Do not start real pipeline work when validating access.
 
+## Display time zone
+
+The account menu's **Preferences → Time display** setting applies across PipelineRuns, run details and events, CronJobs, BuildStatus, Build Health, BuildHistory, releases, and incidents. Each timestamp shows its zone and a relative age, refreshed every minute while the page is visible. The choice persists across pages and reloads, synchronizes across browser tabs, and migrates the earlier BuildHistory preference. BuildHistory custom date inputs follow the selected display zone while preserving their UTC query instants. Run-history date searches interpret newly submitted dates in the selected zone. CronJob schedule zones and UTC chart bucket boundaries keep their original meaning.
+
+## Konflux connection
+
+Build Health's **Live builds** tab reads `kflux-ocp-p01` directly with no cache.
+The shared tenant workspace and worker usage behavior are described below.
+
+Konflux credentials are separate from the viewer's ART OAuth token. Set
+`KONFLUX_ACTIVITY_KUBECONFIG_DIR` to a mounted Secret directory with one kubeconfig
+per Konflux namespace; alternatively, `KONFLUX_ACTIVITY_KUBECONFIG` specifies a
+common fallback file. Each credential must allow listing PipelineRuns and, for
+worker usage, TaskRuns in its tenant. The UI performs only read requests. It
+verifies the viewer's corresponding ART tenant access before using a credential.
+The OpenShift mapping is `art-openshift-tenant` → `ocp-art-tenant`.
+
+Kubeconfigs must use bearer tokens, verified TLS, and the configured Konflux API
+endpoint. Keep credentials in Secrets, outside Git and the image. Set
+`KONFLUX_ACTIVITY_CA_FILE` to a mounted CA bundle if kubeconfigs omit CA data.
+Explicit CAs are verified trust anchors, matching Kubernetes client behavior.
+Manage production Secret references, CA ConfigMap, environment settings, and
+read-only mounts in art-config before enabling the production image.
+
+
 ## Incidents
 
 The Incidents navigation page and shared announcement strip read from the `art-pipelines-incidents` ConfigMap. The backend reads `/etc/incidents/incidents.json` for each `/api/incidents` request, and the frontend refreshes incident data every 30 seconds. A slim yellow strip sits above the app header on every page and is visible to all app viewers. It shows open incidents that have **Show in banner** enabled, one at a time, and advances every eight seconds when there are several. Closing an incident removes it from the strip. The Incidents page keeps active, resolved, and deleted entries visible, including incidents with banner display disabled. Each incident supports a severity (`info`, `warning`, or `danger`), title, short banner message, status, start/update/close/delete timestamps, description, up to ten HTTP(S) links, a banner visibility setting, and timestamped incident history.
@@ -28,7 +53,7 @@ The ConfigMap-backed history retains at most 20 incidents and caps the serialize
 
 Update the live incident list with `oc edit configmap art-pipelines-incidents -n art-pipelines-ui`. The Argo CD Application ignores this ConfigMap's `data.incidents.json` field so live edits are not reverted by self-heal; other ConfigMap fields remain managed by Git. Projected ConfigMap updates become visible without restarting the Deployment. Use an empty `incidents` array to clear the banner and show the empty state. Missing incident files return an empty list; malformed JSON reports an unavailable incident feed, and invalid individual entries are logged and skipped.
 
-The backend uses the OpenShift OAuth token forwarded by its sidecar. Kubernetes and Tekton Results enforce each user's namespace permissions. User credentials remain request-scoped. The optional background health cache retains calculated snapshots in process memory and checks each viewer's current namespace permissions before returning them. The OAuth client requests `user:info` and `role:art-pipelines-ui-scope:*`. The scope limits the token to the API operations in `01-oauth-scope.yaml`. To add a tenant namespace, update `PIPELINE_NAMESPACES` in the GitOps ConfigMap and restart the `art-pipelines-ui` Deployment so its environment reloads. The background collector also needs its read-only RoleBinding in that tenant.
+The backend uses the OpenShift OAuth token forwarded by its sidecar. Kubernetes and Tekton Results enforce each user's namespace permissions. User credentials remain request-scoped. The optional background health cache retains calculated snapshots in process memory and checks each viewer's current namespace permissions before returning them. The OAuth client requests `user:info` and `role:art-pipelines-ui-scope:*`. The scope limits the token to the API operations in `01-oauth-scope.yaml`. To add a tenant namespace, update `PIPELINE_NAMESPACES` in the GitOps ConfigMap and restart the `art-pipelines-ui` Deployment so its environment reloads. The background collector also needs its read-only RoleBinding in that tenant. For live Konflux activity, add the ART-to-Konflux namespace mapping in `backend/pipeline_ui/konflux_activity.py` and mount the tenant’s read-only Konflux kubeconfig through art-config. Unmapped or unfinished tenants remain explicit unavailable rows; snapshots return completed reads within a 100-second server deadline.
 
 When the saved OAuth token expires, the UI validates the session against OpenShift and automatically starts a fresh sign-in, returning to the current page and run tab. A page refresh alone does not clear the proxy cookie. Authentication failures in run history and live logs use the same recovery flow. Permission errors and service outages remain visible as errors. If sign-in does not restore the session, requests stop and a **Sign in again** action allows an explicit retry. Unsent Start/Rebuild edits may be lost during sign-in; submissions are never replayed automatically.
 
@@ -261,6 +286,95 @@ The header groups **CronJobs**, **Pipelines**, and **PipelineRuns** under
 **Builds**. Dropdown links retain the selected tenant
 and native open-in-new-tab behavior; arrow keys, Escape, Tab, and outside clicks
 operate the dropdowns.
+
+
+### Shared tenant workspace and live builds
+
+Build Health shares a tenant sidebar between **Build outcomes** (Firestore) and
+**Live builds** (the Konflux cluster API). Tenant selection stays in sync with the
+header and shared URLs. Historical Overview and Components drill-downs remain
+available within Build outcomes. Sidebar counts appear on Live builds and count
+active PipelineRuns; the historical sidebar identifies the Firestore tenant scope
+without issuing additional per-tenant history queries.
+
+Live builds read all configured, viewer-authorized tenants directly from Konflux
+every 30 seconds automatically, without refresh controls. Overlapping requests
+are skipped, hidden pages pause reads, and returning to the tab reads immediately.
+Incomplete reads remain marked unavailable and
+are excluded from totals. Priority uses the Kueue priority-class label (P1 highest).
+Requested target architectures come from the `build-platforms` PipelineRun
+parameter: worker platform suffixes `amd64` and `aarch64` normalize to `x86_64` and
+`arm64`. Exact subsets are retained; absent metadata is **Not reported**. Each
+PipelineRun counts once, including builds that target several architectures.
+Architecture and status filters combine with priority or creation-time sorting.
+The former `#/konflux-activity` URL opens the shared workspace on Live builds.
+
+Running remains a count of PipelineRuns. Every authorized tenant group sees
+**Shared cluster load**, including single-tenant and impersonated sessions. Its
+running, pending, active and oldest-pending counts cover all configured tracked
+ART tenants, including the viewer's own work. This lets a team compare its own
+queue with shared demand without browsing other teams' builds. The shared worker
+dropdown starts collapsed and groups every remote flavor and local task by
+architecture. **Platform table** keeps pool capacity ratios separate; limits are
+shared cluster limits, not tenant quotas.
+
+`/api/konflux-load?access_namespace=<ART tenant>` verifies the viewer's access to
+that configured ART tenant before reading shared Konflux totals with the mounted
+service credentials. The access namespace authorizes the request; it does not
+filter the shared totals. This aggregate-only response deliberately omits tenant
+rows, namespaces, build/run identifiers, components, console links, and per-tenant
+errors. It includes only counts, coverage, aggregate platform pools, and public
+capacity source links. Teams outside the tracked ART set are excluded.
+
+Detailed `/api/konflux-activity` responses retain per-tenant viewer authorization.
+Single-namespace sessions request only their namespace. Multi-namespace sessions
+request the configured tenant list for sidebar counts; per-tenant authorization
+determines which rows include build details, and the selected tenant is displayed
+locally. No All tenants option is required to see shared load. Legacy selected `worker_usage` requests
+remain tenant-scoped; unscoped detailed worker snapshots remain ART-only. The UI
+uses the separate aggregate endpoint for shared context for every group.
+
+Worker usage reads assigned-host and waiting-for-platform TaskRun labels from
+all configured tracked ART tenants for the shared summary. It follows every continuation
+page at one collection resource version across assigned/waiting selectors,
+deduplicates TaskRun UIDs, and excludes completed tasks and cancelled
+waiters. Allocated slots and waiting tasks are separate counts. A multi-arch
+PipelineRun can use multiple slots. These are TaskRun allocations, not counts
+of PipelineRuns or distinct VMs. Local Kubernetes tasks contribute to their
+architecture total and have no VM pool limit in the platform table. Partial
+worker coverage remains explicit and is independent
+of PipelineRun coverage; failed reads are never represented as zero usage.
+
+Each worker snapshot reads kflux-ocp-p01's `host-values.yaml` and inherited ring-2
+host configuration chart from `redhat-appstudio/infra-deployments` on GitHub.
+Static host concurrency is summed per platform. Rendered Linux cloud pools use
+their individual `max-instances` overrides or chart defaults. Capacity ratios
+appear only in the platform table; limits from different pools are never added
+together or applied to an aggregate architecture count. The table shows exact
+platform limits for pools with ART work,
+plus static pools. Source links identify both configuration files. Unknown pool
+limits stay unknown while allocation counts remain available. Other teams are
+excluded from usage and may occupy unfilled capacity. These values describe ART
+worker allocations against shared configured limits, not idle VMs, tenant quotas,
+or measured CPU utilization. Reads run on the same fixed 30-second refresh with
+no application cache.
+
+Set **Time display** under the account menu's **Preferences** dialog. Saving
+applies Local/UTC across pages and preserves relative ages; Cancel discards the
+draft. Changing only Time display preserves the current tenant selection.
+
+Acceptance: switch tenants and then source tabs, compare each source's totals,
+check exact mixed architecture badges and filters, sort both directions, and open
+PipelineRun console links. Test partial coverage, failed refresh with a previous
+snapshot, a missing tenant mapping, and an idle tenant. As an ART member, expand
+the worker dropdown, check that x86 includes all remote flavors and local tasks,
+then open the platform table and compare assigned/waiting counts and pool limits;
+verify that collapsing and refreshing preserve the chosen drill-down;
+confirm a single-tenant group sees its own build details alongside shared totals
+from all tracked ART tenants. Verify the aggregate response contains no other
+tenant names, run IDs or component details, and that direct cross-tenant detail
+requests remain denied. Switch tenants rapidly and verify both scopes stay clear.
+Save and cancel timezone changes, reload a shared live URL, and inspect dark and narrow layouts.
 
 ## Embedded pipeline guidance
 
