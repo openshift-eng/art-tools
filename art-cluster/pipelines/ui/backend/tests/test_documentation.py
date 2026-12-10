@@ -94,6 +94,7 @@ class DocumentationTests(unittest.TestCase):
         for raw in (
             None,
             "invalid",
+            "[" * 100_000 + "0" + "]" * 100_000,
             "[]",
             "null",
             '{"version":2}',

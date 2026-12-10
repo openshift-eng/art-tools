@@ -27,7 +27,7 @@ def pipeline_documentation(pipeline: dict) -> dict | None:
     raw = (pipeline.get("metadata", {}).get("annotations") or {}).get(DOCUMENTATION_ANNOTATION)
     try:
         doc = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return None
     if not isinstance(doc, dict) or doc.get("version") != 1:
         return None

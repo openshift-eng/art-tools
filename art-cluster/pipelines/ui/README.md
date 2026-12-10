@@ -301,31 +301,31 @@ malformed, or unsupported documentation falls back to the existing parameter-onl
 presentation.
 Execution settings and submission payloads do not depend on documentation.
 
-### Testing the pilot
+### Testing embedded guidance
 
 Run the backend and frontend checks described under Development. Documentation
 coverage includes the detail/form API, invalid-annotation fallback, escaped text,
 parameter grouping, and preservation of previous run values. In art-config, run
 `python3 -m unittest discover -s tests -p 'test_*.py'` and
-`python3 -m yamllint --strict .`. Its pilot contract checks the actual parameter
-names and hourly CronJob against the embedded scheduler guidance.
+`python3 -m yamllint --strict .`. Its contract checks the actual parameter
+names and hourly CronJobs against the embedded scheduler guidance.
 
-Before rollout, compare the ten manifests with their base revision after removing
+Before rollout, compare the changed manifests with their base revision after removing
 only the new annotation and description fields. Defaults, enums, tasks, scripts,
 service accounts, and scheduling must be identical. Build the UI image before
-syncing the MTA documentation manifests. Either order is backward compatible,
+syncing the tenant documentation manifests. Either order is backward compatible,
 but the new UI is needed to display the structured guidance.
 
-For visual acceptance, open each MTA Pipeline's Details and Start form, then cancel.
+For visual acceptance, open each documented Pipeline's Details and Start form, then cancel.
 Verify the approved wording, parameter help, real defaults, release group dropdown,
 optional groups, keyboard navigation, narrow layouts, and light/dark themes. Open
 Rebuild on an existing run and cancel: previous values should remain prefilled and
-advanced groups containing them should be open. Compare another tenant without
+advanced groups containing them should be open. Compare a Pipeline without
 the annotation to confirm the existing layout remains. Opening or cancelling these
 forms must not issue `POST /api/runs`.
 
 Use a local browser with intercepted API responses to test submission: serve the
-ten manifests through the real detail/form serializers, intercept `POST /api/runs`,
+changed manifests through the real detail/form serializers, intercept `POST /api/runs`,
 and compare the values with the form before any request can reach the cluster.
 No live pipeline execution is needed for this documentation change. In particular,
 the scheduler has no dry-run input and can launch real work; release test mode
