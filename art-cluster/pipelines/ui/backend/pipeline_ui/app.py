@@ -1040,24 +1040,29 @@ async def konflux_activity_snapshot(
             detail="Shared ART worker usage is available only to ART members",
             headers={"Cache-Control": "no-store"},
         )
-    async with request_gateway(request) as gateway:
-        options = {}
-        if worker_usage:
-            if not worker_scope:
-                user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
-                if "art-members" not in user.get("groups", []):
-                    raise HTTPException(
-                        status_code=403,
-                        detail="Shared ART worker usage is available only to ART members",
-                        headers={"Cache-Control": "no-store"},
-                    )
-            options = {"include_worker_usage": True, "worker_namespace": worker_scope}
-        try:
-            return await konflux_activity.snapshot(gateway, names, **options)
-        except UpstreamError as error:
-            if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
-                raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
-            raise
+    deadline = asyncio.get_running_loop().time() + konflux_activity.SNAPSHOT_TIMEOUT
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with request_gateway(request) as gateway:
+                options = {"deadline": deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE}
+                if worker_usage:
+                    if not worker_scope:
+                        user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+                        if "art-members" not in user.get("groups", []):
+                            raise HTTPException(
+                                status_code=403,
+                                detail="Shared ART worker usage is available only to ART members",
+                                headers={"Cache-Control": "no-store"},
+                            )
+                    options.update(include_worker_usage=True, worker_namespace=worker_scope)
+                try:
+                    return await konflux_activity.snapshot(gateway, names, **options)
+                except UpstreamError as error:
+                    if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
+                        raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
+                    raise
+    except TimeoutError:
+        raise UpstreamError(503, "Live build snapshot exceeded its request deadline") from None
 
 
 @app.get("/api/build-history")

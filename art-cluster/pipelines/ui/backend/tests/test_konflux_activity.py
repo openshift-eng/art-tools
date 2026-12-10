@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import yaml
@@ -341,12 +341,13 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         read.assert_awaited_once()
 
     async def test_fatal_access_error_cancels_and_awaits_sibling_reads(self):
-        started = asyncio.Event()
-        cancelled = asyncio.Event()
+        started, worker_started = asyncio.Event(), asyncio.Event()
+        cancelled, worker_cancelled = asyncio.Event(), asyncio.Event()
 
         async def access(_method, path, **_kwargs):
             if "art-quay-tenant" in path:
                 await started.wait()
+                await worker_started.wait()
                 raise UpstreamError(401, "Expired")
             return {}
 
@@ -357,12 +358,82 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 cancelled.set()
 
+        async def blocked_worker(*_args):
+            worker_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                worker_cancelled.set()
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield MagicMock()
+
         gateway = MagicMock(kube_json=AsyncMock(side_effect=access))
-        with patch.object(activity, "read_tenant", new=AsyncMock(side_effect=blocked_read)):
+        with (
+            patch.object(activity, "read_tenant", new=AsyncMock(side_effect=blocked_read)),
+            patch.object(activity, "konflux_client", connection),
+            patch.object(activity.konflux_workers, "read_tenant", new=AsyncMock(side_effect=blocked_worker)),
+        ):
             with self.assertRaises(UpstreamError) as error:
                 await activity.snapshot(gateway, ["art-acm-tenant", "art-quay-tenant"], include_worker_usage=True)
         self.assertEqual(error.exception.status, 401)
         self.assertTrue(cancelled.is_set())
+        self.assertTrue(worker_cancelled.is_set())
+
+    async def test_deadline_keeps_each_completed_read_when_its_partner_is_unfinished(self):
+        good = {
+            "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
+            "active": 1,
+            "builds": [],
+            "oldestPendingSeconds": None,
+        }
+        usage = {
+            "available": True,
+            "byPlatform": [{"platform": "linux/x86_64", "local": True, "assigned": 3, "waiting": 0}],
+        }
+        for slow_builds in (True, False):
+            cleaned = asyncio.Event()
+
+            async def blocked(*_args):
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaned.set()
+
+            @asynccontextmanager
+            async def connection(_namespace):
+                yield MagicMock()
+
+            with (
+                patch.object(activity, "SNAPSHOT_TIMEOUT", 0.05),
+                patch.object(activity, "konflux_client", connection),
+                patch.object(
+                    activity,
+                    "read_tenant",
+                    new=AsyncMock(side_effect=blocked) if slow_builds else AsyncMock(return_value=good),
+                ),
+                patch.object(
+                    activity.konflux_workers,
+                    "read_tenant",
+                    new=AsyncMock(return_value=usage) if slow_builds else AsyncMock(side_effect=blocked),
+                ),
+            ):
+                result = await activity.snapshot(
+                    MagicMock(kube_json=AsyncMock()),
+                    ["art-acm-tenant"],
+                    include_worker_usage=True,
+                    worker_namespace="art-acm-tenant",
+                )
+            self.assertTrue(cleaned.is_set())
+            self.assertEqual(result["coverage"]["complete"], not slow_builds)
+            self.assertEqual(result["workerUsage"]["coverage"]["complete"], slow_builds)
+            if slow_builds:
+                self.assertEqual(result["workerUsage"]["localAssigned"], 3)
+                self.assertIsNone(result["summary"]["active"])
+            else:
+                self.assertEqual(result["summary"]["active"], 1)
+                self.assertIsNone(result["workerUsage"]["localAssigned"])
 
     async def test_snapshot_deadline_preserves_completed_rows_and_drains_queued_reads(self):
         selected = list(activity.TENANTS)[:6]
@@ -680,7 +751,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 if expected != 404:
                     self.assertEqual(response.headers["cache-control"], "no-store")
                 if expected == 200:
-                    snapshot.assert_awaited_once_with(gateway, names, include_worker_usage=True, worker_namespace=scope)
+                    snapshot.assert_awaited_once_with(
+                        gateway, names, include_worker_usage=True, worker_namespace=scope, deadline=ANY
+                    )
                     if scope:
                         gateway.kube_json.assert_not_awaited()
                 else:
@@ -716,6 +789,59 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("impersonation is temporarily unavailable", response.json()["detail"])
                 self.assertNotIn("secret", response.json()["detail"])
 
+    async def test_request_budget_includes_gateway_setup_and_membership_check(self):
+        remaining = []
+
+        async def membership(*_args, **_kwargs):
+            await asyncio.sleep(0.01)
+            return {"groups": ["art-members"]}
+
+        @asynccontextmanager
+        async def gateway(_request):
+            await asyncio.sleep(0.01)
+            yield MagicMock(kube_json=AsyncMock(side_effect=membership))
+
+        async def snapshot(*_args, deadline, **_kwargs):
+            remaining.append(deadline - asyncio.get_running_loop().time())
+            return {"tenants": []}
+
+        with (
+            patch.object(activity, "SNAPSHOT_TIMEOUT", 1),
+            patch.object(activity, "SNAPSHOT_CLEANUP_RESERVE", 0.1),
+            patch.object(api, "request_gateway", gateway),
+            patch.object(activity, "snapshot", new=AsyncMock(side_effect=snapshot)),
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
+                response = await client.get("/api/konflux-activity?worker_usage=true")
+        self.assertEqual(response.status_code, 200)
+        self.assertGreater(remaining[0], 0)
+        self.assertLess(remaining[0], 0.89)
+
+    async def test_stalled_gateway_setup_is_bounded_without_starting_snapshot(self):
+        cleaned = asyncio.Event()
+
+        @asynccontextmanager
+        async def gateway(_request):
+            try:
+                await asyncio.Event().wait()
+                yield MagicMock()
+            finally:
+                cleaned.set()
+
+        with (
+            patch.object(activity, "SNAPSHOT_TIMEOUT", 0.02),
+            patch.object(api, "request_gateway", gateway),
+            patch.object(activity, "snapshot", new_callable=AsyncMock) as snapshot,
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
+                response = await client.get("/api/konflux-activity?namespace=art-acm-tenant")
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        snapshot.assert_not_awaited()
+        self.assertTrue(cleaned.is_set())
+
     async def test_route_requires_login_and_only_uses_configured_namespaces(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
             response = await client.get("/api/konflux-activity")
@@ -742,4 +868,4 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                 response = await client.get("/api/konflux-activity?namespace=art-acm-tenant")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.headers["cache-control"], "no-store")
-        snapshot.assert_awaited_once_with(gateway, ("art-acm-tenant",))
+        snapshot.assert_awaited_once_with(gateway, ("art-acm-tenant",), deadline=ANY)

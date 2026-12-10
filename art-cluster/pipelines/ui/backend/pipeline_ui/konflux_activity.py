@@ -19,6 +19,7 @@ from .cluster import UpstreamError
 API_URL = "https://api.kflux-ocp-p01.7ayg.p1.openshiftapps.com:6443"
 CONSOLE_URL = "https://console-openshift-console.apps.kflux-ocp-p01.7ayg.p1.openshiftapps.com"
 SNAPSHOT_TIMEOUT = 100
+SNAPSHOT_CLEANUP_RESERVE = 5
 BUILD_SELECTOR = "pipelines.appstudio.openshift.io/type=build"
 # ART orchestration namespaces and Konflux build namespaces are distinct.
 TENANTS = {
@@ -232,14 +233,20 @@ async def gather_owned(*coroutines):
         raise
 
 
-async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None):
+async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None):
     now = datetime.now(timezone.utc)
     semaphore = asyncio.Semaphore(4)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + SNAPSHOT_TIMEOUT if deadline is None else deadline
+    authorized = set()
+    timeout_error = "Snapshot deadline reached before this read completed"
 
     async def collect(art_namespace):
-        row = tenant_row(art_namespace)
+        row = partial_rows[art_namespace]
         namespace = row["namespace"]
         async with semaphore:
+            if loop.time() >= deadline:
+                return {**row, "available": False, "error": timeout_error}
             try:
                 await gateway.kube_json(
                     "GET", f"/apis/tekton.dev/v1/namespaces/{art_namespace}/pipelineruns", params={"limit": 1}
@@ -259,6 +266,8 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
 
             if art_namespace not in TENANTS:
                 return {**row, "available": False, "error": "No Konflux tenant mapping is configured"}
+
+            authorized.add(art_namespace)
 
             async def builds():
                 try:
@@ -287,17 +296,31 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
 
             if not include_worker_usage or (worker_namespace and art_namespace != worker_namespace):
                 return await builds()
-            result, usage = await gather_owned(builds(), workers())
-            return {**result, "workerUsage": usage}
+
+            async def save_builds():
+                row.update(await builds())
+
+            async def save_workers():
+                row["workerUsage"] = await workers()
+
+            await gather_owned(save_builds(), save_workers())
+            return row
 
     selected = list(dict.fromkeys(namespaces))
+    partial_rows = {namespace: tenant_row(namespace) for namespace in selected}
     capacity = None
+
+    async def capacity_read():
+        if loop.time() >= deadline:
+            return {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
+        return await konflux_capacity.read_capacity()
+
     tasks = [asyncio.create_task(collect(namespace)) for namespace in selected]
     if include_worker_usage:
-        tasks.append(asyncio.create_task(konflux_capacity.read_capacity()))
+        tasks.append(asyncio.create_task(capacity_read()))
     try:
         done, pending = (
-            await asyncio.wait(tasks, timeout=SNAPSHOT_TIMEOUT, return_when=asyncio.FIRST_EXCEPTION)
+            await asyncio.wait(tasks, timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_EXCEPTION)
             if tasks
             else (set(), set())
         )
@@ -312,16 +335,22 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    rows = [
-        task.result()
-        if not task.cancelled()
-        else {
-            **tenant_row(namespace),
-            "available": False,
-            "error": "Snapshot deadline reached before this tenant completed",
-        }
-        for namespace, task in zip(selected, tasks)
-    ]
+    rows = []
+    for namespace, task in zip(selected, tasks):
+        if not task.cancelled():
+            rows.append(task.result())
+            continue
+        row = partial_rows[namespace]
+        if "available" not in row:
+            row.update(available=False, error=timeout_error)
+        if (
+            namespace in authorized
+            and include_worker_usage
+            and (not worker_namespace or worker_namespace == namespace)
+            and "workerUsage" not in row
+        ):
+            row["workerUsage"] = {"available": False, "error": timeout_error}
+        rows.append(row)
     if include_worker_usage:
         capacity = (
             tasks[-1].result()
