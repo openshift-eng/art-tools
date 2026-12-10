@@ -39,7 +39,13 @@ export function validateSnapshot(data) {
   return data;
 }
 
-export async function requestSnapshot(request, path, signal, timeoutMs = 120000) {
+export function validateSharedLoad(data) {
+  if (data?.scope !== 'tracked-art-tenants' || 'tenants' in data || !data.workerUsage || data.workerUsage.namespace !== '') throw new Error('Konflux returned invalid shared cluster load.');
+  validateSnapshot({ ...data, tenants: [] });
+  return data;
+}
+
+export async function requestSnapshot(request, path, signal, timeoutMs = 120000, validate = validateSnapshot) {
   const attempt = new AbortController();
   let timer;
   let cancel;
@@ -53,7 +59,7 @@ export async function requestSnapshot(request, path, signal, timeoutMs = 120000)
   });
   try {
     signal.throwIfAborted();
-    return validateSnapshot(await Promise.race([request(path, { signal: attempt.signal }), deadline]));
+    return validate(await Promise.race([request(path, { signal: attempt.signal }), deadline]));
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', cancel);

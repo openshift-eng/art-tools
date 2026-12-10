@@ -1068,6 +1068,29 @@ async def konflux_activity_snapshot(
         raise UpstreamError(503, "Live build snapshot exceeded its request deadline") from None
 
 
+@app.get("/api/konflux-load")
+async def konflux_shared_load(request: Request, response: Response, access_namespace: str):
+    response.headers["Cache-Control"] = "no-store"
+    allowed_namespace(access_namespace)
+    deadline = asyncio.get_running_loop().time() + konflux_activity.SNAPSHOT_TIMEOUT
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with request_gateway(request) as gateway:
+                try:
+                    return await konflux_activity.shared_load(
+                        gateway,
+                        access_namespace,
+                        NAMESPACES,
+                        deadline=deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE,
+                    )
+                except UpstreamError as error:
+                    if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
+                        raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
+                    raise
+    except TimeoutError:
+        raise UpstreamError(503, "Shared cluster load exceeded its request deadline") from None
+
+
 @app.get("/api/build-history")
 async def build_history_search(
     request: Request, response: Response, filters: Annotated[build_history.HistoryQuery, Query()]

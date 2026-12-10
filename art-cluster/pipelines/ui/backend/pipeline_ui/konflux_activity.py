@@ -236,6 +236,70 @@ async def gather_owned(*coroutines):
 
 
 async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None):
+    return await _snapshot(
+        gateway,
+        namespaces,
+        include_worker_usage=include_worker_usage,
+        worker_namespace=worker_namespace,
+        deadline=deadline,
+    )
+
+
+async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
+    """Share aggregate ART load after verifying access to one configured ART tenant."""
+    try:
+        access = await gateway.kube_json(
+            "GET", f"/apis/tekton.dev/v1/namespaces/{quote(access_namespace)}/pipelineruns", params={"limit": 1}
+        )
+    except UpstreamError as error:
+        if error.status in (401, 403):
+            raise
+        raise UpstreamError(503, "Shared cluster access could not be verified") from None
+    except (httpx.RequestError, ValueError):
+        raise UpstreamError(503, "Shared cluster access could not be verified") from None
+    if not isinstance(access, dict) or not isinstance(access.get("items"), list):
+        raise UpstreamError(502, "Shared cluster access could not be verified")
+    data = await _snapshot(None, namespaces, include_worker_usage=True, deadline=deadline, shared_summary=True)
+    # This is an aggregate disclosure policy: never return tenant rows or run data.
+    usage = data["workerUsage"]
+    capacity = data["capacity"]
+    missing = usage["coverage"]["configured"] - usage["coverage"]["available"]
+    return {
+        "scope": "tracked-art-tenants",
+        "cluster": data["cluster"],
+        "fetchedAt": data["fetchedAt"],
+        "startedAt": data["startedAt"],
+        "coverage": {key: data["coverage"][key] for key in ("configured", "available", "complete")},
+        "summary": {
+            "active": data["summary"]["active"],
+            "counts": {key: data["summary"]["counts"][key] for key in ("Running", "Pending", "Cancelling")},
+            "oldestPendingSeconds": data["summary"]["oldestPendingSeconds"],
+        },
+        "workerUsage": {
+            **{key: usage[key] for key in ("available", "assigned", "localAssigned", "waiting")},
+            "coverage": {key: usage["coverage"][key] for key in ("configured", "available", "complete")},
+            "namespace": "",
+            "byPlatform": [
+                {
+                    key: row.get(key)
+                    for key in ("platform", "architecture", "limit", "kind", "local", "assigned", "waiting")
+                }
+                for row in usage["byPlatform"]
+            ],
+            "errors": [{"name": "Coverage", "error": f"{missing} tracked tenant worker reads unavailable"}]
+            if missing
+            else [],
+        },
+        "capacity": {
+            "available": bool(capacity.get("available")),
+            **{key: capacity[key] for key in ("sourceUrl", "templateUrl") if key in capacity},
+        },
+    }
+
+
+async def _snapshot(
+    gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None, shared_summary=False
+):
     now = datetime.now(timezone.utc)
     semaphore = asyncio.Semaphore(4)
     loop = asyncio.get_running_loop()
@@ -249,22 +313,23 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
         async with semaphore:
             if loop.time() >= deadline:
                 return {**row, "available": False, "error": timeout_error}
-            try:
-                await gateway.kube_json(
-                    "GET", f"/apis/tekton.dev/v1/namespaces/{art_namespace}/pipelineruns", params={"limit": 1}
-                )
-            except UpstreamError as error:
-                if error.status == 401:
-                    raise
-                return {
-                    **row,
-                    "available": False,
-                    "error": "You do not have access to this ART tenant"
-                    if error.status == 403
-                    else "ART tenant access could not be verified",
-                }
-            except (httpx.RequestError, ValueError):
-                return {**row, "available": False, "error": "ART tenant access could not be verified"}
+            if not shared_summary:
+                try:
+                    await gateway.kube_json(
+                        "GET", f"/apis/tekton.dev/v1/namespaces/{art_namespace}/pipelineruns", params={"limit": 1}
+                    )
+                except UpstreamError as error:
+                    if error.status == 401:
+                        raise
+                    return {
+                        **row,
+                        "available": False,
+                        "error": "You do not have access to this ART tenant"
+                        if error.status == 403
+                        else "ART tenant access could not be verified",
+                    }
+                except (httpx.RequestError, ValueError):
+                    return {**row, "available": False, "error": "ART tenant access could not be verified"}
 
             if art_namespace not in TENANTS:
                 return {**row, "available": False, "error": "No Konflux tenant mapping is configured"}

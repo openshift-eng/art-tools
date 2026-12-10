@@ -309,24 +309,31 @@ PipelineRun counts once, including builds that target several architectures.
 Architecture and status filters combine with priority or creation-time sorting.
 The former `#/konflux-activity` URL opens the shared workspace on Live builds.
 
-Running remains a count of PipelineRuns. Any viewer can expand the selected
-tenant's worker usage, including single-tenant users and impersonated tenant
-groups. ART members viewing **All tenants** additionally see the shared ART
-aggregate. Both views start collapsed and group every remote flavor and local
-task by architecture, with remote/local subtotals. **Platform table** keeps each
-pool's configured capacity ratio separate; shared limits are not tenant quotas.
+Running remains a count of PipelineRuns. Every authorized tenant group sees
+**Shared cluster load**, including single-tenant and impersonated sessions. Its
+running, pending, active and oldest-pending counts cover all configured tracked
+ART tenants, including the viewer's own work. This lets a team compare its own
+queue with shared demand without browsing other teams' builds. The shared worker
+dropdown starts collapsed and groups every remote flavor and local task by
+architecture. **Platform table** keeps pool capacity ratios separate; limits are
+shared cluster limits, not tenant quotas.
 
-`worker_usage=true` adds worker data. With `namespace`, that data is scoped to the
-same authorized tenant. `worker_namespace` selects only the worker scope while
-retaining PipelineRun counts for the tenant sidebar. Only an unimpersonated,
-verified ART member may request unscoped ART-wide worker data; forwarded group
-headers are not trusted. Each tenant's access is verified before service reads.
-Responses identify the worker namespace, and the UI rejects stale worker data
-from another scope during tenant changes. Single-tenant sessions request only
-their tenant and need no All tenants option.
+`/api/konflux-load?access_namespace=<ART tenant>` verifies the viewer's access to
+that configured ART tenant before reading shared Konflux totals with the mounted
+service credentials. The access namespace authorizes the request; it does not
+filter the shared totals. This aggregate-only response deliberately omits tenant
+rows, namespaces, build/run identifiers, components, console links, and per-tenant
+errors. It includes only counts, coverage, aggregate platform pools, and public
+capacity source links. Teams outside the tracked ART set are excluded.
+
+Detailed `/api/konflux-activity` responses retain per-tenant viewer authorization.
+The UI requests those details only for its visible tenant scope. No All tenants
+option is required to see shared load. Legacy selected `worker_usage` requests
+remain tenant-scoped; unscoped detailed worker snapshots remain ART-only. The UI
+uses the separate aggregate endpoint for shared context for every group.
 
 Worker usage reads assigned-host and waiting-for-platform TaskRun labels from
-all configured, viewer-authorized ART tenants. It follows every continuation
+all configured tracked ART tenants for the shared summary. It follows every continuation
 page at one collection resource version across assigned/waiting selectors,
 deduplicates TaskRun UIDs, and excludes completed tasks and cancelled
 waiters. Allocated slots and waiting tasks are separate counts. A multi-arch
@@ -361,9 +368,10 @@ snapshot, a missing tenant mapping, and an idle tenant. As an ART member, expand
 the worker dropdown, check that x86 includes all remote flavors and local tasks,
 then open the platform table and compare assigned/waiting counts and pool limits;
 verify that collapsing and refreshing preserve the chosen drill-down;
-confirm selected-tenant usage is available to tenant groups while ART-wide usage
-remains restricted. Switch tenants rapidly and verify that counts never appear
-under the wrong scope.
+confirm a single-tenant group sees its own build details alongside shared totals
+from all tracked ART tenants. Verify the aggregate response contains no other
+tenant names, run IDs or component details, and that direct cross-tenant detail
+requests remain denied. Switch tenants rapidly and verify both scopes stay clear.
 Save and cancel timezone changes, reload a shared live URL, and inspect dark and narrow layouts.
 
 ## Embedded pipeline guidance

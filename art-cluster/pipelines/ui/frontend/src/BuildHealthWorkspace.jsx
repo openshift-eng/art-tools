@@ -3,8 +3,7 @@ import BuildHealth from './BuildHealth';
 import { ActivitySummary, TenantBuilds } from './KonfluxActivity';
 import TimeDisplay from './TimeDisplay';
 import useKonfluxActivity from './useKonfluxActivity';
-import WorkerUsage from './WorkerUsage';
-import { canShowWorkerUsage } from './workerUsageUtils';
+import SharedClusterLoad from './SharedClusterLoad';
 import { sortTenantNamespaces } from './konfluxActivityUtils';
 import { isPlainClick, parseHash, viewHref } from './navigation';
 import './buildHealthWorkspace.css';
@@ -31,12 +30,12 @@ export function TenantSidebar({ namespaces, namespace, data, live, onSelect }) {
   </aside>;
 }
 
-export default function BuildHealthWorkspace({ namespace, namespaces, request, view, onSelectTenant, isArtMember = false }) {
+export default function BuildHealthWorkspace({ namespace, namespaces, request, view, onSelectTenant }) {
   const tab = view.kind === 'konflux-activity' || view.healthView === 'live' ? 'live' : 'outcomes';
   const live = tab === 'live';
   const [healthSearch, setHealthSearch] = useState(view.healthSearch);
   useEffect(() => { setHealthSearch(view.healthSearch); }, [view.healthSearch]);
-  const { data, error, loading } = useKonfluxActivity(request, live, { includeWorkerUsage: canShowWorkerUsage(isArtMember, namespace), workerNamespace: namespace, namespace: namespaces.length === 1 ? namespace : '' });
+  const { data, error, loading } = useKonfluxActivity(request, live, { namespace: namespaces.length === 1 ? namespace : '' });
   const row = data?.tenants.find((tenant) => tenant.artNamespace === namespace);
   const tenant = namespace ? row : data && {
     ...data.summary, name: 'All tenants', namespace: '', available: data.coverage.available > 0,
@@ -67,8 +66,9 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
             <div className="ka-toolbar"><span>Refreshes every 30s</span><span className="ka-updated" role="status">{data ? <>Last snapshot · <TimeDisplay value={data.fetchedAt} /></> : loading ? 'Reading Konflux…' : 'No snapshot available'}</span></div>
             {error && <div className="ka-error" role="alert">{error}{data && ' · Showing the previous snapshot.'} Retrying automatically.</div>}
             {summaryData && !summaryData.coverage.complete && <div className="ka-warning" role="status">Incomplete coverage · {summaryData.coverage.available} / {summaryData.coverage.configured} tenants readable. Totals include readable tenants only; unavailable tenants are not counted as zero.</div>}
+            <div className="bhw-queue-scope">{namespace ? `${title} builds` : 'Your accessible tenant builds'}</div>
             <ActivitySummary data={summaryData} />
-            <WorkerUsage key={`workers:${namespace || 'all'}`} usage={data?.workerUsage} capacity={data?.capacity} loading={loading} isArtMember={isArtMember} namespace={namespace} tenantLabel={title} />
+            <SharedClusterLoad request={request} accessNamespace={namespace || namespaces[0] || ''} />
             {tenant ? <TenantBuilds key={namespace} tenant={tenant} /> : data && <div className="ka-empty">No Konflux tenant mapping is configured for this tenant.</div>}
             <div className="ka-footnote"><span>Nonterminal build PipelineRuns · integration and release runs excluded</span><span>Running runs can still wait for worker pods</span></div>
           </div> : <BuildHealth key={namespace} namespace={namespace} request={request} view={view} onSearchChange={setHealthSearch} embedded />}

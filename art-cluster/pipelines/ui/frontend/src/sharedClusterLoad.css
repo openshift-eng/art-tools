@@ -1,0 +1,13 @@
+.shared-cluster-load { margin: 20px 0; padding-top: 16px; border-top: 1px solid var(--ui-line); }
+.scl-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px 18px; }
+.scl-heading h2 { margin: 0; font-size: 15px; }
+.scl-heading p, .scl-heading > span, .scl-source { color: var(--ui-muted); font-size: 11px; }
+.scl-heading p { margin: 4px 0 12px; }
+.scl-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border: 1px solid var(--ui-line); border-radius: 4px; background: var(--ui-subtle); }
+.scl-metrics > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; padding: 12px 14px; }
+.scl-metrics > div + div { border-left: 1px solid var(--ui-line); }
+.scl-metrics span { font-size: 12px; color: var(--ui-muted); }
+.scl-metrics strong { font-size: 23px; font-weight: 550; font-variant-numeric: tabular-nums; }
+.shared-cluster-load .worker-usage { margin: 12px 0 8px; }
+.bhw-queue-scope { margin-top: 12px; font-size: 12px; font-weight: 550; }
+@media (max-width: 700px) { .scl-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .scl-metrics > div:nth-child(3) { border-left: 0; } .scl-metrics > div:nth-child(n+3) { border-top: 1px solid var(--ui-line); } }

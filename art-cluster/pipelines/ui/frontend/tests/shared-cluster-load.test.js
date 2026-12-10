@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { build } from 'vite';
+import { validateSharedLoad } from '../src/konfluxActivityUtils.js';
+
+const bundled = await build({ configFile: false, logLevel: 'silent', plugins: [{
+  name: 'shared-load-render', enforce: 'pre',
+  resolveId(id) { if (id === 'react') return { id: import.meta.resolve('react'), external: true }; },
+}], build: { ssr: new URL('../src/SharedClusterLoad.jsx', import.meta.url).pathname, write: false } });
+const components = await import(`data:text/javascript;base64,${Buffer.from(bundled.output.find((item) => item.type === 'chunk').code).toString('base64')}`);
+const data = { scope: 'tracked-art-tenants', fetchedAt: '2026-12-10T18:00:00Z', coverage: { configured: 14, available: 14, complete: true }, summary: { active: 353, counts: { Running: 112, Pending: 241, Cancelling: 0 }, oldestPendingSeconds: 600 }, workerUsage: { namespace: '', available: true, coverage: { configured: 14, available: 14, complete: true }, errors: [], assigned: 100, localAssigned: 20, waiting: 5, byPlatform: [] }, capacity: { available: false } };
+
+test('every tenant sees shared running and pending counts without workload drill-down links', () => {
+  assert.equal(validateSharedLoad(data), data);
+  const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data }));
+  assert.match(markup, /Shared cluster load/);
+  assert.match(markup, /Across all tracked ART tenants/);
+  assert.match(markup, /Running<\/span><strong>112/);
+  assert.match(markup, /Pending<\/span><strong>241/);
+  assert.match(markup, /120<\/b> assigned tasks/);
+  assert.match(markup, /build details stay within your tenant access/);
+  assert.doesNotMatch(markup, /Selected tenant only|PipelineRun\//);
+});
+
+test('shared payload validation rejects detailed tenant snapshots and wrong scopes', () => {
+  for (const invalid of [{}, { ...data, tenants: [] }, { ...data, scope: 'selected-tenant' }, { ...data, workerUsage: undefined }, { ...data, workerUsage: { ...data.workerUsage, namespace: 'art-acm-tenant' } }]) assert.throws(() => validateSharedLoad(invalid), /invalid shared cluster load/);
+});
+
+test('incomplete shared coverage remains explicit and unknown totals never look idle', () => {
+  const partial = { ...data, coverage: { configured: 14, available: 0, complete: false }, summary: { active: null, counts: { Running: null, Pending: null, Cancelling: null } } };
+  const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: partial }));
+  assert.match(markup, /Partial shared coverage/);
+  assert.match(markup, /Running<\/span><strong>—/);
+  assert.doesNotMatch(markup, /Running<\/span><strong>0/);
+});

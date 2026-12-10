@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -562,6 +563,111 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["summary"]["counts"], dict.fromkeys(("Running", "Pending", "Cancelling")))
 
 
+class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
+    async def test_tenant_viewer_gets_shared_totals_without_other_tenant_details(self):
+        async def access(_method, path, **_kwargs):
+            if "/art-acm-tenant/" not in path:
+                raise UpstreamError(403, "Denied")
+            return {"items": []}
+
+        async def builds(namespace, _now):
+            running, pending = (1, 10) if namespace == "art-acm-tenant" else (5, 20)
+            return {
+                "counts": {"Running": running, "Pending": pending, "Cancelling": 0},
+                "active": running + pending,
+                "oldestPendingSeconds": None,
+                "builds": [{"name": "secret-build-" + namespace, "component": "secret-component", "uid": "secret-uid"}],
+            }
+
+        async def workers(_client, namespace):
+            return {
+                "available": True,
+                "byPlatform": [
+                    {
+                        "platform": "linux/x86_64",
+                        "local": True,
+                        "assigned": 3 if namespace == "art-acm-tenant" else 7,
+                        "waiting": 0,
+                    }
+                ],
+            }
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield MagicMock()
+
+        gateway = MagicMock(kube_json=AsyncMock(side_effect=access))
+        names = ("art-acm-tenant", "art-openshift-tenant")
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(activity, "read_tenant", new=AsyncMock(side_effect=builds)) as read,
+            patch.object(activity.konflux_workers, "read_tenant", new=AsyncMock(side_effect=workers)),
+            patch.object(activity.konflux_capacity, "read_capacity", new=AsyncMock(return_value={"available": False})),
+        ):
+            shared = await activity.shared_load(gateway, "art-acm-tenant", names)
+            self.assertEqual(read.await_count, 2)
+            gateway.kube_json.assert_awaited_once()
+            self.assertEqual(shared["summary"]["counts"], {"Running": 6, "Pending": 30, "Cancelling": 0})
+            self.assertEqual(shared["workerUsage"]["localAssigned"], 10)
+            self.assertEqual(shared["coverage"], {"configured": 2, "available": 2, "complete": True})
+            self.assertEqual(shared["scope"], "tracked-art-tenants")
+            self.assertNotIn("tenants", shared)
+            raw = json.dumps(shared)
+            for private in (
+                "secret-build",
+                "secret-component",
+                "secret-uid",
+                "art-acm-tenant",
+                "ocp-art-tenant",
+                "art-openshift-tenant",
+            ):
+                self.assertNotIn(private, raw)
+            detailed = await activity.snapshot(gateway, names)
+        denied = next(row for row in detailed["tenants"] if row["artNamespace"] == "art-openshift-tenant")
+        self.assertFalse(denied["available"])
+        self.assertNotIn("builds", denied)
+        self.assertEqual(detailed["summary"]["counts"]["Running"], 1)
+
+    async def test_shared_coverage_errors_do_not_disclose_tenant_names(self):
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
+        with (
+            patch.object(activity, "konflux_client"),
+            patch.object(
+                activity.konflux_workers,
+                "read_tenant",
+                new=AsyncMock(return_value={"available": False, "error": "secret-tenant-name"}),
+            ),
+            patch.object(activity, "read_tenant", new=AsyncMock(side_effect=UpstreamError(503, "secret-tenant-name"))),
+            patch.object(activity.konflux_capacity, "read_capacity", new=AsyncMock(return_value={"available": False})),
+        ):
+            result = await activity.shared_load(gateway, "art-acm-tenant", ["art-acm-tenant"])
+        self.assertFalse(result["coverage"]["complete"])
+        self.assertFalse(result["workerUsage"]["coverage"]["complete"])
+        self.assertNotIn("art-acm-tenant", json.dumps(result))
+        self.assertNotIn("secret-tenant-name", json.dumps(result))
+        self.assertIsNone(result["summary"]["active"])
+
+    async def test_aggregate_service_reads_require_successful_tenant_authorization(self):
+        for denied in (
+            UpstreamError(403, "Denied"),
+            UpstreamError(401, "Expired"),
+            ValueError("Bad JSON"),
+            httpx.ConnectTimeout("Timeout"),
+        ):
+            gateway = MagicMock(kube_json=AsyncMock(side_effect=denied))
+            with self.subTest(error=type(denied)), patch.object(activity, "_snapshot", new_callable=AsyncMock) as read:
+                with self.assertRaises(UpstreamError):
+                    await activity.shared_load(gateway, "art-acm-tenant", ["art-acm-tenant", "art-openshift-tenant"])
+                read.assert_not_awaited()
+        for malformed in (None, {}, [], {"items": None}):
+            with self.subTest(response=malformed), patch.object(activity, "_snapshot", new_callable=AsyncMock) as read:
+                with self.assertRaises(UpstreamError):
+                    await activity.shared_load(
+                        MagicMock(kube_json=AsyncMock(return_value=malformed)), "art-acm-tenant", ["art-acm-tenant"]
+                    )
+                read.assert_not_awaited()
+
+
 class CredentialsTests(unittest.IsolatedAsyncioTestCase):
     async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
         with TemporaryDirectory() as directory:
@@ -897,6 +1003,60 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["cache-control"], "no-store")
         snapshot.assert_not_awaited()
         self.assertTrue(cleaned.is_set())
+
+    async def test_shared_load_route_is_available_to_tenant_groups_and_impersonation(self):
+        for cookies in ({}, {api.IMPERSONATION_COOKIE: "art-acm-team-members"}):
+            effective_gateway = MagicMock()
+
+            @asynccontextmanager
+            async def gateway(_request):
+                yield effective_gateway
+
+            with (
+                self.subTest(cookies=cookies),
+                patch.object(api, "request_gateway", gateway),
+                patch.object(api, "NAMESPACES", ("art-acm-tenant", "art-openshift-tenant")),
+                patch.object(
+                    activity, "shared_load", new=AsyncMock(return_value={"scope": "tracked-art-tenants"})
+                ) as shared,
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app), base_url="https://test", cookies=cookies
+                ) as client:
+                    response = await client.get("/api/konflux-load?access_namespace=art-acm-tenant")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.headers["cache-control"], "no-store")
+                shared.assert_awaited_once_with(
+                    effective_gateway, "art-acm-tenant", ("art-acm-tenant", "art-openshift-tenant"), deadline=ANY
+                )
+                effective_gateway.kube_json.assert_not_called()
+
+    async def test_shared_load_route_rejects_unconfigured_access_and_preserves_auth_errors(self):
+        @asynccontextmanager
+        async def gateway(_request):
+            yield MagicMock()
+
+        with (
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+            patch.object(activity, "shared_load", new_callable=AsyncMock) as shared,
+        ):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
+                response = await client.get("/api/konflux-load?access_namespace=not-configured")
+            self.assertEqual(response.status_code, 404)
+            shared.assert_not_awaited()
+        for cookies, expected in [({}, 401), ({api.IMPERSONATION_COOKIE: "art-acm-team-members"}, 503)]:
+            with (
+                patch.object(api, "request_gateway", gateway),
+                patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+                patch.object(activity, "shared_load", new=AsyncMock(side_effect=UpstreamError(401, "secret delegate"))),
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app), base_url="https://test", cookies=cookies
+                ) as client:
+                    response = await client.get("/api/konflux-load?access_namespace=art-acm-tenant")
+                self.assertEqual(response.status_code, expected)
+                if expected == 503:
+                    self.assertNotIn("secret", response.json()["detail"])
 
     async def test_route_requires_login_and_only_uses_configured_namespaces(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:

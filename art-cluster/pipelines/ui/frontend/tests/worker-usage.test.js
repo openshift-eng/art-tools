@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
-import { architectureUsage, canShowWorkerUsage, workerTableRows } from '../src/workerUsageUtils.js';
+import { architectureUsage, workerTableRows } from '../src/workerUsageUtils.js';
 
 const bundled = await build({ configFile: false, logLevel: 'silent', plugins: [{
   name: 'worker-usage-render', enforce: 'pre',
@@ -18,27 +18,18 @@ const usage = { namespace: '', available: true, coverage: { configured: 14, avai
   { architecture: 'arm64', platform: 'linux/arm64', local: false, assigned: 0, waiting: 0, limit: 250, kind: 'cloud' },
 ] };
 
-test('selected tenants can show worker usage while shared ART scope remains restricted', () => {
-  assert.equal(canShowWorkerUsage(false, ''), false);
-  assert.equal(renderToStaticMarkup(createElement(components.default, { usage, isArtMember: false })), '');
-  for (const isArtMember of [true, false]) assert(canShowWorkerUsage(isArtMember, 'art-acm-tenant'));
-  assert(canShowWorkerUsage(true, ''));
-  const tenantUsage = { ...usage, namespace: 'art-acm-tenant', coverage: { configured: 1, available: 1, complete: true } };
-  const markup = renderToStaticMarkup(createElement(components.default, { usage: tenantUsage, namespace: 'art-acm-tenant', tenantLabel: 'ACM / MCE' }));
-  assert.match(markup, /ACM \/ MCE worker usage/);
-  assert.match(markup, /Selected tenant only · art-acm-tenant/);
-  assert.doesNotMatch(markup, /ART usage of shared workers|14 \/ 14/);
-  const table = renderToStaticMarkup(createElement(components.WorkerPoolTable, { usage: tenantUsage, scopeLabel: 'Tenant' }));
-  assert.match(table, /Tenant assigned/);
-  assert.match(table, /Tenant share/);
+test('shared worker usage is visible without ART membership or an All tenants option', () => {
+  const markup = renderToStaticMarkup(createElement(components.default, { usage }));
+  assert.match(markup, /Shared worker usage/);
+  assert.match(markup, /All tracked ART tenants/);
+  assert.match(markup, /24<\/b> assigned tasks/);
+  assert.doesNotMatch(markup, /Selected tenant only/);
 });
 
-test('worker data from another scope never appears during tenant switches', () => {
-  for (const [namespace, incoming] of [['art-acm-tenant', usage], ['art-quay-tenant', { ...usage, namespace: 'art-acm-tenant' }], ['', { ...usage, namespace: 'art-acm-tenant' }]]) {
-    const markup = renderToStaticMarkup(createElement(components.default, { usage: incoming, namespace, isArtMember: true }));
-    assert.doesNotMatch(markup, /24<\/b> assigned tasks|19<\/strong>|wu-tile/);
-    assert.match(markup, /Usage unavailable/);
-  }
+test('selected-tenant worker payloads cannot appear as shared totals', () => {
+  const markup = renderToStaticMarkup(createElement(components.default, { usage: { ...usage, namespace: 'art-acm-tenant' } }));
+  assert.doesNotMatch(markup, /24<\/b> assigned tasks|wu-tile/);
+  assert.match(markup, /Usage unavailable/);
 });
 
 test('architecture totals include all remote flavors and local tasks without combining capacity limits', () => {
@@ -66,7 +57,7 @@ test('worker usage starts collapsed and keeps the platform drill-down inside the
   assert.match(markup, /^<details class="worker-usage"/);
   assert.doesNotMatch(markup.split('>')[0], /open/);
   assert.match(markup, /<summary class="wu-heading">/);
-  assert.match(markup, /14 \/ 14 ART tenants readable/);
+  assert.match(markup, /14 \/ 14 tenants readable/);
   assert.match(markup, /Other teams excluded/);
   assert.match(markup, /24<\/b> assigned tasks/);
   assert.match(markup, /19<\/strong><span>assigned tasks/);
@@ -89,6 +80,6 @@ test('unavailable reads never appear as zero worker usage and partial coverage s
   assert.doesNotMatch(missing, /class="wu-tile"/);
   const partial = renderToStaticMarkup(createElement(components.default, { usage: { ...usage, coverage: { configured: 14, available: 13, complete: false }, errors: [{ name: 'Quay', error: 'Unavailable' }] }, isArtMember: true }));
   assert.match(partial, /partial/);
-  assert.match(partial, /13 \/ 14 ART tenants readable/);
+  assert.match(partial, /13 \/ 14 tenants readable/);
   assert.match(partial, /Quay: Unavailable/);
 });

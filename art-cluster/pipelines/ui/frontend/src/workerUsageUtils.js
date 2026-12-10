@@ -1,7 +1,5 @@
 export const workerArchitectures = ['x86_64', 'arm64', 'ppc64le', 's390x'];
 
-export const canShowWorkerUsage = (isArtMember, namespace) => Boolean(namespace) || isArtMember === true;
-
 export const workerShare = (row) => row?.limit > 0 ? row.assigned / row.limit * 100 : null;
 
 export function architectureUsage(usage, architecture) {
