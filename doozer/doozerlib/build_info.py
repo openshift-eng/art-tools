@@ -745,6 +745,8 @@ class KonfluxBuildRecordInspector(BuildRecordInspector):
         # Get enabled repos
         # Use get_enabled_repos() which applies AND logic (globally enabled AND in image config)
         enabled_repos = meta.get_enabled_repos()
+        # Repository order breaks ties between candidates with the same EVR.
+        repo_names = sorted(enabled_repos) if os.getenv('DOOZER_RPM_INDEX_DIR') else enabled_repos
 
         # If there are no enabled repos, nothing to do here
         if not enabled_repos:
@@ -755,9 +757,7 @@ class KonfluxBuildRecordInspector(BuildRecordInspector):
             return {}
 
         async def check_arch(arch: str):
-            repodatas = await asyncio.gather(
-                *(group_repos[repo_name].get_repodata(arch) for repo_name in enabled_repos)
-            )
+            repodatas = await asyncio.gather(*(group_repos[repo_name].get_repodata(arch) for repo_name in repo_names))
             logger.info('Looking for outdated RPMs in build %s...', self._build_record.nvr)
             # Merge noarch RPMs into each build arch's list so they are compared
             # against the repo repodata. Without this, noarch packages (e.g.

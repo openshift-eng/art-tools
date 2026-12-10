@@ -662,6 +662,7 @@ class RepodataLoader:
 class OutdatedRPMFinder:
     def __init__(self, reuse_candidates: bool = False):
         self._reuse_candidates = reuse_candidates
+        self._stable_artifact_order = bool(os.getenv('DOOZER_RPM_INDEX_DIR'))
         self._candidate_indexes = OrderedDict()
 
     # Regex to detect a versioned-variant suffix on a package name.
@@ -744,7 +745,7 @@ class OutdatedRPMFinder:
         return False
 
     @staticmethod
-    def _find_candidate_modular_rpms(all_modules, enabled_streams):
+    def _find_candidate_modular_rpms(all_modules, enabled_streams, stable_artifact_order=False):
         """Finds all candidate modular rpms in enabled module streams"""
         # Find the latest module versions for each enabled streams
         latest_modules: Dict[
@@ -767,7 +768,8 @@ class OutdatedRPMFinder:
         for _, context_modules in latest_modules.items():
             for _, repo_module in context_modules.items():
                 repo, module = repo_module
-                for nevra in module.rpms:
+                artifacts = sorted(module.rpms) if stable_artifact_order else module.rpms
+                for nevra in artifacts:
                     rpm = Rpm.from_nevra(nevra)
                     _, candidate = candidate_modular_rpms.get(rpm.name, (None, None))
                     if not candidate or rpm.compare(candidate) > 0:
@@ -848,7 +850,9 @@ class OutdatedRPMFinder:
         if not enabled_streams:
             logger.info("Looks like no module streams are enabled")
         else:
-            candidate_modular_rpms = self._find_candidate_modular_rpms(all_modules, enabled_streams)
+            candidate_modular_rpms = self._find_candidate_modular_rpms(
+                all_modules, enabled_streams, stable_artifact_order=self._stable_artifact_order
+            )
 
         # Compare archive rpms to all candidate rpms
         results: List[Tuple[str, str, str]] = []

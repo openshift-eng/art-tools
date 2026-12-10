@@ -35,6 +35,9 @@ async def benchmark_rpm_index(command, artifacts_dir, logger):
                 DOOZER_RPM_INDEX_DIR=str(root / 'index'),
                 DOOZER_RPM_INDEX_MODE=mode,
                 DOOZER_RPM_INDEX_RECEIPT=str(receipt),
+                # Legacy RPM lookups choose the first candidate when EVRs tie.
+                # Give both child processes the same hash order for their sets.
+                PYTHONHASHSEED='0',
             )
             cmd = [
                 f'--working-dir={root / (variant + "-working")}'
