@@ -1103,6 +1103,12 @@ class GenPayloadCli:
         If this is a stream assembly, images which are not using the latest rpm builds should not reach
         the release controller. Other assemblies may be deliberately constructed from non-latest.
         """
+        if assembly_inspector.does_permit_all(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD):
+            self.logger.info(
+                "Skipping non-latest RPMs check because %s is permitted for all components",
+                AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD.name,
+            )
+            return
 
         self.logger.debug("detecting images with group RPMs installed that are not the latest builds...")
         images = [

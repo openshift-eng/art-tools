@@ -1237,13 +1237,27 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             "x86_64": [("foo-0:1.2.0-1.el9.x86_64", "foo-0:1.2.1-1.el9.x86_64", "repo_name")],
             "s390x": [],
         }
-        ai = flexmock(Mock(AssemblyInspector), get_group_release_images=dict(spam=bbii))
+        ai = flexmock(Mock(AssemblyInspector), get_group_release_images=dict(spam=bbii), does_permit_all=False)
         await gpcli.detect_non_latest_rpms(ai)
         self.assertEqual(gpcli.assembly_issues[0].code, AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD)
 
         gpcli.assembly_issues = []
         bbii.find_non_latest_rpms.return_value = {"x86_64": [], "s390x": []}
         await gpcli.detect_non_latest_rpms(ai)
+        self.assertEqual(gpcli.assembly_issues, [])
+
+    async def test_detect_non_latest_rpms_skips_when_wildcard_permitted(self):
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        inspector = AsyncMock(spec=KonfluxBuildRecordInspector)
+        ai = MagicMock(spec=AssemblyInspector)
+        ai.does_permit_all.return_value = True
+        ai.get_group_release_images.return_value = {'spam': inspector}
+
+        await gpcli.detect_non_latest_rpms(ai)
+
+        ai.does_permit_all.assert_called_once_with(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD)
+        ai.get_group_release_images.assert_not_called()
+        inspector.find_non_latest_rpms.assert_not_awaited()
         self.assertEqual(gpcli.assembly_issues, [])
 
     async def test_detect_non_latest_rpms_checks_konflux_images_concurrently(self):
@@ -1272,6 +1286,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             images[f'image-{index}'] = inspector
 
         ai = MagicMock(spec=AssemblyInspector)
+        ai.does_permit_all.return_value = False
         ai.get_group_release_images.return_value = {'missing': None, **images}
         await asyncio.wait_for(gpcli.detect_non_latest_rpms(ai), timeout=2)
 
