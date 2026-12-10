@@ -2192,12 +2192,21 @@ class PromotePipeline:
         :return: A dict. Keys are architecture name, values are release_info dicts.
         """
         tasks = [
-            self._promote_arch(
-                assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable=tag_stable
+            asyncio.create_task(
+                self._promote_arch(
+                    assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable=tag_stable
+                )
             )
             for arch in arches
         ]
-        release_infos = await asyncio.gather(*tasks)
+        try:
+            release_infos = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return dict(zip(arches, release_infos))
 
     async def _promote_arch(
