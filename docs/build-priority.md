@@ -87,3 +87,6 @@ passes `--build-priority=2`, including layered product FBC refreshes and every
 OCP target in a multi-target build. Priority follows the caller's intent, not
 the assembly name. Reused completed builds are not rebuilt just to change
 priority. Already submitted PipelineRuns keep their priority.
+
+`release-from-fbc --test --create-mr --refresh-fbcs` creates test-only catalogs
+and requests background priority 7, even when using a release assembly.

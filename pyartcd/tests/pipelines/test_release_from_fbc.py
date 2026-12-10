@@ -205,6 +205,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                 self.assertEqual(pipeline._fbc_related_nvrs_by_pullspec, {pipeline.fbc_pullspecs[0]: result})
         mock_load.assert_awaited_once()
 
+    @parameterized.expand([(False, '2'), (True, '7')])
     @patch.dict(
         os.environ,
         {'DOOZER_DATA_PATH': 'https://github.com/test/custom-build-data', 'DOOZER_DATA_GITREF': 'custom-policy'},
@@ -212,7 +213,9 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
     )
     @patch("pyartcd.pipelines.release_from_fbc.build_fbc_catalogs", new_callable=AsyncMock)
     @patch.object(ReleaseFromFbcPipeline, "_load_component_doozer_keys", new_callable=AsyncMock)
-    def test_refresh_fbc_pullspecs_uses_exact_operator_nvrs(self, mock_component_keys, mock_build_fbc_catalogs):
+    def test_refresh_fbc_pullspecs_uses_exact_operator_nvrs(
+        self, test_mode, priority, mock_component_keys, mock_build_fbc_catalogs
+    ):
         """Refresh should rebuild each target from the operator NVR embedded in its source FBC."""
         source_pullspecs = ["quay.io/test/fbc:4.19", "quay.io/test/fbc:4.20"]
         source_nvrs = [
@@ -220,7 +223,9 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             "oadp-operator-fbc-1.4.5-202610110002.ocp4.20",
         ]
         operator_nvr = "oadp-operator-container-1.4.5-1"
-        pipeline = self._make_pipeline(fbc_pullspecs=source_pullspecs, refresh_fbcs=True)
+        pipeline = self._make_pipeline(
+            fbc_pullspecs=source_pullspecs, refresh_fbcs=True, create_mr=True, test_mode=test_mode
+        )
         pipeline._fbc_operator_by_pullspec = {pullspec: "oadp-operator" for pullspec in source_pullspecs}
         pipeline._fbc_related_nvrs_by_pullspec = {
             pullspec: [operator_nvr, "velero-container-1.14.0-1"] for pullspec in source_pullspecs
@@ -248,7 +253,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertEqual(kwargs['data_path'], 'https://github.com/test/custom-build-data')
         self.assertEqual(kwargs['data_gitref'], 'custom-policy')
         self.assertEqual(kwargs["assembly"], "1.4.5")
-        self.assertEqual(kwargs["build_priority"], "2")
+        self.assertEqual(kwargs["build_priority"], priority)
         self.assertEqual(kwargs["operator_nvrs_by_target"], {"4.19": [operator_nvr], "4.20": [operator_nvr]})
         self.assertTrue(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])

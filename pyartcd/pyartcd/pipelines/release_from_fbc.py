@@ -17,7 +17,11 @@ import yaml as stdlib_yaml
 from artcommonlib import exectools
 from artcommonlib.assembly import assembly_image_pins
 from artcommonlib.build_visibility import is_nvr_embargoed, is_private_fix_pullspec
-from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY, SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.constants import (
+    KONFLUX_BACKGROUND_BUILD_PRIORITY,
+    KONFLUX_RELEASE_BUILD_PRIORITY,
+    SHIPMENT_DATA_URL_TEMPLATE,
+)
 from artcommonlib.gitdata import SafeFormatter
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
@@ -1517,7 +1521,7 @@ class ReleaseFromFbcPipeline:
             data_gitref=data_gitref or None,
             force=True,
             reset_to_prod=True,
-            build_priority=str(KONFLUX_RELEASE_BUILD_PRIORITY),
+            build_priority=str(KONFLUX_BACKGROUND_BUILD_PRIORITY if self.test_mode else KONFLUX_RELEASE_BUILD_PRIORITY),
         )
         if self.dry_run:
             return list(self.fbc_pullspecs)

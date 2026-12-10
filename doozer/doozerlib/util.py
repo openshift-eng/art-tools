@@ -497,13 +497,13 @@ def get_konflux_build_priority(metadata, group, policy: BuildPriorityPolicy | No
 
     # 1. Image config priority
     image_config_priority = metadata.config.konflux.get("build_priority")
-    if image_config_priority:
+    if image_config_priority is not None:
         logger.info(f"Using image config priority for {metadata.distgit_key}: {image_config_priority}")
         return resolve_image_build_priority(image_config_priority)
 
     # 2. Group config priority
     group_config_priority = metadata.runtime.group_config.konflux.get("build_priority")
-    if group_config_priority:
+    if group_config_priority is not None:
         logger.info(f"Using group config priority for {metadata.distgit_key}: {group_config_priority}")
         return resolve_image_build_priority(group_config_priority)
 

@@ -626,6 +626,15 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
         policy.enabled = False
         self.assertEqual(util.get_konflux_build_priority(metadata, 'okd-5.0', policy), '6')
 
+    def test_configured_zero_is_normalized_and_warns(self):
+        for override in ('image_config_priority', 'group_config_priority'):
+            with self.subTest(override=override):
+                metadata = self._make_metadata(children=self.is_leaf, **{override: 0})
+                with self.assertLogs('artcommonlib.build_priority', level='WARNING') as logs:
+                    priority = util.get_konflux_build_priority(metadata, 'openshift-4.20', BuildPriorityPolicy())
+                self.assertEqual(priority, '3')
+                self.assertIn('priority 0 adjusted to 3', logs.output[0])
+
     def test_config_cannot_assign_emergency_priority(self):
         for override in ('image_config_priority', 'group_config_priority'):
             with self.subTest(override=override):
