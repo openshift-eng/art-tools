@@ -32,7 +32,10 @@ from artcommonlib.util import (
 from doozerlib.source_resolver import SourceResolver
 from doozerlib.util import rh_art_images_base_pullspec
 from elliottlib.shipment_model import (
+    Data,
     Environments,
+    Mapping,
+    MappingDefaults,
     Metadata,
     Shipment,
     ShipmentConfig,
@@ -470,9 +473,12 @@ class BinaryReleaseKonfluxPipeline:
 
         environments = Environments(stage=ShipmentEnv(releasePlan=stage_rpa), prod=ShipmentEnv(releasePlan=prod_rpa))
 
-        # Container and CDN ReleasePlanAdmissions carry their static release notes in
-        # konflux-release-data, so neither shipment needs data.releaseNotes here.
-        shipment = Shipment(metadata=metadata, environments=environments, snapshot=snapshot, data=None)
+        data = None
+        if self.group == "oc-mirror-2.0" and shipment_kind == "image" and self.assembly != "stream":
+            data = Data(
+                mapping=Mapping(defaults=MappingDefaults(tags=["v{{ assembly }}", "v{{ assembly }}-{{ incrementer }}"]))
+            )
+        shipment = Shipment(metadata=metadata, environments=environments, snapshot=snapshot, data=data)
 
         return ShipmentConfig(shipment=shipment)
 
