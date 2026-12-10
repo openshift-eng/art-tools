@@ -18,6 +18,7 @@ from .cluster import UpstreamError
 
 API_URL = "https://api.kflux-ocp-p01.7ayg.p1.openshiftapps.com:6443"
 CONSOLE_URL = "https://console-openshift-console.apps.kflux-ocp-p01.7ayg.p1.openshiftapps.com"
+SNAPSHOT_TIMEOUT = 100
 BUILD_SELECTOR = "pipelines.appstudio.openshift.io/type=build"
 # ART orchestration namespaces and Konflux build namespaces are distinct.
 TENANTS = {
@@ -129,15 +130,16 @@ async def konflux_client(namespace):
             raise ValueError("A service account token is required")
         ca_file = os.getenv("KONFLUX_ACTIVITY_CA_FILE", "")
         ca = cluster.get("certificate-authority-data")
+        tenant_ca_file = cluster.get("certificate-authority")
         verify = (
-            ssl.create_default_context(cafile=ca_file)
-            if ca_file
-            else ssl.create_default_context(cadata=base64.b64decode(ca).decode())
+            ssl.create_default_context(cadata=base64.b64decode(ca).decode())
             if ca
+            else ssl.create_default_context(cafile=str(path.parent / tenant_ca_file))
+            if tenant_ca_file
+            else ssl.create_default_context(cafile=ca_file)
+            if ca_file
             else ssl.create_default_context()
         )
-        if cluster.get("certificate-authority"):
-            verify.load_verify_locations(str(path.parent / cluster["certificate-authority"]))
         if ca_file or ca or cluster.get("certificate-authority"):
             # Match Kubernetes clients: an explicit kubeconfig CA is a trust anchor.
             verify.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
@@ -171,7 +173,13 @@ async def read_tenant(namespace, now):
             if response.is_error:
                 raise UpstreamError(502, f"Konflux returned HTTP {response.status_code}; retry this snapshot")
             data = response.json()
-            for run in data.get("items", []):
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("items"), list)
+                or not isinstance(data.get("metadata", {}), dict)
+            ):
+                raise ValueError("Invalid PipelineRun page")
+            for run in data["items"]:
                 build = active_build(run, now)
                 if build:
                     builds[build["uid"]] = build
@@ -181,10 +189,13 @@ async def read_tenant(namespace, now):
             if continuation in seen:
                 raise UpstreamError(502, "Konflux returned a repeated continuation token")
             seen.add(continuation)
+    oldest_created = None
     for build in builds.values():
         counts[build["status"]] += 1
         if build["status"] == "Pending" and build["ageSeconds"] is not None:
             oldest = max(oldest or 0, build["ageSeconds"])
+            created = timestamp(build["created"])
+            oldest_created = min(oldest_created, created) if oldest_created else created
     ordered = sorted(
         builds.values(), key=lambda build: (build["status"] != "Pending", -(build["ageSeconds"] or 0), build["name"])
     )
@@ -192,9 +203,33 @@ async def read_tenant(namespace, now):
         "counts": counts,
         "active": sum(counts.values()),
         "oldestPendingSeconds": oldest,
+        "oldestPendingCreated": oldest_created.isoformat() if oldest_created else None,
         "builds": ordered,
         "detailsTruncated": False,
     }
+
+
+def tenant_row(art_namespace):
+    namespace, name = TENANTS.get(art_namespace, (art_namespace, art_namespace))
+    return {
+        "namespace": namespace,
+        "artNamespace": art_namespace,
+        "name": name,
+        "consoleUrl": f"{CONSOLE_URL}/k8s/ns/{quote(namespace)}/tekton.dev~v1~PipelineRun"
+        if art_namespace in TENANTS
+        else None,
+    }
+
+
+async def gather_owned(*coroutines):
+    tasks = [asyncio.create_task(coroutine) for coroutine in coroutines]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None):
@@ -202,13 +237,8 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
     semaphore = asyncio.Semaphore(4)
 
     async def collect(art_namespace):
-        namespace, name = TENANTS[art_namespace]
-        row = {
-            "namespace": namespace,
-            "artNamespace": art_namespace,
-            "name": name,
-            "consoleUrl": f"{CONSOLE_URL}/k8s/ns/{quote(namespace)}/tekton.dev~v1~PipelineRun",
-        }
+        row = tenant_row(art_namespace)
+        namespace = row["namespace"]
         async with semaphore:
             try:
                 await gateway.kube_json(
@@ -227,6 +257,9 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
             except (httpx.RequestError, ValueError):
                 return {**row, "available": False, "error": "ART tenant access could not be verified"}
 
+            if art_namespace not in TENANTS:
+                return {**row, "available": False, "error": "No Konflux tenant mapping is configured"}
+
             async def builds():
                 try:
                     async with asyncio.timeout(90):
@@ -236,7 +269,7 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
                     message = error.message
                 except (httpx.RequestError, TimeoutError):
                     message = "Konflux could not be reached; retry this snapshot"
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError, AttributeError):
                     message = "Konflux returned an invalid response"
                 return {**row, "available": False, "error": message}
 
@@ -254,24 +287,52 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
 
             if not include_worker_usage or (worker_namespace and art_namespace != worker_namespace):
                 return await builds()
-            result, usage = await asyncio.gather(builds(), workers())
+            result, usage = await gather_owned(builds(), workers())
             return {**result, "workerUsage": usage}
 
-    selected = [namespace for namespace in dict.fromkeys(namespaces) if namespace in TENANTS]
+    selected = list(dict.fromkeys(namespaces))
     capacity = None
     tasks = [asyncio.create_task(collect(namespace)) for namespace in selected]
     if include_worker_usage:
         tasks.append(asyncio.create_task(konflux_capacity.read_capacity()))
     try:
-        results = await asyncio.gather(*tasks)
+        done, pending = (
+            await asyncio.wait(tasks, timeout=SNAPSHOT_TIMEOUT, return_when=asyncio.FIRST_EXCEPTION)
+            if tasks
+            else (set(), set())
+        )
+        for task in done:
+            if not task.cancelled():
+                task.result()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
     except BaseException:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
-    rows = results[: len(selected)]
+    rows = [
+        task.result()
+        if not task.cancelled()
+        else {
+            **tenant_row(namespace),
+            "available": False,
+            "error": "Snapshot deadline reached before this tenant completed",
+        }
+        for namespace, task in zip(selected, tasks)
+    ]
     if include_worker_usage:
-        capacity = results[-1]
+        capacity = (
+            tasks[-1].result()
+            if not tasks[-1].cancelled()
+            else {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
+        )
+    completed_at = datetime.now(timezone.utc)
+    for row in rows:
+        created = timestamp(row.pop("oldestPendingCreated", None))
+        if created is not None:
+            row["oldestPendingSeconds"] = max(0, int((completed_at - created).total_seconds()))
     rows.sort(key=lambda row: (not row["available"], -(row.get("active") or 0), row["name"]))
     available = [row for row in rows if row["available"]]
     counts = {state: sum(row["counts"][state] for row in available) for state in ("Running", "Pending", "Cancelling")}
@@ -289,7 +350,7 @@ async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_na
             if include_worker_usage
             else {}
         ),
-        "fetchedAt": datetime.now(timezone.utc).isoformat(),
+        "fetchedAt": completed_at.isoformat(),
         "startedAt": now.isoformat(),
         "tenants": rows,
         "coverage": {"configured": len(rows), "available": len(available), "complete": len(available) == len(rows)},

@@ -1041,6 +1041,7 @@ async def konflux_activity_snapshot(
             headers={"Cache-Control": "no-store"},
         )
     async with request_gateway(request) as gateway:
+        options = {}
         if worker_usage:
             if not worker_scope:
                 user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
@@ -1050,10 +1051,13 @@ async def konflux_activity_snapshot(
                         detail="Shared ART worker usage is available only to ART members",
                         headers={"Cache-Control": "no-store"},
                     )
-            return await konflux_activity.snapshot(
-                gateway, names, include_worker_usage=True, worker_namespace=worker_scope
-            )
-        return await konflux_activity.snapshot(gateway, names)
+            options = {"include_worker_usage": True, "worker_namespace": worker_scope}
+        try:
+            return await konflux_activity.snapshot(gateway, names, **options)
+        except UpstreamError as error:
+            if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
+                raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
+            raise
 
 
 @app.get("/api/build-history")

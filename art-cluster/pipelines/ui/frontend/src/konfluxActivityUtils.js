@@ -34,7 +34,7 @@ export function validateSnapshot(data) {
   const usage = data?.workerUsage;
   if (!object(data) || !Array.isArray(data.tenants) || !data.tenants.every(tenant) || !coverage(data.coverage) || !object(data.summary) || !counts(data.summary.counts)
     || (usage != null && (!object(usage) || typeof usage.namespace !== 'string' || typeof usage.available !== 'boolean' || !coverage(usage.coverage) || !Array.isArray(usage.byPlatform) || !usage.byPlatform.every((row) => object(row) && typeof row.platform === 'string' && typeof row.architecture === 'string' && Number.isFinite(row.assigned) && Number.isFinite(row.waiting)) || !Array.isArray(usage.errors)))) {
-    throw new Error('Konflux returned an invalid snapshot. Retrying automatically.');
+    throw new Error('Konflux returned an invalid snapshot.');
   }
   return data;
 }
@@ -48,7 +48,7 @@ export async function requestSnapshot(request, path, signal, timeoutMs = 120000)
     signal.addEventListener('abort', cancel, { once: true });
     timer = setTimeout(() => {
       attempt.abort();
-      reject(new Error('Konflux snapshot timed out. Retrying automatically.'));
+      reject(new Error('Konflux snapshot timed out.'));
     }, timeoutMs);
   });
   try {

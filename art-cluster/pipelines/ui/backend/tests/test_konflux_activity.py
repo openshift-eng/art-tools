@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -276,7 +276,9 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_repeated_pagination_is_reported_instead_of_hanging(self):
         with self.assertRaises(UpstreamError):
-            await self.read([{"metadata": {"continue": "same"}}, {"metadata": {"continue": "same"}}])
+            await self.read(
+                [{"items": [], "metadata": {"continue": "same"}}, {"items": [], "metadata": {"continue": "same"}}]
+            )
 
     async def test_all_active_details_are_available_for_priority_and_time_sorting(self):
         result, _client = await self.read([{"items": [run(str(index)) for index in range(1003)]}])
@@ -361,6 +363,92 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
                 await activity.snapshot(gateway, ["art-acm-tenant", "art-quay-tenant"], include_worker_usage=True)
         self.assertEqual(error.exception.status, 401)
         self.assertTrue(cancelled.is_set())
+
+    async def test_snapshot_deadline_preserves_completed_rows_and_drains_queued_reads(self):
+        selected = list(activity.TENANTS)[:6]
+        entered, cleaned = [], []
+        good = {
+            "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
+            "active": 1,
+            "builds": [],
+            "oldestPendingSeconds": None,
+        }
+
+        async def read(namespace, _now):
+            entered.append(namespace)
+            if namespace == activity.TENANTS[selected[0]][0]:
+                return good
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.append(namespace)
+
+        with (
+            patch.object(activity, "SNAPSHOT_TIMEOUT", 0.05),
+            patch.object(activity, "read_tenant", new=AsyncMock(side_effect=read)),
+        ):
+            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), selected)
+        self.assertEqual(result["coverage"], {"configured": 6, "available": 1, "complete": False})
+        self.assertEqual(result["summary"]["active"], 1)
+        self.assertEqual(len(entered), 5)
+        self.assertEqual(len(cleaned), 4)
+        self.assertTrue(all("deadline" in row["error"] for row in result["tenants"] if not row["available"]))
+
+    async def test_missing_mapping_is_an_explicit_unavailable_tenant(self):
+        with patch.object(activity, "read_tenant", new_callable=AsyncMock) as read:
+            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), ["art-new-tenant"])
+        read.assert_not_awaited()
+        self.assertEqual(result["coverage"], {"configured": 1, "available": 0, "complete": False})
+        self.assertIn("mapping", result["tenants"][0]["error"])
+
+    async def test_pending_age_uses_snapshot_completion_including_runs_created_during_collection(self):
+        times = iter([NOW, NOW + timedelta(seconds=50)])
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, _zone=None):
+                return next(times)
+
+        good = {
+            "counts": {"Running": 0, "Pending": 1, "Cancelling": 0},
+            "active": 1,
+            "builds": [],
+            "oldestPendingSeconds": 0,
+            "oldestPendingCreated": (NOW + timedelta(seconds=10)).isoformat(),
+        }
+        with (
+            patch.object(activity, "datetime", Clock),
+            patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)),
+        ):
+            result = await activity.snapshot(MagicMock(kube_json=AsyncMock()), ["art-acm-tenant"])
+        self.assertEqual(result["summary"]["oldestPendingSeconds"], 40)
+        self.assertEqual(result["tenants"][0]["oldestPendingSeconds"], 40)
+        self.assertEqual(result["fetchedAt"], (NOW + timedelta(seconds=50)).isoformat())
+
+    async def test_owned_child_reads_are_cancelled_and_drained_on_unexpected_failure(self):
+        started, cleaned = asyncio.Event(), asyncio.Event()
+
+        async def blocked():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+
+        async def failed():
+            await started.wait()
+            raise RuntimeError("Unexpected failure")
+
+        with self.assertRaises(RuntimeError):
+            await activity.gather_owned(blocked(), failed())
+        self.assertTrue(cleaned.is_set())
+
+    async def test_malformed_and_missing_pipeline_pages_are_rejected_without_partial_counts(self):
+        for page in ({}, [], {"items": None}, {"items": [], "metadata": None}):
+            with self.subTest(page=page), self.assertRaises(ValueError):
+                await self.read([{"items": [run("first")], "metadata": {"continue": "next"}}, page])
+        result, _ = await self.read([{"items": []}])
+        self.assertEqual(result["active"], 0)
 
     async def test_no_readable_tenants_have_unknown_totals(self):
         gateway = MagicMock(kube_json=AsyncMock(side_effect=UpstreamError(403, "Denied")))
@@ -482,6 +570,40 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn("test-secret", error.exception.message)
                         client.assert_not_called()
 
+    async def test_tenant_ca_precedes_mounted_fallback_and_fallback_remains_supported(self):
+        for cluster, expected in [
+            ({"certificate-authority-data": "dGVzdC1jYQ=="}, {"cadata": "test-ca"}),
+            ({"certificate-authority": "tenant-ca"}, None),
+            ({}, {"cafile": "/mounted/fallback-ca"}),
+        ]:
+            with self.subTest(cluster=cluster), TemporaryDirectory() as directory:
+                path = Path(directory) / "config"
+                path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "current-context": "monitor",
+                            "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                            "clusters": [{"name": "konflux", "cluster": {"server": activity.API_URL, **cluster}}],
+                            "users": [{"name": "reader", "user": {"token": "test-secret"}}],
+                        }
+                    )
+                )
+                with (
+                    patch.dict(
+                        "os.environ",
+                        {
+                            "KONFLUX_ACTIVITY_KUBECONFIG": str(path),
+                            "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "",
+                            "KONFLUX_ACTIVITY_CA_FILE": "/mounted/fallback-ca",
+                        },
+                    ),
+                    patch.object(activity.ssl, "create_default_context", return_value=MagicMock(verify_flags=0)) as tls,
+                    patch.object(activity.httpx, "AsyncClient"),
+                ):
+                    async with activity.konflux_client("art-acm-tenant"):
+                        pass
+                tls.assert_called_once_with(**(expected or {"cafile": str(Path(directory) / "tenant-ca")}))
+
     async def test_missing_credentials_are_reported_without_a_network_call(self):
         with patch.dict(
             "os.environ",
@@ -563,6 +685,36 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                         gateway.kube_json.assert_not_awaited()
                 else:
                     snapshot.assert_not_awaited()
+
+    async def test_delegate_unauthorized_becomes_service_error_while_viewer_unauthorized_remains_401(self):
+        for cookies, identity_expired, expected in [
+            ({}, False, 401),
+            ({api.IMPERSONATION_COOKIE: "art-acm-team-members"}, False, 503),
+            ({api.IMPERSONATION_COOKIE: "art-acm-team-members"}, True, 401),
+        ]:
+
+            @asynccontextmanager
+            async def gateway(_request):
+                if identity_expired:
+                    raise UpstreamError(401, "Viewer expired")
+                yield MagicMock()
+
+            with (
+                patch.object(api, "request_gateway", gateway),
+                patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+                patch.object(
+                    activity, "snapshot", new=AsyncMock(side_effect=UpstreamError(401, "secret delegate error"))
+                ),
+            ):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=api.app), base_url="https://test", cookies=cookies
+                ) as client:
+                    response = await client.get("/api/konflux-activity?namespace=art-acm-tenant")
+            self.assertEqual(response.status_code, expected)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            if expected == 503:
+                self.assertIn("impersonation is temporarily unavailable", response.json()["detail"])
+                self.assertNotIn("secret", response.json()["detail"])
 
     async def test_route_requires_login_and_only_uses_configured_namespaces(self):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="https://test") as client:
