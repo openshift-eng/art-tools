@@ -626,9 +626,14 @@ class BinaryReleaseKonfluxPipeline:
     ) -> str:
         """
         Write the shipment file to disk under the standard shipment path convention:
-        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}.{timestamp}.yaml
+        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}[.{binary}].{timestamp}.yaml
+        The binary is part of the name when set, because promote queues one job per CDN binary at once
+        and their shipment files share the same directory.
         """
-        filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
+        if self.binary:
+            filename = f"{self.assembly}.{advisory_kind}.{self.binary}.{timestamp}.yaml"
+        else:
+            filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
 
         product = shipment_config.shipment.metadata.product
         group = shipment_config.shipment.metadata.group

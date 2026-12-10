@@ -536,6 +536,21 @@ class TestOcpGroupShipment(unittest.TestCase):
             filepath, "shipment/ocp/openshift-4.22/openshift-4-22/prod/stream.binaries.20261019120000.yaml"
         )
 
+    def test_write_shipment_file_names_the_binary(self):
+        pipeline = self._make_pipeline()
+        pipeline.binary = "opm"
+        snapshot = _make_snapshot(app="openshift-4-22")
+        config = pipeline.create_shipment_config(snapshot)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipeline.shipment_data_repo._directory = Path(tmpdir)
+            pipeline.shipment_data_repo.write_file = AsyncMock()
+            filepath = asyncio.run(pipeline._write_shipment_file("binaries", config, "prod", "20261019120000"))
+
+        self.assertEqual(
+            filepath, "shipment/ocp/openshift-4.22/openshift-4-22/prod/stream.binaries.opm.20261019120000.yaml"
+        )
+
     def _rule(self, name):
         rule = MagicMock()
         rule.name = name
