@@ -630,10 +630,12 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
         for override in ('image_config_priority', 'group_config_priority'):
             with self.subTest(override=override):
                 metadata = self._make_metadata(children=self.is_leaf, **{override: 0})
-                with self.assertLogs('artcommonlib.build_priority', level='WARNING') as logs:
+                with patch('artcommonlib.build_priority.LOGGER.warning') as warning:
                     priority = util.get_konflux_build_priority(metadata, 'openshift-4.20', BuildPriorityPolicy())
                 self.assertEqual(priority, '3')
-                self.assertIn('priority 0 adjusted to 3', logs.output[0])
+                warning.assert_called_once_with(
+                    'Image build priority %s adjusted to %s to stay within the image tier (3-6)', 0, 3
+                )
 
     def test_config_cannot_assign_emergency_priority(self):
         for override in ('image_config_priority', 'group_config_priority'):
