@@ -532,6 +532,60 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(identity=identity), self.assertRaises(ValueError):
                 await self.read([{"items": [candidate, candidate]}])
 
+    async def test_results_finishing_synchronous_work_after_cutoff_are_not_published(self):
+        good = {
+            "active": 0,
+            "counts": {"Running": 0, "Pending": 0, "Cancelling": 0},
+            "builds": [],
+            "oldestPendingSeconds": None,
+        }
+        usage = {"available": True, "byPlatform": []}
+        for late in ("builds", "workers", "capacity"):
+            loop = asyncio.get_running_loop()
+            clock = [loop.time()]
+            deadline = clock[0] + 1
+
+            async def build_read(*_args):
+                if late == "builds":
+                    clock[0] = deadline + 1
+                return good
+
+            async def worker_read(*_args):
+                if late == "workers":
+                    clock[0] = deadline + 1
+                return usage
+
+            async def capacity_read():
+                if late == "capacity":
+                    clock[0] = deadline + 1
+                return {"available": True, "byPlatform": []}
+
+            @asynccontextmanager
+            async def connection(_namespace):
+                yield MagicMock()
+
+            with (
+                self.subTest(late=late),
+                patch.object(loop, "time", side_effect=lambda: clock[0]),
+                patch.object(activity, "read_tenant", side_effect=build_read),
+                patch.object(activity, "konflux_client", connection),
+                patch.object(activity.konflux_workers, "read_tenant", side_effect=worker_read),
+                patch.object(activity.konflux_capacity, "read_capacity", side_effect=capacity_read),
+            ):
+                result = await activity.snapshot(
+                    MagicMock(kube_json=AsyncMock(return_value={"items": []})),
+                    ["art-acm-tenant"],
+                    include_worker_usage=True,
+                    deadline=deadline,
+                )
+            if late == "capacity":
+                self.assertFalse(result["capacity"]["available"])
+            else:
+                key = "coverage" if late == "builds" else "workerUsage"
+                self.assertFalse(result[key]["available"])
+                if late == "workers":
+                    self.assertTrue(result["coverage"]["complete"])
+
     async def test_authorization_finishing_after_cutoff_never_dispatches_service_reads(self):
         for worker_usage in (False, True):
             loop = asyncio.get_running_loop()
@@ -578,12 +632,16 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
                 return next(times)
 
         good = {
-            "counts": {"Running": 0, "Pending": 1, "Cancelling": 0},
-            "active": 1,
+            "counts": {"Running": 1, "Pending": 1, "Cancelling": 0},
+            "active": 2,
             "builds": [],
             "oldestPendingSeconds": 0,
             "oldestPendingCreated": (NOW + timedelta(seconds=10)).isoformat(),
         }
+        pending = run("new")
+        pending["metadata"]["creationTimestamp"] = (NOW + timedelta(seconds=10)).isoformat()
+        running = run("started", started=(NOW + timedelta(seconds=20)).isoformat())
+        good["builds"] = [activity.active_build(pending, NOW), activity.active_build(running, NOW)]
         with (
             patch.object(activity, "datetime", Clock),
             patch.object(activity, "read_tenant", new=AsyncMock(return_value=good)),
@@ -591,6 +649,9 @@ class ReadTests(unittest.IsolatedAsyncioTestCase):
             result = await activity.snapshot(
                 MagicMock(kube_json=AsyncMock(return_value={"items": []})), ["art-acm-tenant"]
             )
+        self.assertEqual(
+            {build["name"]: build["ageSeconds"] for build in result["tenants"][0]["builds"]}, {"new": 40, "started": 30}
+        )
         self.assertEqual(result["summary"]["oldestPendingSeconds"], 40)
         self.assertEqual(result["tenants"][0]["oldestPendingSeconds"], 40)
         self.assertEqual(result["fetchedAt"], (NOW + timedelta(seconds=50)).isoformat())
@@ -646,7 +707,15 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
                 "counts": {"Running": running, "Pending": pending, "Cancelling": 0},
                 "active": running + pending,
                 "oldestPendingSeconds": None,
-                "builds": [{"name": "secret-build-" + namespace, "component": "secret-component", "uid": "secret-uid"}],
+                "builds": [
+                    {
+                        "name": "secret-build-" + namespace,
+                        "component": "secret-component",
+                        "uid": "secret-uid",
+                        "status": "Running",
+                        "started": "2026-12-10T02:00:00Z",
+                    }
+                ],
             }
 
         async def workers(_client, namespace):
@@ -850,6 +919,54 @@ class CredentialsTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(error.exception.status, 503)
                         self.assertNotIn("test-secret", error.exception.message)
                         client.assert_not_called()
+
+    async def test_token_file_precedes_inline_token_and_falls_back_when_unreadable(self):
+        for file_value, inline, expected in (
+            ("rotated-token\n", "stale-token", "rotated-token"),
+            (None, "inline-token", "inline-token"),
+            ("", "inline-token", "inline-token"),
+            (None, None, None),
+        ):
+            with self.subTest(file=file_value, inline=bool(inline)), TemporaryDirectory() as directory:
+                path = Path(directory) / "config"
+                if file_value is not None:
+                    (path.parent / "token").write_text(file_value)
+                user = {"tokenFile": "token", **({"token": inline} if inline else {})}
+                path.write_text(
+                    yaml.safe_dump(
+                        {
+                            "current-context": "monitor",
+                            "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                            "clusters": [{"name": "konflux", "cluster": {"server": activity.API_URL}}],
+                            "users": [{"name": "reader", "user": user}],
+                        }
+                    )
+                )
+                with (
+                    patch.dict(
+                        "os.environ",
+                        {
+                            "KONFLUX_ACTIVITY_KUBECONFIG": str(path),
+                            "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "",
+                            "KONFLUX_ACTIVITY_CA_FILE": "",
+                        },
+                    ),
+                    patch.object(activity.httpx, "AsyncClient") as client,
+                ):
+                    if expected is None:
+                        with self.assertRaises(UpstreamError) as error:
+                            async with activity.konflux_client("art-acm-tenant"):
+                                self.fail("Missing credentials were accepted")
+                        self.assertEqual(error.exception.status, 503)
+                        client.assert_not_called()
+                    else:
+                        async with activity.konflux_client("art-acm-tenant"):
+                            pass
+                        self.assertEqual(client.call_args.kwargs["headers"]["Authorization"], f"Bearer {expected}")
+                        (path.parent / "token").write_text("next-rotation")
+                        async with activity.konflux_client("art-acm-tenant"):
+                            pass
+                        self.assertEqual(client.call_args.kwargs["headers"]["Authorization"], "Bearer next-rotation")
 
     async def test_tenant_ca_precedes_mounted_fallback_and_fallback_remains_supported(self):
         for cluster, expected in [

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
-import { validateSharedLoad } from '../src/konfluxActivityUtils.js';
+import { requestSnapshot, validateSharedLoad } from '../src/konfluxActivityUtils.js';
 
 const bundled = await build({ configFile: false, logLevel: 'silent', plugins: [{
   name: 'shared-load-render', enforce: 'pre',
@@ -40,4 +40,16 @@ test('shared active counts explain cancelling builds when present', () => {
   const current = { ...data, summary: { active: 1, counts: { Running: 0, Pending: 0, Cancelling: 1 } } };
   const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: current }));
   assert.match(markup, /1 cancelling included/);
+});
+
+
+test('malformed coverage errors fail a refresh before replacing its previous snapshot', async () => {
+  let current = data;
+  for (const error of [null, [], 'invalid', {}, { name: 'Coverage', error: 1 }, { name: 1, error: 'Unavailable' }]) {
+    const invalid = { ...data, workerUsage: { ...data.workerUsage, errors: [error] } };
+    await assert.rejects(async () => { current = await requestSnapshot(async () => invalid, '/shared-load', new AbortController().signal, 100, validateSharedLoad); }, /invalid snapshot/);
+    assert.equal(current, data);
+  }
+  const partial = { ...data, workerUsage: { ...data.workerUsage, errors: [{ name: 'Coverage', error: '1 worker read unavailable' }] } };
+  assert.equal(validateSharedLoad(partial), partial);
 });

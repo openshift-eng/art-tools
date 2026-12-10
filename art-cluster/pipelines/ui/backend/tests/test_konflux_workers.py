@@ -164,7 +164,8 @@ class SummaryTests(unittest.TestCase):
                     "available": True,
                     "byPlatform": [
                         {"platform": "linux-m2xlarge/amd64", "assigned": 3, "waiting": 0, "local": False},
-                        {"platform": "linux/x86_64", "assigned": 4, "waiting": 0, "local": False},
+                        {"platform": "linux-m2xlarge/amd64", "assigned": 4, "waiting": 0, "local": True},
+                        {"platform": "linux/x86_64", "assigned": 2, "waiting": 0, "local": False},
                         {"platform": "linux/new-arm64", "assigned": 1, "waiting": 2, "local": False},
                     ],
                 },
@@ -173,12 +174,15 @@ class SummaryTests(unittest.TestCase):
         ]
         result = workers.summarize(data, capacity)
         self.assertFalse(result["coverage"]["complete"])
-        self.assertEqual((result["assigned"], result["localAssigned"], result["waiting"]), (4, 4, 2))
-        rows = {row["platform"]: row for row in result["byPlatform"]}
-        self.assertEqual(rows["linux-m2xlarge/amd64"]["limit"], 250)
-        self.assertIsNone(rows["linux/x86_64"]["limit"])
-        self.assertIsNone(rows["linux/new-arm64"]["limit"])
-        self.assertEqual(rows["linux/ppc64le"]["assigned"], 0)
+        self.assertEqual((result["assigned"], result["localAssigned"], result["waiting"]), (4, 6, 2))
+        rows = {(row["platform"], row["local"]): row for row in result["byPlatform"]}
+        self.assertEqual(rows["linux-m2xlarge/amd64", False]["limit"], 250)
+        self.assertEqual(rows["linux-m2xlarge/amd64", False]["assigned"], 3)
+        self.assertIsNone(rows["linux-m2xlarge/amd64", True]["limit"])
+        self.assertEqual(rows["linux-m2xlarge/amd64", True]["assigned"], 4)
+        self.assertIsNone(rows["linux/x86_64", True]["limit"])
+        self.assertIsNone(rows["linux/new-arm64", False]["limit"])
+        self.assertEqual(rows["linux/ppc64le", False]["assigned"], 0)
 
     def test_no_readable_tenants_have_unknown_counts_instead_of_idle_zeros(self):
         result = workers.summarize([{"name": "ACM", "available": False, "error": "Denied"}], {"available": False})

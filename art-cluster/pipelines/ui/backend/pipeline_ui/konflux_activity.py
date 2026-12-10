@@ -125,8 +125,14 @@ async def konflux_client(namespace):
         if not isinstance(user, dict):
             raise ValueError("Invalid Konflux user entry")
         token = user.get("token")
-        if not token and user.get("tokenFile"):
-            token = (path.parent / user["tokenFile"]).read_text().strip()
+        if user.get("tokenFile"):
+            if not isinstance(user["tokenFile"], str):
+                raise ValueError("Invalid service account token file")
+            try:
+                token = (path.parent / user["tokenFile"]).read_text().strip() or token
+            except (OSError, UnicodeError):
+                if not token:
+                    raise
         if not isinstance(token, str) or not token:
             raise ValueError("A service account token is required")
         ca_file = os.getenv("KONFLUX_ACTIVITY_CA_FILE", "")
@@ -348,6 +354,8 @@ async def _snapshot(
                 try:
                     async with asyncio.timeout(90):
                         result = await read_tenant(namespace, now)
+                    if loop.time() >= deadline:
+                        return {**row, "available": False, "error": timeout_error}
                     return {**row, **result, "available": True}
                 except UpstreamError as error:
                     message = error.message
@@ -362,7 +370,10 @@ async def _snapshot(
                     return {"available": False, "error": timeout_error}
                 try:
                     async with asyncio.timeout(60), konflux_client(namespace) as client:
-                        return await konflux_workers.read_tenant(client, namespace)
+                        result = await konflux_workers.read_tenant(client, namespace)
+                    if loop.time() >= deadline:
+                        return {"available": False, "error": timeout_error}
+                    return result
                 except UpstreamError as error:
                     message = error.message
                 except (httpx.RequestError, TimeoutError):
@@ -390,7 +401,10 @@ async def _snapshot(
     async def capacity_read():
         if loop.time() >= deadline:
             return {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
-        return await konflux_capacity.read_capacity()
+        result = await konflux_capacity.read_capacity()
+        if loop.time() >= deadline:
+            return {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
+        return result
 
     tasks = [asyncio.create_task(collect(namespace)) for namespace in selected]
     if include_worker_usage:
@@ -436,6 +450,15 @@ async def _snapshot(
         )
     completed_at = datetime.now(timezone.utc)
     for row in rows:
+        for build in row.get("builds", []):
+            since = timestamp(
+                build.get("created") if build["status"] == "Pending" else build.get("started") or build.get("created")
+            )
+            build["ageSeconds"] = max(0, int((completed_at - since).total_seconds())) if since else None
+        if row.get("builds"):
+            row["builds"].sort(
+                key=lambda build: (build["status"] != "Pending", -(build["ageSeconds"] or 0), build["name"])
+            )
         created = timestamp(row.pop("oldestPendingCreated", None))
         if created is not None:
             row["oldestPendingSeconds"] = max(0, int((completed_at - created).total_seconds()))

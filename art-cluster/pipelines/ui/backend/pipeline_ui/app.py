@@ -246,7 +246,10 @@ def impersonation_groups() -> tuple[str, ...]:
 
 
 def check_impersonation(user: dict, group: str):
-    if "art-members" not in user.get("groups", []):
+    groups = user.get("groups", []) if isinstance(user, dict) else None
+    if not isinstance(groups, list) or not all(isinstance(item, str) for item in groups):
+        raise UpstreamError(502, "Original user membership could not be verified")
+    if "art-members" not in groups:
         raise HTTPException(status_code=403, detail="Only ART members can impersonate tenant groups")
     if group not in impersonation_groups():
         raise HTTPException(status_code=403, detail="This tenant group is not available for impersonation")
@@ -262,7 +265,10 @@ async def request_gateway(request: Request):
         return
     # Always verify the original OAuth identity, never forwarded user/group headers.
     async with Gateway(token) as identity_gateway:
-        user = await identity_gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+        try:
+            user = await identity_gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+        except ValueError:
+            raise UpstreamError(502, "Original user identity could not be verified") from None
     check_impersonation(user, group)
     try:
         delegate_token = Path(os.environ["IMPERSONATION_TOKEN_FILE"]).read_text().strip()
