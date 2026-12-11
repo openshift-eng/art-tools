@@ -19,6 +19,7 @@ from .health_shared import MAX_DATABASE_BYTES, serialize
 logger = logging.getLogger(__name__)
 TTL_SECONDS = 60
 LOAD_TIMEOUT = 100
+CLEANUP_TIMEOUT = 1
 MAX_ENTRIES = 128
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAINTENANCE_LOCK = 4182076303
@@ -122,7 +123,8 @@ class BuildQueryCache:
                 return data
             finally:
                 try:
-                    await self._release(key, owner)
+                    async with asyncio.timeout(CLEANUP_TIMEOUT):
+                        await self._release(key, owner)
                 except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
                     logger.exception("Query lease cleanup failed; the lease will expire")
 

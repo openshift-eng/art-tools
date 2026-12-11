@@ -608,3 +608,26 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result, {"current": True})
             claim.assert_awaited_once()
             load.assert_awaited_once()
+
+    async def test_lookup_cancellation_does_not_wait_indefinitely_for_cleanup(self):
+        started = asyncio.Event()
+
+        async def load():
+            await self.cache.writes.acquire()
+            await self.cache.writes.acquire()
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(outcomes, "LOAD_TIMEOUT", 0.1), patch.object(outcomes, "CLEANUP_TIMEOUT", 0.02):
+            try:
+                with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError) as raised:
+                    await asyncio.wait_for(self.cache.get("konflux", {}, load), timeout=1)
+                self.assertEqual(raised.exception.status, 503)
+                self.assertTrue(started.is_set())
+            finally:
+                self.cache.writes.release()
+                self.cache.writes.release()
+        # Cleanup could not acquire a write slot; the expired lease is reclaimed.
+        self.assertEqual(
+            await self.other.get("konflux", {}, AsyncMock(return_value={"current": True})), {"current": True}
+        )
