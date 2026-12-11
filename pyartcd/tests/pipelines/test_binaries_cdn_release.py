@@ -16,7 +16,7 @@ from pyartcd.pipelines.binaries_cdn_release import (
     parse_binary_dockerfile_arg_defaults,
     parse_binary_dockerfile_parents,
     release_build_arg_overrides,
-    rpa_product_version_names,
+    rpa_component_cgw_targets,
 )
 
 from pyartcd import constants
@@ -80,6 +80,13 @@ spec:
             productVersionName: "{version}"
 """
 
+OPM_COMPONENT = """        - name: ose-4-22-opm-binaries
+          contentGateway:
+            productName: "RHOSE - opm"
+            productCode: "opm"
+            productVersionName: "{version}"
+"""
+
 
 def _runtime(working_dir: str, dry_run: bool = False):
     runtime = MagicMock()
@@ -107,12 +114,24 @@ class TestHelpers(TestCase):
             with self.subTest(client_type=client_type):
                 self.assertEqual(cgw_version_name("4.22", client_type), "4.22")
 
-    def test_rpa_product_version_names(self):
-        self.assertEqual(rpa_product_version_names(RPA_TEMPLATE.format(version="4.22")), ["4.22"])
-        self.assertEqual(rpa_product_version_names("spec: {}\n"), [])
-        self.assertEqual(rpa_product_version_names("productVersionName: 4.22\n"), [])
-        twice = RPA_TEMPLATE.format(version="a") + '            productVersionName: "b"\n'
-        self.assertEqual(rpa_product_version_names(twice), ["a", "b"])
+    def test_rpa_component_cgw_targets(self):
+        rpa = RPA_TEMPLATE.format(version="4.22")
+        install = "ose-4-22-openshift-install-binaries"
+        self.assertEqual(rpa_component_cgw_targets(rpa, install), [("openshift-install", "4.22")])
+        self.assertEqual(rpa_component_cgw_targets(rpa, "ose-4-22-opm-binaries"), [])
+        self.assertEqual(rpa_component_cgw_targets("spec: {}\n", install), [])
+        both = rpa + OPM_COMPONENT.format(version="4.22")
+        self.assertEqual(rpa_component_cgw_targets(both, "ose-4-22-opm-binaries"), [("opm", "4.22")])
+        self.assertEqual(rpa_component_cgw_targets(both, install), [("openshift-install", "4.22")])
+
+    def test_rpa_component_cgw_targets_unquoted_version_never_matches_str(self):
+        rpa = RPA_TEMPLATE.replace('productVersionName: "{version}"', 'productVersionName: {version}').format(
+            version="4.20"
+        )
+        install = "ose-4-22-openshift-install-binaries"
+        targets = rpa_component_cgw_targets(rpa, install)
+        self.assertEqual(targets, [("openshift-install", 4.2)])
+        self.assertNotEqual(targets, [("openshift-install", "4.20")])
 
     def test_parse_binary_dockerfile_parents_reads_all_twelve_parents(self):
         self.assertEqual(parse_binary_dockerfile_parents(REBASED_DOCKERFILE, PREFIX_TAG), EXPECTED_PARENTS)
@@ -216,6 +235,8 @@ class TestHelpers(TestCase):
         self.assertEqual(sorted(BINARIES), sorted(constants.CDN_BINARIES))
         self.assertEqual(BINARIES["openshift-install"].payload_parents, PREFIX_TAG)
         self.assertEqual(BINARIES["openshift-install"].cgw_product, "openshift-install")
+        self.assertEqual(BINARIES["opm"].payload_parents, {"ofw": "operator-framework-tools"})
+        self.assertEqual(BINARIES["opm"].cgw_product, "opm")
 
     def test_binaries_cdn_enabled(self):
         self.assertTrue(binaries_cdn_enabled({"binaries": {"cdn": {"enabled": True}}}))
@@ -244,7 +265,7 @@ class TestHelpers(TestCase):
             with self.assertRaises(ValueError):
                 _pipeline(tmp, version="4.22.18")
             with self.assertRaises(ValueError):
-                _pipeline(tmp, binary="opm")
+                _pipeline(tmp, binary="not-a-binary")
 
     def test_constructor_rejects_release_names_outside_the_version(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -399,11 +420,13 @@ class TestVerifyCgwOnboarding(TestCase):
         f.decode.return_value = self.files[file_path].encode()
         return f
 
-    def _onboard(self, rpa_version="4.22", prefix="ocp-art-binaries", version_file="4.22"):
+    def _onboard(
+        self, rpa_version="4.22", prefix="ocp-art-binaries", version_file="4.22", extra="", product="openshift-install"
+    ):
         for env in ("stage", "prod"):
-            self.files[f"{icr.KRD_RPA_DIR}/{prefix}-{env}-4-22.yaml"] = RPA_TEMPLATE.format(version=rpa_version)
+            self.files[f"{icr.KRD_RPA_DIR}/{prefix}-{env}-4-22.yaml"] = RPA_TEMPLATE.format(version=rpa_version) + extra
         if version_file:
-            self.files[f"{icr.KRD_CGW_DIR}/openshift-install/{version_file}.yaml"] = "versionName: x\n"
+            self.files[f"{icr.KRD_CGW_DIR}/{product}/{version_file}.yaml"] = "versionName: x\n"
 
     def _assert_read_only(self):
         self.project.commits.create.assert_not_called()
@@ -440,19 +463,41 @@ class TestVerifyCgwOnboarding(TestCase):
         self.assertIn("not onboarded", message)
         for env in ("stage", "prod"):
             self.assertIn(
-                f"{icr.KRD_RPA_DIR}/ocp-art-binaries-{env}-4-22.yaml has productVersionName ['4.22.18'], "
-                'expected exactly one "4.22"',
+                f"{icr.KRD_RPA_DIR}/ocp-art-binaries-{env}-4-22.yaml maps ose-4-22-openshift-install-binaries to CGW "
+                "[('openshift-install', '4.22.18')], expected exactly one ('openshift-install', '4.22')",
                 message,
             )
         self._assert_read_only()
 
-    def test_fails_when_rpa_has_two_product_versions(self):
+    def test_passes_when_rpa_also_maps_another_binary(self):
+        self._onboard(extra=OPM_COMPONENT.format(version="4.22"))
+        self.files[f"{icr.KRD_CGW_DIR}/opm/4.22.yaml"] = "versionName: x\n"
+        _pipeline(self.tmp.name).verify_cgw_onboarding()
+        _pipeline(self.tmp.name, binary="opm").verify_cgw_onboarding()
+        self._assert_read_only()
+
+    def test_fails_when_rpa_does_not_map_the_binary(self):
+        self._onboard()
+        self.files[f"{icr.KRD_CGW_DIR}/opm/4.22.yaml"] = "versionName: x\n"
+        with self.assertRaises(RuntimeError) as ctx:
+            _pipeline(self.tmp.name, binary="opm").verify_cgw_onboarding()
+        self.assertIn(
+            f"{icr.KRD_RPA_DIR}/ocp-art-binaries-stage-4-22.yaml maps ose-4-22-opm-binaries to CGW [], "
+            "expected exactly one ('opm', '4.22')",
+            str(ctx.exception),
+        )
+
+    def test_fails_when_rpa_maps_the_binary_twice(self):
         self._onboard()
         path = f"{icr.KRD_RPA_DIR}/ocp-art-binaries-stage-4-22.yaml"
-        self.files[path] += '            productVersionName: "4.22"\n'
+        self.files[path] += RPA_TEMPLATE.format(version="4.22").split("components:\n", 1)[1]
         with self.assertRaises(RuntimeError) as ctx:
             _pipeline(self.tmp.name).verify_cgw_onboarding()
-        self.assertIn(f"{path} has productVersionName ['4.22', '4.22']", str(ctx.exception))
+        self.assertIn(
+            f"{path} maps ose-4-22-openshift-install-binaries to CGW "
+            "[('openshift-install', '4.22'), ('openshift-install', '4.22')]",
+            str(ctx.exception),
+        )
 
     def test_fails_when_version_file_is_missing(self):
         self._onboard(version_file="4.22.22")
@@ -672,6 +717,7 @@ class TestRun(IsolatedAsyncioTestCase):
         self.assertEqual(kwargs["nvrs"], [nvr])
         self.assertEqual(kwargs["release_plan_key"], "openshift-4-22-binaries")
         self.assertEqual(kwargs["shipment_kind"], "binaries")
+        self.assertEqual(kwargs["binary"], "openshift-install")
         self.assertTrue(kwargs["create_mr"])
         self.binary.return_value.run.assert_awaited_once()
 

@@ -5,9 +5,10 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import click
+import yaml
 from artcommonlib import exectools
 from artcommonlib.arch_util import brew_arch_for_go_arch
 from artcommonlib.assembly import AssemblyTypes
@@ -35,7 +36,6 @@ KRD_PROJECT = "releng/konflux-release-data"
 KRD_RPA_DIR = "config/kflux-ocp-p01.7ayg.p1/product/ReleasePlanAdmission/ocp-art"
 KRD_CGW_DIR = "data/external/developer-portal"
 FROM_LINE_RE = re.compile(r"^FROM\s+--platform=linux/(\S+)\s+\S+@(sha256:[0-9a-f]{64})\s+AS\s+([a-z]+)_(\S+)\s*$")
-PRODUCT_VERSION_RE = re.compile(r'^[ \t]*productVersionName:[ \t]*"([^"]*)"[ \t]*$', re.MULTILINE)
 ARG_DEFAULT_RE = re.compile(r"^[ \t]*ARG[ \t]+([A-Za-z_][A-Za-z0-9_]*)=(\S*)[ \t]*$", re.MULTILINE | re.IGNORECASE)
 
 
@@ -62,6 +62,10 @@ BINARIES = {
     "openshift-install": BinaryProfile(
         payload_parents={"inst": "installer", "art": "installer-artifacts", "bm": "baremetal-installer"},
         cgw_product="openshift-install",
+    ),
+    "opm": BinaryProfile(
+        payload_parents={"ofw": "operator-framework-tools"},
+        cgw_product="opm",
     ),
 }
 
@@ -95,13 +99,25 @@ def cgw_version_name(version: str, client_type: str) -> str:
     return version
 
 
-def rpa_product_version_names(rpa_text: str) -> List[str]:
+def rpa_component_cgw_targets(rpa_text: str, component: str) -> List[Tuple[Any, Any]]:
     """
-    Return every quoted productVersionName value of an RPA.
+    Return (productCode, productVersionName) of every mapping.components entry of an RPA named component.
+
+    Binaries of one client type share the RPAs, so only the binary's own component is checked. productCode and
+    productVersionName must already be strings in the RPA; a non-string value (e.g. an unquoted YAML float) is
+    returned as-is so it can never equal the expected string tuple.
 
     :param rpa_text: ReleasePlanAdmission YAML text.
+    :param component: Konflux component name, e.g. ose-4-22-opm-binaries.
     """
-    return PRODUCT_VERSION_RE.findall(rpa_text)
+    spec_data = ((yaml.safe_load(rpa_text) or {}).get("spec") or {}).get("data") or {}
+    targets = []
+    for entry in (spec_data.get("mapping") or {}).get("components") or []:
+        if not isinstance(entry, dict) or entry.get("name") != component:
+            continue
+        gateway = entry.get("contentGateway") or {}
+        targets.append((gateway.get("productCode"), gateway.get("productVersionName")))
+    return targets
 
 
 def parse_binary_dockerfile_parents(dockerfile_text: str, payload_parents: Dict[str, str]) -> Dict[str, Dict[str, str]]:
@@ -448,15 +464,17 @@ class BinariesCdnReleasePipeline:
     def verify_cgw_onboarding(self):
         project = self._gitlab().get_project(KRD_PROJECT)
         problems = []
+        component = f"ose-{self.major}-{self.minor}-{self.binary}-binaries"
+        expected = [(self.profile.cgw_product, self.cgw_version)]
         for name in self.rpa_names:
             path = f"{KRD_RPA_DIR}/{name}.yaml"
             text = self._read_file(project, path)
             if text is None:
                 problems.append(f"missing {path}")
                 continue
-            names = rpa_product_version_names(text)
-            if names != [self.cgw_version]:
-                problems.append(f'{path} has productVersionName {names}, expected exactly one "{self.cgw_version}"')
+            targets = rpa_component_cgw_targets(text, component)
+            if targets != expected:
+                problems.append(f"{path} maps {component} to CGW {targets}, expected exactly one {expected[0]}")
         version_path = f"{KRD_CGW_DIR}/{self.profile.cgw_product}/{self.cgw_version}.yaml"
         if self._read_file(project, version_path) is None:
             problems.append(f"missing {version_path}")
@@ -540,6 +558,7 @@ class BinariesCdnReleasePipeline:
             create_mr=True,
             release_plan_key=self.release_plan_key,
             shipment_kind=self.client_config.shipment_kind,
+            binary=self.binary,
         )
         await pipeline.run()
 

@@ -113,6 +113,7 @@ class BinaryReleaseKonfluxPipeline:
         shipment_kind: Optional[str] = None,
         aggregate: bool = False,
         build_only: bool = False,
+        binary: Optional[str] = None,
     ) -> None:
         self.logger = logging.getLogger(__name__)
         self.runtime = runtime
@@ -121,6 +122,7 @@ class BinaryReleaseKonfluxPipeline:
         self.assembly = assembly
         self.nvrs = nvrs
         self.create_mr = create_mr
+        self.binary = binary
         self.dry_run = self.runtime.dry_run
         self.target_release_date = target_release_date
         self.release_plan_key = release_plan_key
@@ -486,7 +488,10 @@ class BinaryReleaseKonfluxPipeline:
         self.logger.info("Creating shipment MR...")
 
         timestamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')
-        source_branch = f"binary-release-{self.assembly}-{timestamp}"
+        if self.binary:
+            source_branch = f"binary-release-{self.binary}-{self.assembly}-{timestamp}"
+        else:
+            source_branch = f"binary-release-{self.assembly}-{timestamp}"
         target_branch = "main"
 
         await self.shipment_data_repo.create_branch(source_branch)
@@ -499,10 +504,14 @@ class BinaryReleaseKonfluxPipeline:
         source_project = self._get_gitlab_project(self.shipment_data_repo_push_url)
         target_project = self._get_gitlab_project(self.shipment_data_repo_pull_url)
 
+        binary_suffix = f" ({self.binary})" if self.binary else ""
         if self.target_release_date:
-            mr_title = f"Draft: Shipment for {self.product} {self.assembly} (ship date: {self.target_release_date})"
+            mr_title = (
+                f"Draft: Shipment for {self.product} {self.assembly}{binary_suffix} "
+                f"(ship date: {self.target_release_date})"
+            )
         else:
-            mr_title = f"Draft: Shipment for {self.product} {self.assembly}"
+            mr_title = f"Draft: Shipment for {self.product} {self.assembly}{binary_suffix}"
         mr_description = f"Created by job: {self.job_url}\n\n" if self.job_url else ""
         mr_description += f"Shipment file created for {self.assembly} using binary-release-konflux command"
         if self.stage_release_skipped:
@@ -615,9 +624,14 @@ class BinaryReleaseKonfluxPipeline:
     ) -> str:
         """
         Write the shipment file to disk under the standard shipment path convention:
-        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}.{timestamp}.yaml
+        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}[.{binary}].{timestamp}.yaml
+        The binary is part of the name when set, because promote queues one job per CDN binary at once
+        and their shipment files share the same directory.
         """
-        filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
+        if self.binary:
+            filename = f"{self.assembly}.{advisory_kind}.{self.binary}.{timestamp}.yaml"
+        else:
+            filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
 
         product = shipment_config.shipment.metadata.product
         group = shipment_config.shipment.metadata.group

@@ -23,7 +23,7 @@ MIRROR_CLIENTS = {
 
 OCP_BUILD_DATA_URL = 'https://github.com/openshift-eng/ocp-build-data'
 
-CDN_BINARIES = ("openshift-install",)
+CDN_BINARIES = ("openshift-install", "opm")
 
 # This is the URL that buildvm itself uses to resolve Jenkins
 # an alternative to JENKINS_URL env var set by Jenkins
