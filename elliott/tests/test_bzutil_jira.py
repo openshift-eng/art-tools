@@ -65,7 +65,9 @@ class TestJIRABugTracker(unittest.TestCase):
 
 class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
     def test_skips_already_attached_bug(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         flexmock(jira).should_receive("get_bug").with_args("OCPBUGS-1").and_return(flexmock(is_attached=True))
@@ -75,7 +77,9 @@ class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
         self.assertEqual(commented, [])
 
     def test_comments_on_new_bug(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         flexmock(jira).should_receive("get_bug").with_args("OCPBUGS-1").and_return(flexmock(is_attached=False))
@@ -86,7 +90,9 @@ class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
         self.assertEqual(commented, ["OCPBUGS-1"])
 
     def test_noop_does_not_comment(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         flexmock(jira).should_receive("get_bug").with_args("OCPBUGS-1").and_return(flexmock(is_attached=False))
@@ -96,7 +102,9 @@ class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
         self.assertEqual(commented, [])
 
     def test_continues_after_comment_failure(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         flexmock(jira).should_receive("get_bug").and_return(flexmock(is_attached=False))
@@ -112,7 +120,9 @@ class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
 
 class TestJIRABugTrackerMarkAttached(unittest.TestCase):
     def test_mark_attached_adds_label(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         issue = flexmock()
@@ -124,7 +134,9 @@ class TestJIRABugTrackerMarkAttached(unittest.TestCase):
         jira.mark_attached("OCPBUGS-1")
 
     def test_mark_attached_noop_does_not_touch_client(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         client = flexmock()
@@ -136,7 +148,9 @@ class TestJIRABugTrackerMarkAttached(unittest.TestCase):
 
 class TestJIRABugTrackerAttachBugs(unittest.TestCase):
     def test_attach_bugs_marks_only_newly_commented(self):
-        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+        login_client = flexmock()
+        flexmock(login_client).should_receive("fields").and_return([])
+        flexmock(JIRABugTracker).should_receive("login").and_return(login_client)
 
         jira = JIRABugTracker({})
         advisory_obj = flexmock(errata_id=12345)
