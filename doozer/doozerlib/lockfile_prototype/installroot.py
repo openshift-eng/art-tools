@@ -22,6 +22,7 @@ from doozerlib.lockfile_prototype.dockerfile_transforms import (
 
 _OPERATIONS = {
     "install",
+    "group",
     "groupinstall",
     "update",
     "upgrade",
@@ -35,6 +36,75 @@ _OPERATIONS = {
     "swap",
     "autoremove",
 }
+
+# General DNF options that consume the following argument. Keep option values
+# out of subcommand detection, even when a repo or exclude is named "install".
+# https://github.com/rpm-software-management/dnf/blob/4.14.0/dnf/cli/option_parser.py
+_VALUE_OPTIONS = {
+    "-c",
+    "-d",
+    "-e",
+    "-R",
+    "-x",
+    "--config",
+    "--installroot",
+    "--enableplugin",
+    "--disableplugin",
+    "--releasever",
+    "--setopt",
+    "--randomwait",
+    "--debuglevel",
+    "--errorlevel",
+    "--rpmverbosity",
+    "--enablerepo",
+    "--disablerepo",
+    "--repo",
+    "--repoid",
+    "--exclude",
+    "--excludepkgs",
+    "--disableexcludes",
+    "--disableexcludepkgs",
+    "--repofrompath",
+    "--color",
+    "--destdir",
+    "--downloaddir",
+    "--comment",
+    "--advisory",
+    "--advisories",
+    "--bz",
+    "--bzs",
+    "--cve",
+    "--cves",
+    "--sec-severity",
+    "--secseverity",
+    "--forcearch",
+}
+
+
+def _command_operation(words: list) -> str | None:
+    """
+    Read the first positional argument after consuming global option values.
+    """
+    arguments = iter(word.word for word in words)
+    for argument in arguments:
+        if argument == "--":
+            operation = next(arguments, None)
+            return operation if operation in _OPERATIONS else None
+        if not argument.startswith("-"):
+            return argument if argument in _OPERATIONS else None
+        if argument.startswith("--"):
+            takes_value = argument in _VALUE_OPTIONS
+        else:
+            # A value-taking short option consumes the rest of its cluster,
+            # or the next argument when it is the last option in the cluster.
+            takes_value = False
+            for index, option in enumerate(argument[1:], 1):
+                if f"-{option}" in _VALUE_OPTIONS:
+                    takes_value = index == len(argument) - 1
+                    break
+        if takes_value and next(arguments, None) is None:
+            raise ValueError(f"Missing {argument} argument")
+    return None
 
 
 @dataclass
@@ -119,7 +189,7 @@ def split_installroot_views(
             preserve = True
             root = None
             if words and words[0].word.rsplit("/", 1)[-1] in {"dnf", "yum", "microdnf"}:
-                operation = next((word.word for word in words[1:] if word.word in _OPERATIONS), None)
+                operation = _command_operation(words[1:])
                 if operation is not None:
                     root = _command_root(words[1:])
                     # The bare solver silently skips reinstalls against its

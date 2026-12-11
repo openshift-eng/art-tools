@@ -801,7 +801,7 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
         content = (
             "FROM base AS builder\n"
             "COPY --from=populated / /rootfs\n"
-            "RUN dnf install jq && dnf --installroot=/rootfs reinstall systemd\n"
+            "RUN dnf install jq && dnf -x install --installroot=/rootfs reinstall systemd\n"
             "FROM scratch\nCOPY --from=builder /rootfs/ /\n"
         )
         with TemporaryDirectory() as tmpdir:

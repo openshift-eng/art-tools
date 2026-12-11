@@ -163,6 +163,14 @@ def test_rejects_wrappers_with_absolute_paths(wrapper):
     "command",
     [
         "dnf --installroot=/rootfs reinstall systemd",
+        "dnf -x install --installroot=/rootfs reinstall systemd",
+        "dnf --exclude install --installroot=/rootfs reinstall systemd",
+        "dnf --exclude=install --installroot=/rootfs reinstall systemd",
+        "dnf -yx install --installroot=/rootfs reinstall systemd",
+        "dnf -xinstall --installroot=/rootfs reinstall systemd",
+        "dnf --comment install --installroot=/rootfs reinstall systemd",
+        "dnf --enablerepo install --installroot=/rootfs reinstall systemd",
+        "dnf --installroot=/rootfs -- reinstall systemd",
         "yum -y reinstall --installroot /rootfs systemd",
         "LANG=C /usr/bin/dnf --installroot='/root fs' -y reinstall systemd",
         '["microdnf", "--installroot=/rootfs", "reinstall", "systemd"]',
@@ -186,3 +194,34 @@ def test_normal_root_reinstalls_keep_image_context_when_other_roots_exist(root_o
 def test_alternate_root_install_can_have_a_package_named_reinstall():
     views = _views("FROM base\nRUN dnf --installroot=/rootfs install reinstall\n")
     assert "install reinstall" in views["/rootfs"].content
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "-x reinstall",
+        "--exclude reinstall",
+        "--excludepkgs reinstall",
+        "--exclude=reinstall",
+        "-xreinstall",
+        "-yx reinstall",
+        "-yqxreinstall",
+        "--comment reinstall",
+        "--enablerepo reinstall",
+        "-c reinstall",
+        "--config reinstall",
+        "--disableplugin reinstall",
+        "--setopt exclude=reinstall",
+    ],
+)
+def test_installroot_subcommand_skips_option_values(options):
+    command = f"dnf {options} --installroot=/rootfs install systemd"
+    views = _views(f"FROM base\nRUN {command}\n")
+    assert command in views["/rootfs"].content
+    assert "systemd" not in views["/"].content
+
+
+def test_group_install_keeps_its_alternate_root_view():
+    views = _views('FROM base\nRUN dnf --installroot=/rootfs group install "Development Tools"\n')
+    assert 'group install "Development Tools"' in views["/rootfs"].content
+    assert "Development Tools" not in views["/"].content
