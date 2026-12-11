@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import json
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from functools import partial
+from uuid import uuid4
 
 import asyncpg
 from fastapi.encoders import jsonable_encoder
@@ -16,6 +18,7 @@ from .health_shared import MAX_DATABASE_BYTES, serialize
 
 logger = logging.getLogger(__name__)
 TTL_SECONDS = 60
+LOAD_TIMEOUT = 100
 MAX_ENTRIES = 128
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAINTENANCE_LOCK = 4182076303
@@ -27,6 +30,11 @@ CREATE TABLE IF NOT EXISTS build_health_queries (
     expires_at timestamptz NOT NULL
 ) WITH (autovacuum_vacuum_threshold=1, autovacuum_vacuum_scale_factor=0.01,
         toast.autovacuum_vacuum_threshold=1, toast.autovacuum_vacuum_scale_factor=0.01);
+CREATE TABLE IF NOT EXISTS build_health_query_leases (
+    key text PRIMARY KEY,
+    owner uuid NOT NULL,
+    expires_at timestamptz NOT NULL
+);
 """
 FRESH_QUERY = "SELECT payload FROM build_health_queries WHERE key=$1 AND expires_at > clock_timestamp()"
 
@@ -46,13 +54,18 @@ class BuildQueryCache:
     def __init__(self, pool):
         self.pool = pool
         # The shared pool has three connections. Reserve one for hits/readiness.
-        self.misses = asyncio.Semaphore(2)
+        self.writes = asyncio.Semaphore(2)
 
-    async def initialize(self):
-        async with self.pool.acquire() as connection:
+    @asynccontextmanager
+    async def _write(self):
+        async with self.writes, self.pool.acquire() as connection:
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", MAINTENANCE_LOCK)
-                await connection.execute(SCHEMA)
+                yield connection
+
+    async def initialize(self):
+        async with self._write() as connection:
+            await connection.execute(SCHEMA)
 
     async def statistics(self, filters, groups):
         # The caller verifies current viewer permissions before every lookup.
@@ -64,61 +77,86 @@ class BuildQueryCache:
 
     async def _get(self, key, load):
         try:
-            async with asyncio.timeout(100):
+            async with asyncio.timeout(LOAD_TIMEOUT):
                 while True:
                     payload = await self.pool.fetchval(FRESH_QUERY, key)
                     if payload is not None:
                         return json.loads(payload)
-                    async with self.misses, self.pool.acquire() as connection:
-                        async with connection.transaction():
-                            # Slow Konflux loads can exceed the pool's ten-second
-                            # statement timeout. Wait outside the pool when another
-                            # replica owns this key, leaving connections available.
-                            acquired = await connection.fetchval(
-                                "SELECT pg_try_advisory_xact_lock($1)", int(key[:16], 16) - 2**63
-                            )
-                            if acquired:
-                                return await self._fill(connection, key, load)
+                    owner = uuid4()
+                    if await self._claim(key, owner):
+                        try:
+                            # Lease ownership spans the load, without holding a
+                            # database connection or limiting source concurrency.
+                            data = jsonable_encoder(await load())
+                            if isinstance(data, dict) and data.get("available") is False:
+                                return data
+                            await self._publish(key, owner, serialize(data))
+                            return data
+                        finally:
+                            try:
+                                await self._release(key, owner)
+                            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+                                logger.exception("Query lease cleanup failed; the lease will expire")
                     await asyncio.sleep(0.25)
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError):
             logger.exception("Shared Build Health query cache is unavailable")
             # Do not fan out uncached source reads when PostgreSQL is down.
             raise UpstreamError(503, "Build Health cache is temporarily unavailable. Please retry.") from None
 
-    async def _fill(self, connection, key, load):
-        payload = await connection.fetchval(FRESH_QUERY, key)
-        if payload is not None:
-            return json.loads(payload)
-        if await connection.fetchval("SELECT pg_database_size(current_database())") >= MAX_DATABASE_BYTES:
-            raise ValueError("Shared cache database reached its write budget")
-        data = jsonable_encoder(await load())
-        if isinstance(data, dict) and data.get("available") is False:
-            return data
-        payload = serialize(data)
-        # Keep maintenance short; unrelated queries load concurrently.
-        await connection.execute("SELECT pg_advisory_xact_lock($1)", MAINTENANCE_LOCK)
-        await connection.execute("DELETE FROM build_health_queries WHERE expires_at <= clock_timestamp()")
-        if await connection.fetchval("SELECT pg_database_size(current_database())") >= MAX_DATABASE_BYTES:
-            raise ValueError("Shared cache database reached its write budget")
-        await connection.execute(
-            """INSERT INTO build_health_queries(key, payload, observed_at, expires_at)
-               VALUES($1, $2, clock_timestamp(), clock_timestamp()+make_interval(secs => $3))
-               ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload,
-                   observed_at=EXCLUDED.observed_at, expires_at=EXCLUDED.expires_at""",
-            key,
-            payload,
-            TTL_SECONDS,
-        )
-        await connection.execute(
-            """DELETE FROM build_health_queries WHERE key IN (
-                   SELECT key FROM (
-                       SELECT key, row_number() OVER recent AS position,
-                           sum(octet_length(payload)) OVER recent AS bytes
-                       FROM build_health_queries
-                       WINDOW recent AS (ORDER BY observed_at DESC, key)
-                   ) ranked WHERE position > $1 OR bytes > $2
-               )""",
-            MAX_ENTRIES,
-            MAX_CACHE_BYTES,
-        )
-        return data
+    async def _claim(self, key, owner):
+        async with self._write() as connection:
+            if await connection.fetchval(FRESH_QUERY, key) is not None:
+                return False
+            await connection.execute("DELETE FROM build_health_query_leases WHERE expires_at <= clock_timestamp()")
+            if await connection.fetchval("SELECT EXISTS(SELECT 1 FROM build_health_query_leases WHERE key=$1)", key):
+                return False
+            if await connection.fetchval("SELECT count(*) FROM build_health_query_leases") >= MAX_ENTRIES:
+                raise ValueError("Shared query cache reached its in-flight limit")
+            if await connection.fetchval("SELECT pg_database_size(current_database())") >= MAX_DATABASE_BYTES:
+                raise ValueError("Shared cache database reached its write budget")
+            await connection.execute(
+                """INSERT INTO build_health_query_leases(key, owner, expires_at)
+                   VALUES($1, $2, clock_timestamp()+make_interval(secs => $3))""",
+                key,
+                owner,
+                LOAD_TIMEOUT,
+            )
+            return True
+
+    async def _release(self, key, owner):
+        async with self._write() as connection:
+            await connection.execute("DELETE FROM build_health_query_leases WHERE key=$1 AND owner=$2", key, owner)
+
+    async def _publish(self, key, owner, payload):
+        async with self._write() as connection:
+            if not await connection.fetchval(
+                """SELECT EXISTS(SELECT 1 FROM build_health_query_leases
+                   WHERE key=$1 AND owner=$2 AND expires_at > clock_timestamp())""",
+                key,
+                owner,
+            ):
+                raise ValueError("Query lease expired before publication")
+            await connection.execute("DELETE FROM build_health_queries WHERE expires_at <= clock_timestamp()")
+            if await connection.fetchval("SELECT pg_database_size(current_database())") >= MAX_DATABASE_BYTES:
+                raise ValueError("Shared cache database reached its write budget")
+            await connection.execute(
+                """INSERT INTO build_health_queries(key, payload, observed_at, expires_at)
+                   VALUES($1, $2, clock_timestamp(), clock_timestamp()+make_interval(secs => $3))
+                   ON CONFLICT (key) DO UPDATE SET payload=EXCLUDED.payload,
+                       observed_at=EXCLUDED.observed_at, expires_at=EXCLUDED.expires_at""",
+                key,
+                payload,
+                TTL_SECONDS,
+            )
+            await connection.execute(
+                """DELETE FROM build_health_queries WHERE key IN (
+                       SELECT key FROM (
+                           SELECT key, row_number() OVER recent AS position,
+                               sum(octet_length(payload)) OVER recent AS bytes
+                           FROM build_health_queries
+                           WINDOW recent AS (ORDER BY observed_at DESC, key)
+                       ) ranked WHERE position > $1 OR bytes > $2
+                   )""",
+                MAX_ENTRIES,
+                MAX_CACHE_BYTES,
+            )

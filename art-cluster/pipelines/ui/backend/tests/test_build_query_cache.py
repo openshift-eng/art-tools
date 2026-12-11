@@ -5,6 +5,7 @@ import unittest
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import httpx
 from fastapi.encoders import jsonable_encoder
@@ -154,7 +155,7 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         self.reader = await SharedHealthCache.connect((), os.environ["HEALTH_TEST_DATABASE_URL"])
         self.cache = outcomes.BuildQueryCache(self.store.pool)
         self.other = outcomes.BuildQueryCache(self.reader.pool)
-        await self.store.pool.execute("DROP TABLE IF EXISTS build_health_queries")
+        await self.store.pool.execute("DROP TABLE IF EXISTS build_health_queries, build_health_query_leases")
         await self.cache.initialize()
         self.filters = health.HealthQuery()
         now = datetime.now(timezone.utc)
@@ -214,7 +215,7 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         async def load(*_):
             nonlocal count
             count += 1
-            if count == 2:
+            if count == 6:
                 started.set()
             await release.wait()
             return self.data
@@ -226,7 +227,7 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         ]
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            self.assertEqual(count, 2)
+            self.assertEqual(count, 6)
             self.assertEqual(await asyncio.wait_for(self.cache.statistics(self.filters, GROUPS), timeout=1), cached)
             self.assertTrue(await asyncio.wait_for(self.store.is_ready(), timeout=1))
         finally:
@@ -467,3 +468,91 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["coverage"]["complete"])
             self.assertEqual(result["summary"]["active"], 0)
             self.assertEqual(read.await_count, 2)
+
+    async def test_cold_konflux_snapshot_can_start_all_eight_source_reads(self):
+        await self.store.initialize()
+        started, release = asyncio.Event(), asyncio.Event()
+        count = 0
+
+        async def track():
+            nonlocal count
+            count += 1
+            if count == 8:
+                started.set()
+            await release.wait()
+
+        async def builds(*_):
+            await track()
+            return {
+                "counts": {"Running": 1, "Pending": 0, "Cancelling": 0},
+                "active": 1,
+                "oldestPendingSeconds": None,
+                "builds": [],
+            }
+
+        async def workers(*_):
+            await track()
+            return {"available": True, "byPlatform": []}
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield MagicMock()
+
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(activity, "read_tenant", side_effect=builds),
+            patch.object(activity.konflux_workers, "read_tenant", side_effect=workers),
+            patch.object(
+                activity.konflux_capacity,
+                "read_capacity",
+                new_callable=AsyncMock,
+                return_value={"available": True, "byArchitecture": []},
+            ),
+        ):
+            task = asyncio.create_task(
+                activity.snapshot(
+                    MagicMock(kube_json=AsyncMock(return_value={"items": []})),
+                    ["art-acm-tenant", "art-openshift-tenant", "art-coo-tenant", "art-kueue-tenant"],
+                    include_worker_usage=True,
+                    cache=self.cache,
+                )
+            )
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                self.assertEqual(count, 8)
+                self.assertTrue(await asyncio.wait_for(self.store.is_ready(), timeout=1))
+            finally:
+                release.set()
+                result = await asyncio.wait_for(task, timeout=5)
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertTrue(result["workerUsage"]["coverage"]["complete"])
+        self.assertEqual(result["summary"]["active"], 4)
+
+    async def test_abandoned_leases_expire_and_stale_owners_cannot_publish(self):
+        parameters = {"namespace": "tenant"}
+        key = outcomes.source_key("konflux", parameters)
+        abandoned = uuid4()
+        await self.store.pool.execute(
+            """INSERT INTO build_health_query_leases(key, owner, expires_at)
+               VALUES($1, $2, clock_timestamp()-interval '1 second')""",
+            key,
+            abandoned,
+        )
+        load = AsyncMock(return_value={"current": True})
+        self.assertEqual(await self.other.get("konflux", parameters, load), {"current": True})
+        with self.assertRaisesRegex(ValueError, "lease expired"):
+            await self.cache._publish(key, abandoned, outcomes.serialize({"stale": True}))
+        self.assertEqual(await self.cache.get("konflux", parameters, load), {"current": True})
+        load.assert_awaited_once()
+        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_query_leases"), 0)
+
+    async def test_in_flight_lease_limit_blocks_new_source_loads(self):
+        owner = uuid4()
+        load = AsyncMock(return_value={"current": True})
+        with patch.object(outcomes, "MAX_ENTRIES", 1):
+            self.assertTrue(await self.cache._claim("busy", owner))
+            with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError):
+                await self.other.get("konflux", {"namespace": "another"}, load)
+            load.assert_not_awaited()
+            await self.cache._release("busy", owner)
+            self.assertEqual(await self.other.get("konflux", {"namespace": "another"}, load), {"current": True})

@@ -407,18 +407,17 @@ async def _snapshot(
 
                     async def load():
                         observed = datetime.now(timezone.utc)
-                        async with konflux_client(namespace) as client:
+                        async with asyncio.timeout(60), konflux_client(namespace) as client:
                             return {
                                 **await konflux_workers.read_tenant(client, namespace),
                                 "observedAt": observed.isoformat(),
                             }
 
-                    async with asyncio.timeout(60):
-                        result = (
-                            await cache.get("konflux-workers", {"cluster": API_URL, "namespace": namespace}, load)
-                            if cache is not None
-                            else await load()
-                        )
+                    result = (
+                        await cache.get("konflux-workers", {"cluster": API_URL, "namespace": namespace}, load)
+                        if cache is not None
+                        else await load()
+                    )
                     if loop.time() >= deadline:
                         return {"available": False, "error": timeout_error}
                     return result

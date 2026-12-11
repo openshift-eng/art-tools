@@ -253,7 +253,8 @@ Build outcomes defaults to the last 24 hours in both the UI and API. Explicit
 When `HEALTH_CACHE_DATABASE_URL` is configured, Firestore outcomes and Konflux
 PipelineRun reads reuse the existing PostgreSQL database for an on-demand cache
 with a 60-second lifetime. The UI initializes its own `build_health_queries`
-table; no collector or GitOps configuration changes are required.
+result table and a bounded `build_health_query_leases` table; no collector or
+GitOps configuration changes are required.
 
 Each request verifies current viewer access before using cached data. Firestore
 keys include the exact authorized groups and every query filter, including
@@ -263,17 +264,22 @@ same per-tenant reads; authorization and aggregate-only redaction are applied
 on every request. Worker allocations and public capacity are cached separately
 for the same lifetime. Tokens and kubeconfig contents are never persisted.
 
-A database transaction lock coalesces concurrent misses across replicas. At most
-two miss transactions per UI replica leave one pool connection available for
-cached reads and readiness checks. Contended keys wait outside the pool so slow
-Konflux reads do not occupy connections or block unrelated keys. The first
-request after expiry waits for fresh source data. There are no scheduled source
-reads while idle, and Refresh reuses an unexpired result. Failed loads are not
-cached, and database failures return a retryable error without fanning out
-uncached source queries. The cache retains at most 128 queries and 64 MiB of
-serialized payloads, with a 16 MiB per-query limit and the existing 512 MiB
-database write budget. Expired entries are removed on the next cache fill.
-Without the shared database, local development keeps the uncached loader.
+Short database transactions claim per-query leases to coalesce misses across
+replicas. Source requests run without holding a database connection or write
+slot, preserving the existing Konflux collection concurrency. At most two
+cache-write transactions per replica leave one pool connection available for
+cached reads and readiness. Worker-source timeouts start when the API read
+starts; the overall snapshot request deadline still applies. Ownership is checked
+again before publication, and abandoned leases expire after 100 seconds.
+
+The first request after expiry waits for fresh source data. There are no scheduled
+source reads while idle, and Refresh reuses an unexpired result. Failed loads are
+not cached, and database failures return a retryable error without fanning out
+uncached source queries. The cache retains at most 128 results, 128 in-flight
+leases, and 64 MiB of serialized payloads, with a 16 MiB per-result limit and the
+existing 512 MiB database write budget. Expired entries are removed on the next
+cache fill. Without the shared database, local development keeps the uncached
+loader.
 
 Cache acceptance: open both source tabs through two UI replicas and verify that
 matching requests reuse source data until expiry, then refresh on demand. Check
