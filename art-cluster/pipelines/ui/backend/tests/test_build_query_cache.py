@@ -50,6 +50,37 @@ class QueryKeyTests(unittest.TestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_cleanup_terminates_instead_of_waiting_for_rollback(self):
+        started = asyncio.Event()
+
+        async def execute(sql, *_args):
+            if sql.startswith("DELETE"):
+                started.set()
+                await asyncio.Event().wait()
+
+        transaction = MagicMock(start=AsyncMock(), commit=AsyncMock(), rollback=AsyncMock())
+        connection = MagicMock(execute=AsyncMock(side_effect=execute))
+        connection.transaction.return_value = transaction
+        pool = MagicMock(acquire=AsyncMock(return_value=connection), release=AsyncMock())
+        cache = outcomes.BuildQueryCache(pool)
+
+        async def cleanup():
+            async with asyncio.timeout(0.02):
+                await cache._release("key", uuid4())
+
+        with self.assertRaises(TimeoutError):
+            await asyncio.wait_for(cleanup(), timeout=1)
+        self.assertTrue(started.is_set())
+        connection.terminate.assert_called_once()
+        transaction.rollback.assert_not_awaited()
+        transaction.commit.assert_not_awaited()
+        pool.release.assert_awaited_once_with(connection, timeout=outcomes.CLEANUP_TIMEOUT)
+        async with asyncio.timeout(0.1):
+            await cache.writes.acquire()
+            await cache.writes.acquire()
+        cache.writes.release()
+        cache.writes.release()
+
     async def test_cache_lookup_deadline_is_a_retryable_cache_error(self):
         async def stalled(*_):
             await asyncio.Event().wait()
@@ -631,3 +662,21 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.other.get("konflux", {}, AsyncMock(return_value={"current": True})), {"current": True}
         )
+
+    async def test_failed_write_is_aborted_and_the_pool_remains_usable(self):
+        owner = uuid4()
+        with self.assertRaisesRegex(RuntimeError, "Abort this write"):
+            async with self.cache._write() as connection:
+                await connection.execute(
+                    """INSERT INTO build_health_query_leases(key, owner, expires_at)
+                       VALUES('aborted', $1, clock_timestamp()+interval '100 seconds')""",
+                    owner,
+                )
+                raise RuntimeError("Abort this write")
+        self.assertFalse(
+            await self.reader.pool.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM build_health_query_leases WHERE key='aborted')"
+            )
+        )
+        self.assertTrue(await self.cache._claim("aborted", owner))
+        await self.cache._release("aborted", owner)

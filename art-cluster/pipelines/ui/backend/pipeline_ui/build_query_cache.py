@@ -60,10 +60,21 @@ class BuildQueryCache:
 
     @asynccontextmanager
     async def _write(self):
-        async with self.writes, self.pool.acquire() as connection:
-            async with connection.transaction():
+        async with self.writes:
+            connection = await self.pool.acquire()
+            try:
+                transaction = connection.transaction()
+                await transaction.start()
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", MAINTENANCE_LOCK)
                 yield connection
+                await transaction.commit()
+            except BaseException:
+                # Closing the connection aborts the transaction without waiting
+                # for ROLLBACK behind an unacknowledged statement cancellation.
+                connection.terminate()
+                raise
+            finally:
+                await self.pool.release(connection, timeout=CLEANUP_TIMEOUT)
 
     async def initialize(self):
         async with self._write() as connection:
