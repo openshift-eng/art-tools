@@ -944,6 +944,7 @@ def start_build_plashets(
     dry_run=False,
     version=None,
     ignore_automation_freeze=False,
+    override_nvrs=None,
     **kwargs,
 ) -> Optional[str]:
     params = {
@@ -958,6 +959,8 @@ def start_build_plashets(
         'VERSION': version,
         'IGNORE_AUTOMATION_FREEZE': ignore_automation_freeze,
     }
+    if override_nvrs:
+        params['OVERRIDE_NVRS'] = ','.join(override_nvrs)
 
     return start_build(
         job=Jobs.BUILD_PLASHETS,

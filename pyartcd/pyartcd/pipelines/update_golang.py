@@ -3,6 +3,7 @@ import io
 import logging
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, cast
 
@@ -21,18 +22,22 @@ from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.konflux.konflux_build_record import ArtifactType, Engine, KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.registry_config import RegistryConfig
-from artcommonlib.release_util import isolate_assembly_in_release, isolate_el_version_in_release
+from artcommonlib.release_util import (
+    SoftwareLifecyclePhase,
+    isolate_assembly_in_release,
+    isolate_el_version_in_release,
+)
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import new_roundtrip_yaml_handler, resolve_konflux_namespace_by_product
 from doozerlib.cli.config_plashet import KNOWN_SIGNING_KEYS
-from doozerlib.util import konflux_golang_builder_component_name, rh_art_images_base_pullspec
 from elliottlib import util as elliottutil
 from elliottlib.constants import GOLANG_BUILDER_CVE_COMPONENT
+from github import UnknownObjectException
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from pyartcd import constants, jenkins
 from pyartcd.cli import cli, click_coroutine, pass_runtime
-from pyartcd.plashets import plashet_config_for_major_minor
+from pyartcd.plashets import GOLANG_PLASHET_PREFIX, golang_plashet_prefix, plashet_config_for_major_minor
 from pyartcd.runtime import Runtime
 from pyartcd.util import default_release_suffix, kinit
 
@@ -44,77 +49,6 @@ BREW_TEST_ASSEMBLY_UNSUPPORTED = (
     "Brew builds for the test assembly are not supported because Brew floating tags are updated after every "
     "successful build. Use --build-system konflux for test assembly builds."
 )
-
-
-# Floating-tag format: registry.redhat.io/openshift/golang-builder:golang-builder-v1.22-rhel9
-_FLOATING_TAG_RE = re.compile(r'golang-builder-v(\d+)\.(\d+)-rhel(\d+)$')
-# NVR-tag format: registry.redhat.io/openshift/golang-builder:openshift-golang-builder-container-v1.22.12-...el9
-_NVR_TAG_RE = re.compile(r'openshift-golang-builder[^:]*-v(\d+)\.(\d+)\.\d+[^:]*\.el(\d+)')
-
-
-def _parse_pullspec_tuple(pullspec: str) -> tuple[int, int, int]:
-    """Normalise a golang-builder pullspec (floating or NVR) to (major, minor, rhel_version).
-
-    Raises ValueError for unrecognised formats, including None input.
-    """
-    if not pullspec:
-        raise ValueError(f"Cannot parse empty or None pullspec: {pullspec!r}")
-    tag = pullspec.split(':')[-1]
-    m = _FLOATING_TAG_RE.search(tag)
-    if m:
-        return int(m.group(1)), int(m.group(2)), int(m.group(3))
-    m = _NVR_TAG_RE.search(tag)
-    if m:
-        return int(m.group(1)), int(m.group(2)), int(m.group(3))
-    raise ValueError(f"Cannot parse golang-builder pullspec into (major, minor, rhel) tuple: {pullspec!r}")
-
-
-def _branch_uses_floating_tags(streams_content: dict) -> bool:
-    """Return True when any golang-builder stream entry uses a floating tag format."""
-    if not streams_content:
-        return False
-    for info in streams_content.values():
-        # Use `or ''` to safely handle explicit None image values.
-        image = (info.get('image') if isinstance(info, dict) else None) or ''
-        if _FLOATING_TAG_RE.search(image.split(':')[-1]):
-            return True
-    return False
-
-
-def _pullspecs_match(a: str, b: str) -> bool:
-    """Compare two golang-builder pullspecs.
-
-    For cross-format comparisons (one floating tag, one NVR-pinned), normalises
-    both to (major, minor, rhel_version) so they can be matched — e.g. when
-    looking up which streams to update after migrating to floating tags.
-
-    For same-format NVR-to-NVR comparisons, uses string equality to preserve
-    patch-version and build-release distinction.  This prevents accidentally
-    overwriting a stream that is intentionally pinned to a different build
-    (e.g. v1.22.10-1.el9 and v1.22.11-2.el9 should NOT be treated as equal).
-
-    Returns False when either argument is None or when cross-format comparison
-    detects a repository mismatch (different registry/image path).
-
-    Falls back to string equality when either pullspec cannot be parsed.
-    """
-    if a is None or b is None:
-        return False
-    try:
-        ta = _parse_pullspec_tuple(a)
-        tb = _parse_pullspec_tuple(b)
-        # Only use tuple comparison when at least one side is a floating tag.
-        # NVR-to-NVR: require exact string match to avoid conflating patch versions.
-        a_floating = _FLOATING_TAG_RE.search(a.split(':')[-1]) is not None
-        b_floating = _FLOATING_TAG_RE.search(b.split(':')[-1]) is not None
-        if a_floating or b_floating:
-            # Also require same repository to prevent cross-repo false matches.
-            a_repo = a.rsplit(':', 1)[0]
-            b_repo = b.rsplit(':', 1)[0]
-            return ta == tb and a_repo == b_repo
-        return a == b
-    except ValueError:
-        return a == b
 
 
 def is_latest(ocp_version: str, el_v: int, nvr: str, koji_session) -> bool:
@@ -164,17 +98,23 @@ def extract_and_validate_golang_nvrs(ocp_version: str, go_nvrs: List[str]):
     major, minor = int(match[1]), int(match[2])
     if (major, minor) < (4, 12):
         raise ValueError(f'Only OCP 4.12+ is supported, found: {ocp_version}')
+    return parse_golang_nvrs(go_nvrs, supported_el_versions(ocp_version))
 
-    supported_els = {8, 9}
-    if (major, minor) >= (4, 21):
-        supported_els.add(10)
 
+def parse_golang_nvrs(go_nvrs: List[str], supported_els: set[int]):
+    """Return (go_version, {rhel major version: nvr}) for golang NVRs that share one golang version.
+
+    :param go_nvrs: golang NVRs, at most one per RHEL version
+    :param supported_els: RHEL major versions the NVRs may target
+    """
     if len(go_nvrs) > len(supported_els):
         raise click.BadParameter(f'There should be max 1 nvr for each supported rhel version: {supported_els}')
 
     el_nvr_map = dict()  # {8: 'golang-1.16.7-1.el8', 9: 'golang-1.16.7-1.el9'}
     go_version = None
     for nvr in go_nvrs:
+        if not re.fullmatch(r'[A-Za-z0-9_.+~-]+', nvr):
+            raise ValueError(f'Invalid golang NVR {nvr!r}')
         parsed_nvr = parse_nvr(nvr)
         name = parsed_nvr['name']
         if name != 'golang':
@@ -188,6 +128,8 @@ def extract_and_validate_golang_nvrs(ocp_version: str, go_nvrs: List[str]):
         el_version = isolate_el_version_in_release(parsed_nvr['release'])
         if el_version is None:
             raise ValueError(f'Cannot detect an el version in NVR {nvr}')
+        if not re.fullmatch(r'[A-Za-z0-9_.+]+', parsed_nvr['release']):
+            raise ValueError(f'Invalid golang NVR {nvr!r}: unexpected characters in release {parsed_nvr["release"]!r}')
         if el_version not in supported_els:
             raise ValueError(
                 f'Unsupported RHEL version detected for nvr {nvr}, supported versions are: {supported_els}'
@@ -207,6 +149,129 @@ def extract_major_minor(version: str, label: str = "version") -> str:
     if not match:
         raise ValueError(f"Invalid {label}: {version}")
     return f"{match[1]}.{match[2]}"
+
+
+ACTIVE_OCP_PHASES = (SoftwareLifecyclePhase.PRE_RELEASE, SoftwareLifecyclePhase.SIGNING, SoftwareLifecyclePhase.RELEASE)
+GOLANG_ROLE_VARS = ("GO_LATEST", "GO_EXTRA", "GO_PREVIOUS", "GO_RPM_BUILDROOT")
+GOLANG_BUILDER_ROLE_VARS = frozenset({"GO_LATEST", "GO_EXTRA", "GO_PREVIOUS"})
+ALL_GOLANG_EL_VERSIONS = frozenset({8, 9, 10})
+_OCP_BRANCH_RE = re.compile(r"openshift-(\d+)\.(\d+)")
+
+
+@dataclass(frozen=True)
+class GolangElTarget:
+    rpm_versions: tuple[str, ...]
+    plashet_version: str
+    plashet_prefix: str
+
+
+def ocp_version_key(ocp_version: str) -> tuple[int, int]:
+    """Sort key for an OCP major.minor version.
+
+    :param ocp_version: e.g. 4.22
+    """
+    major, minor = ocp_version.split(".")
+    return int(major), int(minor)
+
+
+def supported_el_versions(ocp_version: str) -> set[int]:
+    """RHEL major versions an OCP version builds golang RPMs and builders for.
+
+    :param ocp_version: e.g. 4.22
+    """
+    return {8, 9, 10} if ocp_version_key(ocp_version) >= (4, 21) else {8, 9}
+
+
+def _ocp_golang_vars(group: dict, branch: str) -> dict[str, str]:
+    """Return the golang major.minor of every GO_* var set in an openshift-X.Y group.yml.
+
+    :param group: parsed group.yml
+    :param branch: openshift-X.Y branch the group.yml was read from
+    """
+    vars_content = group.get("vars") or {}
+    if not vars_content.get("GO_LATEST"):
+        phase = (group.get("software_lifecycle") or {}).get("phase")
+        raise ValueError(f"GO_LATEST is not set in {branch} group.yml (software_lifecycle.phase {phase})")
+    return {
+        var_name: extract_major_minor(vars_content[var_name], f"{branch} group.yml {var_name}")
+        for var_name in GOLANG_ROLE_VARS
+        if vars_content.get(var_name)
+    }
+
+
+def get_active_ocp_golang_vars(repo) -> dict[str, dict[str, str]]:
+    """Map each active OCP version to the golang major.minor of its group.yml GO_* vars.
+
+    Active means an openshift-X.Y branch whose software_lifecycle.phase is pre-release, signing or release.
+    A group.yml that cannot be read fails the run, so targets are never computed from partial data.
+
+    :param repo: upstream openshift-eng/ocp-build-data repository
+    """
+    active_vars = {}
+    for ref in repo.get_git_matching_refs("heads/openshift-"):
+        branch = ref.ref.removeprefix("refs/heads/")
+        match = _OCP_BRANCH_RE.fullmatch(branch)
+        if not match:
+            continue
+        group = yaml.load(repo.get_contents("group.yml", ref=branch).decoded_content) or {}
+        phase = (group.get("software_lifecycle") or {}).get("phase")
+        if not phase or SoftwareLifecyclePhase.from_name(phase) not in ACTIVE_OCP_PHASES:
+            continue
+        active_vars[f"{match[1]}.{match[2]}"] = _ocp_golang_vars(group, branch)
+    if not active_vars:
+        raise ValueError("No active openshift-X.Y branch found in ocp-build-data")
+    return active_vars
+
+
+def get_ocp_golang_vars(repo, ocp_version: str) -> dict[str, dict[str, str]]:
+    """Return {ocp_version: GO_* major.minor} from openshift-<ocp_version> group.yml, whatever its lifecycle phase.
+
+    :param repo: upstream openshift-eng/ocp-build-data repository
+    :param ocp_version: e.g. 4.18
+    """
+    branch = f"openshift-{ocp_version}"
+    group = yaml.load(repo.get_contents("group.yml", ref=branch).decoded_content) or {}
+    return {ocp_version: _ocp_golang_vars(group, branch)}
+
+
+def rpm_buildroot_major_minor(go_vars: dict[str, str]) -> str:
+    """Return the golang major.minor an OCP version builds its RPMs with: GO_RPM_BUILDROOT, else GO_LATEST.
+
+    :param go_vars: GO_* major.minor of one OCP version
+    """
+    return go_vars.get("GO_RPM_BUILDROOT", go_vars["GO_LATEST"])
+
+
+def ocp_golang_roles(build_major_minor: str, active_vars: dict[str, dict[str, str]]) -> dict[str, set[str]]:
+    """Map each active OCP version that uses build_major_minor to the GO_* vars that name it.
+
+    :param build_major_minor: golang major.minor, e.g. 1.25
+    :param active_vars: result of get_active_ocp_golang_vars()
+    """
+    roles = {}
+    for ocp_version, go_vars in active_vars.items():
+        matching = {var_name for var_name, major_minor in go_vars.items() if major_minor == build_major_minor}
+        if matching:
+            roles[ocp_version] = matching
+    return roles
+
+
+def rpm_buildroot_versions(build_major_minor: str, active_vars: dict[str, dict[str, str]]) -> list[str]:
+    """Return the active OCP versions whose RPM buildroot uses build_major_minor, oldest first.
+
+    The RPM buildroot is GO_RPM_BUILDROOT when it is set, otherwise GO_LATEST.
+
+    :param build_major_minor: golang major.minor, e.g. 1.24
+    :param active_vars: result of get_active_ocp_golang_vars()
+    """
+    return sorted(
+        (
+            ocp_version
+            for ocp_version, go_vars in active_vars.items()
+            if rpm_buildroot_major_minor(go_vars) == build_major_minor
+        ),
+        key=ocp_version_key,
+    )
 
 
 async def move_golang_bugs(
@@ -265,7 +330,6 @@ class UpdateGolangPipeline:
     def __init__(
         self,
         runtime: Runtime,
-        ocp_version: str,
         cves: List[str] | None,
         force_update_tracker: bool,
         go_nvrs: List[str],
@@ -277,16 +341,14 @@ class UpdateGolangPipeline:
         kubeconfig: str | None = None,
         data_path: str | None = None,
         data_gitref: str | None = None,
-        skip_pr: bool = False,
         external_golang_rpms: bool = False,
         network_mode: str | None = None,
-        bump_go_latest: bool = False,
         assembly: str = DEFAULT_GOLANG_ASSEMBLY,
+        ocp_version: str | None = None,
     ):
         self.runtime = runtime
         self.dry_run = runtime.dry_run
         self.scratch = scratch
-        self.ocp_version = ocp_version
         self.cves = cves
         self.force_update_tracker = force_update_tracker
         self.force_image_build = force_image_build
@@ -297,11 +359,13 @@ class UpdateGolangPipeline:
         self.tag_builds = tag_builds
         self.data_path = data_path
         self.data_gitref = data_gitref
-        self.skip_pr = skip_pr
         self.external_golang_rpms = external_golang_rpms
         self.network_mode = network_mode
-        self.bump_go_latest = bump_go_latest
+        self.roles: dict[str, set[str]] = {}
+        self.rpm_versions: list[str] = []
+        self.el_targets: dict[int, GolangElTarget] = {}
         self._rpm_buildroot_major_minor: str | None = None
+        self.ocp_version = ocp_version
         if assembly not in GOLANG_ASSEMBLIES:
             raise ValueError(f"Unsupported golang assembly {assembly!r}; expected one of {GOLANG_ASSEMBLIES}")
         if assembly == "test" and build_system in ("brew", "both"):
@@ -311,7 +375,6 @@ class UpdateGolangPipeline:
         self._slack_client = self.runtime.new_slack_client()
         self._doozer_working_dir = self.runtime.working_dir / "doozer-working"
         self._doozer_env_vars = os.environ.copy()
-        self._branch_content = None
 
         # Get kubeconfig from environment variable if not provided
         if not kubeconfig:
@@ -362,124 +425,176 @@ class UpdateGolangPipeline:
                 return repo, branch
         return self._get_upstream_ocp_build_data_repo(), default_branch
 
-    def _get_branch_content(self):
-        if self._branch_content is None:
-            branch = f"openshift-{self.ocp_version}"
-            upstream_repo = self._get_upstream_ocp_build_data_repo()
-            self._branch_content = {
-                "branch": branch,
-                "repo": upstream_repo,
-                "group": self._load_yaml_from_repo(upstream_repo, "group.yml", branch),
-                "streams": self._load_yaml_from_repo(upstream_repo, "streams.yml", branch),
-            }
-        return self._branch_content
+    def _load_active_ocp_golang_vars(self) -> dict[str, dict[str, str]]:
+        return get_active_ocp_golang_vars(self._get_upstream_ocp_build_data_repo())
 
-    def _get_allowed_go_major_minors(self) -> tuple[str, dict[str, str]]:
-        branch_content = self._get_branch_content()
-        branch = branch_content["branch"]
-        group_content = branch_content["group"]
+    def _load_explicit_ocp_golang_vars(self) -> dict[str, dict[str, str]]:
+        return get_ocp_golang_vars(self._get_upstream_ocp_build_data_repo(), self.ocp_version)
 
-        vars_content = group_content.get("vars", {})
-        go_latest_var = "GO_LATEST"
-        go_latest = vars_content.get(go_latest_var)
-        if not go_latest:
-            raise ValueError(
-                f"{go_latest_var} variable not found in group.yml, please make sure it is defined before running the pipeline"
-            )
+    def _signing_tags_exist(self, ocp_version: str, el_versions) -> bool:
+        """Return True when every rhaos-<ocp_version>-rhel-<el>-golang auto-signing tag exists in Brew.
 
-        allowed_major_minors = {
-            var_name: extract_major_minor(var_value, f"group.yml {var_name}")
-            for var_name in ("GO_LATEST", "GO_EXTRA", "GO_PREVIOUS")
-            for var_value in [vars_content.get(var_name)]
-            if var_value
-        }
-        rpm_buildroot = vars_content.get("GO_RPM_BUILDROOT")
-        if rpm_buildroot:
-            allowed_major_minors["GO_RPM_BUILDROOT"] = extract_major_minor(rpm_buildroot, "group.yml GO_RPM_BUILDROOT")
+        :param ocp_version: e.g. 4.22
+        :param el_versions: RHEL major versions
+        """
+        return all(self.koji_session.getTag(f"rhaos-{ocp_version}-rhel-{el_v}-golang") for el_v in el_versions)
+
+    def _resolve_targets(self, build_major_minor: str, el_versions) -> None:
+        """Compute roles and, per RHEL version, the RPM buildroots, plashet OCP version and plashet prefix.
+
+        Each RHEL version is resolved on its own. It is tagged only into OCP versions that support it and whose
+        GO_RPM_BUILDROOT (else GO_LATEST) is build_major_minor. A RHEL version without such an OCP version is never
+        tagged; it gets a go-scoped plashet on an OCP version that supports it.
+
+        :param build_major_minor: golang major.minor of the given NVRs, e.g. 1.24
+        :param el_versions: RHEL major versions of the given NVRs
+        """
+        if self.ocp_version:
+            active_vars = self._load_explicit_ocp_golang_vars()
+            self._validate_explicit_target(build_major_minor, active_vars[self.ocp_version])
         else:
-            _LOGGER.info(
-                "GO_RPM_BUILDROOT is not set in group.yml for %s; using GO_LATEST (%s) for the shared RPM buildroot",
-                branch,
-                allowed_major_minors["GO_LATEST"],
-            )
-        return branch, allowed_major_minors
+            active_vars = self._load_active_ocp_golang_vars()
+        self.roles = ocp_golang_roles(build_major_minor, active_vars)
+        self.el_targets = {
+            el_v: self._resolve_el_target(build_major_minor, el_v, active_vars) for el_v in sorted(el_versions)
+        }
+        self.rpm_versions = sorted(
+            {ocp_version for target in self.el_targets.values() for ocp_version in target.rpm_versions},
+            key=ocp_version_key,
+        )
+        self._rpm_buildroot_major_minor = build_major_minor if self.rpm_versions else None
+        _LOGGER.info("golang %s: %s; %s", build_major_minor, self._roles_summary(), self._plashet_hosts_summary())
 
-    def validate_go_version_matches_group_vars(self, go_version: str):
+    def _resolve_el_target(
+        self, build_major_minor: str, el_v: int, active_vars: dict[str, dict[str, str]]
+    ) -> GolangElTarget:
+        """Pick the RPM buildroots, plashet OCP version and plashet prefix for one RHEL version.
+
+        Candidates for the plashet OCP version are the RPM buildroots when there are any. Otherwise they are the OCP
+        versions that use build_major_minor in some GO_* role, then every OCP version. Only OCP versions that support
+        el_v are candidates. The newest candidate with a rhaos-X.Y-rhel-<el_v>-golang signing tag wins (any candidate
+        with --external-golang-rpms); without one the newest candidate is kept and _require_signing_tags fails later,
+        only if a plashet is really built.
+
+        :param build_major_minor: golang major.minor of the given NVRs, e.g. 1.24
+        :param el_v: RHEL major version
+        :param active_vars: GO_* major.minor per OCP version
+        """
+        el_versions = sorted(
+            (ocp_version for ocp_version in active_vars if el_v in supported_el_versions(ocp_version)),
+            key=ocp_version_key,
+        )
+        if not el_versions:
+            raise ValueError(
+                f"No OCP version among {sorted(active_vars, key=ocp_version_key)} supports el{el_v} "
+                f"for golang {build_major_minor}"
+            )
+        rpm_versions = tuple(
+            ocp_version
+            for ocp_version in rpm_buildroot_versions(build_major_minor, active_vars)
+            if el_v in supported_el_versions(ocp_version)
+        )
+        if rpm_versions:
+            tiers = [list(rpm_versions)]
+        else:
+            tiers = [[ocp_version for ocp_version in el_versions if ocp_version in self.roles], el_versions]
+        plashet_version = None
+        for candidates in tiers:
+            eligible = [
+                ocp_version
+                for ocp_version in candidates
+                if self.external_golang_rpms or self._signing_tags_exist(ocp_version, {el_v})
+            ]
+            if eligible:
+                plashet_version = eligible[-1]
+                break
+        if plashet_version is None:
+            plashet_version = next(candidates[-1] for candidates in tiers if candidates)
+        if rpm_versions or self.external_golang_rpms:
+            plashet_prefix = GOLANG_PLASHET_PREFIX
+        else:
+            plashet_prefix = golang_plashet_prefix(build_major_minor)
+        return GolangElTarget(rpm_versions, plashet_version, plashet_prefix)
+
+    def _require_signing_tags(self, el_versions=None) -> None:
+        """Enforce that the plashet OCP version of each RHEL version has its golang signing tag.
+
+        Called only right before a plashet build. Non-stream assemblies and external RPMs never sign.
+
+        :param el_versions: RHEL major versions that need signing, defaults to every resolved RHEL version
+        """
+        if self.external_golang_rpms or not self.is_production_assembly:
+            return
+        el_versions = sorted(self.el_targets if el_versions is None else el_versions)
+        missing = {
+            el_v: f"rhaos-{self.el_targets[el_v].plashet_version}-rhel-{el_v}-golang"
+            for el_v in el_versions
+            if not self._signing_tags_exist(self.el_targets[el_v].plashet_version, {el_v})
+        }
+        if missing:
+            raise ValueError(
+                f"Missing golang signing tags for el{sorted(missing)}: {', '.join(missing.values())}; "
+                "cannot build golang plashets"
+            )
+
+    def _roles_summary(self) -> str:
+        roles = ", ".join(
+            f"{ocp_version} {'/'.join(sorted(self.roles[ocp_version]))}"
+            for ocp_version in sorted(self.roles, key=ocp_version_key)
+        )
+        buildroots = "; ".join(
+            f"el{el_v} {', '.join(target.rpm_versions) or 'none'}" for el_v, target in sorted(self.el_targets.items())
+        )
+        return f"roles: {roles or 'none'}; RPM buildroots: {buildroots or 'none'}"
+
+    def _plashet_hosts_summary(self) -> str:
+        return ", ".join(
+            f"el{el_v} {target.plashet_prefix} on OCP {target.plashet_version}"
+            for el_v, target in sorted(self.el_targets.items())
+        )
+
+    def _validate_explicit_target(self, build_major_minor: str, go_vars: dict[str, str]) -> None:
+        """Reject a golang major.minor that openshift-<ocp_version> does not use, and --tag-builds for one that is
+        not its RPM buildroot.
+
+        :param build_major_minor: golang major.minor of the given NVRs, e.g. 1.22
+        :param go_vars: GO_* major.minor of openshift-<ocp_version> group.yml
+        """
+        branch = f"openshift-{self.ocp_version}"
+        if build_major_minor not in go_vars.values():
+            allowed = ", ".join(f"{var_name} ({major_minor})" for var_name, major_minor in go_vars.items())
+            raise ValueError(
+                f"The provided golang build major.minor ({build_major_minor}) must match "
+                f"one of {branch} group.yml vars: {allowed}."
+            )
+        version_var = "GO_RPM_BUILDROOT" if "GO_RPM_BUILDROOT" in go_vars else "GO_LATEST"
+        if self.tag_builds and build_major_minor != go_vars[version_var]:
+            raise ValueError(
+                f"When --tag-builds is set, the provided golang build major.minor ({build_major_minor}) must match "
+                f"{branch} group.yml {version_var} major.minor ({go_vars[version_var]})."
+            )
+
+    def _builds_builder_images(self) -> bool:
+        return not self.roles or any(GOLANG_BUILDER_ROLE_VARS & roles for roles in self.roles.values())
+
+    def _validate_golang_branch(self, go_version: str, el_versions) -> None:
+        """Check the golang data branch has assemblies enabled and builder metadata for every RHEL version.
+
+        :param go_version: golang version, e.g. 1.25.14
+        :param el_versions: RHEL major versions that need golang builder image metadata
+        """
         repo, branch = self._get_ocp_build_data_repo_and_branch(self.GOLANG_DATA_BRANCH)
         golang_group = self._load_yaml_from_repo(repo, "group.yml", branch)
         if not golang_group.get("assemblies", {}).get("enabled", False):
             raise ValueError(f"Assemblies are not enabled in ocp-build-data branch {branch}")
-
-        branch, allowed_major_minors = self._get_allowed_go_major_minors()
-        build_major_minor = extract_major_minor(go_version, "golang build version")
-        if build_major_minor not in allowed_major_minors.values():
-            if self.bump_go_latest:
-                _LOGGER.info(
-                    "--bump-go-latest is set: permitting golang build major.minor (%s) that does not match "
-                    "any of %s group.yml vars",
-                    build_major_minor,
-                    branch,
-                )
-            else:
-                allowed_versions = ", ".join(
-                    f"{var_name} ({major_minor})" for var_name, major_minor in allowed_major_minors.items()
-                )
+        for el_v in sorted(el_versions):
+            path = f"images/{self.get_golang_image_key(el_v, go_version)}.yml"
+            try:
+                repo.get_contents(path, ref=branch)
+            except UnknownObjectException as err:
                 raise ValueError(
-                    f"The provided golang build major.minor ({build_major_minor}) must match "
-                    f"one of {branch} group.yml vars: {allowed_versions}."
-                )
-        return branch, allowed_major_minors, build_major_minor
-
-    def _should_process_rpm_builds(
-        self, branch: str, allowed_major_minors: dict[str, str], build_major_minor: str
-    ) -> bool:
-        version_var = "GO_RPM_BUILDROOT" if "GO_RPM_BUILDROOT" in allowed_major_minors else "GO_LATEST"
-        rpm_major_minor = allowed_major_minors[version_var]
-        if build_major_minor == rpm_major_minor:
-            return True
-
-        # Legacy branches have no GO_RPM_BUILDROOT: GO_LATEST is the buildroot, so
-        # --bump-go-latest moves it along with the default builder.
-        if self.bump_go_latest and version_var == "GO_LATEST":
-            go_extra_mm = allowed_major_minors.get("GO_EXTRA")
-            go_previous_mm = allowed_major_minors.get("GO_PREVIOUS")
-            matched_var = None
-            if build_major_minor == go_extra_mm:
-                matched_var = "GO_EXTRA"
-            elif build_major_minor == go_previous_mm:
-                matched_var = "GO_PREVIOUS"
-            if matched_var:
-                if self.tag_builds:
-                    raise ValueError(
-                        f"golang {build_major_minor} is {matched_var} on {branch}, not its RPM buildroot "
-                        f"(GO_LATEST {rpm_major_minor}). --bump-go-latest will not move {branch}'s RPM buildroot "
-                        f"to a version it already uses as an extra builder; change GO_LATEST in ocp-build-data first."
-                    )
-                return False
-
-            build_tuple = tuple(map(int, build_major_minor.split(".")))
-            rpm_tuple = tuple(map(int, rpm_major_minor.split(".")))
-            if build_tuple < rpm_tuple:
-                raise ValueError(
-                    f"--bump-go-latest cannot lower {branch}'s RPM buildroot from GO_LATEST ({rpm_major_minor}) "
-                    f"to golang {build_major_minor}."
-                )
-
-            _LOGGER.info(
-                "--bump-go-latest is set: permitting golang build major.minor (%s) that does not match "
-                "%s group.yml GO_LATEST (%s); treating it as the new shared RPM buildroot",
-                build_major_minor,
-                branch,
-                rpm_major_minor,
-            )
-            return True
-
-        if self.tag_builds:
-            raise ValueError(
-                f"When --tag-builds is set, the provided golang build major.minor ({build_major_minor}) must match "
-                f"{branch} group.yml {version_var} major.minor ({rpm_major_minor})."
-            )
-        return False
+                    f"ocp-build-data branch {branch} has no {path}; add the golang builder metadata first"
+                ) from err
 
     async def run(self):
         try:
@@ -488,33 +603,39 @@ class UpdateGolangPipeline:
             _LOGGER.error("Failed initializing Kerberos credentials")
             raise RuntimeError("Failed initializing Kerberos credentials") from err
 
-        go_version, el_nvr_map = extract_and_validate_golang_nvrs(self.ocp_version, self.go_nvrs)
+        if self.ocp_version:
+            go_version, el_nvr_map = extract_and_validate_golang_nvrs(self.ocp_version, self.go_nvrs)
+        else:
+            go_version, el_nvr_map = parse_golang_nvrs(self.go_nvrs, ALL_GOLANG_EL_VERSIONS)
+        build_major_minor = extract_major_minor(go_version, "golang build version")
         _LOGGER.info(f'Golang version detected: {go_version}')
         _LOGGER.info(f'NVRs by rhel version: {el_nvr_map}')
-        branch, allowed_major_minors, build_major_minor = self.validate_go_version_matches_group_vars(go_version)
-        process_rpm_builds = self._should_process_rpm_builds(branch, allowed_major_minors, build_major_minor)
-        if process_rpm_builds:
-            self._rpm_buildroot_major_minor = build_major_minor
-        builder_versions = {
-            version for var_name, version in allowed_major_minors.items() if var_name != "GO_RPM_BUILDROOT"
-        }
-        process_builder_images = self.bump_go_latest or build_major_minor in builder_versions
+        self._resolve_targets(build_major_minor, el_nvr_map.keys())
+        process_builder_images = self._builds_builder_images()
+        # Only checks that assemblies are enabled here; per-el builder image metadata is
+        # validated later, once we know which el versions actually need a builder rebuild.
+        self._validate_golang_branch(go_version, ())
+        rpm_nvrs = {el_v: nvr for el_v, nvr in el_nvr_map.items() if self.el_targets[el_v].rpm_versions}
+        scoped_nvrs = {el_v: nvr for el_v, nvr in el_nvr_map.items() if el_v not in rpm_nvrs}
 
-        self._slack_client.bind_channel(self.ocp_version)
+        self._slack_client.bind_channel(self.ocp_version or "#art-release")
         running_in_jenkins = os.environ.get('BUILD_ID', False)
         if running_in_jenkins:
             title_update = (
-                f" {self.ocp_version} - {go_version} - el{list(el_nvr_map.keys())}"
-                f" - {self.build_system} - {self.assembly}"
+                f" {go_version} - el{list(el_nvr_map.keys())}"
+                f" - {self.build_system} - {self.assembly} - {self._plashet_hosts_summary()}"
             )
+            if self.ocp_version:
+                title_update = f" {self.ocp_version} -{title_update}"
             if self.dry_run:
                 title_update += ' [dry-run]'
             jenkins.init_jenkins()
             jenkins.update_title(title_update)
         external_repos_msg = " using golang RPMs from external repos" if self.external_golang_rpms else ""
         await self._slack_client.say_in_thread(
-            f":construction: Updating golang for {self.ocp_version} "
-            f"(building {self.assembly} images on {self.build_system}{external_repos_msg}) :construction:"
+            f":construction: Updating golang {go_version} ({self._roles_summary()}) "
+            f"(building {self.assembly} images on {self.build_system}: {self._plashet_hosts_summary()}"
+            f"{external_repos_msg}) :construction:"
         )
 
         if self.external_golang_rpms:
@@ -525,30 +646,52 @@ class UpdateGolangPipeline:
             await self._slack_client.say_in_thread(
                 ":warning: Using golang RPMs from external repos. Skipping tagging and availability checks."
             )
-        elif process_rpm_builds:
-            # Process golang RPM builds (always from Brew)
-            cannot_proceed = not all(
-                await asyncio.gather(*[self.process_build(el_v, nvr) for el_v, nvr in el_nvr_map.items()])
-            )
-            if cannot_proceed:
-                raise ValueError(
-                    'Cannot proceed until all builds are tagged and available, did you forget check TAG_BUILD?'
-                )
-
-            _LOGGER.info('All golang RPM builds are tagged and available!')
-            await self._slack_client.say_in_thread("All golang RPM builds are tagged and available!")
-
-            # Build plashets for golang RPMs before building images
-            await self._build_golang_plashets(go_version, el_nvr_map.keys())
         else:
-            matching_vars = sorted(
-                var_name for var_name, major_minor in allowed_major_minors.items() if major_minor == build_major_minor
-            )
-            _LOGGER.info(
-                "Skipping shared RPM buildroot processing for golang %s (%s). Existing builder images will be reused.",
-                build_major_minor,
-                ", ".join(matching_vars),
-            )
+            if rpm_nvrs and not self.is_production_assembly:
+                message = (
+                    f"--assembly {self.assembly} is not the stream assembly: skipping buildroot tagging for the RPM "
+                    f"buildroots of {', '.join(self.rpm_versions)}. Building plashets with the NVRs forced in instead."
+                )
+                _LOGGER.info(message)
+                await self._slack_client.say_in_thread(message)
+                self._require_signing_tags(rpm_nvrs)
+                await self._build_go_scoped_plashets(go_version, rpm_nvrs)
+            elif rpm_nvrs:
+                self._require_signing_tags(rpm_nvrs)
+                await self._sign_golang_rpms(rpm_nvrs)
+                cannot_proceed = not all(
+                    await asyncio.gather(
+                        *[
+                            self.process_build(el_v, nvr, ocp_version)
+                            for ocp_version in self.rpm_versions
+                            for el_v, nvr in rpm_nvrs.items()
+                            if ocp_version in self.el_targets[el_v].rpm_versions
+                        ]
+                    )
+                )
+                if cannot_proceed:
+                    raise ValueError(
+                        'Cannot proceed until all builds are tagged and available, did you forget check TAG_BUILD?'
+                    )
+                message = "All golang RPM builds are tagged and available in their RPM buildroots: " + "; ".join(
+                    f"el{el_v} {', '.join(self.el_targets[el_v].rpm_versions)}" for el_v in sorted(rpm_nvrs)
+                )
+                _LOGGER.info(message)
+                await self._slack_client.say_in_thread(message)
+
+                # Build plashets for golang RPMs before building images, forcing the exact NVRs that
+                # process_build just validated rather than re-reading the override tag, which could have
+                # changed concurrently while process_build was polling for availability.
+                await self._build_golang_plashets(go_version, rpm_nvrs.keys(), override_nvrs=rpm_nvrs)
+            if scoped_nvrs:
+                message = (
+                    f"No OCP version that supports el{sorted(scoped_nvrs)} uses golang {build_major_minor} as its RPM "
+                    f"buildroot; no buildroot tag will be changed for el{sorted(scoped_nvrs)}."
+                )
+                if self.tag_builds:
+                    message += " --tag-builds does not apply to them."
+                _LOGGER.info(message)
+                await self._slack_client.say_in_thread(message)
 
         # Check if openshift-golang-builder image builds exist for the provided compiler builds
         brew_nvrs = {}
@@ -571,23 +714,18 @@ class UpdateGolangPipeline:
             else set()
         )
 
-        if brew_missing or konflux_missing:
-            if not process_rpm_builds and not self.external_golang_rpms:
-                missing = []
-                if brew_missing:
-                    missing.append(f'Brew: {sorted(brew_missing)}')
-                if konflux_missing:
-                    missing.append(f'Konflux: {sorted(konflux_missing)}')
-                raise ValueError(
-                    "Cannot build missing golang builder image(s) outside the shared RPM buildroot version without "
-                    f"--external-golang-rpms ({', '.join(missing)}). "
-                    "Build them from a release that uses this Go version in its shared RPM buildroots, "
-                    "or enable external Golang RPMs."
-                )
+        if process_builder_images and (brew_missing or konflux_missing):
+            self._validate_golang_branch(go_version, brew_missing | konflux_missing)
 
+        if brew_missing or konflux_missing:
+            missing_els = brew_missing | konflux_missing
             if not self.external_golang_rpms:
-                for el_v in el_nvr_map.keys():
+                for el_v in missing_els:
                     self.verify_golang_builder_repo(el_v, go_version)
+                missing_scoped = {el_v: scoped_nvrs[el_v] for el_v in sorted(missing_els) if el_v in scoped_nvrs}
+                if missing_scoped:
+                    self._require_signing_tags(missing_scoped)
+                    await self._build_go_scoped_plashets(go_version, missing_scoped)
 
             # Rebase and build missing images
             build_targets = []  # list of (label, coroutine)
@@ -649,84 +787,64 @@ class UpdateGolangPipeline:
                     )
                 raise ValueError(error_msg)
 
-        # streams.yml references the registry.redhat.io pullspec derived from the NVR.
-        # We do NOT check availability here: at the time this pipeline runs, the Konflux
-        # build is done but the shipment MRs are still in-flight, so the image is not yet
-        # reachable at registry.redhat.io. The ocp-build-data PR body will warn reviewers
-        # not to merge until those MRs land.
-        if self.build_system == "brew":
-            skip_message = (
-                "Skipping streams.yml update for brew-only run; "
-                "streams.yml only references Konflux-built golang builder pullspecs."
+        if konflux_records:
+            builder_message = "Golang builders:\n" + "\n".join(
+                f"  - RHEL {el_v}: {record.nvr}" for el_v, record in sorted(konflux_records.items())
             )
-            _LOGGER.info(skip_message)
-            await self._slack_client.say_in_thread(skip_message)
-        elif not self.is_production_assembly:
-            skip_message = "Skipping streams.yml update for the test assembly."
-            _LOGGER.info(skip_message)
-            await self._slack_client.say_in_thread(skip_message)
-        elif not process_builder_images:
-            skip_message = f"Skipping streams.yml update: golang {build_major_minor} has no builder stream in {branch}."
-            _LOGGER.info(skip_message)
-            await self._slack_client.say_in_thread(skip_message)
-        else:
-            builder_pullspecs = {}
-            for el_v, record in konflux_records.items():
-                published_pullspec = self._get_builder_pullspec(record.nvr)
-                builder_pullspecs[el_v] = published_pullspec
-                _LOGGER.info(
-                    "Golang builder pullspec for RHEL %s: %s "
-                    "(shipment MRs may still be in-flight; do not merge the ocp-build-data PR until they land)",
-                    el_v,
-                    published_pullspec,
-                )
-            if builder_pullspecs:
-                builder_details = "\n".join(
-                    [
-                        f"  - RHEL {el_v}: {record.nvr} -> {builder_pullspecs[el_v]}"
-                        for el_v, record in konflux_records.items()
-                    ]
-                )
-                builder_message = "Konflux golang builders available for streams.yml:\n" + builder_details
-                _LOGGER.info(builder_message)
-                await self._slack_client.say_in_thread(builder_message)
-                await self.update_golang_streams(go_version, builder_pullspecs)
-            else:
-                _LOGGER.info("No Konflux golang builder images found; streams.yml will not be updated.")
+            _LOGGER.info(builder_message)
+            await self._slack_client.say_in_thread(builder_message)
 
-        if self.is_production_assembly:
-            await move_golang_bugs(
-                ocp_version=self.ocp_version,
-                cves=self.cves,
-                nvrs=self.go_nvrs if self.cves else None,
-                components=[GOLANG_BUILDER_CVE_COMPONENT],
-                force_update_tracker=self.force_update_tracker,
-                dry_run=self.dry_run,
-            )
-        else:
+        if not self.is_production_assembly:
             _LOGGER.info("Skipping Golang bug updates for the test assembly")
+        elif not self.roles:
+            _LOGGER.info("Skipping Golang bug updates: no active OCP version uses golang %s", build_major_minor)
+        else:
+            ocp_versions = sorted(self.roles, key=ocp_version_key)
+            failed = []
+            for ocp_version in ocp_versions:
+                try:
+                    await move_golang_bugs(
+                        ocp_version=ocp_version,
+                        cves=self.cves,
+                        nvrs=self.go_nvrs if self.cves else None,
+                        components=[GOLANG_BUILDER_CVE_COMPONENT],
+                        force_update_tracker=self.force_update_tracker,
+                        dry_run=self.dry_run,
+                    )
+                except Exception as err:
+                    _LOGGER.error("Moving golang bugs for OCP %s failed: %s", ocp_version, err)
+                    failed.append((ocp_version, err))
+            if failed:
+                raise RuntimeError(
+                    f"Moving golang bugs failed for {len(failed)}/{len(ocp_versions)} OCP version(s): "
+                    f"{', '.join(ocp_version for ocp_version, _ in failed)}"
+                )
         await self._slack_client.say_in_thread(
-            f":white_check_mark: Updating golang for {self.ocp_version} assembly {self.assembly} complete."
+            f":white_check_mark: Updating golang {go_version} assembly {self.assembly} complete."
         )
 
-    async def process_build(self, el_v, nvr):
-        await self.ensure_signed(el_v, nvr)
-        await self.ensure_plashet_packages_signed(el_v)
-        if not is_latest(self.ocp_version, el_v, nvr, self.koji_session):
+    async def process_build(self, el_v, nvr, ocp_version):
+        """Make nvr the latest golang build in the rhaos-<ocp_version>-rhel-<el_v>-build RPM buildroot.
+
+        :param el_v: RHEL major version
+        :param nvr: golang NVR
+        :param ocp_version: OCP version whose RPM buildroot uses this golang major.minor
+        """
+        if not is_latest(ocp_version, el_v, nvr, self.koji_session):
             if not self.tag_builds:
                 return False
-            await self.tag_build(el_v, nvr)
+            await self.tag_build(el_v, nvr, ocp_version)
 
         # retry 5 times to request repo regen and check availability,
         # which can take around 5 hours in worst case, before giving up and raise error
         for _ in range(5):
-            if await is_available(self.ocp_version, el_v, nvr):
+            if await is_available(ocp_version, el_v, nvr):
                 return True
-            await self.request_repo(el_v, nvr)
+            await self.request_repo(el_v, nvr, ocp_version)
             if self.dry_run:
                 return True
 
-        if await is_available(self.ocp_version, el_v, nvr):
+        if await is_available(ocp_version, el_v, nvr):
             return True
 
         _LOGGER.warning("build not available after 5 hours")
@@ -739,8 +857,8 @@ class UpdateGolangPipeline:
         before_sleep=before_sleep_log(_LOGGER, logging.WARNING),
         reraise=True,
     )
-    async def request_repo(self, el_v, nvr):
-        build_tag = f'rhaos-{self.ocp_version}-rhel-{el_v}-build'
+    async def request_repo(self, el_v, nvr, ocp_version):
+        build_tag = f'rhaos-{ocp_version}-rhel-{el_v}-build'
         # --request triggers a repo regen (like regen-repo) and waits for it to complete.
         # Not using --timeout because it can be unreliable
         # wait for 1hr
@@ -755,15 +873,17 @@ class UpdateGolangPipeline:
             _LOGGER.info("user logged out from session, login again")
             self.koji_session.gssapi_login()
 
-    async def tag_build(self, el_v, nvr):
+    async def tag_build(self, el_v, nvr, ocp_version):
         build_major_minor = extract_major_minor(parse_nvr(nvr)['version'], "golang build version")
-        if self._rpm_buildroot_major_minor is None or build_major_minor != self._rpm_buildroot_major_minor:
+        build_tag = f'rhaos-{ocp_version}-rhel-{el_v}-override'
+        target = self.el_targets.get(el_v)
+        el_rpm_versions = list(target.rpm_versions) if target else []
+        if ocp_version not in el_rpm_versions or build_major_minor != self._rpm_buildroot_major_minor:
             raise RuntimeError(
-                f"Refusing to tag {nvr} into rhaos-{self.ocp_version}-rhel-{el_v}-override: "
-                f"{build_major_minor} is not the validated RPM buildroot "
-                f"({self._rpm_buildroot_major_minor}) for openshift-{self.ocp_version}"
+                f"Refusing to tag {nvr} into {build_tag}: openshift-{ocp_version} is not an el{el_v} RPM buildroot "
+                f"for golang {build_major_minor} (el{el_v} RPM buildroots of golang "
+                f"{self._rpm_buildroot_major_minor}: {el_rpm_versions})"
             )
-        build_tag = f'rhaos-{self.ocp_version}-rhel-{el_v}-override'
         self.brew_login()
         builds_to_tag = [nvr]
         if el_v == 8:
@@ -781,6 +901,11 @@ class UpdateGolangPipeline:
             await self._slack_client.say_in_thread(f"Tagged {build} with {build_tag} tag")
 
     async def ensure_signed(self, el_v, nvr):
+        target = self.el_targets.get(el_v)
+        if target is None:
+            raise RuntimeError(
+                f"Refusing to sign {nvr}: no OCP version was resolved for the el{el_v} golang signing tag"
+            )
         if not self.is_production_assembly:
             _LOGGER.info("Skipping signing for non-stream assembly %s", self.assembly)
             return
@@ -790,7 +915,7 @@ class UpdateGolangPipeline:
             _LOGGER.info(f"{nvr} is already signed")
             return
 
-        signing_tag = f'rhaos-{self.ocp_version}-rhel-{el_v}-golang'
+        signing_tag = f'rhaos-{target.plashet_version}-rhel-{el_v}-golang'
         if any(tag['name'] == signing_tag for tag in self.koji_session.listTags(build=nvr)):
             _LOGGER.info(f"{nvr} is already in {signing_tag}, waiting for auto-signing")
             return
@@ -812,7 +937,7 @@ class UpdateGolangPipeline:
         """
         if not self.is_production_assembly:
             return
-        major, minor = self.ocp_version.split('.')
+        major, minor = self.el_targets[el_v].plashet_version.split('.')
         plashet = plashet_config_for_major_minor(major, minor).get(f"rhel-{el_v}-golang-rpms")
         if not plashet:
             return
@@ -831,14 +956,63 @@ class UpdateGolangPipeline:
                 return True
         return False
 
-    async def _build_golang_plashets(self, go_version, el_versions):
+    async def _sign_golang_rpms(self, el_nvr_map: dict[int, str]) -> None:
+        """Send the golang builds and their plashet companion packages for auto-signing.
+
+        :param el_nvr_map: {rhel major version: golang NVR}
+        """
+        for el_v, nvr in sorted(el_nvr_map.items()):
+            await self.ensure_signed(el_v, nvr)
+            await self.ensure_plashet_packages_signed(el_v)
+
+    async def _build_go_scoped_plashets(self, go_version: str, el_nvr_map: dict[int, str]) -> None:
+        """Build golang plashets with the given NVRs forced in, without tagging them.
+
+        :param go_version: golang version, e.g. 1.25.14
+        :param el_nvr_map: {rhel major version: golang NVR}
+        """
+        if self.is_production_assembly:
+            await self._sign_golang_rpms(el_nvr_map)
+        else:
+            unsigned = [nvr for _, nvr in sorted(el_nvr_map.items()) if not self.is_rpm_signed(parse_nvr(nvr))]
+            if unsigned:
+                raise ValueError(
+                    f"--assembly {self.assembly} needs {unsigned} to be signed already: golang plashets require "
+                    "signed RPMs and signing is only requested for the stream assembly."
+                )
+        hosts = ", ".join(
+            f"el{el_v} {self.el_targets[el_v].plashet_prefix} on OCP {self.el_targets[el_v].plashet_version}"
+            for el_v in sorted(el_nvr_map)
+        )
+        message = (
+            f"Building golang {go_version} plashets ({hosts}) with "
+            f"{[nvr for _, nvr in sorted(el_nvr_map.items())]} forced in. Nothing is tagged."
+        )
+        _LOGGER.info(message)
+        await self._slack_client.say_in_thread(message)
+        await self._build_golang_plashets(go_version, el_nvr_map.keys(), override_nvrs=el_nvr_map)
+
+    async def _build_golang_plashets(
+        self,
+        go_version,
+        el_versions,
+        override_nvrs: dict[int, str] | None = None,
+    ):
+        """Build the golang RPM plashets the golang builder images install from.
+
+        :param go_version: golang version, e.g. 1.25.14
+        :param el_versions: RHEL major versions to build plashets for
+        :param override_nvrs: golang NVR per RHEL version to force into the plashet instead of the brew tag content.
+            Each RHEL version is built on its own plashet OCP version from self.el_targets; plashets.py picks the
+            shared or go-scoped slug from that version's group config.
+        """
         go_v = ".".join(go_version.split(".")[:2])
         _LOGGER.info("Building golang plashets for go %s, RHEL versions: %s", go_v, list(el_versions))
 
         for el_v in el_versions:
             group = self.GOLANG_DATA_BRANCH
-            version = self.ocp_version
             repo_name = f"rhel-{el_v}-golang-rpms"
+            el_override_nvrs = [override_nvrs[el_v]] if override_nvrs else None
             _LOGGER.info("Triggering plashet build for group=%s, repo=%s", group, repo_name)
             await self._slack_client.say_in_thread(f"Building golang plashet: group={group}, repo={repo_name}")
 
@@ -847,11 +1021,12 @@ class UpdateGolangPipeline:
                 release=default_release_suffix(),
                 assembly=self.assembly,
                 repos=[repo_name],
-                version=version,
+                version=self.el_targets[el_v].plashet_version,
                 block_until_complete=True,
                 dry_run=self.dry_run,
                 data_path=self.data_path,
                 data_gitref=self.data_gitref,
+                override_nvrs=el_override_nvrs,
             )
             if result != "SUCCESS":
                 raise RuntimeError(f"Plashet build for {group} failed with result: {result}")
@@ -974,272 +1149,6 @@ class UpdateGolangPipeline:
         build_records = await asyncio.gather(*(find_builder(el_v) for el_v in el_nvr_map))
         return {el_v: build_record for el_v, build_record in zip(el_nvr_map, build_records) if build_record is not None}
 
-    def _get_builder_pullspec(self, builder_nvr: str, streams_content: dict | None = None):
-        """Generate the published pullspec used in streams.yml for Konflux-built builders.
-
-        Always returns a **full pullspec** (``registry.redhat.io/openshift/golang-builder:<tag>``).
-
-        When *streams_content* is provided (or the branch content is already cached on the
-        instance) and the branch already uses floating tags, the tag portion is the floating
-        form ``golang-builder-v{major}.{minor}-rhel{el}`` (e.g.
-        ``registry.redhat.io/openshift/golang-builder:golang-builder-v1.22-rhel9``).
-        Otherwise the tag is the full NVR form (e.g.
-        ``registry.redhat.io/openshift/golang-builder:openshift-golang-builder-container-v1.22.12-...el9``).
-        """
-        parsed_nvr = parse_nvr(builder_nvr)
-        component_name = parsed_nvr["name"]
-        if component_name == GOLANG_BUILDER_IMAGE_NAME:
-            component_name = GOLANG_BUILDER_CVE_COMPONENT
-        elif component_name != GOLANG_BUILDER_CVE_COMPONENT:
-            raise ValueError(f"Expected a golang builder image NVR, got: {builder_nvr}")
-
-        # If not explicitly provided, use the branch content (memoized — no extra fetch).
-        if streams_content is None:
-            cached = self._get_branch_content() if self._branch_content is not None else None
-            if cached is not None:
-                streams_content = cached.get('streams')
-
-        published_nvr = f'{component_name}-{parsed_nvr["version"]}-{parsed_nvr["release"]}'
-        full_pullspec = rh_art_images_base_pullspec(published_nvr)
-
-        if streams_content and _branch_uses_floating_tags(streams_content):
-            # Reuse the shared helper that already encodes the floating-tag naming rules,
-            # e.g. openshift-golang-builder-container-v1.22.12-...el9 → golang-builder-v1.22-rhel9.
-            try:
-                tag = konflux_golang_builder_component_name(published_nvr)
-                repository = full_pullspec.rsplit(":", 1)[0]
-                return f"{repository}:{tag}"
-            except (ValueError, KeyError):
-                _LOGGER.warning(
-                    "Could not derive floating tag for %s — falling back to NVR pullspec",
-                    builder_nvr,
-                )
-
-        return full_pullspec
-
-    async def update_golang_streams(self, go_version, builder_pullspecs):
-        """
-        Update golang builders for current release in ocp-build-data
-        1. First check go verion from group.yml var to decide if it's a major version bump or minor version bump
-        2. Get the golang image value, find and replace for each item in streams.yml
-        3. If it'a major version bump, also need to update key in streams.yml and vars in group.yml
-        4. Create pr to update changes
-        """
-        if not self.is_production_assembly:
-            _LOGGER.info("Skipping streams.yml update for the test assembly")
-            return
-
-        branch_content = self._get_branch_content()
-        branch = branch_content["branch"]
-        upstream_repo = branch_content["repo"]
-        streams_content = branch_content["streams"]
-        group_content = branch_content["group"]
-
-        go_latest_var, go_extra_var, go_previous_var = "GO_LATEST", "GO_EXTRA", "GO_PREVIOUS"
-        go_latest = group_content['vars'].get(go_latest_var)
-        if not go_latest:
-            raise ValueError(
-                f"{go_latest_var} variable not found in group.yml, please make sure it is defined before running the pipeline"
-            )
-        go_extra = group_content['vars'].get(go_extra_var)
-        go_previous = group_content['vars'].get(go_previous_var)
-        build_major_minor = extract_major_minor(go_version, "golang build version")
-        latest_major_minor = extract_major_minor(go_latest, f"group.yml {go_latest_var}")
-        extra_major_minor = extract_major_minor(go_extra, f"group.yml {go_extra_var}") if go_extra else None
-        previous_major_minor = extract_major_minor(go_previous, f"group.yml {go_previous_var}") if go_previous else None
-        build_major_minor_tuple = tuple(map(int, build_major_minor.split(".")))
-        latest_major_minor_tuple = tuple(map(int, latest_major_minor.split(".")))
-
-        # these group var templates are used in streams.yml
-        # but we do not need to replace/update them
-        # we will just look for the literal value
-        go_latest_var_template = "{" + go_latest_var + "}"
-        go_extra_var_template = "{" + go_extra_var + "}"
-        go_previous_var_template = "{" + go_previous_var + "}"
-
-        def latest_go_stream_name(el_v):
-            return f'rhel-{el_v}-golang-{go_latest_var_template}'
-
-        def previous_go_stream_name(el_v):
-            return f'rhel-{el_v}-golang-{go_previous_var_template}'
-
-        def extra_go_stream_names(el_v):
-            return (
-                f'rhel-{el_v}-golang-{go_extra_var_template}',
-                f'rhel-{el_v}-golang-{extra_major_minor}',
-            )
-
-        update_streams = update_group = False
-
-        # register aliases
-        stream_alias_map = {}
-        for stream_name, info in streams_content.items():
-            aliases = info.get('aliases', [])
-            for alias in aliases:
-                if alias in streams_content:
-                    raise ValueError(f"Alias name {alias} already exists in streams.yml")
-                if alias in stream_alias_map:
-                    raise ValueError(
-                        f"Duplicate alias detected: {alias} is already mapped to {stream_alias_map[alias]}"
-                    )
-                stream_alias_map[alias] = stream_name
-
-        # first check if an exact stream is defined, if not check aliases
-        def get_stream(stream_name):
-            stream_key = stream_alias_map.get(stream_name, None) or stream_name
-            return streams_content.get(stream_key, None)
-
-        # This is to bump minor golang for GO_LATEST
-        if build_major_minor == latest_major_minor:
-            for el_v, pullspec in builder_pullspecs.items():
-                _LOGGER.info("Looking for golang stream %s in streams.yml", latest_go_stream_name(el_v))
-                _stream = get_stream(latest_go_stream_name(el_v))
-                latest_go = _stream.get('image') if isinstance(_stream, dict) else None
-
-                for _, info in streams_content.items():
-                    if isinstance(info, dict) and _pullspecs_match(info.get('image'), latest_go):
-                        if info['image'] != pullspec:
-                            info['image'] = pullspec
-                            update_streams = True
-        # This is to bump minor golang for GO_PREVIOUS
-        elif previous_major_minor and build_major_minor == previous_major_minor:
-            for el_v, pullspec in builder_pullspecs.items():
-                _LOGGER.info("Looking for golang stream %s in streams.yml", previous_go_stream_name(el_v))
-                _stream = get_stream(previous_go_stream_name(el_v))
-                previous_go = _stream.get('image') if isinstance(_stream, dict) else None
-
-                for _, info in streams_content.items():
-                    if isinstance(info, dict) and _pullspecs_match(info.get('image'), previous_go):
-                        if info['image'] != pullspec:
-                            info['image'] = pullspec
-                            update_streams = True
-        # This is to bump minor golang for GO_EXTRA
-        elif extra_major_minor and build_major_minor == extra_major_minor:
-            for el_v, pullspec in builder_pullspecs.items():
-                stream_names = extra_go_stream_names(el_v)
-                _LOGGER.info("Looking for golang streams %s in streams.yml", ", ".join(stream_names))
-                extra_go_stream = None
-                for stream_name in stream_names:
-                    extra_go_stream = get_stream(stream_name)
-                    if extra_go_stream:
-                        break
-                if not extra_go_stream:
-                    _LOGGER.warning(
-                        "Could not find golang stream for %s=%s and RHEL %s; skipping",
-                        go_extra_var,
-                        extra_major_minor,
-                        el_v,
-                    )
-                    continue
-                extra_go = extra_go_stream.get('image')
-                if not extra_go:
-                    _LOGGER.warning(
-                        "Golang stream for %s=%s RHEL %s has no 'image' key; skipping",
-                        go_extra_var,
-                        extra_major_minor,
-                        el_v,
-                    )
-                    continue
-
-                for _, info in streams_content.items():
-                    if isinstance(info, dict) and _pullspecs_match(info.get('image'), extra_go):
-                        if info['image'] != pullspec:
-                            info['image'] = pullspec
-                            update_streams = True
-        # This is to bump major golang for GO_LATEST and update GO_PREVIOUS to current GO_LATEST
-        elif build_major_minor_tuple > latest_major_minor_tuple:
-            for el_v, pullspec in builder_pullspecs.items():
-                _LOGGER.info("Looking for golang stream %s in streams.yml", latest_go_stream_name(el_v))
-                _stream = get_stream(latest_go_stream_name(el_v))
-                latest_go = _stream.get('image') if isinstance(_stream, dict) else None
-
-                _LOGGER.info("Looking for golang stream %s in streams.yml", previous_go_stream_name(el_v))
-                if go_previous:
-                    _prev_stream = get_stream(previous_go_stream_name(el_v))
-                    previous_go = _prev_stream.get('image') if isinstance(_prev_stream, dict) else None
-                else:
-                    previous_go = None
-
-                for _, info in streams_content.items():
-                    if isinstance(info, dict) and _pullspecs_match(info.get('image'), latest_go):
-                        info['image'] = pullspec
-                    if previous_go and isinstance(info, dict) and _pullspecs_match(info.get('image'), previous_go):
-                        info['image'] = latest_go
-                group_content['vars'][go_latest_var] = build_major_minor
-                update_streams = update_group = True
-        # save changes and create pr
-        if update_streams:
-            if self.dry_run:
-                _LOGGER.info(f"[DRY RUN] Would have created PR to update {go_version} golang builders")
-                return
-            if self.skip_pr:
-                # Log NVRs and pullspecs for golang builder images
-                builder_info = []
-                for el_v, pullspec in builder_pullspecs.items():
-                    builder_info.append(f"  - RHEL {el_v}: {pullspec}")
-                builder_details = "\n".join(builder_info)
-
-                _LOGGER.info(
-                    f"Skipping PR creation (--skip-pr flag set) for {go_version} golang builders update.\n"
-                    f"Golang builder images:\n{builder_details}"
-                )
-                await self._slack_client.say_in_thread(
-                    f"Skipping PR creation (--skip-pr flag set) for {go_version} golang builders update.\n"
-                    f"Golang builder images:\n{builder_details}"
-                )
-                return
-            fork_repo = get_github_client_for_org("openshift-bot").get_repo("openshift-bot/ocp-build-data")
-            branch_name = f"update-golang-{self.ocp_version}-{go_version}"
-            title = f"{self.art_jira} - Bump {self.ocp_version} golang builders to {go_version}"
-            update_message = f"Bump {self.ocp_version} golang builders to {go_version}"
-            for fork_branch in fork_repo.get_branches():
-                if fork_branch.name == branch_name:
-                    fork_repo.get_git_ref(f"heads/{branch_name}").delete()
-            fork_branch = fork_repo.create_git_ref(
-                f"refs/heads/{branch_name}", upstream_repo.get_branch(branch).commit.sha
-            )
-            _LOGGER.info(f"Created fork branch ref {fork_branch.ref}")
-            output = io.BytesIO()
-            yaml.dump(streams_content, output)
-            output.seek(0)
-            fork_file = fork_repo.get_contents("streams.yml", ref=branch_name)
-            fork_repo.update_file("streams.yml", update_message, output.read(), fork_file.sha, branch=branch_name)
-            if update_group:
-                output = io.BytesIO()
-                yaml.dump(group_content, output)
-                output.seek(0)
-                fork_file = fork_repo.get_contents("group.yml", ref=branch_name)
-                fork_repo.update_file("group.yml", update_message, output.read(), fork_file.sha, branch=branch_name)
-            # create pr
-            build_url = jenkins.get_build_url()
-            pullspec_lines = "\n".join(
-                f"> - RHEL {el_v}: `{pullspec}`" for el_v, pullspec in sorted(builder_pullspecs.items())
-            )
-            shipment_warning = (
-                "\n\n> [!WARNING]\n"
-                "> **Do NOT merge until the golang builder shipment MRs are merged.**\n"
-                "> These images are published via shipment MRs in\n"
-                "> [ocp-shipment-data](https://gitlab.cee.redhat.com/hybrid-platforms/art/ocp-shipment-data/-/merge_requests).\n"
-                "> Merge those MRs first, then merge this PR.\n"
-                ">\n"
-                f"{pullspec_lines}"
-            )
-            body = (f"Created by job run {build_url}" if build_url else "") + shipment_warning
-            pr = upstream_repo.create_pull(title=title, body=body, base=branch, head=f"openshift-bot:{branch_name}")
-            _LOGGER.info(
-                f"PR created {pr.html_url} for {branch_name} to bump {self.ocp_version} golang builders to {go_version}"
-            )
-            await self._slack_client.say_in_thread(
-                f"PR created {pr.html_url} for {branch_name} to bump {self.ocp_version} golang builders to {go_version}"
-            )
-        else:
-            if self.tag_builds:
-                await self._slack_client.say_in_thread(
-                    "No pr created, please double check if it's expected because new build get tagged."
-                )
-            else:
-                _LOGGER.info(f"No update needed in {branch}")
-
     async def _rebase_brew(self, el_v, go_version, go_nvr: str):
         _LOGGER.info("Rebasing for Brew...")
         group, image_key = self._get_doozer_group_and_image(el_v, go_version)
@@ -1253,7 +1162,7 @@ class UpdateGolangPipeline:
         cmd.extend(self._get_doozer_assembly_args())
         if self.data_path:
             cmd.append(f"--data-path={self.data_path}")
-        cmd.extend(self._get_doozer_var_args())
+        cmd.extend(self._get_doozer_var_args(el_v))
         cmd.extend(
             [
                 "--group",
@@ -1286,7 +1195,7 @@ class UpdateGolangPipeline:
         cmd.extend(self._get_doozer_assembly_args())
         if self.data_path:
             cmd.append(f"--data-path={self.data_path}")
-        cmd.extend(self._get_doozer_var_args())
+        cmd.extend(self._get_doozer_var_args(el_v))
         cmd.extend(
             [
                 "--group",
@@ -1323,7 +1232,7 @@ class UpdateGolangPipeline:
         cmd.extend(self._get_doozer_assembly_args())
         if self.data_path:
             cmd.append(f"--data-path={self.data_path}")
-        cmd.extend(self._get_doozer_var_args())
+        cmd.extend(self._get_doozer_var_args(el_v))
         cmd.extend(
             [
                 "--group",
@@ -1360,7 +1269,7 @@ class UpdateGolangPipeline:
         cmd.extend(self._get_doozer_assembly_args())
         if self.data_path:
             cmd.append(f"--data-path={self.data_path}")
-        cmd.extend(self._get_doozer_var_args())
+        cmd.extend(self._get_doozer_var_args(el_v))
         cmd.extend(
             [
                 "--group",
@@ -1393,9 +1302,20 @@ class UpdateGolangPipeline:
         go_v = f"{major_go}-{minor_go}"
         return f'{GOLANG_BUILDER_IMAGE_NAME}-{go_v}.rhel{el_v}'
 
-    def _get_doozer_var_args(self) -> list[str]:
-        ocp_major, ocp_minor = self.ocp_version.split('.')
-        return ['--var', f'MAJOR={ocp_major}', '--var', f'MINOR={ocp_minor}']
+    def _get_doozer_var_args(self, el_v: int) -> list[str]:
+        """
+        :param el_v: RHEL major version of the golang builder image
+        """
+        target = self.el_targets[el_v]
+        ocp_major, ocp_minor = target.plashet_version.split('.')
+        return [
+            '--var',
+            f'MAJOR={ocp_major}',
+            '--var',
+            f'MINOR={ocp_minor}',
+            '--var',
+            f'GOLANG_PLASHET_PREFIX={target.plashet_prefix}',
+        ]
 
     def _get_doozer_group_and_image(self, el_v, go_version):
         group = self.GOLANG_DATA_BRANCH
@@ -1420,7 +1340,8 @@ class UpdateGolangPipeline:
                 "name please correct it."
             )
 
-        ocp_major, ocp_minor = self.ocp_version.split('.')
+        target = self.el_targets[el_v]
+        ocp_major, ocp_minor = target.plashet_version.split('.')
         content_repo_url_suffix = self.get_content_repo_url_suffix(el_v)
         err = False
         for arch, template_url in group_config['repos'][golang_repo]['conf']['baseurl'].items():
@@ -1429,6 +1350,7 @@ class UpdateGolangPipeline:
                 MAJOR=ocp_major,
                 MINOR=ocp_minor,
                 runtime_assembly=self.assembly,
+                GOLANG_PLASHET_PREFIX=target.plashet_prefix,
             )
             if not actual_url.endswith(expected_suffix):
                 err = True
@@ -1437,14 +1359,15 @@ class UpdateGolangPipeline:
         if err:
             raise ValueError(
                 f"Content repo URLs for {golang_repo} in {branch} do not look correct. "
-                f"Check MAJOR/MINOR vars and the {{runtime_assembly}} segment "
-                f"(expected assembly: {self.assembly})."
+                f"Check MAJOR/MINOR vars, the {{runtime_assembly}} segment (expected assembly: {self.assembly}) "
+                f"and the {{GOLANG_PLASHET_PREFIX}} segment (expected prefix: {target.plashet_prefix})."
             )
 
         _LOGGER.info(f"Builder branch {branch} has the expected content set urls")
 
     def get_content_repo_url_suffix(self, el_v):
-        return f'/pub/RHOCP/plashets/{self.ocp_version}/{self.assembly}/golang-el{el_v}/latest'
+        target = self.el_targets[el_v]
+        return f'/pub/RHOCP/plashets/{target.plashet_version}/{self.assembly}/{target.plashet_prefix}-el{el_v}/latest'
 
     def get_module_tag(self, nvr, el_v) -> str:
         tags = [t['name'] for t in self.koji_session.listTags(build=nvr)]
@@ -1453,7 +1376,14 @@ class UpdateGolangPipeline:
 
 
 @cli.command('update-golang')
-@click.option('--ocp-version', required=True, help='OCP version to update golang for, e.g. 4.16')
+@click.option(
+    '--ocp-version',
+    required=False,
+    default=None,
+    help='Target exactly this OCP version (e.g. 4.18) for RPM tagging, signing, plashets and tracker bugs, using its '
+    'group.yml GO_RPM_BUILDROOT (else GO_LATEST) whatever its software_lifecycle phase. Use it for extended-support '
+    'versions. Without it, targets are every openshift-X.Y branch in pre-release, signing or release phase.',
+)
 @click.option('--scratch', is_flag=True, default=False, help='Build images in scratch mode')
 @click.option('--art-jira', required=True, help='Related ART Jira ticket e.g. ART-1234')
 @click.option(
@@ -1470,7 +1400,12 @@ class UpdateGolangPipeline:
 )
 @click.option('--confirm', is_flag=True, default=False, help='Confirm to proceed with rebase and build')
 @click.option(
-    '--tag-builds', is_flag=True, default=False, help='Confirm to tag builds with override tag if they are not tagged'
+    '--tag-builds',
+    is_flag=True,
+    default=False,
+    help='Tag the golang NVRs into the rhaos-X.Y-rhel-N-override tag of every active OCP version whose group.yml '
+    'GO_RPM_BUILDROOT (or GO_LATEST when unset) matches their golang major.minor. Other versions are never tagged. '
+    'With --ocp-version, only that version is tagged, and only when its RPM buildroot matches.',
 )
 @click.argument('go_nvrs', metavar='GO_NVRS...', nargs=-1, required=True)
 @click.option(
@@ -1479,8 +1414,8 @@ class UpdateGolangPipeline:
 @click.option(
     '--build-system',
     type=click.Choice(['brew', 'konflux', 'both'], case_sensitive=False),
-    default='brew',
-    help='Build system to use for golang-builder images (brew, konflux, or both). Test assemblies require Konflux. Defaults to brew for backward compatibility.',
+    default='konflux',
+    help='Build system to use for golang-builder images (brew, konflux, or both). Test assemblies require Konflux. Defaults to konflux.',
 )
 @click.option("--kubeconfig", required=False, help="Path to kubeconfig file to use for Konflux cluster connections")
 @click.option(
@@ -1494,7 +1429,8 @@ class UpdateGolangPipeline:
     '--skip-pr',
     is_flag=True,
     default=False,
-    help='Skip PR generation for ocp-build-data updates. Defaults to False (PRs will be created).',
+    hidden=True,
+    help='Deprecated and ignored: update-golang no longer opens ocp-build-data PRs.',
 )
 @click.option(
     '--external-golang-rpms',
@@ -1521,9 +1457,8 @@ class UpdateGolangPipeline:
     'bump_go_latest',
     is_flag=True,
     default=False,
-    help='Treat the provided golang version as the new GO_LATEST default builder (e.g. 1.22 -> 1.23), '
-    'permitting versions not yet listed in group.yml vars. Does not change an explicit GO_RPM_BUILDROOT; '
-    '--major-bump is a deprecated alias.',
+    hidden=True,
+    help='Deprecated and ignored: change GO_LATEST or GO_RPM_BUILDROOT in ocp-build-data instead.',
 )
 @pass_runtime
 @click_coroutine
@@ -1548,6 +1483,15 @@ async def update_golang(
     assembly: str,
     bump_go_latest: bool,
 ):
+    for flag, value in (('--skip-pr', skip_pr), ('--bump-go-latest', bump_go_latest)):
+        if value:
+            _LOGGER.warning(
+                "%s is deprecated and ignored: change GO_LATEST or GO_RPM_BUILDROOT in ocp-build-data instead", flag
+            )
+    if scratch and build_system != 'brew':
+        raise click.BadParameter('--scratch only applies to Brew image builds; pass --build-system=brew')
+    if ocp_version and not re.fullmatch(r"\d+\.\d+", ocp_version):
+        raise click.BadParameter(f'Invalid OCP version: {ocp_version}', param_hint='--ocp-version')
     if not runtime.dry_run and not confirm:
         _LOGGER.info('--confirm is not set, running in dry-run mode')
         runtime.dry_run = True
@@ -1560,23 +1504,21 @@ async def update_golang(
         _LOGGER.error(BREW_TEST_ASSEMBLY_UNSUPPORTED)
         raise click.BadParameter(BREW_TEST_ASSEMBLY_UNSUPPORTED, param_hint='--build-system')
     pipeline = UpdateGolangPipeline(
-        runtime,
-        ocp_version,
-        cves_list,
-        force_update_tracker,
-        go_nvrs,
-        art_jira,
-        tag_builds,
-        scratch,
-        force_image_build,
-        build_system,
-        kubeconfig,
-        data_path,
-        data_gitref,
-        skip_pr,
-        external_golang_rpms,
-        network_mode,
-        bump_go_latest,
-        assembly,
+        runtime=runtime,
+        cves=cves_list,
+        force_update_tracker=force_update_tracker,
+        go_nvrs=go_nvrs,
+        art_jira=art_jira,
+        tag_builds=tag_builds,
+        scratch=scratch,
+        force_image_build=force_image_build,
+        build_system=build_system,
+        kubeconfig=kubeconfig,
+        data_path=data_path,
+        data_gitref=data_gitref,
+        external_golang_rpms=external_golang_rpms,
+        network_mode=network_mode,
+        assembly=assembly,
+        ocp_version=ocp_version,
     )
     await pipeline.run()

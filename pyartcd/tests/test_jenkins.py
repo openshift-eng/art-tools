@@ -197,6 +197,20 @@ class TestJenkinsStartBuild(unittest.TestCase):
                 )
                 self.assertTrue(start_build_mock.call_args.kwargs['block_until_complete'])
 
+    @mock.patch('pyartcd.jenkins.start_build')
+    def test_start_build_plashets_forwards_override_nvrs(self, start_build_mock):
+        jenkins.start_build_plashets(group='golang', release='test', assembly='stream', version='4.22')
+        self.assertNotIn('OVERRIDE_NVRS', start_build_mock.call_args.kwargs['params'])
+
+        jenkins.start_build_plashets(
+            group='golang',
+            release='test',
+            assembly='stream',
+            version='4.22',
+            override_nvrs=['golang-1.25.14-4.el9_6'],
+        )
+        self.assertEqual(start_build_mock.call_args.kwargs['params']['OVERRIDE_NVRS'], 'golang-1.25.14-4.el9_6')
+
     @mock.patch("pyartcd.jenkins.start_build")
     def test_start_build_sync_rejects_brew_before_triggering(self, start_build_mock):
         with self.assertRaisesRegex(ValueError, 'Brew build-sync has been retired'):
