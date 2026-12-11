@@ -338,7 +338,7 @@ available within Build outcomes. Sidebar counts appear on Live builds and count
 active PipelineRuns; the historical sidebar identifies the Firestore tenant scope
 without issuing additional per-tenant history queries.
 
-Live builds poll every 30 seconds automatically, without refresh controls.
+Live builds poll every 60 seconds automatically, without refresh controls.
 With the shared database configured, Konflux PipelineRun and worker reads are
 reused across replicas for 60 seconds and refresh only on demand. Viewer access
 is checked for each tenant before reading cached PipelineRuns. Overlapping requests
@@ -401,7 +401,7 @@ stays unknown while build counts remain available. The tenant summary does not
 display individual architecture or worker-pool tiles. Other teams are
 excluded from usage and may occupy unfilled capacity. These values describe ART
 worker allocations against shared configured limits, not idle VMs, tenant quotas,
-or measured CPU utilization. The page polls every 30 seconds and reuses the
+or measured CPU utilization. The page polls every 60 seconds and reuses the
 60-second shared source cache. Snapshot timestamps retain their source
 observation time, while pending ages are recalculated for each response.
 
