@@ -5,17 +5,17 @@ from pyartcd.jira_client import JIRAClient
 
 class TestJIRAClient(TestCase):
     @mock.patch("pyartcd.jira_client.verify_jira_client")
-    @mock.patch("pyartcd.jira_client.JIRA")
-    def test_from_url(self, MockJIRA, mock_verify):
+    @mock.patch("pyartcd.jira_client.build_jira_client")
+    def test_from_url(self, mock_build_client, mock_verify):
         url = "https://jira.example.com"
         basic_auth = ("user@example.com", "fake_token")
         mock_verify.return_value = "user@example.com"
 
         client = JIRAClient.from_url(url, basic_auth=basic_auth)
 
-        self.assertEqual(client._client, MockJIRA.return_value)
-        MockJIRA.assert_called_once_with(options={'server': url}, basic_auth=basic_auth)
-        mock_verify.assert_called_once_with(MockJIRA.return_value)
+        self.assertEqual(client._client, mock_build_client.return_value)
+        mock_build_client.assert_called_once_with(server_url=url, basic_auth=basic_auth)
+        mock_verify.assert_called_once_with(mock_build_client.return_value)
 
     def test_get_issue(self):
         client = JIRAClient(mock.MagicMock())

@@ -7,7 +7,7 @@ from typing import Any, Dict, Optional
 import tomli
 from artcommonlib import model, runtime
 from artcommonlib.exectools import cmd_gather_async
-from artcommonlib.jira_config import JIRA_EMAIL
+from artcommonlib.jira_config import JIRA_EMAIL, oauth_credentials_configured
 
 from pyartcd import constants, jenkins, util
 from pyartcd.jira_client import JIRAClient
@@ -34,14 +34,15 @@ class Runtime:
         return Runtime(config=config_dict, working_dir=working_dir, dry_run=dry_run)
 
     def new_jira_client(self, jira_token: Optional[str] = None):
+        if oauth_credentials_configured():
+            return JIRAClient.from_url(self.config["jira"]["url"])
+
         if not jira_token:
             jira_token = os.environ.get("JIRA_TOKEN")
             if not jira_token:
                 raise ValueError("JIRA_TOKEN environment variable is not set")
 
-        jira_email = JIRA_EMAIL
-
-        return JIRAClient.from_url(self.config["jira"]["url"], basic_auth=(jira_email, jira_token))
+        return JIRAClient.from_url(self.config["jira"]["url"], basic_auth=(JIRA_EMAIL, jira_token))
 
     def new_slack_client(self, token: Optional[str] = None):
         if not token and not self.dry_run:

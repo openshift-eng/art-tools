@@ -2,7 +2,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 import jinja2
-from artcommonlib.jira_config import verify_jira_client
+from artcommonlib.jira_config import build_jira_client, verify_jira_client
 from jira import JIRA, Issue
 from tenacity import retry, stop_after_attempt, wait_fixed
 
@@ -11,13 +11,13 @@ _LOGGER = logging.getLogger(__name__)
 
 class JIRAClient:
     @classmethod
-    def from_url(cls, server_url: str, basic_auth: tuple[str, str]) -> "JIRAClient":
+    def from_url(cls, server_url: str, basic_auth: tuple[str, str] | None = None) -> "JIRAClient":
         """
-        Create a JIRAClient instance from server URL and credentials.
+        Create a JIRAClient instance using OAuth or basic authentication.
 
         Args:
-            server_url: JIRA server URL (e.g., "https://redhat.atlassian.net")
-            basic_auth: Tuple of (email, token) for authentication
+            server_url: JIRA site URL (e.g., "https://redhat.atlassian.net")
+            basic_auth: Optional tuple of email and API token. OAuth credentials take precedence.
 
         Returns:
             JIRAClient instance with validated credentials
@@ -25,8 +25,7 @@ class JIRAClient:
         Raises:
             ValueError: If authentication fails
         """
-        jira_options = {'server': server_url}
-        client = JIRA(options=jira_options, basic_auth=basic_auth)
+        client = build_jira_client(server_url=server_url, basic_auth=basic_auth)
         verify_jira_client(client)
 
         return JIRAClient(client)
