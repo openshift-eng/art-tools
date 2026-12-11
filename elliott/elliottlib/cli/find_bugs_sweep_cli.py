@@ -658,6 +658,8 @@ def categorize_bugs_by_type(
                 logger.info(f"{kind} build found for #{bug.id}, {package_name} ")
                 found.add(bug)
                 bugs_by_type[kind].add(bug)
+            if bug.is_attached:
+                found.add(bug)
 
     not_found = set(tracker_bugs) - found
     if not_found:

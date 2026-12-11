@@ -39,6 +39,10 @@ from elliottlib.util import (
 
 logger = logutil.get_logger(__name__)
 
+# Jira label used to mark a bug as already attached to an advisory, so repeat sweeps
+# don't post a duplicate attach-comment. Bugzilla has no freeform-label equivalent.
+ADVISORY_ATTACHED_LABEL = "advisory-attached"
+
 # Product Security pscomponent values used for RHCOS tracker bugs.
 # PS is transitioning from "rhcos" to "openshift/ose-rhel-coreos-{N}" (where N is
 # a RHEL major version, e.g. 8, 9, 10); both the legacy value and the new pattern
@@ -94,6 +98,11 @@ class Bug:
 
     @property
     def whiteboard_component(self):
+        raise NotImplementedError
+
+    @property
+    def is_attached(self):
+        """Whether this bug is already marked as attached to an advisory."""
         raise NotImplementedError
 
     def all_advisory_ids(self):
@@ -271,6 +280,12 @@ class BugzillaBug(Bug):
             return component_name
         return None
 
+    @property
+    def is_attached(self):
+        # Bugzilla keywords are a fixed, admin-defined vocabulary, so there's no freeform
+        # label to mark attachment with; always report as not attached.
+        return False
+
     def is_tracker_bug(self):
         has_keywords = set(constants.TRACKER_BUG_KEYWORDS).issubset(set(self.keywords))
         has_whiteboard_component = bool(self.whiteboard_component)
@@ -377,6 +392,10 @@ class JIRABug(Bug):
     @property
     def keywords(self):
         return self.bug.fields.labels
+
+    @property
+    def is_attached(self):
+        return ADVISORY_ATTACHED_LABEL in (self.bug.fields.labels or [])
 
     @property
     def corresponding_flaw_bug_ids(self):
@@ -612,6 +631,24 @@ class BugTracker:
 
     def add_comment(self, bugid, comment: str, private: bool, noop=False):
         raise NotImplementedError
+
+    def comment_on_advisory_attach(self, bugids: List, advisory_id: int, noop=False) -> List:
+        """Comment on bugs not already marked as attached.
+        :return: the bug ids that were actually commented on (i.e. not skipped)
+        """
+        url = f"{constants.errata_url}/advisory/{advisory_id}"
+        comment = f"This bug was attached to advisory {url}"
+        commented = []
+        for bugid in bugids:
+            if self.get_bug(bugid).is_attached:
+                logger.info(f"{bugid} already marked as attached, skipping comment")
+                continue
+            if noop:
+                logger.info(f"Would have commented on {bugid} about advisory {advisory_id}")
+                continue
+            self.add_comment(bugid, comment, private=True)
+            commented.append(bugid)
+        return commented
 
     def create_bug(self, bug_title, bug_description, target_status, keywords: List, noop=False):
         raise NotImplementedError
@@ -1006,6 +1043,13 @@ class JIRABugTracker(BugTracker):
         else:
             self._client.add_comment(bugid, comment)
 
+    def mark_attached(self, bugid, noop=False):
+        if noop:
+            logger.info(f"Would have marked {bugid} as attached")
+            return
+        issue = self._client.issue(bugid)
+        issue.add_field_value('labels', ADVISORY_ATTACHED_LABEL)
+
     def _query(
         self,
         bugids: Optional[List] = None,
@@ -1192,7 +1236,11 @@ class JIRABugTracker(BugTracker):
     def attach_bugs(self, bugids: List, advisory_id: int = 0, advisory_obj: Erratum = None, noop=False, verbose=False):
         if not advisory_obj:
             advisory_obj = Erratum(errata_id=advisory_id)
-        return errata.add_jira_bugs_with_retry(advisory_obj, bugids, noop=noop)
+        result = errata.add_jira_bugs_with_retry(advisory_obj, bugids, noop=noop)
+        commented_bugids = self.comment_on_advisory_attach(bugids, advisory_obj.errata_id, noop=noop)
+        for bugid in commented_bugids:
+            self.mark_attached(bugid, noop=noop)
+        return result
 
     def filter_bugs_by_cutoff_event(
         self, bugs: Iterable, desired_statuses: Iterable[str], sweep_cutoff_timestamp: float, verbose=False
@@ -1395,7 +1443,9 @@ class BugzillaBugTracker(BugTracker):
     def attach_bugs(self, bugids: List, advisory_id: int = 0, advisory_obj: Erratum = None, noop=False, verbose=False):
         if not advisory_obj:
             advisory_obj = Erratum(errata_id=advisory_id)
-        return errata.add_bugzilla_bugs_with_retry(advisory_obj, bugids, noop=noop)
+        result = errata.add_bugzilla_bugs_with_retry(advisory_obj, bugids, noop=noop)
+        self.comment_on_advisory_attach(bugids, advisory_obj.errata_id, noop=noop)
+        return result
 
     def create_bug(self, title, description, target_status, keywords: List, noop=False) -> BugzillaBug:
         create_info = self._client.build_createbug(
