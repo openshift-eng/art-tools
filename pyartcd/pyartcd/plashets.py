@@ -58,7 +58,7 @@ def golang_plashet_prefix(go_major_minor: str | None = None) -> str:
     Plashets built from the rhaos-X.Y-rhel-N-override tag keep the shared golang-elN slug. Plashets that force a
     golang build in by NVR get a go-scoped golang-<go major.minor>-elN slug, so they never replace the shared one.
 
-    :param go_major_minor: golang major.minor of the forced build, e.g. 1.25; None for the shared slug
+    :param go_major_minor: golang major.minor of the forced build, e.g. 1.27; None for the shared slug
     """
     return f"{GOLANG_PLASHET_PREFIX}-{go_major_minor}" if go_major_minor else GOLANG_PLASHET_PREFIX
 

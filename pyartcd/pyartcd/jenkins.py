@@ -958,8 +958,9 @@ def start_build_plashets(
         'DRY_RUN': dry_run,
         'VERSION': version,
         'IGNORE_AUTOMATION_FREEZE': ignore_automation_freeze,
-        'OVERRIDE_NVRS': ','.join(override_nvrs) if override_nvrs else '',
     }
+    if override_nvrs:
+        params['OVERRIDE_NVRS'] = ','.join(override_nvrs)
 
     return start_build(
         job=Jobs.BUILD_PLASHETS,

@@ -20,10 +20,12 @@ from github import UnknownObjectException
 from pyartcd.pipelines.update_golang import (
     DEFAULT_GOLANG_ASSEMBLY,
     GOLANG_ASSEMBLIES,
+    GolangElTarget,
     UpdateGolangPipeline,
     extract_and_validate_golang_nvrs,
     get_active_ocp_golang_vars,
     get_latest_nvr_in_tag,
+    get_ocp_golang_vars,
     is_available,
     is_latest,
     is_latest_and_available,
@@ -34,8 +36,24 @@ from pyartcd.pipelines.update_golang import (
     supported_el_versions,
     update_golang,
 )
+from pyartcd.plashets import GOLANG_PLASHET_PREFIX
 from pyartcd.runtime import Runtime
 from tenacity import wait_none
+
+
+def _set_hosts(
+    pipeline, plashet_version, plashet_prefix=GOLANG_PLASHET_PREFIX, rpm_versions=None, el_versions=(8, 9, 10)
+):
+    """Give every RHEL version of pipeline the same resolved golang target.
+
+    :param pipeline: UpdateGolangPipeline under test
+    :param plashet_version: OCP version hosting the golang plashets
+    :param plashet_prefix: golang plashet slug prefix
+    :param rpm_versions: RPM buildroot OCP versions, defaults to (plashet_version,)
+    :param el_versions: RHEL major versions to set
+    """
+    rpm_versions = (plashet_version,) if rpm_versions is None else tuple(rpm_versions)
+    pipeline.el_targets = {el_v: GolangElTarget(rpm_versions, plashet_version, plashet_prefix) for el_v in el_versions}
 
 
 class TestExtractAndValidateGolangNvrs(unittest.TestCase):
@@ -389,7 +407,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             tag_builds=True,
             build_system=build_system,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
         return pipeline
 
     def test_cli_only_offers_stream_type_assemblies(self):
@@ -420,9 +438,9 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             force_image_build=False,
             build_system="brew",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
-        self.assertFalse(hasattr(pipeline, "ocp_version"))
+        self.assertIsNone(pipeline.ocp_version)
         self.assertEqual(pipeline.cves, ["CVE-2024-1234"])
         self.assertEqual(pipeline.go_nvrs, ["golang-1.20.12-2.el8"])
         self.assertEqual(pipeline.art_jira, "ART-1234")
@@ -450,7 +468,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         self.assertEqual(pipeline.build_system, "konflux")
         self.assertIsNotNone(pipeline.konflux_db)
@@ -474,7 +492,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             tag_builds=True,
             kubeconfig="/custom/kubeconfig",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         self.assertEqual(pipeline.kubeconfig, "/custom/kubeconfig")
 
@@ -497,7 +515,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             data_path="/custom/data/path",
             data_gitref="my-branch",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         self.assertEqual(pipeline.data_path, "/custom/data/path")
         self.assertEqual(pipeline.data_gitref, "my-branch")
@@ -522,7 +540,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         self.assertFalse(pipeline._existing_build_matches_assembly("202608071200.p0.el9"))
         self.assertFalse(pipeline._existing_build_matches_assembly("202608071200.p0.assembly.stream.el9"))
@@ -576,7 +594,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = False
@@ -602,7 +620,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = True
@@ -628,7 +646,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         suffix = pipeline.get_content_repo_url_suffix(8)
         self.assertEqual(suffix, "/pub/RHOCP/plashets/4.16/stream/golang-el8/latest")
@@ -645,7 +663,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
 
         self.assertEqual(
             pipeline.get_content_repo_url_suffix(8),
@@ -664,7 +682,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
         repo = Mock()
         repo.get_contents.return_value = Mock(
             decoded_content=b"""
@@ -693,7 +711,7 @@ repos:
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
         repo = Mock()
         repo.get_contents.return_value = Mock(
             decoded_content=b"""
@@ -726,7 +744,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.listTags.return_value = [
@@ -755,7 +773,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.listTags.return_value = [
@@ -788,7 +806,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         result = await pipeline.process_build(8, "golang-1.20.12-2.el8", "4.16")
 
@@ -818,7 +836,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=False,  # Don't tag builds
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         result = await pipeline.process_build(8, "golang-1.20.12-2.el8", "4.16")
 
@@ -847,7 +865,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
         pipeline.request_repo = AsyncMock()
 
         result = await pipeline.process_build(8, "golang-1.20.12-2.el8", "4.16")
@@ -873,7 +891,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
         original_wait = UpdateGolangPipeline.request_repo.retry.wait
         UpdateGolangPipeline.request_repo.retry.wait = wait_none()
         self.addCleanup(setattr, UpdateGolangPipeline.request_repo.retry, "wait", original_wait)
@@ -904,7 +922,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         with self.assertRaises(asyncio.TimeoutError):
             await pipeline.request_repo(8, "golang-1.20.12-2.el8", "4.16")
@@ -930,7 +948,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = True
@@ -963,7 +981,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = True
@@ -993,7 +1011,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.logged_in = True
@@ -1031,7 +1049,7 @@ repos:
             tag_builds=True,
             build_system="brew",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         pipeline.koji_session = Mock()
         pipeline.koji_session.getPackage.return_value = {"id": 12345}
@@ -1065,7 +1083,7 @@ repos:
             tag_builds=False,
             build_system="brew",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
         pipeline.koji_session = Mock()
         pipeline.koji_session.getPackage.return_value = {"id": 12345}
         stream_nvr = "openshift-golang-builder-container-v1.20.12-2.assembly.stream.el8"
@@ -1116,7 +1134,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         mock_build_record = Mock(spec=KonfluxBuildRecord)
         mock_build_record.nvr = "openshift-golang-builder-v1.20.12-202403212137.el8.g144a3f8"
@@ -1176,7 +1194,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
 
         async def mock_search_builds(*_args, **kwargs):
             if kwargs["where"]["name"] == "openshift-golang-builder-1-26.rhel8":
@@ -1229,7 +1247,7 @@ repos:
             tag_builds=False,
             build_system="konflux",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
 
         async def mock_search_builds(*_args, **kwargs):
             if "assembly" not in kwargs["where"]:
@@ -1278,7 +1296,7 @@ repos:
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "5.0"
+        _set_hosts(pipeline, "5.0")
 
         async def mock_search_builds(*_args, **kwargs):
             self.assertEqual(kwargs["where"]["assembly"], "test")
@@ -1320,7 +1338,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         mock_build_record = Mock(spec=KonfluxBuildRecord)
         mock_build_record.nvr = "openshift-golang-builder-v1.25.7-202602170955.g5015a16.el9"
@@ -1357,7 +1375,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_brew(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1395,7 +1413,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_brew(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1423,7 +1441,7 @@ repos:
             tag_builds=True,
             scratch=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._build_brew(8, "1.20.12")
 
@@ -1448,7 +1466,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._build_brew(8, "1.20.12")
 
@@ -1475,7 +1493,7 @@ repos:
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_konflux(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1504,7 +1522,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_konflux(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1533,7 +1551,7 @@ repos:
             build_system="konflux",
             kubeconfig="/custom/kubeconfig",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._build_konflux(8, "1.20.12")
 
@@ -1562,7 +1580,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._build_konflux(8, "1.20.12")
 
@@ -1584,7 +1602,7 @@ repos:
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_konflux(8, "1.20.12", "golang-1.20.12-2.el8")
         await pipeline._build_konflux(8, "1.20.12")
@@ -1614,7 +1632,7 @@ repos:
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_and_build_brew(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1640,7 +1658,7 @@ repos:
             tag_builds=True,
             build_system="konflux",
         )
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
 
         await pipeline._rebase_and_build_konflux(8, "1.20.12", "golang-1.20.12-2.el8")
 
@@ -1661,7 +1679,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.18"
+        _set_hosts(pipeline, "4.18")
         pipeline.is_rpm_signed = Mock(return_value=True)
         pipeline.koji_session = Mock(logged_in=True)
 
@@ -1684,7 +1702,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.18"
+        _set_hosts(pipeline, "4.18")
         pipeline.is_rpm_signed = Mock(return_value=False)
         pipeline.koji_session = Mock(logged_in=True)
         pipeline.koji_session.listTags.return_value = []
@@ -1708,7 +1726,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.18"
+        _set_hosts(pipeline, "4.18")
         pipeline.is_rpm_signed = Mock(return_value=False)
         pipeline.koji_session = Mock(logged_in=True)
         pipeline.koji_session.listTags.return_value = []
@@ -1732,7 +1750,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.22"
+        _set_hosts(pipeline, "4.22")
         pipeline.is_rpm_signed = Mock(return_value=False)
         pipeline.koji_session = Mock(logged_in=True)
         pipeline.koji_session.listTags.return_value = []
@@ -1753,7 +1771,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly="test",
         )
-        pipeline.plashet_version = "4.22"
+        _set_hosts(pipeline, "4.22")
         pipeline.is_rpm_signed = Mock()
         pipeline.koji_session = Mock(logged_in=True)
 
@@ -1772,7 +1790,7 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.21"
+        _set_hosts(pipeline, "4.21")
         pipeline.is_rpm_signed = Mock(return_value=False)
         pipeline.koji_session = Mock(logged_in=True)
         pipeline.koji_session.listTags.return_value = [{"name": "rhaos-4.21-rhel-10-golang"}]
@@ -1796,7 +1814,7 @@ class TestEnsurePlashetPackagesSigned(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly=assembly,
         )
-        pipeline.plashet_version = "4.21"
+        _set_hosts(pipeline, "4.21")
         pipeline.koji_session = Mock(logged_in=True)
         pipeline.ensure_signed = AsyncMock()
         return pipeline
@@ -1825,6 +1843,7 @@ class TestEnsurePlashetPackagesSigned(IsolatedAsyncioTestCase):
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     async def test_no_golang_plashet_for_el_version(self, mock_konflux_db):
         pipeline = self._pipeline()
+        pipeline.el_targets[7] = GolangElTarget(("4.21",), "4.21", "golang")
 
         await pipeline.ensure_plashet_packages_signed(7)
 
@@ -1873,7 +1892,7 @@ class TestBuildGolangPlashets(IsolatedAsyncioTestCase):
             build_system="konflux",
             assembly=assembly,
         )
-        pipeline.plashet_version = "4.18"
+        _set_hosts(pipeline, "4.18")
         return pipeline
 
     @patch("pyartcd.pipelines.update_golang.jenkins")
@@ -1941,7 +1960,7 @@ class TestMonobranchDispatch(IsolatedAsyncioTestCase):
             art_jira="ART-1234",
             tag_builds=True,
         )
-        pipeline.plashet_version = "4.18"
+        _set_hosts(pipeline, "4.18")
         return pipeline
 
     def test_doozer_group_uses_monobranch(self):
@@ -1952,19 +1971,26 @@ class TestMonobranchDispatch(IsolatedAsyncioTestCase):
 
     def test_doozer_var_args_with_monobranch(self):
         pipeline = self._make_pipeline()
-        args = pipeline._get_doozer_var_args()
+        args = pipeline._get_doozer_var_args(8)
         self.assertEqual(args, ['--var', 'MAJOR=4', '--var', 'MINOR=18', '--var', 'GOLANG_PLASHET_PREFIX=golang'])
 
 
-# Live ocp-build-data values of 2026-12-01 (origin/openshift-X.Y:group.yml, active phases only).
+# Live ocp-build-data values of 2026-12-11 (origin/openshift-X.Y:group.yml, active phases only), after
+# ocp-build-data#15268 moved 4.21's RPM buildroot to 1.25.
 ACTIVE_GOLANG_VARS = {
     "4.19": {"GO_LATEST": "1.23", "GO_EXTRA": "1.24"},
     "4.20": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"},
-    "4.21": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"},
+    "4.21": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25", "GO_RPM_BUILDROOT": "1.25"},
     "4.22": {"GO_LATEST": "1.26", "GO_EXTRA": "1.25"},
     "4.23": {"GO_LATEST": "1.26", "GO_EXTRA": "1.26"},
     "5.0": {"GO_LATEST": "1.26", "GO_EXTRA": "1.26"},
     "5.1": {"GO_LATEST": "1.26", "GO_EXTRA": "1.26"},
+    "5.2": {"GO_LATEST": "1.26", "GO_EXTRA": "1.27"},
+}
+# 2026-12-01 snapshot, before ocp-build-data#15268: golang 1.25 was GO_EXTRA only.
+PRE_15268_GOLANG_VARS = {
+    **ACTIVE_GOLANG_VARS,
+    "4.21": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"},
     "5.2": {"GO_LATEST": "1.26", "GO_EXTRA": "1.26"},
 }
 # Brew had rhaos-X.Y-rhel-{8,9,10}-golang signing tags up to 5.0 on 2026-12-01; 5.1 and 5.2 had none.
@@ -2030,16 +2056,32 @@ class TestActiveGolangTargets(unittest.TestCase):
             get_active_ocp_golang_vars(repo)
 
     def test_roles_go_extra_only_has_no_rpm_versions(self):
-        self.assertEqual(rpm_buildroot_versions("1.25", ACTIVE_GOLANG_VARS), [])
+        self.assertEqual(rpm_buildroot_versions("1.25", PRE_15268_GOLANG_VARS), [])
         self.assertEqual(
-            ocp_golang_roles("1.25", ACTIVE_GOLANG_VARS),
+            ocp_golang_roles("1.25", PRE_15268_GOLANG_VARS),
             {"4.20": {"GO_EXTRA"}, "4.21": {"GO_EXTRA"}, "4.22": {"GO_EXTRA"}},
         )
 
     def test_rpm_versions_go_latest_shared(self):
-        self.assertEqual(rpm_buildroot_versions("1.24", ACTIVE_GOLANG_VARS), ["4.20", "4.21"])
+        self.assertEqual(rpm_buildroot_versions("1.24", ACTIVE_GOLANG_VARS), ["4.20"])
         self.assertEqual(rpm_buildroot_versions("1.26", ACTIVE_GOLANG_VARS), ["4.22", "4.23", "5.0", "5.1", "5.2"])
         self.assertEqual(sorted(ocp_golang_roles("1.24", ACTIVE_GOLANG_VARS)), ["4.19", "4.20", "4.21"])
+
+    def test_roles_keep_4_21_default_builder_on_go_1_24(self):
+        self.assertEqual(ocp_golang_roles("1.24", ACTIVE_GOLANG_VARS)["4.21"], {"GO_LATEST"})
+        self.assertEqual(ocp_golang_roles("1.25", ACTIVE_GOLANG_VARS)["4.21"], {"GO_EXTRA", "GO_RPM_BUILDROOT"})
+        self.assertEqual(rpm_buildroot_versions("1.24", ACTIVE_GOLANG_VARS), ["4.20"])
+        self.assertEqual(rpm_buildroot_versions("1.25", ACTIVE_GOLANG_VARS), ["4.21"])
+
+    def test_get_ocp_golang_vars_ignores_phase(self):
+        repo = _mock_build_data_repo(
+            {"openshift-4.16": _group_yml("extended-support", GO_LATEST="1.21", GO_EXTRA="1.23", GO_PREVIOUS="1.20")}
+        )
+
+        self.assertEqual(
+            get_ocp_golang_vars(repo, "4.16"),
+            {"4.16": {"GO_LATEST": "1.21", "GO_EXTRA": "1.23", "GO_PREVIOUS": "1.20"}},
+        )
 
     def test_rpm_buildroot_var_wins_over_go_latest(self):
         active_vars = {"4.21": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25", "GO_RPM_BUILDROOT": "1.25"}}
@@ -2064,7 +2106,9 @@ class TestActiveGolangTargets(unittest.TestCase):
         )
 
 
-def _new_pipeline(go_nvrs, tag_builds=False, assembly=DEFAULT_GOLANG_ASSEMBLY, external_golang_rpms=False):
+def _new_pipeline(
+    go_nvrs, tag_builds=False, assembly=DEFAULT_GOLANG_ASSEMBLY, external_golang_rpms=False, ocp_version=None
+):
     runtime = Mock(dry_run=False, working_dir=Path("/tmp/working"))
     runtime.new_slack_client.return_value = Mock(bind_channel=Mock(), say_in_thread=AsyncMock())
     return UpdateGolangPipeline(
@@ -2077,6 +2121,7 @@ def _new_pipeline(go_nvrs, tag_builds=False, assembly=DEFAULT_GOLANG_ASSEMBLY, e
         build_system="konflux",
         external_golang_rpms=external_golang_rpms,
         assembly=assembly,
+        ocp_version=ocp_version,
     )
 
 
@@ -2097,15 +2142,20 @@ def _mock_targets(pipeline, active_vars=None, signing_tag_versions=None):
 class TestResolveTargets(unittest.TestCase):
     def test_go_extra_only_uses_go_scoped_prefix(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6"])
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
 
         pipeline._resolve_targets("1.25", [8, 9])
 
         self.assertEqual(sorted(pipeline.roles), ["4.20", "4.21", "4.22"])
         self.assertEqual(pipeline.rpm_versions, [])
         self.assertIsNone(pipeline._rpm_buildroot_major_minor)
-        self.assertEqual(pipeline.plashet_version, "4.22")
-        self.assertEqual(pipeline.plashet_prefix, "golang-1.25")
+        self.assertEqual(
+            pipeline.el_targets,
+            {
+                8: GolangElTarget((), "4.22", "golang-1.25"),
+                9: GolangElTarget((), "4.22", "golang-1.25"),
+            },
+        )
 
     def test_go_latest_uses_newest_buildroot_with_signing_tags(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.26.10-1.el9_8"])
@@ -2115,68 +2165,106 @@ class TestResolveTargets(unittest.TestCase):
 
         self.assertEqual(pipeline.rpm_versions, ["4.22", "4.23", "5.0", "5.1", "5.2"])
         self.assertEqual(pipeline._rpm_buildroot_major_minor, "1.26")
-        self.assertEqual(pipeline.plashet_version, "5.0")
-        self.assertEqual(pipeline.plashet_prefix, "golang")
+        self.assertEqual(pipeline.el_targets[9], GolangElTarget(("4.22", "4.23", "5.0", "5.1", "5.2"), "5.0", "golang"))
 
-    def test_el10_moves_plashet_version_to_an_el10_release(self, mock_konflux_db):
+    def test_go_1_24_el9_stays_on_4_20_and_el10_moves_to_4_21(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.24.13-17.el9_6", "golang-1.24.13-11.el10"])
         _mock_targets(pipeline)
 
         pipeline._resolve_targets("1.24", [9, 10])
 
-        self.assertEqual(pipeline.rpm_versions, ["4.20", "4.21"])
-        self.assertEqual(pipeline.plashet_version, "4.21")
+        self.assertEqual(pipeline.rpm_versions, ["4.20"])
+        self.assertEqual(pipeline.el_targets[9], GolangElTarget(("4.20",), "4.20", "golang"))
+        self.assertEqual(pipeline.el_targets[10], GolangElTarget((), "4.21", "golang-1.24"))
 
-    def test_no_host_for_requested_el_versions_fails(self, mock_konflux_db):
-        pipeline = _new_pipeline(["golang-1.23.10-24.el10"])
-        _mock_targets(pipeline)
+    def test_no_ocp_version_supports_el_fails(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.24.13-11.el10"])
+        _mock_targets(pipeline, active_vars={"4.20": {"GO_LATEST": "1.24", "GO_EXTRA": "1.25"}})
 
-        with self.assertRaisesRegex(ValueError, r"No active OCP version can host golang 1\.23"):
-            pipeline._resolve_targets("1.23", [10])
+        with self.assertRaisesRegex(ValueError, r"supports el10 for golang 1\.24"):
+            pipeline._resolve_targets("1.24", [10])
 
     def test_new_go_major_uses_newest_active_version(self, mock_konflux_db):
-        pipeline = _new_pipeline(["golang-1.27.0-1.el9"])
+        pipeline = _new_pipeline(["golang-1.28.0-1.el9"])
         _mock_targets(pipeline)
 
-        pipeline._resolve_targets("1.27", [9])
+        pipeline._resolve_targets("1.28", [9])
 
         self.assertEqual(pipeline.roles, {})
         self.assertEqual(pipeline.rpm_versions, [])
-        self.assertEqual(pipeline.plashet_version, "5.0")
-        self.assertEqual(pipeline.plashet_prefix, "golang-1.27")
+        self.assertEqual(pipeline.el_targets[9], GolangElTarget((), "5.0", "golang-1.28"))
 
     def test_external_rpms_keep_shared_prefix(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], external_golang_rpms=True)
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
 
         pipeline._resolve_targets("1.25", [9])
 
-        self.assertEqual(pipeline.plashet_prefix, "golang")
+        self.assertEqual(pipeline.el_targets[9].plashet_prefix, "golang")
 
     def test_test_assembly_does_not_need_signing_tags(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], assembly="test")
-        _mock_targets(pipeline, signing_tag_versions=set())
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS, signing_tag_versions=set())
         pipeline._resolve_targets("1.25", [9])
 
         pipeline._require_signing_tags()
 
     def test_signing_tags_only_checked_for_requested_el_versions(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6"])
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline._resolve_targets("1.25", [8, 9])
         pipeline.koji_session.getTag.side_effect = lambda tag: {"name": tag} if "-rhel-8-" in tag else None
 
         pipeline._require_signing_tags({8})
-        with self.assertRaisesRegex(ValueError, "signing tags for el\\[8, 9\\]"):
+        with self.assertRaisesRegex(ValueError, "signing tags for el\\[9\\]"):
             pipeline._require_signing_tags()
 
     def test_external_rpms_do_not_need_signing_tags(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], external_golang_rpms=True)
-        _mock_targets(pipeline, signing_tag_versions=set())
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS, signing_tag_versions=set())
 
         pipeline._resolve_targets("1.25", [9])
 
-        self.assertEqual(pipeline.plashet_version, "4.22")
+        self.assertEqual(pipeline.el_targets[9].plashet_version, "4.22")
+
+    def test_go_1_24_el8_el9_el10_resolved_per_rhel_version(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.24.13-17.el8_10", "golang-1.24.13-17.el9_6", "golang-1.24.13-11.el10"])
+        _mock_targets(pipeline)
+
+        pipeline._resolve_targets("1.24", [8, 9, 10])
+
+        self.assertEqual(pipeline.roles, {"4.19": {"GO_EXTRA"}, "4.20": {"GO_LATEST"}, "4.21": {"GO_LATEST"}})
+        self.assertEqual(pipeline.rpm_versions, ["4.20"])
+        self.assertEqual(
+            pipeline.el_targets,
+            {
+                8: GolangElTarget(("4.20",), "4.20", "golang"),
+                9: GolangElTarget(("4.20",), "4.20", "golang"),
+                10: GolangElTarget((), "4.21", "golang-1.24"),
+            },
+        )
+
+    def test_go_1_25_targets_4_21_rpms(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6", "golang-1.25.14-2.el10"])
+        _mock_targets(pipeline)
+
+        pipeline._resolve_targets("1.25", [8, 9, 10])
+
+        self.assertEqual(
+            pipeline.roles, {"4.20": {"GO_EXTRA"}, "4.21": {"GO_EXTRA", "GO_RPM_BUILDROOT"}, "4.22": {"GO_EXTRA"}}
+        )
+        self.assertEqual(pipeline.rpm_versions, ["4.21"])
+        self.assertEqual(
+            pipeline.el_targets, {el_v: GolangElTarget(("4.21",), "4.21", "golang") for el_v in (8, 9, 10)}
+        )
+
+    def test_go_without_el10_role_hosts_el10_on_newest_signing_version(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.23.10-24.el10"])
+        _mock_targets(pipeline)
+
+        pipeline._resolve_targets("1.23", [10])
+
+        self.assertEqual(pipeline.el_targets, {10: GolangElTarget((), "5.0", "golang-1.23")})
 
 
 @patch("pyartcd.pipelines.update_golang.KonfluxDb")
@@ -2232,7 +2320,7 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
     async def test_tag_build_refuses_mismatched_major_minor(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9"], tag_builds=True)
         pipeline.koji_session = Mock()
-        pipeline.rpm_versions = ["4.21"]
+        _set_hosts(pipeline, "4.21")
         pipeline._rpm_buildroot_major_minor = "1.24"
 
         with self.assertRaises(RuntimeError):
@@ -2243,12 +2331,25 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
     async def test_tag_build_refuses_non_buildroot_version(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.24.13-17.el9_6"], tag_builds=True)
         pipeline.koji_session = Mock()
-        pipeline.rpm_versions = ["4.20"]
+        _set_hosts(pipeline, "4.20")
         pipeline._rpm_buildroot_major_minor = "1.24"
 
         with self.assertRaisesRegex(RuntimeError, r"rhaos-4\.21-rhel-9-override"):
             await pipeline.tag_build(9, "golang-1.24.13-17.el9_6", "4.21")
 
+        pipeline.koji_session.tagBuild.assert_not_called()
+
+    async def test_tag_build_refuses_el_without_buildroot_on_that_version(self, mock_konflux_db):
+        pipeline = _new_pipeline(["golang-1.24.13-17.el9_6", "golang-1.24.13-11.el10"], tag_builds=True)
+        pipeline.koji_session = Mock()
+        pipeline.el_targets = {
+            9: GolangElTarget(("4.20",), "4.20", "golang"),
+            10: GolangElTarget((), "4.21", "golang-1.24"),
+        }
+        pipeline._rpm_buildroot_major_minor = "1.24"
+
+        with self.assertRaisesRegex(RuntimeError, r"rhaos-4\.20-rhel-10-override"):
+            await pipeline.tag_build(10, "golang-1.24.13-11.el10", "4.20")
         pipeline.koji_session.tagBuild.assert_not_called()
 
     async def test_ensure_signed_requires_resolved_version(self, mock_konflux_db):
@@ -2262,23 +2363,21 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
 
     def test_doozer_var_args_carry_plashet_prefix(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"])
-        pipeline.plashet_version = "4.16"
+        _set_hosts(pipeline, "4.16")
         self.assertEqual(
-            pipeline._get_doozer_var_args(),
+            pipeline._get_doozer_var_args(9),
             ['--var', 'MAJOR=4', '--var', 'MINOR=16', '--var', 'GOLANG_PLASHET_PREFIX=golang'],
         )
 
-        pipeline.plashet_version = "5.0"
-        pipeline.plashet_prefix = "golang-1.25"
+        _set_hosts(pipeline, "5.0", "golang-1.25", rpm_versions=())
         self.assertEqual(
-            pipeline._get_doozer_var_args(),
+            pipeline._get_doozer_var_args(9),
             ['--var', 'MAJOR=5', '--var', 'MINOR=0', '--var', 'GOLANG_PLASHET_PREFIX=golang-1.25'],
         )
 
     def test_content_repo_url_suffix_uses_go_scoped_prefix(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"])
-        pipeline.plashet_version = "4.22"
-        pipeline.plashet_prefix = "golang-1.25"
+        _set_hosts(pipeline, "4.22", "golang-1.25", rpm_versions=())
 
         self.assertEqual(
             pipeline.get_content_repo_url_suffix(9), "/pub/RHOCP/plashets/4.22/stream/golang-1.25-el9/latest"
@@ -2286,8 +2385,7 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
 
     def test_verify_golang_builder_repo_requires_prefix_placeholder(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"])
-        pipeline.plashet_version = "4.22"
-        pipeline.plashet_prefix = "golang-1.25"
+        _set_hosts(pipeline, "4.22", "golang-1.25", rpm_versions=())
         base = "https://example.com/pub/RHOCP/plashets/{MAJOR}.{MINOR}/{runtime_assembly}"
         for segment, error in (("{GOLANG_PLASHET_PREFIX}-el9", None), ("golang-el9", "GOLANG_PLASHET_PREFIX")):
             with self.subTest(segment=segment):
@@ -2308,7 +2406,10 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
     @patch("pyartcd.pipelines.update_golang.jenkins")
     async def test_build_golang_plashets_forwards_override_nvrs_per_el(self, mock_jenkins, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el8_10", "golang-1.25.14-4.el9_6"])
-        pipeline.plashet_version = "4.22"
+        pipeline.el_targets = {
+            8: GolangElTarget((), "4.20", "golang-1.25"),
+            9: GolangElTarget((), "4.22", "golang-1.25"),
+        }
         mock_jenkins.start_build_plashets.return_value = "SUCCESS"
 
         await pipeline._build_golang_plashets(
@@ -2317,7 +2418,7 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
         await pipeline._build_golang_plashets("1.25.14", [9])
 
         calls = mock_jenkins.start_build_plashets.call_args_list
-        self.assertEqual([c.kwargs["version"] for c in calls], ["4.22", "4.22", "4.22"])
+        self.assertEqual([c.kwargs["version"] for c in calls], ["4.20", "4.22", "4.22"])
         self.assertEqual(
             [c.kwargs["override_nvrs"] for c in calls],
             [["golang-1.25.14-4.el8_10"], ["golang-1.25.14-4.el9_6"], None],
@@ -2325,7 +2426,7 @@ class TestGoScopedPlashetHelpers(IsolatedAsyncioTestCase):
 
     async def test_go_scoped_plashet_test_assembly_requires_signed_rpms(self, mock_konflux_db):
         pipeline = _new_pipeline(["golang-1.25.14-4.el9_6"], assembly="test")
-        pipeline.plashet_version = "4.22"
+        _set_hosts(pipeline, "4.22")
         pipeline.is_rpm_signed = Mock(return_value=False)
         pipeline._build_golang_plashets = AsyncMock()
 
@@ -2348,7 +2449,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         with 1.24. A GO_EXTRA-only version must only reach -golang signing tags and a go-scoped plashet."""
         nvrs = {8: "golang-1.25.14-4.el8_10", 9: "golang-1.25.14-4.el9_6"}
         pipeline = _new_pipeline(list(nvrs.values()), tag_builds=True)
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline.process_build = AsyncMock(return_value=True)
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock()
@@ -2362,8 +2463,8 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         tagged = [c.args for c in pipeline.koji_session.tagBuild.call_args_list]
         self.assertEqual(tagged, [("rhaos-4.22-rhel-8-golang", nvrs[8]), ("rhaos-4.22-rhel-9-golang", nvrs[9])])
         pipeline._build_golang_plashets.assert_awaited_once_with("1.25.14", nvrs.keys(), override_nvrs=nvrs)
-        self.assertEqual(pipeline.plashet_version, "4.22")
-        self.assertEqual(pipeline.plashet_prefix, "golang-1.25")
+        self.assertEqual({t.plashet_version for t in pipeline.el_targets.values()}, {"4.22"})
+        self.assertEqual({t.plashet_prefix for t in pipeline.el_targets.values()}, {"golang-1.25"})
         pipeline._rebase_and_build_konflux.assert_has_awaits([call(8, "1.25.14", nvrs[8]), call(9, "1.25.14", nvrs[9])])
         self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.20", "4.21", "4.22"])
         pipeline._slack_client.bind_channel.assert_called_once_with("#art-release")
@@ -2374,7 +2475,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         """Missing images/*.yml for an el version that already has an existing builder must not abort the run."""
         nvrs = {8: "golang-1.25.14-4.el8_10", 9: "golang-1.25.14-4.el9_6"}
         pipeline = _new_pipeline(list(nvrs.values()), tag_builds=True)
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline.process_build = AsyncMock(return_value=True)
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock()
@@ -2391,7 +2492,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
 
     async def test_run_go_extra_verifies_data_before_building_plashets(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"])
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock(side_effect=ValueError("Content repo URLs do not look correct"))
         pipeline._rebase_and_build_konflux = AsyncMock()
@@ -2406,7 +2507,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
 
     async def test_run_go_extra_reuses_existing_builder(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"])
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline.process_build = AsyncMock()
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.get_existing_builders_konflux = AsyncMock(return_value={8: self._builder("1.25.11", 8)})
@@ -2423,7 +2524,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         """No signing tags anywhere is fine when every builder already exists: no plashet ever gets built."""
         nvrs = {8: "golang-1.25.11-1.el8_10", 9: "golang-1.25.11-1.el9_6"}
         pipeline = _new_pipeline(list(nvrs.values()))
-        _mock_targets(pipeline, signing_tag_versions=set())
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS, signing_tag_versions=set())
         pipeline.process_build = AsyncMock()
         pipeline._build_golang_plashets = AsyncMock()
         pipeline._build_go_scoped_plashets = AsyncMock()
@@ -2439,7 +2540,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
 
     async def test_run_go_extra_no_signing_tags_builder_missing_raises(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"])
-        _mock_targets(pipeline, signing_tag_versions=set())
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS, signing_tag_versions=set())
         pipeline._build_golang_plashets = AsyncMock()
         pipeline._build_go_scoped_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock()
@@ -2458,7 +2559,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         forced in by the missing-builder path must only cover the actually-missing EL8."""
         nvrs = {8: "golang-1.25.11-1.el8_10", 9: "golang-1.25.11-1.el9_6"}
         pipeline = _new_pipeline(list(nvrs.values()))
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline._build_go_scoped_plashets = AsyncMock()
         pipeline._rebase_and_build_konflux = AsyncMock()
 
@@ -2479,7 +2580,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
 
     async def test_run_go_extra_external_rpms_skip_plashets(self, mock_konflux_db, move_bugs, mock_kinit):
         pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"], external_golang_rpms=True)
-        _mock_targets(pipeline)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock()
         pipeline._rebase_and_build_konflux = AsyncMock()
@@ -2490,12 +2591,12 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         pipeline._build_golang_plashets.assert_not_awaited()
         pipeline.verify_golang_builder_repo.assert_not_called()
         pipeline.koji_session.tagBuild.assert_not_called()
-        self.assertEqual(pipeline.plashet_prefix, "golang")
+        self.assertEqual(pipeline.el_targets[8].plashet_prefix, "golang")
         pipeline._rebase_and_build_konflux.assert_awaited_once_with(8, "1.25.11", "golang-1.25.11-1.el8_10")
 
     @patch("pyartcd.pipelines.update_golang.is_available", new_callable=AsyncMock, return_value=True)
     @patch("pyartcd.pipelines.update_golang.is_latest", return_value=False)
-    async def test_run_go_latest_tags_every_buildroot_branch(
+    async def test_run_go_1_24_el9_tags_only_4_20(
         self, mock_is_latest, mock_is_available, mock_konflux_db, move_bugs, mock_kinit
     ):
         nvr = "golang-1.24.13-17.el9_6"
@@ -2507,9 +2608,9 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         await pipeline.run()
 
         tags = sorted(c.args[0] for c in pipeline.koji_session.tagBuild.call_args_list)
-        self.assertEqual(tags, ["rhaos-4.20-rhel-9-override", "rhaos-4.21-rhel-9-golang", "rhaos-4.21-rhel-9-override"])
+        self.assertEqual(tags, ["rhaos-4.20-rhel-9-golang", "rhaos-4.20-rhel-9-override"])
         pipeline._build_golang_plashets.assert_awaited_once_with("1.24.13", {9: nvr}.keys(), override_nvrs={9: nvr})
-        self.assertEqual(pipeline.plashet_version, "4.21")
+        self.assertEqual(pipeline.el_targets[9].plashet_version, "4.20")
         self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.19", "4.20", "4.21"])
 
     async def test_run_rpm_only_buildroot_skips_builder_images(self, mock_konflux_db, move_bugs, mock_kinit):
@@ -2546,7 +2647,7 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
                     pipeline.process_build.await_args_list,
                     [call(el, nvr, v) for v in pipeline.rpm_versions for el, nvr in rpm_nvrs.items()],
                 )
-                self.assertEqual(pipeline.plashet_version, "5.0")
+                self.assertEqual({t.plashet_version for t in pipeline.el_targets.values()}, {"5.0"})
                 self.assertEqual(list(pipeline._build_golang_plashets.await_args.args[1]), els)
                 pipeline.verify_golang_builder_repo.assert_has_calls([call(el, "1.26.5") for el in els])
                 pipeline._rebase_and_build_konflux.assert_has_awaits(
@@ -2587,14 +2688,14 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         pipeline.koji_session.tagBuild.assert_not_called()
 
     async def test_run_new_go_major_builds_builder_without_tagging(self, mock_konflux_db, move_bugs, mock_kinit):
-        nvr = "golang-1.27.0-1.el9"
+        nvr = "golang-1.28.0-1.el9"
         pipeline = _new_pipeline([nvr], tag_builds=True)
         _mock_targets(pipeline)
         pipeline.process_build = AsyncMock()
         pipeline._build_golang_plashets = AsyncMock()
         pipeline.verify_golang_builder_repo = Mock()
         pipeline._rebase_and_build_konflux = AsyncMock()
-        pipeline.get_existing_builders_konflux = AsyncMock(side_effect=[{}, {9: self._builder("1.27.0", 9)}])
+        pipeline.get_existing_builders_konflux = AsyncMock(side_effect=[{}, {9: self._builder("1.28.0", 9)}])
 
         await pipeline.run()
 
@@ -2602,18 +2703,228 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         self.assertEqual(
             [c.args for c in pipeline.koji_session.tagBuild.call_args_list], [("rhaos-5.0-rhel-9-golang", nvr)]
         )
-        pipeline._build_golang_plashets.assert_awaited_once_with("1.27.0", {9: nvr}.keys(), override_nvrs={9: nvr})
-        self.assertEqual(pipeline.plashet_prefix, "golang-1.27")
+        pipeline._build_golang_plashets.assert_awaited_once_with("1.28.0", {9: nvr}.keys(), override_nvrs={9: nvr})
+        self.assertEqual(pipeline.el_targets[9].plashet_prefix, "golang-1.28")
         move_bugs.assert_not_awaited()
+
+
+@patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
+@patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
+@patch("pyartcd.pipelines.update_golang.KonfluxDb")
+@patch.dict(os.environ, {"BUILD_ID": ""})
+class TestMerged421GolangConfig(IsolatedAsyncioTestCase):
+    """4.21 after ocp-build-data#15268: GO_LATEST 1.24, GO_EXTRA 1.25, GO_RPM_BUILDROOT 1.25."""
+
+    def _builder(self, go_version, el_v):
+        return Mock(nvr=f"openshift-golang-builder-container-v{go_version}-202612110000.p0.el{el_v}")
+
+    @patch("pyartcd.pipelines.update_golang.is_available", new_callable=AsyncMock, return_value=True)
+    @patch("pyartcd.pipelines.update_golang.is_latest", return_value=False)
+    async def test_run_go_1_24_tags_4_20_and_scopes_el10_to_4_21(
+        self, mock_is_latest, mock_is_available, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        nvrs = {8: "golang-1.24.13-17.el8_10", 9: "golang-1.24.13-17.el9_6", 10: "golang-1.24.13-11.el10"}
+        pipeline = _new_pipeline(list(nvrs.values()), tag_builds=True)
+        _mock_targets(pipeline)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.verify_golang_builder_repo = Mock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        existing = {8: self._builder("1.24.13", 8), 9: self._builder("1.24.13", 9)}
+        pipeline.get_existing_builders_konflux = AsyncMock(
+            side_effect=[existing, {**existing, 10: self._builder("1.24.13", 10)}]
+        )
+
+        await pipeline.run()
+
+        tags = sorted(c.args[0] for c in pipeline.koji_session.tagBuild.call_args_list)
+        self.assertEqual(
+            tags,
+            [
+                "rhaos-4.20-rhel-8-golang",
+                "rhaos-4.20-rhel-8-override",
+                "rhaos-4.20-rhel-9-golang",
+                "rhaos-4.20-rhel-9-override",
+                "rhaos-4.21-rhel-10-golang",
+            ],
+        )
+        self.assertEqual(
+            pipeline._build_golang_plashets.await_args_list,
+            [
+                call("1.24.13", {8: nvrs[8], 9: nvrs[9]}.keys(), override_nvrs={8: nvrs[8], 9: nvrs[9]}),
+                call("1.24.13", {10: nvrs[10]}.keys(), override_nvrs={10: nvrs[10]}),
+            ],
+        )
+        pipeline._rebase_and_build_konflux.assert_awaited_once_with(10, "1.24.13", nvrs[10])
+        self.assertEqual(
+            pipeline._get_doozer_var_args(10),
+            ['--var', 'MAJOR=4', '--var', 'MINOR=21', '--var', 'GOLANG_PLASHET_PREFIX=golang-1.24'],
+        )
+        self.assertEqual(
+            pipeline._get_doozer_var_args(9),
+            ['--var', 'MAJOR=4', '--var', 'MINOR=20', '--var', 'GOLANG_PLASHET_PREFIX=golang'],
+        )
+        self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.19", "4.20", "4.21"])
+
+    async def test_run_go_1_24_el10_only_signs_on_4_21_without_tagging_its_buildroot(
+        self, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        nvr = "golang-1.24.13-11.el10"
+        pipeline = _new_pipeline([nvr], tag_builds=True)
+        _mock_targets(pipeline)
+        pipeline.process_build = AsyncMock()
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.verify_golang_builder_repo = Mock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(side_effect=[{}, {10: self._builder("1.24.13", 10)}])
+
+        await pipeline.run()
+
+        pipeline.process_build.assert_not_awaited()
+        self.assertEqual(
+            [c.args for c in pipeline.koji_session.tagBuild.call_args_list], [("rhaos-4.21-rhel-10-golang", nvr)]
+        )
+        pipeline._build_golang_plashets.assert_awaited_once_with("1.24.13", {10: nvr}.keys(), override_nvrs={10: nvr})
+        self.assertEqual(pipeline.el_targets, {10: GolangElTarget((), "4.21", "golang-1.24")})
+
+    @patch("pyartcd.pipelines.update_golang.is_available", new_callable=AsyncMock, return_value=True)
+    @patch("pyartcd.pipelines.update_golang.is_latest", return_value=False)
+    async def test_run_go_1_25_tags_only_4_21_and_leaves_build_data_alone(
+        self, mock_is_latest, mock_is_available, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        nvrs = {8: "golang-1.25.14-4.el8_10", 9: "golang-1.25.14-4.el9_6", 10: "golang-1.25.14-2.el10"}
+        pipeline = _new_pipeline(list(nvrs.values()), tag_builds=True)
+        _mock_targets(pipeline)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(
+            return_value={el_v: self._builder("1.25.14", el_v) for el_v in nvrs}
+        )
+
+        with patch("pyartcd.pipelines.update_golang.get_github_client_for_org") as github_client:
+            await pipeline.run()
+
+        override_tags = sorted(
+            c.args[0] for c in pipeline.koji_session.tagBuild.call_args_list if c.args[0].endswith("-override")
+        )
+        self.assertEqual(
+            override_tags, ["rhaos-4.21-rhel-10-override", "rhaos-4.21-rhel-8-override", "rhaos-4.21-rhel-9-override"]
+        )
+        self.assertTrue(all(c.args[0].startswith("rhaos-4.21-") for c in pipeline.koji_session.tagBuild.call_args_list))
+        pipeline._build_golang_plashets.assert_awaited_once_with("1.25.14", nvrs.keys(), override_nvrs=nvrs)
+        self.assertEqual(pipeline.roles["4.21"], {"GO_EXTRA", "GO_RPM_BUILDROOT"})
+        self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.20", "4.21", "4.22"])
+        # 4.21's default builder (rhel-9-golang, GO_LATEST 1.24) stays put: nothing reads or writes ocp-build-data.
+        github_client.assert_not_called()
+
+
+@patch("pyartcd.pipelines.update_golang.kinit", new_callable=AsyncMock)
+@patch("pyartcd.pipelines.update_golang.move_golang_bugs", new_callable=AsyncMock)
+@patch("pyartcd.pipelines.update_golang.KonfluxDb")
+@patch.dict(os.environ, {"BUILD_ID": ""})
+class TestExplicitOcpVersion(IsolatedAsyncioTestCase):
+    def _builder(self, go_version, el_v):
+        return Mock(nvr=f"openshift-golang-builder-container-v{go_version}-202612110000.p0.el{el_v}")
+
+    def _pipeline(self, go_nvrs, ocp_version, go_vars, tag_builds=False):
+        pipeline = _new_pipeline(go_nvrs, tag_builds=tag_builds, ocp_version=ocp_version)
+        _mock_targets(pipeline, signing_tag_versions=SIGNING_TAG_VERSIONS | {ocp_version})
+        pipeline._load_explicit_ocp_golang_vars = Mock(return_value={ocp_version: go_vars})
+        return pipeline
+
+    @patch("pyartcd.pipelines.update_golang.is_available", new_callable=AsyncMock, return_value=True)
+    @patch("pyartcd.pipelines.update_golang.is_latest", return_value=False)
+    async def test_explicit_4_18_tags_only_4_18_buildroot(
+        self, mock_is_latest, mock_is_available, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        nvrs = {8: "golang-1.22.12-5.el8_10", 9: "golang-1.22.12-5.el9_4"}
+        pipeline = self._pipeline(list(nvrs.values()), "4.18", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"}, True)
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(
+            return_value={el_v: self._builder("1.22.12", el_v) for el_v in nvrs}
+        )
+
+        await pipeline.run()
+
+        self.assertEqual(
+            sorted(c.args[0] for c in pipeline.koji_session.tagBuild.call_args_list),
+            [
+                "rhaos-4.18-rhel-8-golang",
+                "rhaos-4.18-rhel-8-override",
+                "rhaos-4.18-rhel-9-golang",
+                "rhaos-4.18-rhel-9-override",
+            ],
+        )
+        pipeline._load_active_ocp_golang_vars.assert_not_called()
+        self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.18"])
+        pipeline._slack_client.bind_channel.assert_called_once_with("4.18")
+
+    async def test_explicit_tag_builds_rejects_non_buildroot_go(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = self._pipeline(
+            ["golang-1.24.13-17.el9_6"],
+            "4.21",
+            {"GO_LATEST": "1.24", "GO_EXTRA": "1.25", "GO_RPM_BUILDROOT": "1.25"},
+            True,
+        )
+
+        with self.assertRaisesRegex(
+            ValueError, r"must match openshift-4\.21 group\.yml GO_RPM_BUILDROOT major\.minor \(1\.25\)"
+        ):
+            await pipeline.run()
+
+        pipeline.koji_session.tagBuild.assert_not_called()
+
+    async def test_explicit_rejects_go_not_in_group_vars(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = self._pipeline(["golang-1.25.14-4.el9_6"], "4.18", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"})
+
+        with self.assertRaisesRegex(ValueError, "must match one of openshift-4.18 group.yml vars"):
+            await pipeline.run()
+
+    async def test_explicit_rejects_el10_before_4_21(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = self._pipeline(["golang-1.22.12-5.el10"], "4.18", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"})
+
+        with self.assertRaisesRegex(ValueError, "Unsupported RHEL version detected"):
+            await pipeline.run()
+
+    async def test_explicit_go_extra_with_tag_builds_rejected(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = self._pipeline(["golang-1.23.12-3.el9_4"], "4.18", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"}, True)
+
+        with self.assertRaisesRegex(
+            ValueError, r"must match openshift-4\.18 group\.yml GO_LATEST major\.minor \(1\.22\)"
+        ):
+            await pipeline.run()
+
+        pipeline.koji_session.tagBuild.assert_not_called()
+
+    async def test_explicit_go_extra_builds_go_scoped_plashet_on_that_version(
+        self, mock_konflux_db, move_bugs, mock_kinit
+    ):
+        nvr = "golang-1.23.12-3.el9_4"
+        pipeline = self._pipeline([nvr], "4.18", {"GO_LATEST": "1.22", "GO_EXTRA": "1.23"})
+        pipeline.process_build = AsyncMock()
+        pipeline._build_golang_plashets = AsyncMock()
+        pipeline.verify_golang_builder_repo = Mock()
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(side_effect=[{}, {9: self._builder("1.23.12", 9)}])
+
+        await pipeline.run()
+
+        pipeline.process_build.assert_not_awaited()
+        self.assertEqual(
+            [c.args for c in pipeline.koji_session.tagBuild.call_args_list], [("rhaos-4.18-rhel-9-golang", nvr)]
+        )
+        pipeline._build_golang_plashets.assert_awaited_once_with("1.23.12", {9: nvr}.keys(), override_nvrs={9: nvr})
+        self.assertEqual(pipeline.el_targets, {9: GolangElTarget((), "4.18", "golang-1.23")})
+        self.assertEqual([c.kwargs["ocp_version"] for c in move_bugs.await_args_list], ["4.18"])
 
 
 class TestUpdateGolangCli(unittest.TestCase):
     def test_deprecated_flags_are_hidden_and_build_system_defaults_to_konflux(self):
         params = {param.name: param for param in update_golang.params}
 
-        for name in ("ocp_version", "skip_pr", "bump_go_latest"):
+        for name in ("skip_pr", "bump_go_latest"):
             self.assertTrue(params[name].hidden, name)
             self.assertFalse(params[name].required, name)
+        self.assertFalse(params["ocp_version"].hidden)
+        self.assertFalse(params["ocp_version"].required)
         self.assertEqual(params["build_system"].default, "konflux")
 
     def test_scratch_requires_brew(self):
@@ -2646,8 +2957,6 @@ class TestUpdateGolangCli(unittest.TestCase):
                 result = CliRunner().invoke(
                     update_golang,
                     [
-                        "--ocp-version",
-                        "4.21",
                         "--skip-pr",
                         "--bump-go-latest",
                         "--art-jira",
@@ -2662,11 +2971,49 @@ class TestUpdateGolangCli(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
         kwargs = pipeline_class.call_args.kwargs
-        self.assertFalse({"ocp_version", "skip_pr", "bump_go_latest"} & kwargs.keys())
+        self.assertFalse({"skip_pr", "bump_go_latest"} & kwargs.keys())
+        self.assertIsNone(pipeline_class.call_args.kwargs["ocp_version"])
         self.assertEqual(kwargs["build_system"], "konflux")
         self.assertEqual(kwargs["go_nvrs"], ("golang-1.25.14-4.el9_6",))
-        for flag in ("--ocp-version", "--skip-pr", "--bump-go-latest"):
+        for flag in ("--skip-pr", "--bump-go-latest"):
             self.assertTrue(any(f"{flag} is deprecated and ignored" in line for line in logs.output), flag)
+
+    def test_ocp_version_is_passed_to_pipeline(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            with patch("pyartcd.pipelines.update_golang.UpdateGolangPipeline") as pipeline_class:
+                pipeline_class.return_value.run = AsyncMock()
+                result = CliRunner().invoke(
+                    update_golang,
+                    ["--ocp-version", "4.18", "--art-jira", "ART-23699", "golang-1.22.12-5.el9_4"],
+                    obj=Mock(spec=Runtime, dry_run=True),
+                )
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+
+        self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
+        self.assertEqual(pipeline_class.call_args.kwargs["ocp_version"], "4.18")
+
+    def test_ocp_version_format_validated(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            with patch("pyartcd.pipelines.update_golang.UpdateGolangPipeline") as pipeline_class:
+                pipeline_class.return_value.run = AsyncMock()
+                result = CliRunner().invoke(
+                    update_golang,
+                    ["--ocp-version", "4", "--art-jira", "ART-23699", "golang-1.22.12-5.el9_4"],
+                    obj=Mock(spec=Runtime, dry_run=True),
+                )
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+
+        self.assertNotEqual(result.exit_code, 0)
+        self.assertIn("Invalid OCP version", result.output)
+        pipeline_class.assert_not_called()
 
 
 if __name__ == "__main__":
