@@ -157,3 +157,32 @@ def test_rejects_unresolved_or_nonabsolute_roots(root):
 def test_rejects_wrappers_with_absolute_paths(wrapper):
     with pytest.raises(ValueError, match="wrapped installroot"):
         _views(f"FROM base\nRUN {wrapper} dnf --installroot=/mnt/rootfs install systemd\n")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dnf --installroot=/rootfs reinstall systemd",
+        "yum -y reinstall --installroot /rootfs systemd",
+        "LANG=C /usr/bin/dnf --installroot='/root fs' -y reinstall systemd",
+        '["microdnf", "--installroot=/rootfs", "reinstall", "systemd"]',
+    ],
+)
+def test_rejects_alternate_root_reinstalls_without_a_populated_rpmdb(command):
+    with pytest.raises(ValueError, match="Cannot resolve alternate-root reinstall in stage 0") as error:
+        _views(f"FROM base\nRUN {command}\n")
+    assert "systemd" in str(error.value)
+    assert "RPM database" in str(error.value)
+
+
+@pytest.mark.parametrize("root_option", ["", "--installroot=/", "--installroot=/root/.."])
+def test_normal_root_reinstalls_keep_image_context_when_other_roots_exist(root_option):
+    command = f"dnf {root_option} reinstall systemd"
+    views = _views(f"FROM base\nRUN {command}\nRUN dnf --installroot=/rootfs install jq\n")
+    assert command in views["/"].content
+    assert "reinstall" not in views["/rootfs"].content
+
+
+def test_alternate_root_install_can_have_a_package_named_reinstall():
+    views = _views("FROM base\nRUN dnf --installroot=/rootfs install reinstall\n")
+    assert "install reinstall" in views["/rootfs"].content

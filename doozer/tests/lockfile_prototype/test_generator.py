@@ -791,6 +791,28 @@ class TestRpmLockfilePrototypeGenerator(unittest.TestCase):
         self.assertIn("test-installroot-only", root_view)
         self.assertNotIn("normal-package", root_view)
 
+    def test_mixed_stage_alternate_root_reinstall_fails_before_writing_a_lockfile(self):
+        """
+        A bare solver has no populated alternate RPMDB, so a reinstall must
+        fail instead of silently dropping required RPMs from the lockfile.
+        """
+        generator = self._make_generator()
+        generator.downstream_parents = ["quay.io/test/base@sha256:abc123", "scratch"]
+        content = (
+            "FROM base AS builder\n"
+            "COPY --from=populated / /rootfs\n"
+            "RUN dnf install jq && dnf --installroot=/rootfs reinstall systemd\n"
+            "FROM scratch\nCOPY --from=builder /rootfs/ /\n"
+        )
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text(content)
+            with self.assertRaisesRegex(ValueError, "Cannot resolve alternate-root reinstall in stage 0"):
+                asyncio.run(generator.generate_lockfile(self._make_mock_image_meta(), dest))
+            self.assertEqual((dest / "Dockerfile").read_text(), content)
+            self.assertEqual({path.name for path in dest.iterdir()}, {"Dockerfile"})
+        generator._resolver.resolve.assert_not_awaited()
+
     def test_collector_mixed_roots_lock_required_packages_and_dependencies_on_all_arches(self):
         """
         An RPM installed in the builder cannot satisfy an installroot request.

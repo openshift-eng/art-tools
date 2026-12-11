@@ -75,8 +75,10 @@ def split_installroot_views(
 
     Return an empty mapping when no alternate root is used. Unsupported
     installroot shell syntax raises instead of resolving against the wrong
-    RPM database. Keep conditions and assignments in every view. External
-    shell-script calls belong to the normal root, like other normal installs.
+    RPM database. Alternate-root reinstalls require a populated RPM database
+    and cannot use the bare solver. Keep conditions and assignments in every
+    view. External shell-script calls belong to the normal root, like other
+    normal installs.
     """
     if not any(entry["instruction"] == "RUN" and "--installroot" in entry["value"] for entry in entries):
         return {}
@@ -117,8 +119,16 @@ def split_installroot_views(
             preserve = True
             root = None
             if words and words[0].word.rsplit("/", 1)[-1] in {"dnf", "yum", "microdnf"}:
-                if any(word.word in _OPERATIONS for word in words[1:]):
+                operation = next((word.word for word in words[1:] if word.word in _OPERATIONS), None)
+                if operation is not None:
                     root = _command_root(words[1:])
+                    # The bare solver silently skips reinstalls against its
+                    # empty RPMDB; the builder's RPMDB cannot stand in for it.
+                    if root != "/" and operation == "reinstall":
+                        raise ValueError(
+                            f"Cannot resolve alternate-root reinstall in stage {stage} for root {root!r}: "
+                            f"a populated RPM database is required: {body[command.pos[0] : command.pos[1]]}"
+                        )
                     root_stages.setdefault(root, set()).add(stage)
             elif (
                 words
