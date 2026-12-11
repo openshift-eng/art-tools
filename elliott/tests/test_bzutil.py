@@ -1058,6 +1058,16 @@ class TestJIRABug(unittest.TestCase):
             actual = bug.whiteboard_component
             self.assertEqual(actual, expected.strip())
 
+    def test_is_attached(self):
+        bug = JIRABug(flexmock(key=1, fields=flexmock(labels=[bzutil.ADVISORY_ATTACHED_LABEL])))
+        self.assertTrue(bug.is_attached)
+
+        bug = JIRABug(flexmock(key=1, fields=flexmock(labels=["something-else"])))
+        self.assertFalse(bug.is_attached)
+
+        bug = JIRABug(flexmock(key=1, fields=flexmock(labels=[])))
+        self.assertFalse(bug.is_attached)
+
     def test_whiteboard_component_normalizes_duplicated_component(self):
         """Test that duplicated component values like 'comp/comp' are normalized to 'comp'."""
         # Duplicated component from pscomponent label
@@ -1125,6 +1135,12 @@ class TestBugzillaBug(unittest.TestCase):
             bug = BugzillaBug(flexmock(id=2, whiteboard=f"component: {expected}"))
             actual = bug.whiteboard_component
             self.assertEqual(actual, expected.strip())
+
+    def test_is_attached(self):
+        # Bugzilla keywords are a fixed vocabulary, so there's no freeform label to track
+        # attachment with; it always reports False regardless of keywords.
+        bug = BugzillaBug(flexmock(id=1, keywords=[bzutil.ADVISORY_ATTACHED_LABEL]))
+        self.assertFalse(bug.is_attached)
 
     def test_filter_bugs_by_cutoff_event(self):
         bzapi = mock.MagicMock()
