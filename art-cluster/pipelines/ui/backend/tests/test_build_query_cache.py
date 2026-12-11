@@ -50,6 +50,18 @@ class QueryKeyTests(unittest.TestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cache_lookup_deadline_is_a_retryable_cache_error(self):
+        async def stalled(*_):
+            await asyncio.Event().wait()
+
+        cache = outcomes.BuildQueryCache(MagicMock(fetchval=AsyncMock(side_effect=stalled)))
+        load = AsyncMock()
+        with patch.object(outcomes, "LOAD_TIMEOUT", 0.01):
+            with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError) as raised:
+                await cache.get("konflux", {}, load)
+        self.assertEqual(raised.exception.status, 503)
+        load.assert_not_awaited()
+
     async def test_capacity_cache_errors_preserve_available_pipeline_counts(self):
         async def get(source, _parameters, _load):
             if source == "konflux-capacity":
@@ -556,3 +568,43 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
             load.assert_not_awaited()
             await self.cache._release("busy", owner)
             self.assertEqual(await self.other.get("konflux", {"namespace": "another"}, load), {"current": True})
+
+    async def test_source_errors_propagate_unchanged_and_release_the_lease(self):
+        for error in (ValueError("Invalid PipelineRun page"), TimeoutError("Worker source timed out")):
+            with self.subTest(error=type(error).__name__):
+                load = AsyncMock(side_effect=error)
+                with self.assertNoLogs(outcomes.logger, level="ERROR"):
+                    with self.assertRaises(type(error)) as raised:
+                        await self.cache.get("konflux", {"namespace": "tenant"}, load)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_query_leases"), 0)
+
+    async def test_waiters_poll_active_leases_without_claiming_a_write_slot(self):
+        parameters = {"namespace": "tenant"}
+        key = outcomes.source_key("konflux", parameters)
+        owner = uuid4()
+        self.assertTrue(await self.cache._claim(key, owner))
+        polled = asyncio.Event()
+
+        async def fetchval(query, *args):
+            result = await self.reader.pool.fetchval(query, *args)
+            if query == outcomes.LEASED_QUERY and result:
+                polled.set()
+            return result
+
+        pool = MagicMock(wraps=self.reader.pool)
+        pool.fetchval = AsyncMock(side_effect=fetchval)
+        reader = outcomes.BuildQueryCache(pool)
+        load = AsyncMock(return_value={"current": True})
+        with patch.object(reader, "_claim", wraps=reader._claim) as claim:
+            task = asyncio.create_task(reader.get("konflux", parameters, load))
+            try:
+                await asyncio.wait_for(polled.wait(), timeout=5)
+                claim.assert_not_called()
+                load.assert_not_awaited()
+            finally:
+                await self.cache._release(key, owner)
+                result = await asyncio.wait_for(task, timeout=5)
+            self.assertEqual(result, {"current": True})
+            claim.assert_awaited_once()
+            load.assert_awaited_once()

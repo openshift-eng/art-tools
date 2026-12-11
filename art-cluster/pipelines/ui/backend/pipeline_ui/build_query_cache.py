@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS build_health_query_leases (
 );
 """
 FRESH_QUERY = "SELECT payload FROM build_health_queries WHERE key=$1 AND expires_at > clock_timestamp()"
+LEASED_QUERY = "SELECT EXISTS(SELECT 1 FROM build_health_query_leases WHERE key=$1 AND expires_at > clock_timestamp())"
 
 
 def source_key(source, parameters):
@@ -75,33 +76,55 @@ class BuildQueryCache:
     async def get(self, source, parameters, load):
         return await self._get(source_key(source, parameters), load)
 
-    async def _get(self, key, load):
+    @asynccontextmanager
+    async def _cache_io(self):
         try:
-            async with asyncio.timeout(LOAD_TIMEOUT):
-                while True:
-                    payload = await self.pool.fetchval(FRESH_QUERY, key)
-                    if payload is not None:
-                        return json.loads(payload)
-                    owner = uuid4()
-                    if await self._claim(key, owner):
-                        try:
-                            # Lease ownership spans the load, without holding a
-                            # database connection or limiting source concurrency.
-                            data = jsonable_encoder(await load())
-                            if isinstance(data, dict) and data.get("available") is False:
-                                return data
-                            await self._publish(key, owner, serialize(data))
-                            return data
-                        finally:
-                            try:
-                                await self._release(key, owner)
-                            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
-                                logger.exception("Query lease cleanup failed; the lease will expire")
-                    await asyncio.sleep(0.25)
+            yield
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError, ValueError):
             logger.exception("Shared Build Health query cache is unavailable")
             # Do not fan out uncached source reads when PostgreSQL is down.
             raise UpstreamError(503, "Build Health cache is temporarily unavailable. Please retry.") from None
+
+    async def _get(self, key, load):
+        deadline = asyncio.timeout(LOAD_TIMEOUT)
+        try:
+            async with deadline:
+                return await self._lookup(key, load)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            logger.error("Shared Build Health query lookup timed out")
+            raise UpstreamError(503, "Build Health cache is temporarily unavailable. Please retry.") from None
+
+    async def _lookup(self, key, load):
+        while True:
+            async with self._cache_io():
+                payload = await self.pool.fetchval(FRESH_QUERY, key)
+                if payload is not None:
+                    return json.loads(payload)
+                # Waiters stay on the read path instead of queueing behind the
+                # owner at the global write lock. _claim rechecks atomically.
+                leased = await self.pool.fetchval(LEASED_QUERY, key)
+                owner = uuid4()
+                acquired = not leased and await self._claim(key, owner)
+            if not acquired:
+                await asyncio.sleep(0.25)
+                continue
+            try:
+                # Source exceptions keep their original classification. Only
+                # cache I/O and encoding failures are translated as cache errors.
+                result = await load()
+                async with self._cache_io():
+                    data = jsonable_encoder(result)
+                    if isinstance(data, dict) and data.get("available") is False:
+                        return data
+                    await self._publish(key, owner, serialize(data))
+                return data
+            finally:
+                try:
+                    await self._release(key, owner)
+                except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError):
+                    logger.exception("Query lease cleanup failed; the lease will expire")
 
     async def _claim(self, key, owner):
         async with self._write() as connection:
