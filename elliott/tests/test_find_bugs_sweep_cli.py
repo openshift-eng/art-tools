@@ -624,6 +624,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
                 whiteboard_component='foo',
                 component='',
                 summary='',
+                is_attached=False,
             ),
             # valid rpm tracker
             flexmock(
@@ -634,6 +635,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
                 whiteboard_component='bar',
                 component='',
                 summary='',
+                is_attached=False,
             ),
             # valid image tracker
             flexmock(
@@ -644,6 +646,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
                 whiteboard_component='buzz',
                 component='',
                 summary='',
+                is_attached=False,
             ),
             # valid extras non-tracker bug
             flexmock(
@@ -709,6 +712,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
                         whiteboard_component=pscomponent,
                         component='',
                         summary='',
+                        is_attached=False,
                     ),
                 ]
 
@@ -789,6 +793,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
                 whiteboard_component='buzz',
                 component='',
                 summary='',
+                is_attached=False,
             ),
             # bad summary tracker
             flexmock(
@@ -842,6 +847,70 @@ class TestCategorizeBugsByType(unittest.TestCase):
                 "Tracker Bug(s) ['OCPBUGS-4'] have invalid summary.",
             ],
         )
+
+    def test_categorize_raises_when_tracker_build_not_found(self):
+        bugs = [
+            flexmock(
+                id='OCPBUGS-20',
+                is_tracker_bug=lambda: True,
+                is_invalid_tracker_bug=lambda: False,
+                has_valid_target_version_in_summary=lambda *_: True,
+                whiteboard_component='missing-package',
+                component='',
+                summary='',
+                is_attached=False,
+            ),
+        ]
+        flexmock(sweep_cli).should_receive("extras_bugs").and_return(set())
+
+        builds_by_advisory_kind = {
+            'image': set(),
+            'rpm': set(),
+            'extras': set(),
+            'microshift': set(),
+        }
+
+        with self.assertRaisesRegex(ValueError, 'No attached builds found'):
+            categorize_bugs_by_type(
+                runtime=self.runtime,
+                bugs=bugs,
+                builds_by_advisory_kind=builds_by_advisory_kind,
+                major_version=self.major_version,
+                minor_version=self.minor_version,
+            )
+
+    def test_categorize_skips_build_check_when_already_attached(self):
+        bugs = [
+            flexmock(
+                id='OCPBUGS-21',
+                is_tracker_bug=lambda: True,
+                is_invalid_tracker_bug=lambda: False,
+                has_valid_target_version_in_summary=lambda *_: True,
+                whiteboard_component='missing-package',
+                component='',
+                summary='',
+                is_attached=True,
+            ),
+        ]
+        flexmock(sweep_cli).should_receive("extras_bugs").and_return(set())
+
+        builds_by_advisory_kind = {
+            'image': set(),
+            'rpm': set(),
+            'extras': set(),
+            'microshift': set(),
+        }
+
+        bugs_by_kind, issues = categorize_bugs_by_type(
+            runtime=self.runtime,
+            bugs=bugs,
+            builds_by_advisory_kind=builds_by_advisory_kind,
+            major_version=self.major_version,
+            minor_version=self.minor_version,
+        )
+        self.assertEqual(issues, [])
+        for kind_bugs in bugs_by_kind.values():
+            self.assertNotIn(bugs[0], kind_bugs)
 
 
 class TestGenAssemblyBugIDs(unittest.TestCase):
