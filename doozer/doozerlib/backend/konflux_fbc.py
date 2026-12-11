@@ -1,5 +1,6 @@
 import asyncio
 import itertools
+import json
 import logging
 import os
 import re
@@ -12,6 +13,7 @@ from os import PathLike
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Collection, Dict, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+from uuid import uuid4
 
 import httpx
 import truststore
@@ -30,6 +32,7 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.pipeline_report import get_reporter
+from artcommonlib.registry_config import RegistryConfig
 from async_lru import alru_cache
 from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
@@ -1956,7 +1959,7 @@ class KonfluxFbcBuilder:
         konflux_namespace: str,
         konflux_kubeconfig: Optional[str] = None,
         konflux_context: Optional[str] = None,
-        image_repo: str = constants.KONFLUX_DEFAULT_IMAGE_REPO,
+        image_repo: str = constants.KONFLUX_DEFAULT_FBC_REPO,
         skip_checks: bool = False,
         skip_tasks: Sequence[str] = (),
         pipelinerun_template_url: str = constants.KONFLUX_DEFAULT_FBC_BUILD_PLR_TEMPLATE_URL,
@@ -1982,7 +1985,6 @@ class KonfluxFbcBuilder:
         self.pipelinerun_template_url = pipelinerun_template_url
         self.dry_run = dry_run
         self.major_minor_override = major_minor_override
-        self.source_git_commits = []
         self._record_logger = record_logger
         self._logger = logger.getChild(self.__class__.__name__)
         self._konflux_client = KonfluxClient.from_kubeconfig(
@@ -2136,7 +2138,8 @@ class KonfluxFbcBuilder:
         try:
             ec_policy = resolve_stage_policy(self.product, build_type='fbc')
             await report.configure_checks(
-                [{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else []
+                ([{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if ec_policy else [])
+                + [{'kind': 'release', 'name': 'Publish FBC', 'blocking': True}]
             )
             # Clone or load the FBC repository
             repo_dir = self.base_dir.joinpath(metadata.distgit_key)
@@ -2161,11 +2164,6 @@ class KonfluxFbcBuilder:
             bundle_nvrs = dfp.envs.get("__doozer_bundle_nvrs")
             if bundle_nvrs:
                 record["bundle_nvrs"] = bundle_nvrs
-                # Extract git commits from bundle NVRs
-                # Example: "cluster-nfd-operator-metadata-container-v4.12.0.202509242028.p2.gd5498aa.assembly.stream.el8-1" -> ["gd5498aa"]
-                self.source_git_commits = self._extract_git_commits_from_nvrs(bundle_nvrs)
-            else:
-                self.source_git_commits = []
 
             # Start FBC build
             logger.info("Starting FBC build...")
@@ -2178,7 +2176,12 @@ class KonfluxFbcBuilder:
             if not nvr:
                 raise ValueError("FBC NVR not found in the catalog.Dockerfile. Did you rebase?")
             record["fbc_nvr"] = nvr
-            output_image = f"{self.image_repo}:{nvr}"
+            # Private fixes must never be staged in the shared art-images repository.
+            # Use an invocation-specific tag in their existing private repository.
+            if self.image_repo == KONFLUX_PRIVATE_FBC_REPO:
+                output_image = f"{self.image_repo}:unverified-{uuid4().hex}"
+            else:
+                output_image = f"{constants.KONFLUX_DEFAULT_IMAGE_REPO}:{nvr}"
             app_name, component_name = self._get_resource_names(metadata, output_image)
 
             try:
@@ -2188,6 +2191,7 @@ class KonfluxFbcBuilder:
                 raise
 
             upstream_commit = await self._resolve_upstream_commit(dfp.labels, logger)
+            additional_tags = self._get_additional_tags(metadata, operator_nvr, upstream_commit, bundle_nvrs)
             for attempt in range(build_attempts):
                 logger.info("Build attempt %s/%s", attempt + 1, build_attempts)
                 pipelinerun_info, url = await self._start_build(
@@ -2196,9 +2200,7 @@ class KonfluxFbcBuilder:
                     output_image=output_image,
                     arches=arches,
                     logger=logger,
-                    operator_nvr=operator_nvr,
                     git_auth_secret=git_auth_secret,
-                    upstream_commit=upstream_commit,
                 )
                 pipelinerun_name = pipelinerun_info.name
                 await report.observe(pipelinerun_info, self._konflux_client, attempt=attempt + 1)
@@ -2254,6 +2256,34 @@ class KonfluxFbcBuilder:
                 elif outcome is KonfluxBuildOutcome.SUCCESS:
                     logger.info("Skipping FBC Conforma verification: no FBC policy configured for %s", self.product)
 
+                published_pullspec = None
+                if outcome is KonfluxBuildOutcome.SUCCESS:
+                    if self.dry_run:
+                        logger.info(
+                            "Dry run: Would promote FBC to %s with tags %s", self.image_repo, [nvr, *additional_tags]
+                        )
+                    else:
+                        results = pipelinerun_dict.get('status', {}).get('results', [])
+                        image_url = next((r['value'] for r in results if r['name'] == 'IMAGE_URL'), None)
+                        image_digest = next((r['value'] for r in results if r['name'] == 'IMAGE_DIGEST'), None)
+                        if not (image_url and image_digest):
+                            raise ValueError(
+                                f"FBC PipelineRun {pipelinerun_name} has no image URL or digest for promotion"
+                            )
+                        source_pullspec = f"{image_url.rsplit(':', 1)[0]}@{image_digest}"
+                        report_promotion = report.check_callback('release')
+                        await report_promotion('Publish FBC', 'Running')
+                        try:
+                            await self._promote_image(source_pullspec, [nvr, *additional_tags])
+                            published_pullspec = f"{self.image_repo}@{image_digest}"
+                            await report_promotion('Publish FBC', 'Succeeded')
+                        except Exception as exc:
+                            logger.exception("Failed to promote FBC %s", nvr)
+                            await report_promotion('Publish FBC', 'Failed', reason=str(exc))
+                            outcome = KonfluxBuildOutcome.RELEASE_ERROR
+                            record["outcome"] = str(outcome)
+                            record["message"] = f"FBC promotion failed: {exc}"
+
                 if self.dry_run:
                     logger.info("Dry run: Would have inserted build record in Konflux DB")
                 else:
@@ -2265,15 +2295,17 @@ class KonfluxFbcBuilder:
                         arches,
                         logger=logger,
                         ec_pipeline_url=ec_pipeline_url,
+                        published_pullspec=published_pullspec,
                     )
 
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
                     error = KonfluxFbcBuildError(
-                        f"Konflux FBC build for {metadata.distgit_key} failed with {outcome}",
+                        f"Konflux FBC build for {metadata.distgit_key} failed with {outcome}"
+                        + (f": {record['message']}" if outcome is KonfluxBuildOutcome.RELEASE_ERROR else ""),
                         pipelinerun_name,
                         pipelinerun_dict,
                     )
-                    if outcome is KonfluxBuildOutcome.ITS_ERROR:
+                    if outcome in (KonfluxBuildOutcome.ITS_ERROR, KonfluxBuildOutcome.RELEASE_ERROR):
                         break
                 else:
                     error = None
@@ -2294,20 +2326,14 @@ class KonfluxFbcBuilder:
                 self._record_logger.add_record("build_fbc_konflux", **record)
         return pipelinerun_name, pipelinerun_dict
 
-    async def _start_build(
+    def _get_additional_tags(
         self,
         metadata: ImageMetadata,
-        build_repo: BuildRepo,
-        output_image: str,
-        arches: Sequence[str],
-        logger: logging.Logger,
         operator_nvr: Optional[str] = None,
-        git_auth_secret: Optional[str] = None,
         upstream_commit: Optional[str] = None,
-    ) -> Tuple[PipelineRunInfo, str]:
-        """Start a build with Konflux."""
-        if not build_repo.commit_hash:
-            raise IOError("Bundle repository must have a commit to build. Did you rebase?")
+        bundle_nvrs: Optional[str] = None,
+    ) -> list[str]:
+        """Generate consumer tags for promotion, independently of the build PipelineRun."""
         additional_tags = []
         group_name = metadata.runtime.group
         if metadata.runtime.assembly == "stream":
@@ -2328,7 +2354,7 @@ class KonfluxFbcBuilder:
                             f"{self.group}__v{'.'.join(map(str, self.major_minor_override))}__{delivery_repo_name}"
                         )
                         additional_tags.append(f"{tag_with_version}")
-                        for commit in self.source_git_commits:
+                        for commit in self._extract_git_commits_from_nvrs(bundle_nvrs):
                             additional_tags.append(f"{tag_with_version}__{commit}")
                         # Add operator NVR tag for non-openshift groups
                         if operator_nvr:
@@ -2363,13 +2389,106 @@ class KonfluxFbcBuilder:
                 if tag not in additional_tags:
                     additional_tags.append(tag)
 
-        if additional_tags:
-            logger.info(
-                f"Additional tags being added: {additional_tags}",
-            )
-        else:
-            logger.info("No additional tags to be added")
+        return list(dict.fromkeys(additional_tags))
 
+    @staticmethod
+    def _registry_auth_scope(image_repo: str, auths: Dict[str, Any]) -> str:
+        """Resolve the longest credential scope before creating a host alias."""
+        matching_registry = ''
+        for key, entry in auths.items():
+            registry = key.split('://', 1)[-1].rstrip('/')
+            host, separator, path = registry.partition('/')
+            registry = f'{host.lower()}{separator}{path}'
+            if (
+                entry.get('auth')
+                and (image_repo == registry or image_repo.startswith(f'{registry}/'))
+                and len(registry) > len(matching_registry)
+            ):
+                matching_registry = registry
+        return matching_registry or image_repo
+
+    @retry(
+        reraise=True, stop=stop_after_attempt(3), wait=wait_fixed(5), retry=retry_if_exception_type(ChildProcessError)
+    )
+    async def _promote_image(self, source_pullspec: str, tags: Sequence[str]):
+        """Copy the verified image and its artifacts before publishing consumer tags."""
+        source_repo, digest = source_pullspec.split('@', 1)
+        if source_repo != self.image_repo:
+            # ORAS preserves the index, platform manifests, and OCI referrers.
+            cmd = [
+                'oras',
+                'copy',
+                '--recursive',
+                source_pullspec,
+                f"{self.image_repo}:sha256-{digest.split(':', 1)[1]}",
+            ]
+            auth_file = os.environ.get('QUAY_AUTH_FILE')
+            if auth_file:
+                with open(auth_file, encoding='utf-8') as stream:
+                    auths = json.load(stream).get('auths', {})
+                source_registry = self._registry_auth_scope(source_repo, auths)
+                destination_registry = self._registry_auth_scope(self.image_repo, auths)
+                # ORAS resolves Docker credentials by hostname. Keep separate
+                # configs so repositories on one host can use different robots.
+                with (
+                    RegistryConfig(
+                        source_files=[auth_file], registries=[source_registry], collapse_to_host=True
+                    ) as source_config,
+                    RegistryConfig(
+                        source_files=[auth_file], registries=[destination_registry], collapse_to_host=True
+                    ) as destination_config,
+                ):
+                    cmd.extend(['--from-registry-config', source_config, '--to-registry-config', destination_config])
+                    await exectools.cmd_assert_async(cmd)
+            else:
+                await exectools.cmd_assert_async(cmd)
+
+            # Tekton Chains also publishes legacy cosign signature/attestation tags,
+            # which are not OCI referrers. Copy these before exposing consumer tags.
+            cmd = ['cosign', 'copy', '--force', '--only=sig,att,sbom', source_pullspec, f"{self.image_repo}@{digest}"]
+            env = os.environ.copy()
+            if auth_file:
+                with RegistryConfig(
+                    source_files=[auth_file],
+                    registries=[source_registry, destination_registry],
+                    output_dir=True,
+                ) as docker_config:
+                    config_path = Path(docker_config) / 'config.json'
+                    with config_path.open(encoding='utf-8') as stream:
+                        resolved_auths = json.load(stream)['auths']
+                    # Cosign's keychain checks exact repositories before hosts.
+                    # Materialize namespace/host credentials at each repository
+                    # so a shared host cannot select the other robot's token.
+                    config_path.write_text(
+                        json.dumps(
+                            {
+                                'auths': {
+                                    source_repo: resolved_auths[source_registry],
+                                    self.image_repo: resolved_auths[destination_registry],
+                                }
+                            }
+                        ),
+                        encoding='utf-8',
+                    )
+                    env['DOCKER_CONFIG'] = docker_config
+                    await exectools.cmd_assert_async(cmd, env=env)
+            else:
+                await exectools.cmd_assert_async(cmd, env=env)
+
+        await artlib_util.sync_to_quay(source_pullspec, self.image_repo, tags=list(dict.fromkeys(tags)))
+
+    async def _start_build(
+        self,
+        metadata: ImageMetadata,
+        build_repo: BuildRepo,
+        output_image: str,
+        arches: Sequence[str],
+        logger: logging.Logger,
+        git_auth_secret: Optional[str] = None,
+    ) -> Tuple[PipelineRunInfo, str]:
+        """Start a build with Konflux."""
+        if not build_repo.commit_hash:
+            raise IOError("Bundle repository must have a commit to build. Did you rebase?")
         # Ensure the Application resource exists
         app_name, component_name = self._get_resource_names(metadata, output_image)
         logger.info(f"Using Konflux application: {app_name}")
@@ -2402,7 +2521,7 @@ class KonfluxFbcBuilder:
         logger.info("Starting Konflux pipeline run...")
 
         group_skip_tasks = metadata.runtime.group_config.get("konflux", {}).get("skip_tasks", [])
-        merged_skip_tasks = tuple(dict.fromkeys([*self.skip_tasks, *group_skip_tasks]))
+        merged_skip_tasks = tuple(dict.fromkeys([*self.skip_tasks, *group_skip_tasks, "apply-tags"]))
 
         build_kwargs = dict(
             generate_name=f"{component_name}-",
@@ -2416,7 +2535,6 @@ class KonfluxFbcBuilder:
             building_arches=arches,
             pipelinerun_template_url=self.pipelinerun_template_url,
             build_params=ImageBuildParams(
-                additional_tags=list(additional_tags),
                 skip_checks=self.skip_checks,
                 skip_tasks=merged_skip_tasks,
                 hermetic=True,
@@ -2441,6 +2559,7 @@ class KonfluxFbcBuilder:
         arches: Sequence[str],
         logger: Optional[logging.Logger] = None,
         ec_pipeline_url: str = '',
+        published_pullspec: Optional[str] = None,
     ):
         logger = logger or self._logger.getChild(f"[{metadata.distgit_key}]")
         db = self._db
@@ -2499,7 +2618,7 @@ class KonfluxFbcBuilder:
             }
 
             match outcome:
-                case KonfluxBuildOutcome.SUCCESS | KonfluxBuildOutcome.ITS_ERROR:
+                case KonfluxBuildOutcome.SUCCESS | KonfluxBuildOutcome.ITS_ERROR | KonfluxBuildOutcome.RELEASE_ERROR:
                     # results:
                     # - name: IMAGE_URL
                     #   value: quay.io/openshift-release-dev/ocp-v4.0-art-dev-test:ose-network-metrics-daemon-rhel9-v4.18.0-20241001.151532
@@ -2522,12 +2641,13 @@ class KonfluxFbcBuilder:
 
                     build_record_params.update(
                         {
-                            'image_pullspec': f"{image_pullspec.rsplit(':', 1)[0]}@{image_digest}",
+                            'image_pullspec': published_pullspec
+                            or f"{image_pullspec.rsplit(':', 1)[0]}@{image_digest}",
                             'start_time': datetime.strptime(start_time, '%Y-%m-%dT%H:%M:%SZ').replace(
                                 tzinfo=timezone.utc
                             ),
                             'end_time': datetime.strptime(end_time, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc),
-                            'image_tag': image_pullspec.rsplit(':', 1)[-1],
+                            'image_tag': nvr if published_pullspec else image_pullspec.rsplit(':', 1)[-1],
                         }
                     )
             status = pipelinerun_dict.get('status', {})
