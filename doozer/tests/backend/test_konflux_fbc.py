@@ -5229,8 +5229,19 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
         self.auth_file.write_text(json.dumps({'auths': {self.builder.image_repo: {'auth': 'test-credential'}}}))
         self.enterContext(patch.dict('os.environ', {'QUAY_AUTH_FILE': str(self.auth_file)}))
         self.auth = self.enterContext(patch('doozerlib.backend.konflux_fbc.RegistryConfig'))
-        self.auth.return_value.__enter__.return_value = '/tmp/docker-config'
         self.source = 'quay.io/test/art-images@sha256:' + 'a' * 64
+        self.mock_config_dir = Path(self.enterContext(TemporaryDirectory()))
+        (self.mock_config_dir / 'config.json').write_text(
+            json.dumps(
+                {
+                    'auths': {
+                        self.source.split('@', 1)[0]: {'auth': 'source-credential'},
+                        self.builder.image_repo: {'auth': 'destination-credential'},
+                    }
+                }
+            )
+        )
+        self.auth.return_value.__enter__.return_value = str(self.mock_config_dir)
 
     async def test_copies_artifacts_before_applying_consumer_tags(self):
         async def publish(*args, **kwargs):
@@ -5248,9 +5259,9 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 self.source,
                 f'{destination}:sha256-' + 'a' * 64,
                 '--from-registry-config',
-                '/tmp/docker-config',
+                str(self.mock_config_dir),
                 '--to-registry-config',
-                '/tmp/docker-config',
+                str(self.mock_config_dir),
             ],
         )
         self.assertEqual(
@@ -5264,7 +5275,7 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 f'{destination}@sha256:' + 'a' * 64,
             ],
         )
-        self.assertEqual(self.copy.await_args_list[1].kwargs['env']['DOCKER_CONFIG'], '/tmp/docker-config')
+        self.assertEqual(self.copy.await_args_list[1].kwargs['env']['DOCKER_CONFIG'], str(self.mock_config_dir))
         self.assertEqual(
             self.auth.call_args_list,
             [
@@ -5274,8 +5285,7 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 call(source_files=[str(self.auth_file)], registries=[destination], collapse_to_host=True),
                 call(
                     source_files=[str(self.auth_file)],
-                    registries=[destination],
-                    collapse_to_host=True,
+                    registries=[self.source.split('@', 1)[0], destination],
                     output_dir=True,
                 ),
             ],
@@ -5360,6 +5370,70 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not path.exists() for path in paths))
         self.sync.assert_not_awaited()
 
+    async def test_cosign_uses_both_repository_credentials_on_the_same_host(self):
+        source_repo = self.source.split('@', 1)[0]
+        destination = self.builder.image_repo
+        self.auth_file.write_text(
+            json.dumps(
+                {
+                    'auths': {
+                        source_repo: {'auth': 'source-credential'},
+                        destination: {'auth': 'destination-credential'},
+                    }
+                }
+            )
+        )
+        config_paths = []
+
+        async def inspect_cosign_config(cmd, **kwargs):
+            if cmd[0] != 'cosign':
+                return
+            path = Path(kwargs['env']['DOCKER_CONFIG']) / 'config.json'
+            config_paths.append(path)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(
+                json.loads(path.read_text())['auths'],
+                {
+                    source_repo: {'auth': 'source-credential'},
+                    destination: {'auth': 'destination-credential'},
+                },
+            )
+
+        self.copy.side_effect = inspect_cosign_config
+        with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+            await self.builder._promote_image(self.source, ['consumer'])
+        self.assertEqual(len(config_paths), 1)
+        self.assertFalse(config_paths[0].exists())
+        self.sync.assert_awaited_once()
+
+    async def test_cosign_failure_cleans_credentials_without_publishing_tags(self):
+        self.auth_file.write_text(
+            json.dumps(
+                {
+                    'auths': {
+                        self.source.split('@', 1)[0]: {'auth': 'source-credential'},
+                        self.builder.image_repo: {'auth': 'destination-credential'},
+                    }
+                }
+            )
+        )
+        config_paths = []
+
+        async def fail_cosign(cmd, **kwargs):
+            if cmd[0] == 'cosign':
+                path = Path(kwargs['env']['DOCKER_CONFIG']) / 'config.json'
+                self.assertTrue(path.is_file())
+                config_paths.append(path)
+                raise RuntimeError('cosign copy failed')
+
+        self.copy.side_effect = fail_cosign
+        with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+            with self.assertRaisesRegex(RuntimeError, 'cosign copy failed'):
+                await self.builder._promote_image(self.source, ['consumer'])
+        self.assertEqual(len(config_paths), 1)
+        self.assertFalse(config_paths[0].parent.exists())
+        self.sync.assert_not_awaited()
+
     async def test_cosign_auth_resolves_the_longest_matching_scope(self):
         destination = self.builder.image_repo
         host = destination.split('/')[0]
@@ -5407,7 +5481,8 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
                     await self.builder._promote_image(self.source, ['consumer'])
                 self.assertEqual(len(configs), 1)
-                self.assertEqual(configs[0]['auths'][host]['auth'], expected)
+                self.assertEqual(configs[0]['auths'][destination]['auth'], expected)
+                self.assertEqual(configs[0]['auths'][self.source.split('@', 1)[0]]['auth'], 'source-credential')
 
     async def test_nonmatching_auth_does_not_publish_consumer_tags(self):
         self.auth_file.write_text(

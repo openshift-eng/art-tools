@@ -2450,10 +2450,26 @@ class KonfluxFbcBuilder:
             if auth_file:
                 with RegistryConfig(
                     source_files=[auth_file],
-                    registries=[destination_registry],
-                    collapse_to_host=True,
+                    registries=[source_registry, destination_registry],
                     output_dir=True,
                 ) as docker_config:
+                    config_path = Path(docker_config) / 'config.json'
+                    with config_path.open(encoding='utf-8') as stream:
+                        resolved_auths = json.load(stream)['auths']
+                    # Cosign's keychain checks exact repositories before hosts.
+                    # Materialize namespace/host credentials at each repository
+                    # so a shared host cannot select the other robot's token.
+                    config_path.write_text(
+                        json.dumps(
+                            {
+                                'auths': {
+                                    source_repo: resolved_auths[source_registry],
+                                    self.image_repo: resolved_auths[destination_registry],
+                                }
+                            }
+                        ),
+                        encoding='utf-8',
+                    )
                     env['DOCKER_CONFIG'] = docker_config
                     await exectools.cmd_assert_async(cmd, env=env)
             else:
