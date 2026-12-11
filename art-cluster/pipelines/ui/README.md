@@ -24,7 +24,8 @@ The account menu's **Preferences → Time display** setting applies across Pipel
 
 ## Konflux connection
 
-Build Health's **Live builds** tab reads `kflux-ocp-p01` directly with no cache.
+Build Health's **Live builds** tab uses 60-second shared, on-demand snapshots
+from `kflux-ocp-p01` when the shared cache database is configured.
 The shared tenant workspace and worker usage behavior are described below.
 
 Konflux credentials are separate from the viewer's ART OAuth token. Set
@@ -246,6 +247,46 @@ Escape, dialog focus, and narrow/dark layouts.
 
 ## Build Health
 
+Build outcomes defaults to the last 24 hours in both the UI and API. Explicit
+7-day and 30-day shared links retain their selected period.
+
+When `HEALTH_CACHE_DATABASE_URL` is configured, Firestore outcomes and Konflux
+PipelineRun reads reuse the existing PostgreSQL database for an on-demand cache
+with a 60-second lifetime. The UI initializes its own `build_health_queries`
+result table and a bounded `build_health_query_leases` table; no collector or
+GitOps configuration changes are required.
+
+Each request verifies current viewer access before using cached data. Firestore
+keys include the exact authorized groups and every query filter, including
+pagination and explicit time bounds. Konflux PipelineRun keys use the cluster,
+tenant namespace, and build selector. Detailed and aggregate views reuse the
+same per-tenant reads; authorization and aggregate-only redaction are applied
+on every request. Worker allocations and public capacity are cached separately
+for the same lifetime. Tokens and kubeconfig contents are never persisted.
+
+Short database transactions claim per-query leases to coalesce misses across
+replicas. Source requests run without holding a database connection or write
+slot, preserving the existing Konflux collection concurrency. At most two
+cache-write transactions per replica leave one pool connection available for
+cached reads and readiness. Worker-source timeouts start when the API read
+starts; the overall snapshot request deadline still applies. Ownership is checked
+again before publication, and abandoned leases expire after 100 seconds.
+
+The first request after expiry waits for fresh source data. There are no scheduled
+source reads while idle, and Refresh reuses an unexpired result. Failed loads are
+not cached, and database failures return a retryable error without fanning out
+uncached source queries. The cache retains at most 128 results, 128 in-flight
+leases, and 64 MiB of serialized payloads, with a 16 MiB per-result limit and the
+existing 512 MiB database write budget. Expired entries are removed on the next
+cache fill. Without the shared database, local development keeps the uncached
+loader.
+
+Cache acceptance: open both source tabs through two UI replicas and verify that
+matching requests reuse source data until expiry, then refresh on demand. Check
+that pending ages advance without changing the source timestamp, revoked tenant
+access hides cached builds, shared load omits run identities, and failed reads
+remain unavailable rather than appearing as zero builds.
+
 The Build Health tab reads the tenant-authorized Firestore `builds`, `bundles`, and
 `fbcs` collections through `/api/build-health`. It includes every matching build
 attempt started in the selected 24-hour, 7-day, or 30-day window, with filters for
@@ -297,8 +338,10 @@ available within Build outcomes. Sidebar counts appear on Live builds and count
 active PipelineRuns; the historical sidebar identifies the Firestore tenant scope
 without issuing additional per-tenant history queries.
 
-Live builds read all configured, viewer-authorized tenants directly from Konflux
-every 30 seconds automatically, without refresh controls. Overlapping requests
+Live builds poll every 30 seconds automatically, without refresh controls.
+With the shared database configured, Konflux PipelineRun and worker reads are
+reused across replicas for 60 seconds and refresh only on demand. Viewer access
+is checked for each tenant before reading cached PipelineRuns. Overlapping requests
 are skipped, hidden pages pause reads, and returning to the tab reads immediately.
 Incomplete reads remain marked unavailable and
 are excluded from totals. Priority uses the Kueue priority-class label (P1 highest).
@@ -358,8 +401,9 @@ stays unknown while build counts remain available. The tenant summary does not
 display individual architecture or worker-pool tiles. Other teams are
 excluded from usage and may occupy unfilled capacity. These values describe ART
 worker allocations against shared configured limits, not idle VMs, tenant quotas,
-or measured CPU utilization. Reads run on the same fixed 30-second refresh with
-no application cache.
+or measured CPU utilization. The page polls every 30 seconds and reuses the
+60-second shared source cache. Snapshot timestamps retain their source
+observation time, while pending ages are recalculated for each response.
 
 Set **Time display** under the account menu's **Preferences** dialog. Saving
 applies Local/UTC across pages and preserves relative ages; Cancel discards the

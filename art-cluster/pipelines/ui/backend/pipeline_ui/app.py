@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
 from . import build_health, build_history, konflux_activity, loki
+from .build_query_cache import BuildQueryCache
 from .cluster import Gateway, UpstreamError
 from .components import component_details
 from .documentation import pipeline_documentation
@@ -93,11 +94,13 @@ async def collect_health(namespaces):
 
 @asynccontextmanager
 async def lifespan(application):
-    cache = release_cache = None
+    cache = release_cache = query_cache = None
     dsn = os.getenv("HEALTH_CACHE_DATABASE_URL", "")
     try:
         if dsn:
             cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+            query_cache = BuildQueryCache(cache.pool)
+            await query_cache.initialize()
             if os.getenv("RELEASE_HEALTH_CACHE_ENABLED") == "true":
                 release_cache = await SharedReleaseCache.connect((*NAMESPACES, GITLAB_KEY), dsn)
         elif os.getenv("HEALTH_CACHE_TOKEN_FILE", ""):
@@ -105,6 +108,7 @@ async def lifespan(application):
             cache.start()
         application.state.health_cache = cache
         application.state.release_cache = release_cache
+        application.state.build_query_cache = query_cache
         yield
     finally:
         if release_cache:
@@ -113,6 +117,7 @@ async def lifespan(application):
             await cache.close()
         application.state.health_cache = None
         application.state.release_cache = None
+        application.state.build_query_cache = None
 
 
 app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -1020,6 +1025,9 @@ async def build_health_statistics(
 ):
     response.headers["Cache-Control"] = "no-store"
     groups = await history_groups(request, filters.namespace)
+    cache = getattr(request.app.state, "build_query_cache", None)
+    if cache is not None:
+        return await cache.statistics(filters, groups)
     return await build_health.statistics(filters, groups)
 
 
@@ -1051,6 +1059,9 @@ async def konflux_activity_snapshot(
         async with asyncio.timeout_at(deadline):
             async with request_gateway(request) as gateway:
                 options = {"deadline": deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE}
+                cache = getattr(request.app.state, "build_query_cache", None)
+                if cache is not None:
+                    options["cache"] = cache
                 if worker_usage:
                     if not worker_scope:
                         try:
@@ -1086,12 +1097,11 @@ async def konflux_shared_load(request: Request, response: Response, access_names
         async with asyncio.timeout_at(deadline):
             async with request_gateway(request) as gateway:
                 try:
-                    return await konflux_activity.shared_load(
-                        gateway,
-                        access_namespace,
-                        NAMESPACES,
-                        deadline=deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE,
-                    )
+                    options = {"deadline": deadline - konflux_activity.SNAPSHOT_CLEANUP_RESERVE}
+                    cache = getattr(request.app.state, "build_query_cache", None)
+                    if cache is not None:
+                        options["cache"] = cache
+                    return await konflux_activity.shared_load(gateway, access_namespace, NAMESPACES, **options)
                 except UpstreamError as error:
                     if error.status == 401 and request.cookies.get(IMPERSONATION_COOKIE):
                         raise UpstreamError(503, "Tenant group impersonation is temporarily unavailable") from None
