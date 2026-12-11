@@ -5248,9 +5248,9 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
                 self.source,
                 f'{destination}:sha256-' + 'a' * 64,
                 '--from-registry-config',
-                str(self.auth_file),
+                '/tmp/docker-config',
                 '--to-registry-config',
-                str(self.auth_file),
+                '/tmp/docker-config',
             ],
         )
         self.assertEqual(
@@ -5265,13 +5265,100 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertEqual(self.copy.await_args_list[1].kwargs['env']['DOCKER_CONFIG'], '/tmp/docker-config')
-        self.auth.assert_called_once_with(
-            source_files=[str(self.auth_file)],
-            registries=[destination],
-            collapse_to_host=True,
-            output_dir=True,
+        self.assertEqual(
+            self.auth.call_args_list,
+            [
+                call(
+                    source_files=[str(self.auth_file)], registries=[self.source.split('@', 1)[0]], collapse_to_host=True
+                ),
+                call(source_files=[str(self.auth_file)], registries=[destination], collapse_to_host=True),
+                call(
+                    source_files=[str(self.auth_file)],
+                    registries=[destination],
+                    collapse_to_host=True,
+                    output_dir=True,
+                ),
+            ],
         )
         self.sync.assert_awaited_once_with(self.source, destination, tags=['fbc-1-1', 'consumer'])
+
+    async def test_oras_resolves_separate_source_and_destination_credentials(self):
+        source_repo = self.source.split('@', 1)[0]
+        destination = self.builder.image_repo
+        cases = [
+            {
+                'quay.io': {'auth': 'generic-credential'},
+                'quay.io/test': {'auth': 'parent-credential'},
+                source_repo: {'auth': 'source-credential'},
+            },
+            {
+                'quay.io/test': {'auth': 'source-credential'},
+                source_repo: {'auth': ''},
+                source_repo + '-other': {'auth': 'sibling-credential'},
+            },
+            {f'https://{source_repo.replace("quay.io", "QUAY.IO")}/': {'auth': 'source-credential'}},
+            {'quay.io': {'auth': 'source-credential'}},
+        ]
+        for source_auths in cases:
+            with self.subTest(scopes=list(source_auths)):
+                auths = {**source_auths, destination: {'auth': 'destination-credential'}}
+                original = json.dumps({'auths': auths})
+                self.auth_file.write_text(original)
+                self.auth_file.chmod(0o600)
+                paths = []
+
+                async def inspect_oras_config(cmd, **kwargs):
+                    if cmd[0] != 'oras':
+                        return
+                    for flag, expected in [
+                        ('--from-registry-config', 'source-credential'),
+                        ('--to-registry-config', 'destination-credential'),
+                    ]:
+                        path = Path(cmd[cmd.index(flag) + 1])
+                        paths.append(path)
+                        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                        config = json.loads(path.read_text())
+                        self.assertEqual(config['auths'].get('quay.io', {}).get('auth'), expected)
+                        self.assertNotIn('sibling-credential', path.read_text())
+                    self.assertNotEqual(paths[0], paths[1])
+                    self.assertNotIn(self.auth_file, paths)
+
+                self.copy.side_effect = inspect_oras_config
+                with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+                    await self.builder._promote_image(self.source, ['consumer'])
+                self.assertEqual(len(paths), 2)
+                self.assertTrue(all(not path.exists() for path in paths))
+                self.assertEqual(self.auth_file.read_text(), original)
+
+    async def test_oras_failure_cleans_temporary_credentials_without_publishing_tags(self):
+        self.auth_file.write_text(
+            json.dumps(
+                {
+                    'auths': {
+                        self.source.split('@', 1)[0]: {'auth': 'source-credential'},
+                        self.builder.image_repo: {'auth': 'destination-credential'},
+                    }
+                }
+            )
+        )
+        paths = []
+
+        async def fail_oras(cmd, **kwargs):
+            self.assertEqual(cmd[0], 'oras')
+            for flag in ('--from-registry-config', '--to-registry-config'):
+                path = Path(cmd[cmd.index(flag) + 1])
+                self.assertNotEqual(path, self.auth_file)
+                self.assertTrue(path.is_file())
+                paths.append(path)
+            raise RuntimeError('artifact copy failed')
+
+        self.copy.side_effect = fail_oras
+        with patch('doozerlib.backend.konflux_fbc.RegistryConfig', RegistryConfig):
+            with self.assertRaisesRegex(RuntimeError, 'artifact copy failed'):
+                await self.builder._promote_image(self.source, ['consumer'])
+        self.assertEqual(len(paths), 2)
+        self.assertTrue(all(not path.exists() for path in paths))
+        self.sync.assert_not_awaited()
 
     async def test_cosign_auth_resolves_the_longest_matching_scope(self):
         destination = self.builder.image_repo
@@ -5306,7 +5393,9 @@ class TestKonfluxFbcPromotion(unittest.IsolatedAsyncioTestCase):
         ]
         for auths, expected in cases:
             with self.subTest(scopes=list(auths)):
-                self.auth_file.write_text(json.dumps({'auths': auths}))
+                self.auth_file.write_text(
+                    json.dumps({'auths': {self.source.split('@', 1)[0]: {'auth': 'source-credential'}, **auths}})
+                )
                 configs = []
 
                 async def capture_cosign_config(cmd, **kwargs):

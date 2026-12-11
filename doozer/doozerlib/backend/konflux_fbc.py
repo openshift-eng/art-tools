@@ -2391,6 +2391,22 @@ class KonfluxFbcBuilder:
 
         return list(dict.fromkeys(additional_tags))
 
+    @staticmethod
+    def _registry_auth_scope(image_repo: str, auths: Dict[str, Any]) -> str:
+        """Resolve the longest credential scope before creating a host alias."""
+        matching_registry = ''
+        for key, entry in auths.items():
+            registry = key.split('://', 1)[-1].rstrip('/')
+            host, separator, path = registry.partition('/')
+            registry = f'{host.lower()}{separator}{path}'
+            if (
+                entry.get('auth')
+                and (image_repo == registry or image_repo.startswith(f'{registry}/'))
+                and len(registry) > len(matching_registry)
+            ):
+                matching_registry = registry
+        return matching_registry or image_repo
+
     @retry(
         reraise=True, stop=stop_after_attempt(3), wait=wait_fixed(5), retry=retry_if_exception_type(ChildProcessError)
     )
@@ -2408,32 +2424,33 @@ class KonfluxFbcBuilder:
             ]
             auth_file = os.environ.get('QUAY_AUTH_FILE')
             if auth_file:
-                cmd.extend(['--from-registry-config', auth_file, '--to-registry-config', auth_file])
-            await exectools.cmd_assert_async(cmd)
+                with open(auth_file, encoding='utf-8') as stream:
+                    auths = json.load(stream).get('auths', {})
+                source_registry = self._registry_auth_scope(source_repo, auths)
+                destination_registry = self._registry_auth_scope(self.image_repo, auths)
+                # ORAS resolves Docker credentials by hostname. Keep separate
+                # configs so repositories on one host can use different robots.
+                with (
+                    RegistryConfig(
+                        source_files=[auth_file], registries=[source_registry], collapse_to_host=True
+                    ) as source_config,
+                    RegistryConfig(
+                        source_files=[auth_file], registries=[destination_registry], collapse_to_host=True
+                    ) as destination_config,
+                ):
+                    cmd.extend(['--from-registry-config', source_config, '--to-registry-config', destination_config])
+                    await exectools.cmd_assert_async(cmd)
+            else:
+                await exectools.cmd_assert_async(cmd)
 
             # Tekton Chains also publishes legacy cosign signature/attestation tags,
             # which are not OCI referrers. Copy these before exposing consumer tags.
             cmd = ['cosign', 'copy', '--force', '--only=sig,att,sbom', source_pullspec, f"{self.image_repo}@{digest}"]
             env = os.environ.copy()
             if auth_file:
-                # RegistryConfig uses exact keys; resolve Docker's longest matching
-                # repository/namespace/host scope before adding a cosign host alias.
-                with open(auth_file, encoding='utf-8') as stream:
-                    auths = json.load(stream).get('auths', {})
-                matching_registry = ''
-                for key, entry in auths.items():
-                    registry = key.split('://', 1)[-1].rstrip('/')
-                    host, separator, path = registry.partition('/')
-                    registry = f'{host.lower()}{separator}{path}'
-                    if (
-                        entry.get('auth')
-                        and (self.image_repo == registry or self.image_repo.startswith(f'{registry}/'))
-                        and len(registry) > len(matching_registry)
-                    ):
-                        matching_registry = registry
                 with RegistryConfig(
                     source_files=[auth_file],
-                    registries=[matching_registry or self.image_repo],
+                    registries=[destination_registry],
                     collapse_to_host=True,
                     output_dir=True,
                 ) as docker_config:
