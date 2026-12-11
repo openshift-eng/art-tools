@@ -14,13 +14,14 @@ from artcommonlib.util import (
     resolve_konflux_namespace_by_product,
 )
 from artcommonlib.variants import get_build_variant_for_product
+from doozerlib.constants import ART_FBC_GIT_REPO
 
 from pyartcd import constants, jenkins, locks, tekton
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
 from pyartcd.record import parse_record_log
 from pyartcd.runtime import Runtime
-from pyartcd.util import load_group_config, private_fixes_git_repo
+from pyartcd.util import load_group_config, private_fixes_enabled
 
 
 async def _stage_release_related_images(
@@ -91,7 +92,7 @@ def _parse_failed_stage_releases(runtime: Runtime, operator_nvrs: list | None = 
     return failed_nvrs
 
 
-async def _build_stream_bundles(runtime, cmd, requested_nvrs, private_repo, force_release):
+async def _build_stream_bundles(runtime, cmd, requested_nvrs, force_release):
     """Run independent public and private bundle builds and preserve partial results."""
     cmd = [arg for arg in cmd if not arg.startswith('--working-dir=')]
     cmd_index = cmd.index('beta:images:konflux:bundle')
@@ -108,7 +109,7 @@ async def _build_stream_bundles(runtime, cmd, requested_nvrs, private_repo, forc
                 visibility,
             ]
             if visibility == 'private':
-                flow_cmd.extend(['--private-source-repo', private_repo])
+                flow_cmd.extend(['--private-source-repo', ART_FBC_GIT_REPO])
             else:
                 flow_cmd.append('--public-operator-fallback')
             try:
@@ -268,9 +269,9 @@ async def olm_bundle_konflux(
     lock_name = lock.value.format(version=version)
     lock_identifier = jenkins.get_build_path_or_random()
 
-    if private_repo := private_fixes_git_repo(group, assembly, group_config):
+    if private_fixes_enabled(group, assembly, group_config):
         bundles, failures = await locks.run_with_lock(
-            coro=_build_stream_bundles(runtime, cmd, requested_nvrs, private_repo, force_release),
+            coro=_build_stream_bundles(runtime, cmd, requested_nvrs, force_release),
             lock=lock,
             lock_name=lock_name,
             lock_id=lock_identifier,

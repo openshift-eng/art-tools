@@ -19,7 +19,7 @@ from pyartcd.locks import Lock
 from pyartcd.record import parse_record_log
 from pyartcd.runtime import Runtime
 from pyartcd.slack import SlackClient
-from pyartcd.util import load_group_config, private_fixes_git_repo
+from pyartcd.util import load_group_config, private_fixes_enabled
 
 
 class BuildFbcPipeline:
@@ -236,10 +236,9 @@ class BuildFbcPipeline:
             visibilities = {get_konflux_nvr_visibility(bundle) for bundle in bundles}
             if visibilities == {BuildVisibility.PRIVATE}:
                 group = self.group or f"openshift-{self.version}"
-                private_repo = private_fixes_git_repo(group, self.assembly, group_config)
-                if not private_repo:
-                    raise ValueError("Private fixes require a configured private Git repository")
-                doozer_opts.extend(['--private-fixes', '--fbc-repo', private_repo])
+                if not private_fixes_enabled(group, self.assembly, group_config):
+                    raise ValueError("Private fixes require konflux.fbc.private_fixes: true for layered product stream")
+                doozer_opts.append('--private-fixes')
             elif visibilities != {BuildVisibility.PUBLIC}:
                 raise ValueError("An FBC build requires bundles with the same visibility")
             for bundle in bundles:

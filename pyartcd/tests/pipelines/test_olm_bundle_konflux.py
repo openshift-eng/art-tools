@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
+from doozerlib.constants import ART_FBC_GIT_REPO
 from pyartcd.pipelines.olm_bundle_konflux import _stage_release_related_images
 
 
@@ -121,7 +122,7 @@ class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
                     nvrs='operator-1.0-1.p2',
                     force_release=True,
                     group_config_extra={
-                        'konflux': {'private_fixes_git_repo': 'https://github.com/example/private'},
+                        'konflux': {'fbc': {'private_fixes': True}},
                         'OCP_TARGET_VERSIONS': ['4.18'],
                     },
                 )
@@ -214,6 +215,10 @@ class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
             workdir = Path(workdir_arg.split('=', 1)[1])
             workdirs.append(workdir)
             visibility = cmd[cmd.index('--stream-visibility') + 1]
+            if visibility == 'private':
+                self.assertEqual(cmd[cmd.index('--private-source-repo') + 1], ART_FBC_GIT_REPO)
+            else:
+                self.assertNotIn('--private-source-repo', cmd)
             records = f"build_stream_bundle|operator_nvr=op-1-1|bundle_nvr={visibility}-bundle-1-1|planned=true|\n"
             if visibility == 'public':
                 records += "build_stream_bundle|operator_nvr=reused-1-1|bundle_nvr=reused-bundle-1-1|planned=false|\n"
@@ -227,7 +232,7 @@ class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
             locks,
             jenkins,
             group_config_extra={
-                'konflux': {'private_fixes_git_repo': 'https://github.com/example/private'},
+                'konflux': {'fbc': {'private_fixes': True}},
                 'OCP_TARGET_VERSIONS': ['4.18'],
             },
         )

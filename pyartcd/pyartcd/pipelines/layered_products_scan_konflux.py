@@ -33,7 +33,7 @@ from pyartcd.locks import Lock
 from pyartcd.lp_recovery import RecoveryPlanner
 from pyartcd.runtime import Runtime
 from pyartcd.stage_registry import check_bundle_in_stage_registry, resolve_stage_release_plan
-from pyartcd.util import load_group_config, private_fixes_git_repo, resolve_build_version
+from pyartcd.util import load_group_config, private_fixes_enabled, resolve_build_version
 
 
 class LayeredProductsScanPipeline:
@@ -392,7 +392,7 @@ class LayeredProductsScanPipeline:
                 doozer_data_gitref=self.data_gitref,
             )
 
-            self.private_fixes_enabled = bool(private_fixes_git_repo(self.group, self.assembly, group_config))
+            self.private_fixes_enabled = private_fixes_enabled(self.group, self.assembly, group_config)
             get_image_build_ordering(self.group, group_config)
             cfg_version = group_config.get('version')
             if cfg_version:

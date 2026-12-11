@@ -112,8 +112,19 @@ out that ref. For a local checkout, select the revision yourself and unset
 
 ## Private fixes in layered product stream catalogs
 
-Set `konflux.private_fixes_git_repo` in the LP group's `group.yml`
-to the HTTPS URL of a private GitHub repo accessible to the ART GitHub App.
+Enable private fixes in the LP group's `group.yml`:
+
+```yaml
+konflux:
+  fbc:
+    private_fixes: true
+```
+
+The flag defaults to `false` and applies only to layered product `stream`
+assemblies. Generated private bundle and FBC source uses
+`https://github.com/openshift-priv/art-fbc.git`, on separate `-private-fixes`
+branches accessible to the ART GitHub App. The previous
+`konflux.private_fixes_git_repo` setting no longer enables the flow.
 Also configure `OCP_TARGET_VERSIONS` in the same file; layered-product FBC
 builds require an explicit OpenShift target version.
 The bundle and FBC jobs verify that the repo is private before writing build
@@ -127,7 +138,7 @@ private fix, a separate `p3` bundle is built. All bundles stay in
 are published to `quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc-priv`. For example,
 an operand-only fix uses the same `p2` operator in both bundles and selects
 the latest eligible public or private operand for each. FBC NVRs keep the
-same format.
+same format and tags; only the destination repository changes for private FBCs.
 
 Before enabling the flow, grant the Konflux build identities push access to
 the private repository and the bundle and FBC jobs pull access to their

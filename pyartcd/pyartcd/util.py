@@ -164,14 +164,15 @@ async def validate_build_data_branch(data_path: str, branch: str) -> None:
         )
 
 
-def private_fixes_git_repo(group: str, assembly: str, group_config: dict) -> str | None:
-    """Return the configured private source for layered product stream builds."""
+def private_fixes_enabled(group: str, assembly: str, group_config: dict) -> bool:
+    """Whether private bundle/FBC builds are enabled for this layered product stream."""
     if assembly != "stream" or group.startswith(("openshift-", "okd-")):
-        return None
-    repo = (group_config.get("konflux") or {}).get("private_fixes_git_repo")
-    if repo is not None and (not isinstance(repo, str) or not repo.strip()):
-        raise ValueError("konflux.private_fixes_git_repo must be a private GitHub repository URL")
-    return repo
+        return False
+    fbc_config = (group_config.get("konflux") or {}).get("fbc") or {}
+    enabled = fbc_config.get("private_fixes", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("konflux.fbc.private_fixes must be a boolean")
+    return enabled
 
 
 async def load_group_config(
