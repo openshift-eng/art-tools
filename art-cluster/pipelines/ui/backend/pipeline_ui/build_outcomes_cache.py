@@ -1,5 +1,6 @@
 """Demand-driven Firestore query results shared through the existing cache database."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -39,6 +40,8 @@ def query_key(filters, groups):
 class BuildOutcomesCache:
     def __init__(self, pool):
         self.pool = pool
+        # The shared pool has three connections. Reserve one for hits/readiness.
+        self.misses = asyncio.Semaphore(2)
 
     async def initialize(self):
         async with self.pool.acquire() as connection:
@@ -55,7 +58,7 @@ class BuildOutcomesCache:
             payload = await self.pool.fetchval(FRESH_QUERY, key)
             if payload is not None:
                 return json.loads(payload)
-            async with self.pool.acquire() as connection:
+            async with self.misses, self.pool.acquire() as connection:
                 async with connection.transaction():
                     # Transaction locks are released on errors, cancellation and
                     # disconnects. Replicas waiting here reuse the first result.

@@ -256,7 +256,9 @@ configuration changes are required. Matching queries share results across users
 and UI replicas only after each request verifies the viewer's current tenant
 groups. The key includes those exact groups and every query filter, including
 pagination and explicit time bounds. A database transaction lock coalesces
-concurrent misses. The first request after expiry waits for fresh Firestore data;
+concurrent misses. At most two miss transactions per UI replica leave one shared
+pool connection available for cached reads and readiness checks. The first
+request after expiry waits for fresh Firestore data;
 there are no scheduled Firestore reads while idle, and Refresh reuses an unexpired
 result. Failed loads are not cached, and database failures return a retryable
 error rather than causing every replica to query Firestore independently.

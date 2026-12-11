@@ -153,6 +153,35 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
             await self.expire()
         self.assertEqual(self.load.await_count, 2)
 
+    async def test_slow_misses_leave_capacity_for_hits_and_shared_health_readiness(self):
+        await self.store.initialize()
+        cached = await self.cache.statistics(self.filters, GROUPS)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        count = 0
+
+        async def load(*_):
+            nonlocal count
+            count += 1
+            if count == 2:
+                started.set()
+            await release.wait()
+            return self.data
+
+        self.load.side_effect = load
+        tasks = [
+            asyncio.create_task(self.cache.statistics(health.HealthQuery(name=f"operator-{index}"), GROUPS))
+            for index in range(6)
+        ]
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            self.assertEqual(count, 2)
+            self.assertEqual(await asyncio.wait_for(self.cache.statistics(self.filters, GROUPS), timeout=1), cached)
+            self.assertTrue(await asyncio.wait_for(self.store.is_ready(), timeout=1))
+        finally:
+            release.set()
+            await asyncio.gather(*tasks)
+
     async def test_scope_filters_and_pagination_do_not_reuse_another_result(self):
         for filters, groups in [
             (self.filters, GROUPS),
