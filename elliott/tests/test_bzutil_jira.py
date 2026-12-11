@@ -95,6 +95,20 @@ class TestJIRABugTrackerCommentOnAdvisoryAttach(unittest.TestCase):
         commented = jira.comment_on_advisory_attach(["OCPBUGS-1"], 12345, noop=True)
         self.assertEqual(commented, [])
 
+    def test_continues_after_comment_failure(self):
+        flexmock(JIRABugTracker).should_receive("login").and_return(flexmock())
+
+        jira = JIRABugTracker({})
+        flexmock(jira).should_receive("get_bug").and_return(flexmock(is_attached=False))
+        comment = "This bug was attached to advisory https://errata.devel.redhat.com/advisory/12345"
+        flexmock(jira).should_receive("add_comment").with_args("OCPBUGS-1", comment, private=True).and_raise(
+            Exception("boom")
+        )
+        flexmock(jira).should_receive("add_comment").with_args("OCPBUGS-2", comment, private=True).once()
+
+        commented = jira.comment_on_advisory_attach(["OCPBUGS-1", "OCPBUGS-2"], 12345)
+        self.assertEqual(commented, ["OCPBUGS-2"])
+
 
 class TestJIRABugTrackerMarkAttached(unittest.TestCase):
     def test_mark_attached_adds_label(self):

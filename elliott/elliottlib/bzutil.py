@@ -632,24 +632,6 @@ class BugTracker:
     def add_comment(self, bugid, comment: str, private: bool, noop=False):
         raise NotImplementedError
 
-    def comment_on_advisory_attach(self, bugids: List, advisory_id: int, noop=False) -> List:
-        """Comment on bugs not already marked as attached.
-        :return: the bug ids that were actually commented on (i.e. not skipped)
-        """
-        url = f"{constants.errata_url}/advisory/{advisory_id}"
-        comment = f"This bug was attached to advisory {url}"
-        commented = []
-        for bugid in bugids:
-            if self.get_bug(bugid).is_attached:
-                logger.info(f"{bugid} already marked as attached, skipping comment")
-                continue
-            if noop:
-                logger.info(f"Would have commented on {bugid} about advisory {advisory_id}")
-                continue
-            self.add_comment(bugid, comment, private=True)
-            commented.append(bugid)
-        return commented
-
     def create_bug(self, bug_title, bug_description, target_status, keywords: List, noop=False):
         raise NotImplementedError
 
@@ -1050,6 +1032,29 @@ class JIRABugTracker(BugTracker):
         issue = self._client.issue(bugid)
         issue.add_field_value('labels', ADVISORY_ATTACHED_LABEL)
 
+    def comment_on_advisory_attach(self, bugids: List, advisory_id: int, noop=False) -> List:
+        """Comment on bugs not already marked as attached.
+        Failures are logged and skipped rather than raised, since this is best-effort
+        bookkeeping and shouldn't fail an otherwise-successful advisory attach.
+        :return: the bug ids that were actually commented on (i.e. not skipped or failed)
+        """
+        url = f"{constants.errata_url}/advisory/{advisory_id}"
+        comment = f"This bug was attached to advisory {url}"
+        commented = []
+        for bugid in bugids:
+            try:
+                if self.get_bug(bugid).is_attached:
+                    logger.info(f"{bugid} already marked as attached, skipping comment")
+                    continue
+                if noop:
+                    logger.info(f"Would have commented on {bugid} about advisory {advisory_id}")
+                    continue
+                self.add_comment(bugid, comment, private=True)
+                commented.append(bugid)
+            except Exception as e:
+                logger.warning(f"Failed to comment on {bugid} about advisory {advisory_id}: {e}")
+        return commented
+
     def _query(
         self,
         bugids: Optional[List] = None,
@@ -1443,9 +1448,7 @@ class BugzillaBugTracker(BugTracker):
     def attach_bugs(self, bugids: List, advisory_id: int = 0, advisory_obj: Erratum = None, noop=False, verbose=False):
         if not advisory_obj:
             advisory_obj = Erratum(errata_id=advisory_id)
-        result = errata.add_bugzilla_bugs_with_retry(advisory_obj, bugids, noop=noop)
-        self.comment_on_advisory_attach(bugids, advisory_obj.errata_id, noop=noop)
-        return result
+        return errata.add_bugzilla_bugs_with_retry(advisory_obj, bugids, noop=noop)
 
     def create_bug(self, title, description, target_status, keywords: List, noop=False) -> BugzillaBug:
         create_info = self._client.build_createbug(
