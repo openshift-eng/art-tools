@@ -5,7 +5,7 @@ export const series = [
 ];
 export const outcomeFilters = [series[0], ['failure', 'Failed (all errors)'], ...series.slice(1)];
 export const buildTypes = [['image', 'Image'], ['bundle', 'Bundle'], ['fbc', 'FBC']];
-export const defaults = { days: '7', group: '', assembly: '', name: '', build_type: [], outcome: '', bucket: 'auto' };
+export const defaults = { days: '1', group: '', assembly: '', name: '', build_type: [], outcome: '', bucket: 'auto' };
 export function readFilters(search = '') {
   const params = new URLSearchParams(search);
   return { ...Object.fromEntries(Object.entries(defaults).map(([key, value]) => [key, params.get(key) ?? value])),

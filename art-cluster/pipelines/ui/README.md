@@ -246,6 +246,25 @@ Escape, dialog focus, and narrow/dark layouts.
 
 ## Build Health
 
+Build outcomes defaults to the last 24 hours in both the UI and API. Explicit
+7-day and 30-day shared links retain their selected period.
+
+When `HEALTH_CACHE_DATABASE_URL` is configured, Build Health reuses the existing
+shared PostgreSQL database for an on-demand query cache with a 60-second lifetime.
+The UI initializes its own `build_outcome_queries` table; no collector or GitOps
+configuration changes are required. Matching queries share results across users
+and UI replicas only after each request verifies the viewer's current tenant
+groups. The key includes those exact groups and every query filter, including
+pagination and explicit time bounds. A database transaction lock coalesces
+concurrent misses. The first request after expiry waits for fresh Firestore data;
+there are no scheduled Firestore reads while idle, and Refresh reuses an unexpired
+result. Failed loads are not cached, and database failures return a retryable
+error rather than causing every replica to query Firestore independently.
+The cache retains at most 128 queries and 64 MiB of serialized payloads, with a
+16 MiB per-query limit and the existing 512 MiB database write budget. Expired
+entries are removed on the next cache fill. Without the shared database, local
+development keeps the original uncached loader.
+
 The Build Health tab reads the tenant-authorized Firestore `builds`, `bundles`, and
 `fbcs` collections through `/api/build-health`. It includes every matching build
 attempt started in the selected 24-hour, 7-day, or 30-day window, with filters for

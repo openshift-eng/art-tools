@@ -14,7 +14,7 @@ from . import build_history
 class HealthQuery(BaseModel):
     namespace: str = Field(default="", max_length=128)
     group: str = Field(default="", max_length=128)
-    days: int = Field(default=7, ge=1, le=30)
+    days: int = Field(default=1, ge=1, le=30)
     assembly: str = Field(default="", max_length=128)
     build_type: list[Literal["image", "bundle", "fbc"]] = Field(default_factory=list)
     name: str = Field(default="", max_length=256)
