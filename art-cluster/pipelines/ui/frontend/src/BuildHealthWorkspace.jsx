@@ -63,7 +63,7 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
         <div className="bhw-body" id="bhw-content" role="tabpanel" aria-labelledby={`bhw-${tab}-tab`}>
           <div className="bhw-source"><span className="bhw-source-label"><SourceIcon live={live} />Source: <b>{live ? 'Konflux cluster API' : 'Firestore'}</b></span><span>{live ? 'kflux-ocp-p01 · current PipelineRun state' : 'Tenant-authorized image, bundle, and FBC build records'}</span></div>
           {live ? <div className="konflux-activity">
-            <div className="ka-toolbar"><span>Refreshes every 30s</span><span className="ka-updated" role="status">{data ? <>Last snapshot · <TimeDisplay value={data.fetchedAt} /></> : loading ? 'Reading Konflux…' : 'No snapshot available'}</span></div>
+            <div className="ka-toolbar"><span>Refreshes every 30s · cached up to 60s</span><span className="ka-updated" role="status">{data ? <>Last snapshot · <TimeDisplay value={data.fetchedAt} /></> : loading ? 'Reading Konflux…' : 'No snapshot available'}</span></div>
             {error && <div className="ka-error" role="alert">{error}{data && ' · Showing the previous snapshot.'} Retrying automatically.</div>}
             {summaryData && !summaryData.coverage.complete && <div className="ka-warning" role="status">Incomplete coverage · {summaryData.coverage.available} / {summaryData.coverage.configured} tenants readable. Totals include readable tenants only; unavailable tenants are not counted as zero.</div>}
             <div className="bhw-queue-scope">{namespace ? `${title} builds` : 'Your accessible tenant builds'}</div>

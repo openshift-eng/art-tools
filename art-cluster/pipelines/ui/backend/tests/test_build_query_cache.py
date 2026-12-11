@@ -1,14 +1,17 @@
 import asyncio
+import json
 import os
 import unittest
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 from fastapi.encoders import jsonable_encoder
 from pipeline_ui import app as api
 from pipeline_ui import build_health as health
-from pipeline_ui import build_outcomes_cache as outcomes
+from pipeline_ui import build_query_cache as outcomes
+from pipeline_ui import konflux_activity as activity
 from pipeline_ui.cluster import UpstreamError
 from pipeline_ui.health_shared import SharedHealthCache
 
@@ -46,6 +49,54 @@ class QueryKeyTests(unittest.TestCase):
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_capacity_cache_errors_preserve_available_pipeline_counts(self):
+        async def get(source, _parameters, _load):
+            if source == "konflux-capacity":
+                raise UpstreamError(503, "Capacity cache unavailable")
+            if source == "konflux-workers":
+                return {"available": True, "byPlatform": []}
+            return {
+                "counts": {"Running": 2, "Pending": 0, "Cancelling": 0},
+                "active": 2,
+                "oldestPendingSeconds": None,
+                "builds": [],
+            }
+
+        result = await activity.shared_load(
+            MagicMock(kube_json=AsyncMock(return_value={"items": []})),
+            "art-acm-tenant",
+            ["art-acm-tenant"],
+            cache=MagicMock(get=AsyncMock(side_effect=get)),
+        )
+        self.assertEqual(result["summary"]["active"], 2)
+        self.assertTrue(result["coverage"]["complete"])
+        self.assertFalse(result["capacity"]["available"])
+
+    async def test_both_konflux_routes_use_the_shared_query_cache(self):
+        cache = object()
+        gateway = MagicMock()
+
+        @asynccontextmanager
+        async def connection(_request):
+            yield gateway
+
+        with (
+            patch.object(api.app.state, "build_query_cache", cache, create=True),
+            patch.object(api, "NAMESPACES", ("art-acm-tenant",)),
+            patch.object(api, "request_gateway", connection),
+            patch.object(activity, "snapshot", new_callable=AsyncMock, return_value={}) as detailed,
+            patch.object(activity, "shared_load", new_callable=AsyncMock, return_value={}) as shared,
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api.app), base_url="https://ui.test"
+            ) as client:
+                self.assertEqual((await client.get('/api/konflux-activity?namespace=art-acm-tenant')).status_code, 200)
+                self.assertEqual(
+                    (await client.get('/api/konflux-load?access_namespace=art-acm-tenant')).status_code, 200
+                )
+            detailed.assert_awaited_once_with(gateway, ("art-acm-tenant",), deadline=ANY, cache=cache)
+            shared.assert_awaited_once_with(gateway, "art-acm-tenant", ("art-acm-tenant",), deadline=ANY, cache=cache)
+
     async def test_cache_hits_still_verify_access_and_revocation_prevents_reads(self):
         cache = AsyncMock()
         cache.statistics.return_value = {"summary": {"total": 2}}
@@ -55,7 +106,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
             headers={"x-forwarded-access-token": "viewer"},
         ) as client:
             with (
-                patch.object(api.app.state, "build_outcomes_cache", cache, create=True),
+                patch.object(api.app.state, "build_query_cache", cache, create=True),
                 patch.object(api, "history_groups", new_callable=AsyncMock) as groups,
                 patch.object(health, "statistics", new_callable=AsyncMock) as direct,
             ):
@@ -77,17 +128,17 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch.dict(os.environ, {"HEALTH_CACHE_DATABASE_URL": "test", "RELEASE_HEALTH_CACHE_ENABLED": "false"}),
             patch.object(api.SharedHealthCache, "connect", new_callable=AsyncMock, return_value=store),
-            patch.object(api, "BuildOutcomesCache", return_value=cache) as factory,
+            patch.object(api, "BuildQueryCache", return_value=cache) as factory,
         ):
             async with api.lifespan(api.app):
                 factory.assert_called_once_with(store.pool)
                 cache.initialize.assert_awaited_once()
-                self.assertIs(api.app.state.build_outcomes_cache, cache)
+                self.assertIs(api.app.state.build_query_cache, cache)
             store.close.assert_awaited_once()
-            self.assertIsNone(api.app.state.build_outcomes_cache)
+            self.assertIsNone(api.app.state.build_query_cache)
 
     async def test_cache_failure_does_not_fan_out_direct_firestore_reads(self):
-        cache = outcomes.BuildOutcomesCache(AsyncMock())
+        cache = outcomes.BuildQueryCache(AsyncMock())
         cache.pool.fetchval.side_effect = OSError("Database unavailable")
         with patch.object(health, "statistics", new_callable=AsyncMock) as load:
             with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError) as raised:
@@ -101,9 +152,9 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.store = await SharedHealthCache.connect((), os.environ["HEALTH_TEST_DATABASE_URL"])
         self.reader = await SharedHealthCache.connect((), os.environ["HEALTH_TEST_DATABASE_URL"])
-        self.cache = outcomes.BuildOutcomesCache(self.store.pool)
-        self.other = outcomes.BuildOutcomesCache(self.reader.pool)
-        await self.store.pool.execute("DROP TABLE IF EXISTS build_outcome_queries")
+        self.cache = outcomes.BuildQueryCache(self.store.pool)
+        self.other = outcomes.BuildQueryCache(self.reader.pool)
+        await self.store.pool.execute("DROP TABLE IF EXISTS build_health_queries")
         await self.cache.initialize()
         self.filters = health.HealthQuery()
         now = datetime.now(timezone.utc)
@@ -118,7 +169,7 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
 
     async def expire(self):
         await self.store.pool.execute(
-            "UPDATE build_outcome_queries SET expires_at=clock_timestamp()-interval '1 second'"
+            "UPDATE build_health_queries SET expires_at=clock_timestamp()-interval '1 second'"
         )
 
     async def test_replicas_reuse_serialized_results_until_expiry_then_refresh_on_demand(self):
@@ -129,7 +180,7 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.other.statistics(self.filters, GROUPS), first)
         self.assertEqual(self.load.await_count, 1)
         lifetime = await self.store.pool.fetchval(
-            "SELECT extract(epoch FROM expires_at-observed_at) FROM build_outcome_queries"
+            "SELECT extract(epoch FROM expires_at-observed_at) FROM build_health_queries"
         )
         self.assertAlmostEqual(float(lifetime), 60, places=2)
         await self.expire()
@@ -242,20 +293,20 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(outcomes, "MAX_ENTRIES", 2):
             for page in range(3):
                 await self.cache.statistics(health.HealthQuery(page=page), GROUPS)
-            self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_outcome_queries"), 2)
+            self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_queries"), 2)
         one_payload = len(outcomes.serialize(jsonable_encoder(self.data)))
         with patch.object(outcomes, "MAX_CACHE_BYTES", one_payload):
             await self.cache.statistics(health.HealthQuery(page=3), GROUPS)
-            self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_outcome_queries"), 1)
+            self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_queries"), 1)
         await self.expire()
         await self.cache.statistics(health.HealthQuery(page=4), GROUPS)
-        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_outcome_queries"), 1)
+        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_queries"), 1)
 
     async def test_database_write_budget_rejects_publication(self):
         with patch.object(outcomes, "MAX_DATABASE_BYTES", 1):
             with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError):
                 await self.cache.statistics(self.filters, GROUPS)
-        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_outcome_queries"), 0)
+        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_queries"), 0)
         self.load.assert_not_awaited()
 
     async def test_database_growth_during_source_load_prevents_publication(self):
@@ -269,10 +320,150 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
             with self.assertLogs(outcomes.logger, level="ERROR"), self.assertRaises(UpstreamError):
                 await self.cache.statistics(self.filters, GROUPS)
         self.load.assert_awaited_once()
-        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_outcome_queries"), 0)
+        self.assertEqual(await self.store.pool.fetchval("SELECT count(*) FROM build_health_queries"), 0)
 
     async def test_database_write_budget_does_not_block_existing_cached_results(self):
         first = await self.cache.statistics(self.filters, GROUPS)
         with patch.object(outcomes, "MAX_DATABASE_BYTES", 1):
             self.assertEqual(await self.other.statistics(self.filters, GROUPS), first)
         self.load.assert_awaited_once()
+
+    async def test_contended_slow_keys_leave_miss_slots_available_for_other_keys(self):
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def slow():
+            started.set()
+            await release.wait()
+            return {"value": 1}
+
+        source = AsyncMock(side_effect=slow)
+        first = asyncio.create_task(self.cache.get("konflux", {"namespace": "one"}, source))
+        waiting = []
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            waiting = [asyncio.create_task(self.other.get("konflux", {"namespace": "one"}, source)) for _ in range(2)]
+            await asyncio.sleep(0.1)
+            result = await asyncio.wait_for(
+                self.other.get("konflux", {"namespace": "two"}, AsyncMock(return_value={"value": 2})), timeout=1
+            )
+            self.assertEqual(result, {"value": 2})
+            source.assert_awaited_once()
+        finally:
+            release.set()
+            await asyncio.gather(first, *waiting)
+        source.assert_awaited_once()
+
+    async def test_unavailable_source_results_are_not_cached(self):
+        load = AsyncMock(return_value={"available": False, "error": "Unavailable"})
+        await self.cache.get("konflux-workers", {"namespace": "tenant"}, load)
+        load.return_value = {"available": True, "assigned": 2}
+        self.assertEqual(await self.other.get("konflux-workers", {"namespace": "tenant"}, load), load.return_value)
+        self.assertEqual(load.await_count, 2)
+
+    async def test_konflux_views_share_sources_and_recheck_access_without_leaking_details(self):
+        now = datetime.now(timezone.utc)
+        created = (now - timedelta(minutes=5)).isoformat()
+        builds = {
+            "counts": {"Running": 0, "Pending": 1, "Cancelling": 0},
+            "active": 1,
+            "oldestPendingSeconds": 300,
+            "oldestPendingCreated": created,
+            "builds": [
+                {
+                    "uid": "private-uid",
+                    "name": "private-build",
+                    "component": "private-component",
+                    "status": "Pending",
+                    "created": created,
+                    "started": None,
+                    "ageSeconds": 300,
+                }
+            ],
+            "detailsTruncated": False,
+        }
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
+
+        @asynccontextmanager
+        async def connection(_namespace):
+            yield MagicMock()
+
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(activity, "read_tenant", new_callable=AsyncMock, return_value=builds) as read,
+            patch.object(
+                activity.konflux_workers,
+                "read_tenant",
+                new_callable=AsyncMock,
+                return_value={"available": True, "byPlatform": []},
+            ) as workers,
+            patch.object(
+                activity.konflux_capacity,
+                "read_capacity",
+                new_callable=AsyncMock,
+                return_value={"available": True, "minimum": 104, "byArchitecture": []},
+            ) as capacity,
+        ):
+            names = ["art-acm-tenant", "art-openshift-tenant"]
+            first = await activity.snapshot(gateway, ["art-acm-tenant"], cache=self.cache)
+            shared = await activity.shared_load(gateway, "art-acm-tenant", names, cache=self.other)
+            repeated = await activity.shared_load(gateway, "art-acm-tenant", names, cache=self.cache)
+            self.assertEqual(read.await_count, 2)
+            self.assertEqual(workers.await_count, 2)
+            capacity.assert_awaited_once()
+            self.assertEqual(gateway.kube_json.await_count, 3)
+            self.assertEqual(first["fetchedAt"], shared["fetchedAt"])
+            self.assertEqual(shared["summary"]["active"], 2)
+            self.assertEqual(repeated["summary"]["counts"], shared["summary"]["counts"])
+            for private in ("private-uid", "private-build", "private-component", *names, "ocp-art-tenant"):
+                self.assertNotIn(private, json.dumps(shared))
+
+            class Later(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return datetime.now(tz) + timedelta(seconds=6)
+
+            with patch.object(activity, "datetime", Later):
+                aged = await activity.snapshot(gateway, ["art-acm-tenant"], cache=self.other)
+            self.assertEqual(aged["fetchedAt"], first["fetchedAt"])
+            self.assertGreaterEqual(
+                aged["tenants"][0]["builds"][0]["ageSeconds"], first["tenants"][0]["builds"][0]["ageSeconds"] + 5
+            )
+            self.assertEqual(read.await_count, 2)
+
+            async def access(_method, path, **_kwargs):
+                if "art-openshift-tenant" in path:
+                    raise UpstreamError(403, "Denied")
+                return {"items": []}
+
+            gateway.kube_json.side_effect = access
+            detailed = await activity.snapshot(gateway, names, cache=self.other)
+            denied = next(row for row in detailed["tenants"] if row["artNamespace"] == "art-openshift-tenant")
+            self.assertFalse(denied["available"])
+            self.assertNotIn("builds", denied)
+            with self.assertRaises(UpstreamError):
+                await activity.shared_load(gateway, "art-openshift-tenant", names, cache=self.other)
+            self.assertEqual(read.await_count, 2)
+            await self.expire()
+            await activity.shared_load(gateway, "art-acm-tenant", names, cache=self.other)
+            self.assertEqual(read.await_count, 4)
+            self.assertEqual(workers.await_count, 4)
+            self.assertEqual(capacity.await_count, 2)
+
+    async def test_konflux_failed_reads_are_not_published_as_empty_success(self):
+        gateway = MagicMock(kube_json=AsyncMock(return_value={"items": []}))
+        with patch.object(activity, "read_tenant", new_callable=AsyncMock) as read:
+            read.side_effect = UpstreamError(503, "Konflux unavailable")
+            failed = await activity.snapshot(gateway, ["art-acm-tenant"], cache=self.cache)
+            self.assertFalse(failed["coverage"]["complete"])
+            self.assertIsNone(failed["summary"]["active"])
+            read.side_effect = None
+            read.return_value = {
+                "counts": {"Running": 0, "Pending": 0, "Cancelling": 0},
+                "active": 0,
+                "oldestPendingSeconds": None,
+                "builds": [],
+            }
+            result = await activity.snapshot(gateway, ["art-acm-tenant"], cache=self.other)
+            self.assertTrue(result["coverage"]["complete"])
+            self.assertEqual(result["summary"]["active"], 0)
+            self.assertEqual(read.await_count, 2)

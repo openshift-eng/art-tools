@@ -1,4 +1,4 @@
-"""Fresh, tenant-authorized reads of build PipelineRuns on Konflux."""
+"""Tenant-authorized snapshots of build PipelineRuns on Konflux."""
 
 import asyncio
 import base64
@@ -243,17 +243,20 @@ async def gather_owned(*coroutines):
         raise
 
 
-async def snapshot(gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None):
+async def snapshot(
+    gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None, cache=None
+):
     return await _snapshot(
         gateway,
         namespaces,
         include_worker_usage=include_worker_usage,
         worker_namespace=worker_namespace,
         deadline=deadline,
+        cache=cache,
     )
 
 
-async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
+async def shared_load(gateway, access_namespace, namespaces, *, deadline=None, cache=None):
     """Share aggregate ART load after verifying access to one configured ART tenant."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + SNAPSHOT_TIMEOUT if deadline is None else deadline
@@ -277,7 +280,9 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
         raise UpstreamError(503, timeout_message)
     if not isinstance(access, dict) or not isinstance(access.get("items"), list):
         raise UpstreamError(502, "Shared cluster access could not be verified")
-    data = await _snapshot(None, namespaces, include_worker_usage=True, deadline=deadline, shared_summary=True)
+    data = await _snapshot(
+        None, namespaces, include_worker_usage=True, deadline=deadline, shared_summary=True, cache=cache
+    )
     # This is an aggregate disclosure policy: never return tenant rows or run data.
     usage = data["workerUsage"]
     capacity = data["capacity"]
@@ -317,7 +322,14 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None):
 
 
 async def _snapshot(
-    gateway, namespaces, *, include_worker_usage=False, worker_namespace=None, deadline=None, shared_summary=False
+    gateway,
+    namespaces,
+    *,
+    include_worker_usage=False,
+    worker_namespace=None,
+    deadline=None,
+    shared_summary=False,
+    cache=None,
 ):
     now = datetime.now(timezone.utc)
     semaphore = asyncio.Semaphore(4)
@@ -364,7 +376,19 @@ async def _snapshot(
                     return {**row, "available": False, "error": timeout_error}
                 try:
                     async with asyncio.timeout(90):
-                        result = await read_tenant(namespace, now)
+                        if cache is None:
+                            result = await read_tenant(namespace, now)
+                        else:
+
+                            async def load():
+                                observed = datetime.now(timezone.utc)
+                                return {**await read_tenant(namespace, observed), "observedAt": observed.isoformat()}
+
+                            result = await cache.get(
+                                "konflux-pipelineruns",
+                                {"cluster": API_URL, "namespace": namespace, "selector": BUILD_SELECTOR},
+                                load,
+                            )
                     if loop.time() >= deadline:
                         return {**row, "available": False, "error": timeout_error}
                     return {**row, **result, "available": True}
@@ -380,8 +404,21 @@ async def _snapshot(
                 if loop.time() >= deadline:
                     return {"available": False, "error": timeout_error}
                 try:
-                    async with asyncio.timeout(60), konflux_client(namespace) as client:
-                        result = await konflux_workers.read_tenant(client, namespace)
+
+                    async def load():
+                        observed = datetime.now(timezone.utc)
+                        async with konflux_client(namespace) as client:
+                            return {
+                                **await konflux_workers.read_tenant(client, namespace),
+                                "observedAt": observed.isoformat(),
+                            }
+
+                    async with asyncio.timeout(60):
+                        result = (
+                            await cache.get("konflux-workers", {"cluster": API_URL, "namespace": namespace}, load)
+                            if cache is not None
+                            else await load()
+                        )
                     if loop.time() >= deadline:
                         return {"available": False, "error": timeout_error}
                     return result
@@ -412,7 +449,22 @@ async def _snapshot(
     async def capacity_read():
         if loop.time() >= deadline:
             return {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
-        result = await konflux_capacity.read_capacity()
+        try:
+            result = (
+                await cache.get(
+                    "konflux-capacity",
+                    {
+                        "cluster": API_URL,
+                        "source": konflux_capacity.SOURCE_URL,
+                        "template": konflux_capacity.TEMPLATE_URL,
+                    },
+                    konflux_capacity.read_capacity,
+                )
+                if cache is not None
+                else await konflux_capacity.read_capacity()
+            )
+        except UpstreamError as error:
+            return {"available": False, "error": error.message}
         if loop.time() >= deadline:
             return {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
         return result
@@ -460,6 +512,14 @@ async def _snapshot(
             else {"available": False, "error": "Capacity read exceeded the snapshot deadline"}
         )
     completed_at = datetime.now(timezone.utc)
+    observed_times = [
+        observed
+        for row in rows
+        for value in (row.get("observedAt"), row.get("workerUsage", {}).get("observedAt"))
+        if (observed := timestamp(value)) is not None
+    ]
+    if include_worker_usage and (observed := timestamp(capacity.get("fetchedAt"))) is not None:
+        observed_times.append(observed)
     for row in rows:
         for build in row.get("builds", []):
             since = timestamp(
@@ -490,7 +550,7 @@ async def _snapshot(
             if include_worker_usage
             else {}
         ),
-        "fetchedAt": completed_at.isoformat(),
+        "fetchedAt": (min(observed_times) if cache is not None and observed_times else completed_at).isoformat(),
         "startedAt": now.isoformat(),
         "tenants": rows,
         "coverage": {"configured": len(rows), "available": len(available), "complete": len(available) == len(rows)},
