@@ -2788,6 +2788,18 @@ class TestStartBuildEnablePackageRegistryProxy(unittest.IsolatedAsyncioTestCase)
         build_params = await self._run_start_build(enable_package_registry_proxy=None)
         self.assertIsNone(build_params.enable_package_registry_proxy)
 
+    async def test_start_build_keeps_build_component_and_syncs_mintmaker(self):
+        with patch(
+            "doozerlib.backend.konflux_image_builder.sync_group_mintmaker",
+            new_callable=AsyncMock,
+        ) as sync:
+            await self._run_start_build()
+
+        component = self.mock_konflux_client.ensure_component.await_args.kwargs
+        self.assertEqual(component["source_url"], "https://github.com/test/repo.git")
+        self.assertEqual(component["revision"], "art-openshift-4.17-assembly-test-dgk-test-image")
+        self.assertEqual(sync.await_args.args[2], "openshift-4.17")
+
     async def test_build_argument_overrides_merge_with_effective_config(self):
         from artcommonlib.model import Model
 

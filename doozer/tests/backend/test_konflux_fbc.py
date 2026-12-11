@@ -4500,13 +4500,16 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
             **{"metadata.name": "test-pipeline-run-name"},
         )
 
-        result = await self.builder._start_build(
-            metadata,
-            build_repo,
-            output_image="test-image-pullspec",
-            arches=["x86_64", "s390x"],
-            logger=self.logger,
-        )
+        with patch("doozerlib.backend.konflux_fbc.sync_group_mintmaker", new_callable=AsyncMock) as sync:
+            result = await self.builder._start_build(
+                metadata,
+                build_repo,
+                output_image="test-image-pullspec",
+                arches=["x86_64", "s390x"],
+                logger=self.logger,
+            )
+        sync.assert_awaited_once()
+        self.assertEqual(sync.await_args.args[2], self.group)
         kube_client.ensure_application.assert_awaited_once_with(name="fbc-test-group", display_name="fbc-test-group")
         kube_client.get_component.assert_awaited_once_with("fbc-test-group-foo", strict=False)
         kube_client.ensure_component.assert_awaited_once_with(

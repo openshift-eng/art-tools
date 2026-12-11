@@ -84,6 +84,28 @@ This option does not affect Elliott
 release/advisory discovery, payload selection, assembly selection, base-only
 invariants, delivery configuration requirements, or task-bundle rebuild scans.
 
+### MintMaker
+
+`mintmaker` opts a group or an image into Konflux MintMaker dependency updates.
+Set it in `group.yml` or in an image configuration file. The image value wins.
+When the key is absent, MintMaker stays disabled.
+
+```yaml
+# group.yml
+mintmaker: true
+
+# images/example-image.yml
+mintmaker: false
+```
+
+An enabled group gets one Konflux Application, `mintmaker-<application>`, and one
+Component per public repository and branch. The Component name uses the
+`mintmaker-` prefix and points at that image's `public_upstream_url` and
+`public_upstream_branch`. Images that share a repository and branch share that
+Component. Removing an image deletes the Component only when no other image in
+the group still uses the same repository and branch. The build Component stays
+unchanged.
+
 [Apache License 2.0]: https://github.com/openshift-eng/doozer/blob/master/LICENSE
 [doozerlib/dotconfig.py]: https://github.com/openshift-eng/doozer/blob/master/doozerlib/dotconfig.py
 [doozerlib/gitdata.py]: https://github.com/openshift-eng/doozer/blob/master/doozerlib/gitdata.py

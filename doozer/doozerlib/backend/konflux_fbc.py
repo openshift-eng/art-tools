@@ -38,6 +38,7 @@ from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
+from doozerlib.backend.mintmaker import sync_group_mintmaker
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.image import ImageMetadata
 from doozerlib.record_logger import RecordLogger
@@ -2517,6 +2518,7 @@ class KonfluxFbcBuilder:
                 revision=build_repo.branch,
             )
             logger.info(f"Konflux component {component_name} created")
+        await sync_group_mintmaker(konflux_client, metadata, self.group)
         # Create a new pipeline run
         logger.info("Starting Konflux pipeline run...")
 

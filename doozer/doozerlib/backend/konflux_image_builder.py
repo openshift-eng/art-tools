@@ -42,6 +42,7 @@ from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.golang_builder_shipment import GolangBuilderShipmentHandler
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
 from doozerlib.backend.konflux_post_build import KonfluxPostBuildCallback, KonfluxPostBuildError
+from doozerlib.backend.mintmaker import sync_group_mintmaker
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.backend.rebaser import KonfluxRebaser
 from doozerlib.image import ImageMetadata
@@ -1025,6 +1026,7 @@ class KonfluxImageBuilder:
             source_url=git_url,
             revision=default_revision,
         )
+        await sync_group_mintmaker(self._konflux_client, metadata, self._config.group_name)
 
         # Start a PipelineRun
         # Check if hermetic builds need to be enabled

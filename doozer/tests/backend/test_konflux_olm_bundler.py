@@ -2026,14 +2026,21 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
         self.konflux_client.start_pipeline_run_for_image_build.return_value = pipelinerun
         self.konflux_client.resource_url = MagicMock(return_value="https://example.com/pipelinerun")
 
-        pipelinerun, url = await self.builder._start_build(
-            metadata,
-            bundle_build_repo,
-            f"{self.image_repo}:test-component-1.0-1",
-            self.konflux_namespace,
-            self.skip_checks,
-            additional_tags=additional_tags,
-        )
+        with patch(
+            "doozerlib.backend.konflux_olm_bundler.sync_group_mintmaker",
+            new_callable=AsyncMock,
+        ) as sync:
+            pipelinerun, url = await self.builder._start_build(
+                metadata,
+                bundle_build_repo,
+                f"{self.image_repo}:test-component-1.0-1",
+                self.konflux_namespace,
+                self.skip_checks,
+                additional_tags=additional_tags,
+            )
+
+        sync.assert_awaited_once()
+        self.assertEqual(sync.await_args.args[2], self.group)
 
         self.konflux_client.ensure_application.assert_called_once_with(name="test-group", display_name="test-group")
         self.konflux_client.ensure_component.assert_called_once_with(
