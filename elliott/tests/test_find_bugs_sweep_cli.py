@@ -912,6 +912,41 @@ class TestCategorizeBugsByType(unittest.TestCase):
         for kind_bugs in bugs_by_kind.values():
             self.assertNotIn(bugs[0], kind_bugs)
 
+    def test_categorize_already_attached_tracker_still_matches_real_build(self):
+        """An already-attached tracker whose build only appears in a kind checked later in
+        the loop (e.g. 'image', checked after 'rpm') must still land in that kind's bucket -
+        the is_attached bypass must not short-circuit matching via the early-exit check."""
+        bugs = [
+            flexmock(
+                id='OCPBUGS-22',
+                is_tracker_bug=lambda: True,
+                is_invalid_tracker_bug=lambda: False,
+                has_valid_target_version_in_summary=lambda *_: True,
+                whiteboard_component='foo-container',
+                component='',
+                summary='',
+                is_attached=True,
+            ),
+        ]
+        flexmock(sweep_cli).should_receive("extras_bugs").and_return(set())
+
+        builds_by_advisory_kind = {
+            'rpm': set(),
+            'image': {'foo-container-1-1.el9'},
+            'extras': set(),
+            'microshift': set(),
+        }
+
+        bugs_by_kind, issues = categorize_bugs_by_type(
+            runtime=self.runtime,
+            bugs=bugs,
+            builds_by_advisory_kind=builds_by_advisory_kind,
+            major_version=self.major_version,
+            minor_version=self.minor_version,
+        )
+        self.assertEqual(issues, [])
+        self.assertIn(bugs[0], bugs_by_kind['image'])
+
 
 class TestGenAssemblyBugIDs(unittest.TestCase):
     @patch("elliottlib.cli.find_bugs_sweep_cli.assembly_issues_config")
