@@ -503,6 +503,10 @@ def audit_source_labels(
     data: dict, image: str, client: GitHubClient, resolved_sources: list[tuple[str, str]], *, debug=None
 ) -> list[str]:
     """Audit resolved source labels without changing source or RPA validation failures."""
+    if not resolved_sources:
+        if debug:
+            debug('label audit skipped: no resolved source branch')
+        return []
     from artcommonlib.metadata import MetadataBase
     from artcommonlib.model import Model
 
@@ -513,6 +517,8 @@ def audit_source_labels(
     # The image rebaser writes the Brew/NVR component, not the Konflux resource name.
     name = distgit.get('name') or image.split('.')[0]
     _, component = MetadataBase.extract_component_info('image', name, Model(data))
+    if not isinstance(component, str):
+        return [f'cannot derive Containerfile component name for {image}']
     bundle_component = distgit.get('bundle_component') or component.replace('-container', '-metadata-container')
     filenames = (
         [source['dockerfile']]
@@ -520,8 +526,6 @@ def audit_source_labels(
         else ['Dockerfile', 'Containerfile', 'konflux.Dockerfile', 'Containerfile.art']
     )
     warnings = []
-    if debug and not resolved_sources:
-        debug('label audit skipped: no resolved source branch')
     for repository, branch in dict.fromkeys(resolved_sources):
         for filename in filenames:
             path = posixpath.join(source.get('path', ''), filename)
@@ -584,27 +588,27 @@ def validate_admission_tags(mapping: dict, component_names: set[str]) -> list[st
     """Find additive image-version tags that conflict with assembly shipment tags."""
     if not any(component['name'] in component_names for component in mapping['components']):
         return []
-    sources = [('mapping.defaults', mapping.get('defaults') or {})]
+    sources = [('mapping.defaults', mapping.get('defaults') or {}, 'tags')]
     for component in mapping['components']:
         if component['name'] not in component_names:
             continue
         path = f"mapping.components[{component['name']}]"
-        sources.append((path, component))
+        sources.append((path, component, 'componentTags'))
         for index, repository in enumerate(component.get('repositories', [])):
-            sources.append((f'{path}.repositories[{index}]', repository))
+            sources.append((f'{path}.repositories[{index}]', repository, 'tags'))
     errors = []
-    for path, source in sources:
+    for path, source, field in sources:
         if not isinstance(source, dict):
             errors.append(f'{path} must be a mapping')
             continue
-        tags = source.get('tags', [])
+        tags = source.get(field, [])
         if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
-            errors.append(f'{path}.tags must be a list of strings')
+            errors.append(f'{path}.{field} must be a list of strings')
             continue
         for tag in tags:
             if re.search(r'\{\{\s*labels\.version\s*\}\}', tag):
                 errors.append(
-                    f'{path}.tags: {tag!r} conflicts with assembly-based shipment tags; '
+                    f'{path}.{field}: {tag!r} conflicts with assembly-based shipment tags; '
                     'remove the labels.version tag template'
                 )
     return errors

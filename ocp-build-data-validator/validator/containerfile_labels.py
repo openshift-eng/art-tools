@@ -7,12 +7,18 @@ from io import BytesIO
 
 from dockerfile_parse import DockerfileParser
 
-_TEMPLATE = re.compile(r'\$[A-Za-z_]|\$\{|\{\{.*?\}\}|\{[^{}\n]+\}|%\{[^{}\n]+\}|@[A-Za-z_][A-Za-z0-9_]*@')
+_TEMPLATE = re.compile(r'\$[A-Za-z_]|\$\{|\{[^{}\n]+\}|%\{[^{}\n]+\}|@[A-Za-z_][A-Za-z0-9_]*@')
 
 
 def _unresolved(value: str) -> bool:
     """Recognize source placeholders without evaluating their values."""
-    return bool(_TEMPLATE.search(value))
+    if _TEMPLATE.search(value):
+        return True
+    for line in value.split('\n'):
+        start = line.find('{{')
+        if start >= 0 and line.find('}}', start + 2) >= 0:
+            return True
+    return False
 
 
 def audit_labels(

@@ -180,6 +180,14 @@ def test_missing_containerfile_is_a_warning():
     assert 'no supported Containerfile' in warnings[0]
 
 
+def test_unavailable_component_does_not_fail_warning_only_audit():
+    client = Mock()
+    data = {'distgit': {'namespace': 'rpms'}}
+    assert checks.audit_source_labels(data, 'operator', client, []) == []
+    warnings = checks.audit_source_labels(data, 'operator', client, [('team/operator', 'main')])
+    assert len(warnings) == 1 and 'operator' in warnings[0] and 'component' in warnings[0]
+
+
 def test_label_fetch_failure_is_a_warning():
     client = Mock()
     client.read_file.side_effect = checks.RemoteError('unavailable')

@@ -218,13 +218,15 @@ def test_coo_16_rejects_advisory_version_tags(tmp_path, environment, location, t
                 'repository': components[0]['repositories'][0],
                 'bundle': components[1],
             }[location]
-            source['tags'] = [tag]
+            source['componentTags' if location in {'component', 'bundle'} else 'tags'] = [tag]
         YAML().dump(rpa, tmp_path / f'{env}.yaml')
 
     errors = checks.validate_admissions({'operator': data}, tmp_path, 'coo-1-6')
     assert len(errors) == 1, errors
     assert f'{environment}.yaml' in errors[0]
-    assert 'mapping.' in errors[0] and '.tags' in errors[0]
+    assert (
+        'mapping.' in errors[0] and ('.componentTags' if location in {'component', 'bundle'} else '.tags') in errors[0]
+    )
     assert tag in errors[0] and 'assembly' in errors[0]
 
 
@@ -290,11 +292,11 @@ def test_assembly_policy_reports_malformed_tag_lists(tmp_path, location, tags):
         rpa = admission(environment, [component])
         defaults = rpa['spec']['data']['mapping']['defaults'] = {}
         source = {'defaults': defaults, 'component': component, 'repository': component['repositories'][0]}[location]
-        source['tags'] = tags
+        source['componentTags' if location == 'component' else 'tags'] = tags
         YAML().dump(rpa, tmp_path / f'{environment}.yaml')
     errors = checks.validate_admissions({'operator': image()}, tmp_path, 'product-1-0')
     assert len(errors) == 2
-    assert all('tags must be a list of strings' in error for error in errors)
+    assert all('must be a list of strings' in error for error in errors)
 
 
 def cdn_component(name='product-1-0-operator'):

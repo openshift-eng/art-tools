@@ -1,7 +1,13 @@
 """Audit source LABEL contracts without evaluating source templates."""
 
 import pytest
-from validator.containerfile_labels import audit_labels
+from validator.containerfile_labels import _unresolved, audit_labels
+
+
+def test_template_detection_handles_many_unclosed_opening_braces():
+    assert not _unresolved('{{' * 100000)
+    assert _unresolved('{{ nested {{value}}')
+    assert _unresolved('{{}}')
 
 
 def test_debug_reports_matched_and_skipped_label_comparisons():
