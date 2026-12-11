@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sys
+import time
 import traceback
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -443,7 +444,20 @@ def exchange_pullspec_tag_for_shasum(tag_pullspec: str, digest: str) -> str:
 
 
 _SHA256_TAG_RE = re.compile(r"^sha256-([0-9a-f]{64})$")
+_BEARER_PARAM_RE = re.compile(r'(\w+)="([^"]*)"')
+_MANIFEST_ACCEPT_HEADER = ", ".join(
+    [
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+    ]
+)
 _MIRROR_CHUNK_CONCURRENCY = 4
+_REGISTRY_HEAD_CONCURRENCY = 32
+_POST_MIRROR_VERIFY_TIMEOUT_SECONDS = 120
+_POST_MIRROR_VERIFY_INTERVAL_SECONDS = 5
+_POST_MIRROR_SETTLE_SECONDS = 10
 
 
 def _same_registry_org(repo_a: str, repo_b: str) -> bool:
@@ -461,6 +475,154 @@ def _to_digest_pullspec(repo: str, tag: str) -> str:
     if match:
         return f"{repo}@sha256:{match.group(1)}"
     return f"{repo}:{tag}"
+
+
+def _normalize_auth_key(key: str) -> str:
+    key = key.strip()
+    for prefix in ("https://", "http://", "docker://", "oci://"):
+        if key.startswith(prefix):
+            key = key[len(prefix) :]
+            break
+    key = key.rstrip("/")
+    if "/" in key:
+        host, rest = key.split("/", 1)
+        return f"{host.lower()}/{rest}"
+    return key.lower()
+
+
+def _load_registry_basic_auth(dest_repo: str, registry_config: Optional[str]) -> Optional[str]:
+    """Return the base64 Basic auth string for dest_repo from a Docker config.json file."""
+    if not registry_config or not isinstance(registry_config, (str, Path)):
+        return None
+    if not os.path.isfile(registry_config):
+        return None
+    try:
+        with open(registry_config, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as exc:
+        logger.debug("Could not read registry config %s: %s", registry_config, exc)
+        return None
+
+    auths = data.get("auths") if isinstance(data, dict) else None
+    if not isinstance(auths, dict):
+        return None
+
+    normalized_dest = _normalize_auth_key(dest_repo)
+    best_auth: Optional[str] = None
+    best_len = -1
+    for raw_key, entry in auths.items():
+        if not isinstance(entry, dict) or not entry.get("auth"):
+            continue
+        key = _normalize_auth_key(raw_key)
+        if normalized_dest == key or normalized_dest.startswith(f"{key}/"):
+            if len(key) > best_len:
+                best_len = len(key)
+                best_auth = entry["auth"]
+    return best_auth
+
+
+async def _find_existing_registry_tags(
+    dest_repo: str,
+    dest_pullspecs: Iterable[str],
+    registry_config: Optional[str],
+) -> Optional[Set[str]]:
+    """
+    Check which content-addressed ``dest_repo:sha256-<hex>`` tags already exist in ``dest_repo``
+    with a matching ``Docker-Content-Digest`` via lightweight Registry v2 HEAD requests.
+
+    Returns a set of confirmed-present pullspecs, or ``None`` if the registry could not be queried
+    (fail-safe: callers treat ``None`` as unknown and fall back to mirroring / waiting).
+    """
+    if not registry_config or not isinstance(registry_config, (str, Path)) or not os.path.isfile(registry_config):
+        return None
+    if "/" not in dest_repo:
+        return None
+
+    prefix = f"{dest_repo}:"
+    candidates: List[Tuple[str, str, str]] = []
+    for pullspec in dest_pullspecs:
+        if not pullspec.startswith(prefix):
+            continue
+        tag = pullspec[len(prefix) :]
+        match = _SHA256_TAG_RE.match(tag)
+        if match:
+            candidates.append((pullspec, tag, f"sha256:{match.group(1)}"))
+
+    if not candidates:
+        return None
+
+    host, repo_path = dest_repo.split("/", 1)
+    basic_auth = _load_registry_basic_auth(dest_repo, registry_config)
+    base_headers = {"Accept": _MANIFEST_ACCEPT_HEADER}
+    timeout = aiohttp.ClientTimeout(total=30)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            auth_header: Optional[str] = None
+            first_pullspec, first_tag, first_digest = candidates[0]
+            first_url = f"https://{host}/v2/{repo_path}/manifests/{first_tag}"
+            existing: Set[str] = set()
+
+            async with session.head(first_url, headers=base_headers) as probe:
+                if probe.status == 200:
+                    if probe.headers.get("Docker-Content-Digest", "").lower() == first_digest:
+                        existing.add(first_pullspec)
+                elif probe.status == 401:
+                    www_auth = probe.headers.get("WWW-Authenticate", "")
+                    if www_auth.lower().startswith("bearer "):
+                        params = dict(_BEARER_PARAM_RE.findall(www_auth))
+                        realm = params.get("realm")
+                        if not realm:
+                            return None
+                        token_params = {}
+                        if params.get("service"):
+                            token_params["service"] = params["service"]
+                        token_params["scope"] = params.get("scope") or f"repository:{repo_path}:pull"
+                        token_headers = {"Authorization": f"Basic {basic_auth}"} if basic_auth else {}
+                        async with session.get(realm, params=token_params, headers=token_headers) as token_resp:
+                            if token_resp.status != 200:
+                                logger.debug(
+                                    "Registry token request for %s returned HTTP %s", dest_repo, token_resp.status
+                                )
+                                return None
+                            token_data = await token_resp.json(content_type=None)
+                        token = token_data.get("token") or token_data.get("access_token")
+                        if not token:
+                            return None
+                        auth_header = f"Bearer {token}"
+                    elif basic_auth:
+                        auth_header = f"Basic {basic_auth}"
+                    else:
+                        return None
+                elif probe.status != 404:
+                    logger.debug("Registry probe for %s returned HTTP %s", dest_repo, probe.status)
+                    return None
+
+            req_headers = dict(base_headers)
+            if auth_header:
+                req_headers["Authorization"] = auth_header
+
+            to_check = candidates if auth_header else candidates[1:]
+            semaphore = asyncio.Semaphore(_REGISTRY_HEAD_CONCURRENCY)
+
+            async def _check_one(pullspec: str, tag: str, expected_digest: str):
+                url = f"https://{host}/v2/{repo_path}/manifests/{tag}"
+                async with semaphore:
+                    try:
+                        async with session.head(url, headers=req_headers) as resp:
+                            if (
+                                resp.status == 200
+                                and resp.headers.get("Docker-Content-Digest", "").lower() == expected_digest
+                            ):
+                                existing.add(pullspec)
+                    except Exception as exc:
+                        logger.debug("HEAD check failed for %s: %s", pullspec, exc)
+
+            await asyncio.gather(*(_check_one(p, t, d) for p, t, d in to_check))
+            return existing
+    except Exception as exc:
+        logger.debug("Registry pre-check failed for %s: %s", dest_repo, exc)
+        return None
 
 
 class GenPayloadCli:
@@ -1777,27 +1939,31 @@ class GenPayloadCli:
         public_repo = self.full_component_repo(repo_type=RepositoryType.PUBLIC)
         private_repo = self.full_component_repo(repo_type=RepositoryType.PRIVATE)
         public_dest_to_src: Dict[str, str] = {}
+        mirrored_by_repo: Dict[str, Set[str]] = {}
 
         if self.runtime.build_system == 'konflux' and (self.apply or self.apply_multi_arch):
             if self.payload_entries_for_arch or self.private_payload_entries_for_arch:
                 await self._login_konflux_registry()
 
         if self.payload_entries_for_arch:
-            public_dest_to_src = await self.mirror_payload_content(
+            public_dest_to_src, public_mirrored = await self.mirror_payload_content(
                 self.payload_entries_for_arch, public_repo, private=False
             )
+            if public_mirrored:
+                mirrored_by_repo[public_repo] = public_mirrored
 
         if self.private_payload_entries_for_arch:
             reuse_from = (public_repo, public_dest_to_src) if public_dest_to_src else None
-            await self.mirror_payload_content(
+            _, private_mirrored = await self.mirror_payload_content(
                 self.private_payload_entries_for_arch,
                 private_repo,
                 private=True,
                 reuse_from_repo=reuse_from,
             )
+            if private_mirrored:
+                mirrored_by_repo[private_repo] = private_mirrored
 
-        if self.apply or self.apply_multi_arch:
-            await asyncio.sleep(120)
+        await self._wait_for_mirrored_images(mirrored_by_repo)
 
         # Updating public and private image streams
         # Skip single-arch imagestream updates in multi-model mode - only create multi-arch payload
@@ -1849,13 +2015,65 @@ class GenPayloadCli:
             cmd.append(f'--registry-config={self.runtime.registry_config}')
         await exectools.cmd_assert_async(cmd)
 
+    async def _wait_for_mirrored_images(self, mirrored_by_repo: Dict[str, Set[str]]):
+        """
+        Wait until newly mirrored tags are visible in the destination registry before
+        updating ImageStreams. Skips waiting entirely when nothing was mirrored.
+        """
+        if not (self.apply or self.apply_multi_arch):
+            return
+
+        pending_by_repo = {repo: set(dests) for repo, dests in mirrored_by_repo.items() if dests}
+        if not pending_by_repo:
+            self.logger.info("No new images were mirrored; skipping post-mirror wait")
+            return
+
+        registry_config = getattr(self.runtime, "registry_config", None)
+        deadline = time.monotonic() + _POST_MIRROR_VERIFY_TIMEOUT_SECONDS
+        while pending_by_repo:
+            for repo in list(pending_by_repo):
+                pending = pending_by_repo[repo]
+                found = await _find_existing_registry_tags(repo, pending, registry_config)
+                if found is None:
+                    self.logger.info(
+                        "Cannot verify mirrored tags in %s via HTTP HEAD; falling back to %ds wait",
+                        repo,
+                        _POST_MIRROR_VERIFY_TIMEOUT_SECONDS,
+                    )
+                    await asyncio.sleep(_POST_MIRROR_VERIFY_TIMEOUT_SECONDS)
+                    return
+                remaining = pending - found
+                if remaining:
+                    pending_by_repo[repo] = remaining
+                else:
+                    del pending_by_repo[repo]
+
+            if not pending_by_repo:
+                break
+
+            if time.monotonic() >= deadline:
+                remaining_count = sum(len(v) for v in pending_by_repo.values())
+                self.logger.warning(
+                    "Timed out waiting for %d mirrored tag(s) to become visible via HEAD; proceeding",
+                    remaining_count,
+                )
+                return
+
+            await asyncio.sleep(_POST_MIRROR_VERIFY_INTERVAL_SECONDS)
+
+        self.logger.info(
+            "All newly mirrored tags verified in registry; waiting %ds for replica propagation",
+            _POST_MIRROR_SETTLE_SECONDS,
+        )
+        await asyncio.sleep(_POST_MIRROR_SETTLE_SECONDS)
+
     async def mirror_payload_content(
         self,
         entries_for_arch: Dict[str, Dict[str, PayloadEntry]],
         dest_repo: str,
         private: bool = False,
         reuse_from_repo: Optional[Tuple[str, Dict[str, str]]] = None,
-    ) -> Dict[str, str]:
+    ) -> Tuple[Dict[str, str], Set[str]]:
         """
         Mirror all architectures' payload entries for a destination repository.
 
@@ -1938,21 +2156,40 @@ class GenPayloadCli:
                     )
 
         should_mirror = bool(self.apply or self.apply_multi_arch)
+        registry_config = getattr(self.runtime, "registry_config", None)
         label = 'private' if private else 'public'
         image_chunk_size = 50
         chunk_idx = 0
+        mirrored_dests: Set[str] = set()
         semaphore = asyncio.Semaphore(_MIRROR_CHUNK_CONCURRENCY)
 
         async def _mirror_chunk(file_path: Path, dest_src_pullspecs: List[Tuple[str, str]]):
+            attempt = 0
+
             @retry(reraise=True, stop=stop_after_attempt(10), wait=wait_exponential(multiplier=2, min=5, max=30))
             async def _run_with_retry():
+                nonlocal attempt
+                attempt += 1
+                remaining = dest_src_pullspecs
+                if should_mirror and attempt > 1:
+                    existing = await _find_existing_registry_tags(dest_repo, (d for d, _ in remaining), registry_config)
+                    if existing:
+                        remaining = [(d, s) for d, s in remaining if d not in existing]
+                        if not remaining:
+                            self.logger.info(
+                                "All destinations in %s are already present in %s; skipping retry",
+                                file_path,
+                                dest_repo,
+                            )
+                            return
+
                 # Save the default SRC=DEST input to a file for syncing by 'oc image mirror'
                 async with aiofiles.open(file_path, mode="w+", encoding="utf-8") as out_file:
-                    for dest_pullspec, src_pullspec in dest_src_pullspecs:
+                    for dest_pullspec, src_pullspec in remaining:
                         await out_file.write(f"{src_pullspec}={dest_pullspec}\n")
 
                 if should_mirror:
-                    self.logger.info("Mirroring %d image(s) from %s", len(dest_src_pullspecs), file_path)
+                    self.logger.info("Mirroring %d image(s) from %s", len(remaining), file_path)
                     cmd = [
                         'oc',
                         'image',
@@ -1961,8 +2198,8 @@ class GenPayloadCli:
                         '--continue-on-error',
                         f'--filename={str(file_path)}',
                     ]
-                    if self.runtime.build_system == 'konflux' and self.runtime.registry_config:
-                        cmd.append(f'--registry-config={self.runtime.registry_config}')
+                    if self.runtime.build_system == 'konflux' and registry_config:
+                        cmd.append(f'--registry-config={registry_config}')
                     await asyncio.wait_for(exectools.cmd_assert_async(cmd), timeout=7200)
 
             async with semaphore:
@@ -1971,14 +2208,35 @@ class GenPayloadCli:
         for phase_map in (ml_and_standalone, single_arch_with_ml):
             if not phase_map:
                 continue
+
+            to_mirror = dict(phase_map)
+            if should_mirror:
+                existing = await _find_existing_registry_tags(dest_repo, to_mirror.keys(), registry_config)
+                if existing:
+                    skipped = len(existing)
+                    for dest in existing:
+                        to_mirror.pop(dest, None)
+                    self.logger.info(
+                        "Skipped %d/%d already-mirrored destination(s) in %s",
+                        skipped,
+                        len(phase_map),
+                        dest_repo,
+                    )
+
+            if not to_mirror:
+                continue
+
             phase_tasks = []
-            for pullspec_pair_chunk in chunk(list(phase_map.items()), image_chunk_size):
+            for pullspec_pair_chunk in chunk(list(to_mirror.items()), image_chunk_size):
                 src_dest_path = self.output_path.joinpath(f"src_dest.{label}-{chunk_idx}.txt")
                 chunk_idx += 1
                 phase_tasks.append(_mirror_chunk(src_dest_path, pullspec_pair_chunk))
             await asyncio.gather(*phase_tasks)
 
-        return all_dest_to_src
+            if should_mirror:
+                mirrored_dests.update(to_mirror.keys())
+
+        return all_dest_to_src, mirrored_dests
 
     async def generate_specific_payload_imagestreams(
         self,
