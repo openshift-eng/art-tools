@@ -8,6 +8,7 @@ import importlib.resources as importlib_resources
 import json
 
 from artcommonlib.image_version import get_image_build_ordering
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.util import validate_bridge_release_basis_group
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
@@ -82,6 +83,7 @@ def validate(_, data):
 
     try:
         get_image_build_ordering(group_name, demerged_data)
+        get_overlay_assembly_config(group_name, demerged_data)
     except ValueError as error:
         return str(error)
 

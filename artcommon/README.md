@@ -40,3 +40,37 @@ service account, including pending/final events and nested TaskRun containers.
 Confirm an unavailable Firestore endpoint produces warnings while BigQuery writes
 and the pipeline still succeed. Unit tests mock both services and cover ordering,
 partial BigQuery rejection, authentication refresh, BSON types, and failure isolation.
+
+## Overlay assembly rollout controls
+
+OpenShift groups reserve two independent controls in `group.yml`:
+
+```yaml
+overlay_assemblies:
+  enabled: false
+  public_source_enabled: false
+```
+
+Both controls default to false. `get_overlay_assembly_config(group, group_config)`
+validates the controls for schedulers and directly invoked pipelines. Its
+`require_enabled()` method guards overlay execution. Strings and other non-boolean
+values are rejected, and assemblies cannot change their group's rollout controls.
+Enabled controls are restricted to OpenShift groups.
+
+| enabled | public_source_enabled | Rollout stage |
+| --- | --- | --- |
+| false | false | Existing embargo workflow |
+| true | false | Overlay pilot alongside existing stream source behavior |
+| true | true | Overlays and normal builds from public sources |
+| false | true | Overlay execution stopped; normal builds still use public sources |
+
+This configuration foundation does not implement overlay execution or switch source
+fetching. Those consumers must adopt the shared controls as they are implemented.
+The public-source consumer must switch source fetching and origin-based visibility
+together. Overlay consumers must additionally enforce per-overlay `active` and
+restricted Jira checks. Disabling overlay execution does not delete resources or
+prevent publication and cleanup of existing artifacts.
+
+The initial test group is `openshift-4.12`. Land the controls disabled, enable the
+overlay pilot after its implementation is ready, then cut normal builds over to
+public source separately. Keep overlay definitions and pins in private build data.

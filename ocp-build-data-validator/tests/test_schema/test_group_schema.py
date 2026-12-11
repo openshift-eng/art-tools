@@ -4,6 +4,40 @@ from validator.schema import group_schema
 
 
 class TestGroupSchema(unittest.TestCase):
+    def test_overlay_rollout_controls(self):
+        for config, error in (
+            ({}, ''),
+            ({'enabled': False, 'public_source_enabled': False}, ''),
+            ({'enabled': True, 'public_source_enabled': False}, ''),
+            ({'enabled': True, 'public_source_enabled': True}, ''),
+            ({'enabled': False, 'public_source_enabled': True}, ''),
+            ({'enabled': 'false'}, 'boolean'),
+            ({'public_source_enabled': 1}, 'boolean'),
+            ({'enabled': None}, 'boolean'),
+            ({'enable': True}, 'Additional properties'),
+            (None, 'object'),
+        ):
+            with self.subTest(config=config):
+                result = group_schema.validate('group.yml', {'name': 'openshift-4.12', 'overlay_assemblies': config})
+                if error:
+                    self.assertIn(error, result)
+                else:
+                    self.assertEqual('', result)
+
+    def test_overlay_rollout_controls_resolve_group_variables(self):
+        config = {
+            'name': 'openshift-{MAJOR}.{MINOR}',
+            'vars': {'MAJOR': 4, 'MINOR': 12},
+            'overlay_assemblies': {'enabled': True},
+        }
+        self.assertEqual('', group_schema.validate('group.yml', config))
+
+    def test_overlay_rollout_controls_reject_other_products(self):
+        for field in ('enabled', 'public_source_enabled'):
+            with self.subTest(field=field):
+                config = {'name': 'logging-6.5', 'overlay_assemblies': {field: True}}
+                self.assertIn('only be enabled for OpenShift', group_schema.validate('group.yml', config))
+
     def test_image_build_ordering_validated_without_version_history(self):
         for config, error in (
             ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'timestamp'}, ''),

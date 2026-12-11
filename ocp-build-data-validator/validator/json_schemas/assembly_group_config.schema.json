@@ -985,6 +985,23 @@
     "operator_stable_channel_name": {"type": "string", "description": "Channel name used when operator_channel_stable is default or extra. Defaults to stable when omitted."},
     "signing_advisory": {"type": "integer"},
     "assemblies": {"type": "object"},
+    "overlay_assemblies": {
+      "description": "Independent OpenShift group rollout controls; both default to false.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "Enable overlay execution without changing normal source selection.",
+          "type": "boolean",
+          "default": false
+        },
+        "public_source_enabled": {
+          "description": "Opt normal builds into public source fetching and origin-based visibility together, independently of overlay execution.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false
+    },
     "check_external_packages": {"type": "array"},
     "default_image_build_profile": {"type": "string"},
     "default_rpm_build_profile": {"type": "string"},
