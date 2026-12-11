@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 import requests
 from artcommonlib.gitdata import SafeFormatter
+from artcommonlib.util import isolate_el_version_in_brew_tag
 from requests.adapters import HTTPAdapter
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -125,6 +126,90 @@ def validate_registry_pullspecs(data: dict, variables: dict | None = None) -> li
                 visit(item, f'{path}[{index}]', ancestors)
 
     visit(data, '$', set())
+    return errors
+
+
+def validate_enabled_repo_targets(data: dict, group: dict, *, rpm: bool = False) -> list[str]:
+    """Check RHEL repository names against the component's configured build target."""
+    variables = group.get('vars') or {}
+    targets = data.get('targets') if rpm else None
+    if rpm and not targets:
+        profile = group.get('default_rpm_build_profile')
+        if isinstance(profile, str):
+            try:
+                profile = SafeFormatter().format(profile, **variables)
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                return []
+            if '{' in profile or '}' in profile:
+                return []
+        profiles = group.get('build_profiles') or {}
+        rpm_profiles = profiles.get('rpm') or {}
+        targets = (rpm_profiles.get(profile) or {}).get('targets') if profile else None
+    if targets:
+        versions = set()
+        for build_target in targets:
+            try:
+                resolved = SafeFormatter().format(build_target, **variables) if variables else build_target
+                version = isolate_el_version_in_brew_tag(resolved)
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                return []
+            if version is None:
+                return []
+            versions.add(str(version))
+    else:
+        target = data.get('el_target', group.get('el_target')) if not rpm else None
+        if target is None:
+            branch = data.get('distgit', {}).get('branch') or group.get('branch', '')
+            if variables and isinstance(branch, str):
+                try:
+                    branch = SafeFormatter().format(branch, **variables)
+                except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                    return []
+            match = re.match(r'.*-rhel-(\d+)(?:-|$)', str(branch))
+            target = match.group(1) if match else None
+        versions = {str(target)} if target is not None else set()
+    if not versions:
+        return []
+    errors = []
+    repo_configs = {}
+    if 'all_repos' in group:
+        configured_repos = ((item.get('name'), item) for item in group['all_repos'] if isinstance(item, dict))
+    else:
+        configured_repos = (group.get('repos') or {}).items()
+    for name, config in configured_repos:
+        if not isinstance(name, str):
+            continue
+        try:
+            name = SafeFormatter().format(name, **variables)
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            continue
+        repo_configs[name] = config
+    for repo in data.get('enabled_repos', []):
+        if not isinstance(repo, str):
+            continue
+        try:
+            repo = SafeFormatter().format(repo, **variables)
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            continue
+        if '{' in repo or '}' in repo:
+            continue
+        repo_config = repo_configs.get(repo) or {}
+        conf = repo_config.get('conf') or {}
+        enabled = conf.get('enabled')
+        if isinstance(enabled, str):
+            try:
+                enabled = SafeFormatter().format(enabled, **variables)
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                continue
+            if '{' in enabled or '}' in enabled:
+                continue
+        if enabled is False or enabled == 0 or (isinstance(enabled, str) and enabled.lower() in {'false', 'no'}):
+            continue
+        match = re.match(r'^rhel-(10|[789])(?:[0-9])?(?:-|$)', repo)
+        if match and match.group(1) not in versions:
+            errors.append(
+                f'enabled_repos: {repo} targets RHEL {match.group(1)}, but this build targets RHEL {", ".join(sorted(versions))}'
+            )
     return errors
 
 
