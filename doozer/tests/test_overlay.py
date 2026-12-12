@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -90,14 +91,46 @@ def test_branch_siblings_and_dependency_membership(auth):
 
 @patch('doozerlib.overlay.get_github_git_auth_env', return_value={})
 @pytest.mark.parametrize('status', [1, 128])
-def test_branch_lookup_errors_never_mean_absent(auth, status):
+@pytest.mark.parametrize('meta_type', ['image', 'rpm'])
+def test_branch_lookup_errors_never_mean_absent(auth, status, meta_type):
+    meta = component()
+    meta.meta_type = meta_type
     with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(status, '', 'lookup failed')):
         with pytest.raises(IOError, match='look up overlay branch'):
-            OverlayPlan(runtime()).source(component())
+            OverlayPlan(runtime()).source(meta)
 
 
+@pytest.mark.parametrize('meta_type', ['image', 'rpm'])
+@pytest.mark.parametrize('alias', [False, True])
+def test_public_source_skips_overlay_branch_discovery_and_logs_once(meta_type, alias, caplog):
+    rt = runtime()
+    meta = component()
+    meta.meta_type = meta_type
+    git_config = {'url': 'git@github.com:openshift/c2s-install.git'}
+    if alias:
+        rt.group_config['sources'] = {'test-source': git_config}
+        meta.config.content['source'] = {'alias': 'test-source'}
+    else:
+        meta.config.content.source['git'] = git_config
+    plan = OverlayPlan(rt)
+    with (
+        caplog.at_level(logging.INFO, logger='doozerlib.overlay'),
+        patch('doozerlib.overlay.exectools.cmd_gather') as git,
+    ):
+        assert plan.source(meta) is None
+        assert plan.owner(meta) is None
+    git.assert_not_called()
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.INFO
+    assert 'WARNING: skipping overlay branch discovery' in caplog.text
+    assert 'embargo support is not enabled' in caplog.text
+    assert 'forked to openshift-priv' in caplog.text
+
+
+@patch('doozerlib.overlay.get_github_git_auth_env', return_value={})
 @pytest.mark.parametrize('pinned', [False, True])
-def test_payload_rpm_inspection_skips_overlay_branches_and_preserves_pins(pinned):
+@pytest.mark.parametrize('private', [False, True])
+def test_payload_rpm_inspection_uses_configured_source_visibility_and_preserves_pins(auth, pinned, private):
     from doozerlib.assembly_inspector import AssemblyInspector
     from doozerlib.rpmcfg import RPMMetadata
 
@@ -109,12 +142,11 @@ def test_payload_rpm_inspection_skips_overlay_branches_and_preserves_pins(pinned
     rpm.meta_type = 'rpm'
     rpm.distgit_key = 'openshift4-aws-iso'
     rpm.mode = 'enabled'
+    source_url = f'https://github.com/{"openshift-priv" if private else "openshift"}/c2s-install'
     rpm.raw_config = rpm.config = Model(
         {
             'name': rpm.distgit_key,
-            'content': {
-                'source': {'git': {'url': 'https://github.com/openshift/c2s-install', 'branch': {'target': 'main'}}}
-            },
+            'content': {'source': {'git': {'url': source_url, 'branch': {'target': 'main'}}}},
         }
     )
     rpm.determine_rhel_targets = lambda: [8]
@@ -131,19 +163,24 @@ def test_payload_rpm_inspection_skips_overlay_branches_and_preserves_pins(pinned
     rt.pooled_koji_client_session = lambda **_: nullcontext(koji)
     plan = rt.overlay_plan = OverlayPlan(rt)
 
-    with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(128, '', 'Repository not found')) as git:
-        assert plan.source(rpm) is None
-        assert plan.owner(rpm) is None
+    branch = 'refs/heads/main--art27474'
+    with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(0, 'a' * 40 + '\t' + branch, '')) as git:
+        assert bool(plan.source(rpm)) is private
+        assert plan.owner(rpm) == (rt.assembly if private else None)
         assert AssemblyInspector(rt).get_group_rpm_build_dicts(8) == {rpm.distgit_key: {'nvr': nvr}}
-    git.assert_not_called()
+    if private:
+        assert git.call_count == 1
+        assert git.call_args.args[0] == ['git', 'ls-remote', '--exit-code', '--heads', source_url, branch]
+    else:
+        git.assert_not_called()
     if pinned:
         rt.konflux_db.get_build_record_by_nvr.assert_awaited_once_with(nvr, strict=True, exclude_large_columns=False)
         rt.konflux_db.get_latest_build.assert_not_awaited()
     else:
         params = rt.konflux_db.get_latest_build.await_args.kwargs
-        assert params['assembly'] == 'stream'
+        assert params['assembly'] == (rt.assembly if private else 'stream')
         assert params['engine'] == 'brew'
-        assert params['embargoed'] is False
+        assert params['embargoed'] is private
         assert params['el_target'] == 'el8'
 
 

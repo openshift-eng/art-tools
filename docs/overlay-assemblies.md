@@ -113,6 +113,11 @@ Until the command is merged, select this art-tools PR through `ART_TOOLS_COMMIT`
 An overlay branch is `<configured public target branch>--<overlay name>`, such as
 `release-4.12--art27475`. Repository mappings and public branch overrides are honored.
 Private engineering source branches remain separate from generated ART build branches.
+Overlay branch discovery applies to both images and ART-built RPMs whose configured
+source URL points to `openshift-priv`. Other source URLs are skipped with an INFO
+warning that embargo support requires a private fork and an updated source URL.
+Public source URLs are not mapped to guessed private repositories for discovery.
+Explicit pins and dependent image rebuilds still apply.
 
 Selection precedence is explicit overlay pin, successful participating overlay
 build, then basis content. A missing/deleted branch removes that component from

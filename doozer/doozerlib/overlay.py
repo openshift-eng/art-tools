@@ -2,6 +2,7 @@
 
 import copy
 import json
+import logging
 from dataclasses import dataclass
 
 from artcommonlib import constants, exectools
@@ -12,6 +13,8 @@ from artcommonlib.model import Model
 from artcommonlib.overlay_assemblies import overlay_chain
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import convert_remote_git_to_https
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -150,9 +153,6 @@ class OverlayPlan:
         return None
 
     def source(self, meta):
-        # RPM overlay branch discovery is deferred; explicit pins remain supported.
-        if meta.meta_type == 'rpm':
-            return None
         key = (meta.meta_type, meta.distgit_key)
         if key in self.sources:
             return self.sources[key]
@@ -163,18 +163,21 @@ class OverlayPlan:
             self.sources[key] = None
             return None
         url = convert_remote_git_to_https(git['url'])
+        if '/openshift-priv/' not in url:
+            LOGGER.info(
+                '%s: WARNING: skipping overlay branch discovery for %s; embargo support is not enabled '
+                'until the repository is forked to openshift-priv and the configured source URL points to that fork.',
+                meta.distgit_key,
+                url,
+            )
+            self.sources[key] = None
+            return None
         public_url, public_branch, mapped = SourceResolver.get_public_upstream(
             url, self.runtime.group_config.public_upstreams
         )
         branch = public_branch or git.get('branch', {}).get('target')
         if not branch:
             raise ValueError(f'{meta.distgit_key}: an overlay source requires a configured target branch')
-        if '/openshift-priv/' not in url:
-            try:
-                url = SourceResolver.private_build_url(url, self.runtime.group_config.public_upstreams)
-            except ValueError:
-                self.sources[key] = None
-                return None
         result = None
         if '/openshift-priv/' in url:
             for assembly in self.chain:
@@ -213,8 +216,6 @@ class OverlayPlan:
 
     def owner(self, meta, visiting=None):
         """Source siblings participate together; member-parent consumers rebuild transitively."""
-        if meta.meta_type == 'rpm':
-            return None
         visiting = set() if visiting is None else set(visiting)
         if meta.distgit_key in visiting:
             raise ValueError(f'Overlay dependency cycle at {meta.distgit_key}')
