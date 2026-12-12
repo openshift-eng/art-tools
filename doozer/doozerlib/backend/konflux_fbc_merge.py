@@ -179,7 +179,14 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
     """Reuse the FBC image builder with channel-aware content and release metadata."""
 
     def __init__(
-        self, *, runtime, target_version: str, registry_auth: str | None, fbc_branch: str | None = None, **kwargs
+        self,
+        *,
+        runtime,
+        target_version: str,
+        registry_auth: str | None,
+        fbc_branch: str | None = None,
+        force_rebuild: bool = False,
+        **kwargs,
     ):
         if not re.fullmatch(r'\d+\.\d+', target_version):
             raise ValueError('OCP target must have MAJOR.MINOR format')
@@ -190,6 +197,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         self.runtime = runtime
         self.target_version = target_version
         self.fbc_branch = fbc_branch
+        self.force_rebuild = force_rebuild
         self.product = runtime.product
         self.identity = None
         self.name = None
@@ -519,6 +527,9 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         ARTCD calls this inside its product/target lock. A missing, invalid or
         unavailable cache entry falls back to building a new catalog.
         """
+        if self.force_rebuild:
+            self.reuse_reason = 'force-rebuild requested'
+            return None
         settings = self._build_settings()
         if (
             settings['skip_checks']

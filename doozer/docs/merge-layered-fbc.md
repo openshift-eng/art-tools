@@ -169,6 +169,12 @@ passed through the existing shipment validation alongside new builds. Reuse is
 checked under ARTCD's existing product/target lock. Custom source-branch builds
 and explicit check/task/template overrides continue to build afresh.
 
+Set the job's `force-rebuild=true` or pass `--force-rebuild` to ARTCD or Doozer
+to rebuild every selected target without checking for reusable unified outputs.
+The default is false. This option preserves normal input validation, catalog
+generation, build checks, and shipment validation. With `--dry-run`, it previews
+fresh builds without launching them.
+
 For local inspection, use the global `artcd --dry-run` flag. It renders and
 validates the catalog and generates local source files without pushing sources,
 creating Konflux resources, or writing build records. Registry, build-data, and

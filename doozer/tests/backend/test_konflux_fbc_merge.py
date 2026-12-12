@@ -1383,6 +1383,25 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.baseline_render.assert_not_awaited()
         self.assertEqual(self.merger.reused_build, reused)
 
+    async def test_force_rebuild_bypasses_reuse_without_disabling_checks(self):
+        selected, _, _, read, _ = await self._reuse_fixture()
+        self.merger.force_rebuild = True
+        query = Mock()
+        self.merger.db.search_builds_by_fields = query
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        query.assert_not_called()
+        read.assert_not_called()
+        self.merger._konflux_client._get.assert_not_awaited()
+        self.assertEqual(self.merger.reuse_reason, 'force-rebuild requested')
+        self.baseline_render.reset_mock()
+        await self._prepare_inputs(selected, image_repo='quay.io/test/fbc')
+        self.baseline_render.assert_awaited_once()
+        self.assertIsNone(self.merger.reused_build)
+        self.assertFalse(self.merger.skip_checks)
+        self.assertFalse(self.merger.skip_fips_check)
+        self.assertEqual(self.merger.skip_tasks, ())
+        self.assertEqual(self.merger._generation_mode, 'generated')
+
     @parameterized.expand(
         [
             ('missing_fbc', 'inputs', 'remove'),
