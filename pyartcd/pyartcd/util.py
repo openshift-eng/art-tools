@@ -1040,6 +1040,7 @@ async def get_group_rpms(
     working_dir: Path,
     doozer_data_path: str = constants.OCP_BUILD_DATA_URL,
     doozer_data_gitref: str = '',
+    build_system: Optional[str] = None,
 ) -> List[str]:
     """
     Get the list of RPMs for a given group and assembly.
@@ -1056,9 +1057,10 @@ async def get_group_rpms(
         f'--data-path={doozer_data_path}',
         group_param,
         f'--assembly={assembly}',
-        'rpms:print',
-        f'--output={rpms_file}',
     ]
+    if build_system:
+        command.append(f'--build-system={build_system}')
+    command.extend(['rpms:print', f'--output={rpms_file}'])
     await exectools.cmd_assert_async(command)
     with open(rpms_file, 'r') as f:
         out = f.read()

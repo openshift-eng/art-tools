@@ -24,6 +24,32 @@ from pyartcd import util
 
 
 class TestUtil(IsolatedAsyncioTestCase):
+    async def test_get_group_rpms_preserves_default_and_explicit_build_system(self):
+        for build_system in (None, 'konflux'):
+            with self.subTest(build_system=build_system), tempfile.TemporaryDirectory() as directory:
+                workdir = Path(directory)
+
+                async def print_rpms(command):
+                    (workdir / 'rpms.txt').write_text('rpm-a\nrpm-b\n')
+
+                with patch.object(util.exectools, 'cmd_assert_async', side_effect=print_rpms) as command:
+                    rpms = await util.get_group_rpms(
+                        group='openshift-4.14',
+                        assembly='art27475',
+                        working_dir=workdir,
+                        doozer_data_path='https://github.com/ashwindasr/ocp-build-data',
+                        doozer_data_gitref='a' * 40,
+                        build_system=build_system,
+                    )
+                self.assertEqual(rpms, ['rpm-a', 'rpm-b'])
+                args = command.await_args.args[0]
+                self.assertIn('--assembly=art27475', args)
+                self.assertIn('--group=openshift-4.14@' + 'a' * 40, args)
+                flags = [arg for arg in args if arg.startswith('--build-system=')]
+                self.assertEqual(flags, [] if build_system is None else ['--build-system=konflux'])
+                if build_system:
+                    self.assertLess(args.index('--build-system=konflux'), args.index('rpms:print'))
+
     @patch("pyartcd.util.validate_git_branch")
     @patch("pyartcd.util.gather_git_async")
     async def test_validate_build_data_branch_requires_a_branch_without_a_matching_tag(self, gather_git, validate):

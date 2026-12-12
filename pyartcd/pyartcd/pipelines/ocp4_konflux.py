@@ -579,15 +579,18 @@ class KonfluxOcpPipeline:
         )
         self.build_plan.active_image_count = len(self.group_images)
 
-        # Get the number of RPMs in the current group (microshift is excluded by default)
-        group_rpms = await get_group_rpms(
-            group=f'openshift-{self.version}',
-            assembly=self.assembly,
-            working_dir=Path(self.runtime.doozer_working),
-            doozer_data_path=self.data_path,
-            doozer_data_gitref=self.data_gitref,
-        )
-        self.build_plan.active_rpm_count = len(group_rpms)
+        self.build_plan.active_rpm_count = 0
+        if self.build_plan.rpm_build_strategy != BuildStrategy.NONE:
+            # Get the number of RPMs only when RPM builds are requested.
+            group_rpms = await get_group_rpms(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                doozer_data_path=self.data_path,
+                doozer_data_gitref=self.data_gitref,
+                build_system='konflux',
+            )
+            self.build_plan.active_rpm_count = len(group_rpms)
 
         # Set the image and RPM lists based on the build strategies
         self.check_building_images()

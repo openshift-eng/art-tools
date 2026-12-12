@@ -134,6 +134,74 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
             await pipeline.run()
 
 
+class TestBuildPlanRpmDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_rpm_builds_skip_discovery_for_stream_and_overlay(self):
+        for assembly in ('stream', 'art27475'):
+            with self.subTest(assembly=assembly), tempfile.TemporaryDirectory() as directory:
+                pipeline = KonfluxOcpPipeline(
+                    runtime=MagicMock(doozer_working=directory),
+                    version='4.14',
+                    assembly=assembly,
+                    image_build_strategy='only',
+                    image_list='openshift-enterprise-cli',
+                    rpm_build_strategy='none',
+                    build_priority='auto',
+                )
+                with (
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.get_group_images',
+                        AsyncMock(return_value=['openshift-enterprise-cli']),
+                    ),
+                    patch('pyartcd.pipelines.ocp4_konflux.get_group_rpms', new_callable=AsyncMock) as rpms,
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_title'),
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description'),
+                ):
+                    rpms.side_effect = AssertionError('Disabled RPM builds must not enumerate RPMs')
+                    await pipeline.init_build_plan()
+                rpms.assert_not_awaited()
+                self.assertEqual(pipeline.build_plan.active_rpm_count, 0)
+                self.assertEqual(pipeline.build_plan.images_included, ['openshift-enterprise-cli'])
+                self.assertEqual(pipeline.build_plan.rpms_included, [])
+
+    async def test_requested_rpm_builds_enumerate_with_konflux_context(self):
+        for strategy in ('only', 'all', 'except'):
+            with self.subTest(strategy=strategy), tempfile.TemporaryDirectory() as directory:
+                pipeline = KonfluxOcpPipeline(
+                    runtime=MagicMock(doozer_working=directory),
+                    version='4.14',
+                    assembly='art27475',
+                    data_path='https://github.com/ashwindasr/ocp-build-data',
+                    data_gitref='a' * 40,
+                    image_build_strategy='none',
+                    rpm_build_strategy=strategy,
+                    rpm_list='rpm-a',
+                    build_priority='auto',
+                )
+                with (
+                    patch('pyartcd.pipelines.ocp4_konflux.get_group_images', AsyncMock(return_value=[])),
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.get_group_rpms', AsyncMock(return_value=['rpm-a', 'rpm-b'])
+                    ) as rpms,
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_title'),
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description'),
+                    patch('pyartcd.pipelines.ocp4_konflux.uses_konflux_imagestream_override', return_value=True),
+                ):
+                    await pipeline.init_build_plan()
+                rpms.assert_awaited_once_with(
+                    group='openshift-4.14',
+                    assembly='art27475',
+                    working_dir=Path(directory),
+                    doozer_data_path='https://github.com/ashwindasr/ocp-build-data',
+                    doozer_data_gitref='a' * 40,
+                    build_system='konflux',
+                )
+                self.assertEqual(pipeline.build_plan.active_rpm_count, 2)
+                if strategy == 'only':
+                    self.assertEqual(pipeline.build_plan.rpms_included, ['rpm-a'])
+                elif strategy == 'except':
+                    self.assertEqual(pipeline.build_plan.rpms_excluded, ['rpm-a'])
+
+
 class TestAutomationFreezeOption(unittest.TestCase):
     def test_cli_override_preserves_build_lock(self):
         async def run_locked(coro, **kwargs):
