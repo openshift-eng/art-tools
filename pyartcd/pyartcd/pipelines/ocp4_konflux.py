@@ -130,6 +130,7 @@ class KonfluxOcpPipeline:
         self.plr_template = plr_template
         self.lock_identifier = lock_identifier
         self.skip_plashets = skip_plashets
+        self.reuse_stream_plashets = False
         self.build_priority = build_priority
         self.use_mass_rebuild_locks = use_mass_rebuild_locks
         self.network_mode = network_mode
@@ -999,8 +1000,19 @@ class KonfluxOcpPipeline:
         # Rebase and build RPMs
         await self.rebase_and_build_rpms(self.release)
 
+        if self.assembly not in ('stream', 'test'):
+            self.reuse_stream_plashets = await util.can_reuse_stream_plashets(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                data_path=self.data_path,
+                data_gitref=self.data_gitref,
+            )
+
         # Build plashets if needed
-        if not self.skip_plashets and uses_konflux_imagestream_override(self.version):
+        if self.reuse_stream_plashets:
+            LOGGER.info('Using public stream plashets for %s; no overlay RPM overrides', self.assembly)
+        elif not self.skip_plashets and uses_konflux_imagestream_override(self.version):
             group_param = f"openshift-{self.version}"
             jenkins.start_build_plashets(
                 group=group_param,

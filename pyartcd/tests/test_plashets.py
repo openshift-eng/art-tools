@@ -1015,9 +1015,11 @@ class TestBuildPlashetFromTagsReplace(unittest.IsolatedAsyncioTestCase):
                 include_previous_packages=[],
                 version='4.22',
                 override_nvrs=['golang-1.25.14-4.el9_6'],
+                build_system='konflux',
             )
 
         cmd = cmd_assert.await_args.args[0]
+        self.assertLess(cmd.index('--build-system=konflux'), cmd.index('config:plashet'))
         from_tags = cmd.index('from-tags')
         self.assertEqual(cmd[cmd.index('--replace') :][:2], ['--replace', 'golang-1.25.14-4.el9_6'])
         self.assertGreater(cmd.index('--replace'), from_tags)

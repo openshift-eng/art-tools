@@ -24,6 +24,35 @@ from pyartcd import util
 
 
 class TestUtil(IsolatedAsyncioTestCase):
+    async def test_plashet_plan_uses_selected_data_and_rejects_invalid_output(self):
+        for output, expected in [
+            ('reuse_stream_plashets: true', True),
+            ('reuse_stream_plashets: false', False),
+            ('{}', None),
+            ('reuse_stream_plashets: yesplease', None),
+        ]:
+            with (
+                self.subTest(output=output),
+                patch.object(util.exectools, 'cmd_gather_async', AsyncMock(return_value=(0, output, ''))) as command,
+            ):
+                kwargs = dict(
+                    group='openshift-4.14',
+                    assembly='art27475',
+                    working_dir=Path('/tmp/doozer'),
+                    data_path='https://github.com/openshift-eng/ocp-build-data',
+                    data_gitref='a' * 40,
+                )
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, 'Invalid plashet reuse plan'):
+                        await util.can_reuse_stream_plashets(**kwargs)
+                else:
+                    self.assertIs(await util.can_reuse_stream_plashets(**kwargs), expected)
+                args = command.await_args.args[0]
+                self.assertIn('--group=openshift-4.14@' + 'a' * 40, args)
+                self.assertIn('--assembly=art27475', args)
+                self.assertIn('--data-path=https://github.com/openshift-eng/ocp-build-data', args)
+                self.assertLess(args.index('--build-system=konflux'), args.index('config:plashet-plan'))
+
     async def test_get_group_rpms_preserves_default_and_explicit_build_system(self):
         for build_system in (None, 'konflux'):
             with self.subTest(build_system=build_system), tempfile.TemporaryDirectory() as directory:

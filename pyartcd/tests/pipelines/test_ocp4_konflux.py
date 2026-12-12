@@ -116,6 +116,43 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                 pipeline.rebase_and_build_rpms.assert_awaited_once()
                 pipeline.rebase_and_build_images.assert_awaited_once()
 
+    @patch('pyartcd.pipelines.ocp4_konflux.uses_konflux_imagestream_override', return_value=True)
+    @patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description')
+    @patch('pyartcd.pipelines.ocp4_konflux.jenkins.start_build_plashets')
+    async def test_overlay_reuses_stream_only_after_rpm_builds(self, start_plashets, _description, _override):
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                start_plashets.reset_mock()
+                pipeline = self.make_pipeline('art27475')
+                pipeline.runtime.dry_run = True
+                for method in (
+                    'initialize',
+                    'rebase_and_build_rpms',
+                    'rebase_and_build_images',
+                    'sync_images',
+                    'sweep_bugs',
+                    'sweep_golang_bugs',
+                    'mirror_streams_to_ci',
+                    'mirror_test_builds_to_quay',
+                    'clean_up',
+                ):
+                    setattr(pipeline, method, AsyncMock())
+                pipeline.trigger_bundle_build = MagicMock()
+
+                async def plan(**kwargs):
+                    pipeline.rebase_and_build_rpms.assert_awaited_once()
+                    pipeline.rebase_and_build_images.assert_not_awaited()
+                    self.assertEqual(kwargs['assembly'], 'art27475')
+                    self.assertEqual(kwargs['data_path'], pipeline.data_path)
+                    self.assertEqual(kwargs['data_gitref'], pipeline.data_gitref)
+                    return reuse
+
+                with patch('pyartcd.pipelines.ocp4_konflux.util.can_reuse_stream_plashets', side_effect=plan) as query:
+                    await pipeline._run_pipeline()
+                query.assert_awaited_once()
+                self.assertEqual(start_plashets.call_count, 0 if reuse else 1)
+                pipeline.rebase_and_build_images.assert_awaited_once()
+
     @patch('pyartcd.util.is_manual_build')
     @patch('pyartcd.util.get_global_freeze_automation', new_callable=AsyncMock, return_value='scheduled')
     @patch.dict(os.environ, {}, clear=True)

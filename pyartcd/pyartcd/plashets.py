@@ -602,6 +602,7 @@ async def build_plashets(
                 doozer_working=doozer_working,
                 version=version,
                 override_nvrs=repo_override_nvrs,
+                **({'build_system': 'konflux'} if is_overlay else {}),
             )
 
             logger.info('Plashet repo for %s created: %s', repo.name, local_path)
@@ -700,6 +701,7 @@ async def build_plashet_from_tags(
     dry_run: bool = False,
     version: str | None = None,
     override_nvrs: Optional[Sequence[str]] = None,
+    build_system: Optional[str] = None,
 ):
     """
     Builds Plashet repo with "from-tags"
@@ -719,6 +721,9 @@ async def build_plashet_from_tags(
         "--working-dir",
         doozer_working,
     ]
+
+    if build_system:
+        cmd.append(f'--build-system={build_system}')
 
     # Add MAJOR/MINOR vars for golang groups when version is provided
     # This is used by golang update pipeline to inject version for monobranch groups

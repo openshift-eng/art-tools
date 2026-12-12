@@ -1034,6 +1034,24 @@ async def get_group_images(
     return json.loads(out)['images']
 
 
+async def can_reuse_stream_plashets(group, assembly, working_dir, data_path, data_gitref):
+    """Use Doozer's overlay RPM selection policy for the build handoff."""
+    command = [
+        'doozer',
+        f'--working-dir={working_dir}',
+        f'--data-path={data_path}',
+        f'--group={group}' + (f'@{data_gitref}' if data_gitref else ''),
+        f'--assembly={assembly}',
+        '--build-system=konflux',
+        'config:plashet-plan',
+    ]
+    _, output, _ = await exectools.cmd_gather_async(command)
+    result = yaml.safe_load(output)
+    if not isinstance(result, dict) or type(result.get('reuse_stream_plashets')) is not bool:
+        raise ValueError('Invalid plashet reuse plan from Doozer')
+    return result['reuse_stream_plashets']
+
+
 async def get_group_rpms(
     group: str,
     assembly: str,

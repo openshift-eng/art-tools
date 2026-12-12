@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from artcommonlib import constants, exectools
 from artcommonlib.assembly import assembly_basis_event, assembly_metadata_config, assembly_type
 from artcommonlib.github_auth import get_github_git_auth_env
-from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome
+from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Model
 from artcommonlib.overlay_assemblies import overlay_chain
 from artcommonlib.rpm_utils import parse_nvr
@@ -38,6 +38,103 @@ class OverlayPlan:
         self.revert_tags = None
         self.image_nvrs = {}
         self.effective_pins = {}
+        self._reuse_stream_plashets = None
+
+    async def can_reuse_stream_plashets(self):
+        """Reuse the public stream repositories only when no overlay RPM inputs exist."""
+        if self._reuse_stream_plashets is not None:
+            return self._reuse_stream_plashets
+        if self.basis != 'stream':
+            return False
+
+        def rpm_dependencies(value):
+            if isinstance(value, dict):
+                return any(
+                    (key.rstrip('!?-') == 'rpms' and bool(entry)) or rpm_dependencies(entry)
+                    for key, entry in value.items()
+                )
+            if isinstance(value, list):
+                return any(rpm_dependencies(entry) for entry in value)
+            return False
+
+        for assembly in self.chain:
+            definition = self.releases['releases'][assembly]['assembly']
+            if rpm_dependencies(definition) or any(
+                key.rstrip('!?-') in {'repos', 'all_repos', 'plashet'} for key in definition.get('group', {})
+            ):
+                return False
+
+        # Successful RPM builds from overlay branches are implicit pins. A failed
+        # lookup must not silently select the public repositories.
+        database = self.runtime.konflux_db
+        database.bind(KonfluxBuildRecord)
+        for assembly in self.chain:
+            async for _ in database.search_builds_by_fields(
+                where={
+                    'group': self.runtime.group,
+                    'assembly': assembly,
+                    'engine': 'brew',
+                    'artifact_type': 'rpm',
+                    'outcome': KonfluxBuildOutcome.SUCCESS,
+                },
+                limit=1,
+                exclude_columns=['installed_rpms', 'installed_packages'],
+            ):
+                self._reuse_stream_plashets = False
+                return False
+        self._reuse_stream_plashets = True
+        return True
+
+    def use_public_stream_repos(self):
+        """Keep repository names, but resolve plashet content from public stream siblings."""
+        if getattr(self.runtime, 'repos', None) is None:
+            return  # Configuration-only planning does not load repositories.
+        from doozerlib.repos import Repo, Repos
+
+        variables = self.runtime.get_replace_vars(self.runtime.group_config)
+        variables['runtime_assembly'] = 'stream'
+        public = copy.copy(self.runtime)
+        public.assembly = 'stream'
+        public.group_config = Model(
+            self.runtime._build_data_loader.load_group_config('stream', self.releases, additional_vars=variables)
+        )
+        public_repos = {repo.name: repo for repo in public._get_repos_config().root}
+        configured = self.runtime._get_repos_config()
+        repos = Repos(
+            configured,
+            self.runtime.arches,
+            self.runtime.gpgcheck,
+            plashet_config=self.runtime.get_plashet_config(),
+            template_vars=self.runtime.get_replace_vars(self.runtime.group_config),
+        )
+        for repo in configured.root:
+            if repo.disabled or (
+                repo.type != 'plashet' and '/plashets/' not in str((repo.conf or {}).get('baseurl', {}))
+            ):
+                continue
+            sibling = (repo.plashet.embargoed_sibling if repo.plashet else None) or repo.name.removesuffix('-embargoed')
+            selected = public_repos.get(sibling)
+            if (
+                selected is None
+                or selected.disabled
+                or (selected.plashet and selected.plashet.include_embargoed)
+                or '-embargoed' in str((selected.conf or {}).get('baseurl', {}))
+            ):
+                raise ValueError(f'{repo.name}: no public stream plashet sibling is configured')
+            selected = selected.model_copy(deep=True)
+            if selected.plashet:
+                selected.plashet.slug = selected.plashet.slug or selected.name
+            selected.name = repo.name
+            # These are download aliases, not compose definitions: two names may
+            # intentionally read the same public slug without sharing compose output.
+            repos._repos[repo.name] = Repo.from_repo_config(
+                selected,
+                self.runtime.arches,
+                self.runtime.gpgcheck,
+                plashet_config=public.get_plashet_config(),
+                template_vars=variables,
+            )
+        self.runtime.repos = repos
 
     def git_config(self, meta):
         source = meta.config.content.source
@@ -329,7 +426,10 @@ class OverlayPlan:
         """Resolve pin-driven membership before scanning or selecting a payload."""
         if self.prepared:
             return
-        if not skip_rpms:
+        reuse_stream_plashets = await self.can_reuse_stream_plashets()
+        if reuse_stream_plashets:
+            self.use_public_stream_repos()
+        if not skip_rpms and not reuse_stream_plashets:
             # Image-only commands still need the RPM selections that feed their private plashets.
             if not self.runtime.rpm_map:
                 from artcommonlib.gitdata import GitDataPathException

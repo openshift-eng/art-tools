@@ -124,6 +124,14 @@ Overlay bundles retain private operand selections. Overlay FBC output requires
 `konflux.private_fixes_git_repo` in the selected build-data configuration and uses the existing
 private FBC repository path; a missing private source configuration is an error.
 
+Stream-based overlays without RPM overrides reuse the public stream plashets for
+all configured architectures. Doozer checks the entire overlay chain for RPM pins,
+repository overrides, and successful overlay RPM builds before allowing reuse.
+The build checks after its RPM build stage and skips the plashet job when reuse is
+possible. Image rebases resolve their plashet URLs to the public stream siblings
+while retaining the configured repository names. Missing public siblings or failed
+RPM build lookups stop the run. Named-basis overlays retain their own plashets.
+
 RPM pins use existing assembly member/group dependency syntax and private plashets,
 without overlay Brew tags. Only images installing a different pinned package are
 selected for pin-driven rebuilding. A missing enabled private delivery plashet is

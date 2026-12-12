@@ -8,6 +8,11 @@ from artcommonlib.model import Model
 from doozerlib.overlay import OverlayPlan
 
 
+async def rpm_records(**kwargs):
+    for record in []:
+        yield record
+
+
 def runtime():
     return SimpleNamespace(
         image_metas=lambda: [],
@@ -34,7 +39,12 @@ def runtime():
                 ]
             }
         ),
-        konflux_db=SimpleNamespace(get_latest_build=AsyncMock(return_value=None), get_build_record_by_nvr=AsyncMock()),
+        konflux_db=SimpleNamespace(
+            get_latest_build=AsyncMock(return_value=None),
+            get_build_record_by_nvr=AsyncMock(),
+            bind=Mock(),
+            search_builds_by_fields=Mock(side_effect=rpm_records),
+        ),
     )
 
 
@@ -304,6 +314,7 @@ def test_failed_revert_snapshot_is_retried_for_every_architecture():
 
 def test_prepare_loads_rpm_metadata_without_cloning_sources():
     rt = runtime()
+    rt.releases_config.releases.art27474.assembly['members'] = {'rpms': [{'distgit_key': 'rpm'}]}
     rt.rpm_map = {}
     rt.rpm_metas = lambda: []
     entry = object()
@@ -415,3 +426,157 @@ def test_overlay_branch_protection_checks_the_actual_source_repository(tmp_path,
     ):
         resolver.resolve_source(meta, no_clone=True)
     protection.assert_called_once_with(f'https://github.com/{pull}/component', 'release-4.12')
+
+
+@pytest.mark.parametrize(
+    'definition',
+    [
+        {'members': {'rpms': [{'distgit_key': 'rpm', 'metadata': {'is': {'el9': 'rpm-1-1.el9'}}}]}},
+        {'group': {'dependencies': {'rpms': [{'el9': 'rpm-1-1.el9'}]}}},
+        {
+            'members': {
+                'images': [{'distgit_key': 'cli', 'metadata': {'dependencies': {'rpms': [{'el9': 'rpm-1-1.el9'}]}}}]
+            }
+        },
+        {'group': {'repos!': {}}},
+        {'group': {'all_repos': []}},
+        {'group': {'plashet': {'base_dir': 'custom'}}},
+    ],
+)
+def test_stream_plashet_reuse_rejects_overlay_rpm_and_repo_overrides(definition):
+    rt = runtime()
+    rt.releases_config.releases.art27474.assembly.update(definition)
+    assert not asyncio.run(OverlayPlan(rt).can_reuse_stream_plashets())
+    rt.konflux_db.search_builds_by_fields.assert_not_called()
+
+
+@pytest.mark.parametrize('has_build', [False, True])
+def test_stream_plashet_reuse_checks_ancestor_rpm_builds_and_caches_result(has_build):
+    rt = runtime()
+    rt.releases_config.releases['art123'] = {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}
+    rt.releases_config.releases.art27474.assembly.basis['assembly'] = 'art123'
+
+    async def records(**kwargs):
+        if has_build and kwargs['where']['assembly'] == 'art123':
+            yield SimpleNamespace(nvr='rpm-1-1.p3.assembly.art123.el9')
+
+    rt.konflux_db.search_builds_by_fields.side_effect = records
+    plan = OverlayPlan(rt)
+    assert asyncio.run(plan.can_reuse_stream_plashets()) is not has_build
+    assert asyncio.run(plan.can_reuse_stream_plashets()) is not has_build
+    assert rt.konflux_db.search_builds_by_fields.call_count == 2
+    query = rt.konflux_db.search_builds_by_fields.call_args.kwargs
+    assert query['where']['group'] == 'openshift-4.12'
+    assert query['where']['engine'] == 'brew'
+    assert query['where']['artifact_type'] == 'rpm'
+    assert str(query['where']['outcome']) == 'success'
+
+
+def test_stream_plashet_reuse_never_ignores_database_errors():
+    rt = runtime()
+    rt.konflux_db.search_builds_by_fields.side_effect = IOError('database unavailable')
+    with pytest.raises(IOError, match='database unavailable'):
+        asyncio.run(OverlayPlan(rt).can_reuse_stream_plashets())
+
+
+def test_named_basis_keeps_its_own_plashets():
+    rt = runtime()
+    rt.releases_config.releases.art27474.assembly.basis['assembly'] = '4.12.1'
+    rt.releases_config.releases['4.12.1'] = {'assembly': {'type': 'standard'}}
+    assert not asyncio.run(OverlayPlan(rt).can_reuse_stream_plashets())
+    rt.konflux_db.search_builds_by_fields.assert_not_called()
+
+
+def test_prepare_without_rpm_overrides_never_probes_rpm_sources():
+    rt = runtime()
+    rt.rpm_map = {}
+    rt.rpm_metas = Mock(side_effect=AssertionError('RPM sources must not be probed'))
+    rt.gitdata = SimpleNamespace(load_data=Mock(side_effect=AssertionError('RPM metadata must not be loaded')))
+    asyncio.run(OverlayPlan(rt).prepare())
+    rt.rpm_metas.assert_not_called()
+    rt.gitdata.load_data.assert_not_called()
+
+
+@pytest.mark.parametrize('new_style', [False, True])
+@pytest.mark.parametrize('missing_public', [False, True])
+def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing_public):
+    from copy import deepcopy
+
+    from doozerlib.runtime import Runtime
+
+    rt = Runtime()
+    rt._logger = Mock()
+    rt.assembly = 'art27474'
+    rt.releases_config = runtime().releases_config
+    rt.arches = ['x86_64', 'aarch64', 's390x', 'ppc64le']
+    rt.gpgcheck = True
+    rt.repos = object()
+    rt.get_replace_vars = Mock(return_value={'runtime_assembly': rt.assembly})
+    if new_style:
+        public = {
+            'name': 'public-rpms',
+            'type': 'plashet',
+            'plashet': {'source': {'type': 'brew', 'from_tags': []}},
+            'content_set': {'default': 'test-content-set'},
+        }
+        private = deepcopy(public)
+        private['name'] = 'private-rpms'
+        private['plashet'].update(include_embargoed=True, embargoed_sibling='public-rpms')
+        group = {
+            'all_repos': [public, private],
+            'plashet': {
+                'base_dir': '$runtime_assembly/$slug',
+                'plashet_dir': 'test',
+                'base_url': 'https://example.com/plashets',
+            },
+        }
+        public_name, private_name, slug = 'public-rpms', 'private-rpms', 'public-rpms'
+    else:
+        group = {
+            'repos': {
+                name: {
+                    'conf': {
+                        'baseurl': {
+                            arch: f'https://example.com/plashets/4.14/art27474/{name}/latest/{arch}/os/'
+                            for arch in rt.arches
+                        }
+                    },
+                    'content_set': {'default': 'test-content-set'},
+                }
+                for name in ('el9', 'el9-embargoed')
+            }
+        }
+        public_name, private_name, slug = 'el9', 'el9-embargoed', 'el9'
+    external = {'conf': {'baseurl': 'https://example.com/rhel'}, 'content_set': {'default': 'rhel'}}
+    if new_style:
+        group['all_repos'].append({'name': 'rhel', 'type': 'external', **external})
+        if missing_public:
+            group['all_repos'] = [repo for repo in group['all_repos'] if repo['name'] != public_name]
+    else:
+        group['repos']['rhel'] = external
+        if missing_public:
+            del group['repos'][public_name]
+    rt.group_config = Model(group)
+    stream_group = deepcopy(group)
+    if not new_style:
+        for repo in stream_group['repos'].values():
+            if isinstance(repo['conf']['baseurl'], dict):
+                for arch, url in repo['conf']['baseurl'].items():
+                    repo['conf']['baseurl'][arch] = url.replace('art27474', 'stream')
+    rt._build_data_loader = SimpleNamespace(load_group_config=Mock(return_value=stream_group))
+    plan = OverlayPlan(rt)
+    if missing_public:
+        with pytest.raises(ValueError, match='no public stream plashet sibling|no repo with that name exists'):
+            plan.use_public_stream_repos()
+        return
+    plan.use_public_stream_repos()
+    for arch in rt.arches:
+        assert rt.repos['rhel'].baseurl('unsigned', arch) == 'https://example.com/rhel'
+        actual = rt.repos[private_name].baseurl('unsigned', arch)
+        assert actual == rt.repos[public_name].baseurl('unsigned', arch)
+        assert f'/stream/{slug}/latest/' in actual
+        assert 'embargoed' not in actual
+    assert rt.assembly == 'art27474'
+    rt._build_data_loader.load_group_config.assert_called_once_with(
+        'stream', plan.releases, additional_vars={'runtime_assembly': 'stream'}
+    )
