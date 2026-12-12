@@ -823,8 +823,10 @@ class AssemblyInspector:
                 pullspec_for_tag[container_conf.name] = assembly_rhcos_arch_pullspec
                 continue
 
-            # for non-stream assemblies we expect explicit config for RHCOS
-            if self.runtime.assembly_type != AssemblyTypes.STREAM:
+            # Stream-based overlays inherit public RHCOS for each architecture.
+            # Named bases still require their inherited pins.
+            stream_basis = runtime.assembly_type is AssemblyTypes.OVERLAY and runtime.overlay_plan.basis == 'stream'
+            if runtime.assembly_type is not AssemblyTypes.STREAM and not stream_basis:
                 if container_conf.primary:
                     raise Exception(
                         f'Assembly {runtime.assembly} is not type STREAM but no assembly.rhcos.{container_conf.name} image data for {brew_arch}; all RHCOS image data must be populated for this assembly to be valid'

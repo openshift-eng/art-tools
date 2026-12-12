@@ -153,12 +153,14 @@ def test_private_payload_sync_cannot_emit_public_components_or_single_arch_strea
     cli.runtime = SimpleNamespace(
         assembly_type=AssemblyTypes.OVERLAY,
         build_system='konflux',
-        group_config=SimpleNamespace(multi_arch=SimpleNamespace(enabled=False)),
+        group_config=SimpleNamespace(
+            multi_arch=SimpleNamespace(enabled=False), konflux=SimpleNamespace(arches=['x86_64'])
+        ),
     )
     cli.base_imagestream = ('ocp', '4.12-art-assembly-art27474')
     cli.payload_permitted = True
     cli.payload_entries_for_arch = {}
-    cli.private_payload_entries_for_arch = {'x86_64': {}}
+    cli.private_payload_entries_for_arch = {'x86_64': {'cluster-version-operator': Mock()}}
     cli.apply = True
     cli.apply_multi_arch = True
     cli.multi_model = None

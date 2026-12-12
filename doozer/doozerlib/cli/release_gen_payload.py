@@ -811,6 +811,8 @@ class GenPayloadCli:
             if self.multi_model or self.embargo_permit_ack or self.emergency_ignore_issues:
                 raise DoozerFatalError('Overlay payloads cannot model stream, bypass checks, or publish publicly')
             self.apply_multi_arch = self.apply_multi_arch or self.apply
+            if set(rt.arches) != set(rt.group_config.konflux.arches):
+                raise DoozerFatalError('Overlay payloads require all configured Konflux architectures')
 
         # Validate --multi-model parameter
         if self.multi_model:
@@ -1775,6 +1777,18 @@ class GenPayloadCli:
         if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
             if not self.payload_permitted:
                 return
+            expected_arches = set(self.runtime.group_config.konflux.arches)
+            if (
+                self.payload_entries_for_arch
+                or set(self.private_payload_entries_for_arch) != expected_arches
+                or any(
+                    'cluster-version-operator' not in entries
+                    for entries in self.private_payload_entries_for_arch.values()
+                )
+            ):
+                raise DoozerFatalError(
+                    'Overlay sync requires private payloads with CVO for every configured architecture'
+                )
             from doozerlib.overlay_payload import overlay_history
 
             namespace, name = payload_imagestream_namespace_and_name(*self.base_imagestream, 'multi', True)

@@ -21,9 +21,24 @@ normal OpenShift source fetching to public repositories. With both disabled,
 normal stream behavior is unchanged. Product engineering maintains overlay source
 branches manually; ART does not merge public updates into them.
 
-The initial test definition is `art27474` on `openshift-4.12`. Its public test
-definition contains no embargoed source details or build pins. Production overlay
-definitions belong in a mounted private file, merged with the public release data:
+The test definition is `art27474` on `openshift-4.12` and `openshift-4.14`.
+Its public test definitions contain no embargoed source details or build pins.
+Both groups keep both rollout flags disabled.
+
+| Pilot group | Configured CPU architectures | Normal multi-arch enabled |
+| --- | --- | --- |
+| `openshift-4.12` | `x86_64` | `false` |
+| `openshift-4.14` | `x86_64`, `aarch64`, `s390x`, `ppc64le` | `true` |
+
+Overlay output uses the private multi payload format for both groups: one CPU
+architecture on 4.12 and four on 4.14. The overlay path does not enable additional
+CPU architectures or change normal stream payload settings. Partial architecture
+selections or missing CVO entries fail before mirroring. Stream-based overlays
+inherit public RHCOS separately for each architecture; named bases retain their
+required inherited RHCOS pins.
+
+Production overlay definitions belong in a mounted private file, merged with the
+public release data:
 
 ```yaml
 releases:
@@ -129,4 +144,4 @@ failures, and atomic private sync without running builds or pipelines.
 
 The pilot still requires deployment verification of credentials, the selected Jira
 security IDs, private RC template/job compatibility, and runner environment wiring.
-Both OpenShift 4.12 group flags remain disabled in the build-data draft.
+Both group flags remain disabled in the OpenShift 4.12 and 4.14 build-data drafts.
