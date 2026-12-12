@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -93,6 +94,57 @@ def test_branch_lookup_errors_never_mean_absent(auth, status):
     with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(status, '', 'lookup failed')):
         with pytest.raises(IOError, match='look up overlay branch'):
             OverlayPlan(runtime()).source(component())
+
+
+@pytest.mark.parametrize('pinned', [False, True])
+def test_payload_rpm_inspection_skips_overlay_branches_and_preserves_pins(pinned):
+    from doozerlib.assembly_inspector import AssemblyInspector
+    from doozerlib.rpmcfg import RPMMetadata
+
+    rt = runtime()
+    rt.assembly_basis_event = None
+    rt.get_releases_config = lambda: rt.releases_config
+    rpm = object.__new__(RPMMetadata)
+    rpm.runtime = rt
+    rpm.meta_type = 'rpm'
+    rpm.distgit_key = 'openshift4-aws-iso'
+    rpm.mode = 'enabled'
+    rpm.raw_config = rpm.config = Model(
+        {
+            'name': rpm.distgit_key,
+            'content': {
+                'source': {'git': {'url': 'https://github.com/openshift/c2s-install', 'branch': {'target': 'main'}}}
+            },
+        }
+    )
+    rpm.determine_rhel_targets = lambda: [8]
+    rt.rpm_metas = lambda: [rpm]
+    nvr = 'openshift4-aws-iso-1-1.el8'
+    record = SimpleNamespace(nvr=nvr)
+    rt.konflux_db.get_latest_build.return_value = record
+    rt.konflux_db.get_build_record_by_nvr.return_value = record
+    if pinned:
+        rt.releases_config.releases.art27474.assembly['members'] = {
+            'rpms': [{'distgit_key': rpm.distgit_key, 'metadata': {'is': {'el8': nvr}}}]
+        }
+    koji = SimpleNamespace(getBuild=Mock(return_value={'nvr': nvr}))
+    rt.pooled_koji_client_session = lambda **_: nullcontext(koji)
+    plan = rt.overlay_plan = OverlayPlan(rt)
+
+    with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(128, '', 'Repository not found')) as git:
+        assert plan.source(rpm) is None
+        assert plan.owner(rpm) is None
+        assert AssemblyInspector(rt).get_group_rpm_build_dicts(8) == {rpm.distgit_key: {'nvr': nvr}}
+    git.assert_not_called()
+    if pinned:
+        rt.konflux_db.get_build_record_by_nvr.assert_awaited_once_with(nvr, strict=True, exclude_large_columns=False)
+        rt.konflux_db.get_latest_build.assert_not_awaited()
+    else:
+        params = rt.konflux_db.get_latest_build.await_args.kwargs
+        assert params['assembly'] == 'stream'
+        assert params['engine'] == 'brew'
+        assert params['embargoed'] is False
+        assert params['el_target'] == 'el8'
 
 
 @patch('doozerlib.overlay.get_github_git_auth_env', return_value={})

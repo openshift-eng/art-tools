@@ -150,6 +150,9 @@ class OverlayPlan:
         return None
 
     def source(self, meta):
+        # RPM overlay branch discovery is deferred; explicit pins remain supported.
+        if meta.meta_type == 'rpm':
+            return None
         key = (meta.meta_type, meta.distgit_key)
         if key in self.sources:
             return self.sources[key]
@@ -210,6 +213,8 @@ class OverlayPlan:
 
     def owner(self, meta, visiting=None):
         """Source siblings participate together; member-parent consumers rebuild transitively."""
+        if meta.meta_type == 'rpm':
+            return None
         visiting = set() if visiting is None else set(visiting)
         if meta.distgit_key in visiting:
             raise ValueError(f'Overlay dependency cycle at {meta.distgit_key}')
