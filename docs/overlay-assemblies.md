@@ -71,9 +71,10 @@ Each job resolves that assembly from `releases.yml`; there is no separate overla
 configuration file or file credential. Scan/build handoffs preserve the selected
 build-data commit so downstream jobs read the same assembly definition and pins.
 Supply the security-level allow-list centrally rather than as an assembly override.
-Jenkins binds the existing Jira token for overlay jobs that do not already have it.
-Tekton runners must provide Jira access and the same assembly/build-data identity.
-This change does not deploy credentials or runner manifests.
+The Jira check runs in art-tools using the existing `JIRA_TOKEN` and Jira identity
+configuration. Jenkins and Tekton supply the same environment through normal runner
+configuration, together with the assembly/build-data identity. No overlay-specific
+Groovy helper is required. This change does not deploy credentials or runner manifests.
 
 The Jira tracker must already have an approved restricted Security Level. An
 unrestricted tracker, empty allow-list, lookup error, or inactive overlay stops the
