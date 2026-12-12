@@ -129,8 +129,10 @@ all configured architectures. Doozer checks the entire overlay chain for RPM pin
 repository overrides, and successful overlay RPM builds before allowing reuse.
 The build checks after its RPM build stage and skips the plashet job when reuse is
 possible. Image rebases resolve their plashet URLs to the public stream siblings
-while retaining the configured repository names. Missing public siblings or failed
-RPM build lookups stop the run. Named-basis overlays retain their own plashets.
+while retaining the configured repository names. Only repositories referenced by
+the loaded images (including non-shipping entries) or RHCOS need public siblings.
+Missing required public siblings or failed RPM build lookups stop the run.
+Named-basis overlays retain their own plashets.
 
 RPM pins use existing assembly member/group dependency syntax and private plashets,
 without overlay Brew tags. Only images installing a different pinned package are

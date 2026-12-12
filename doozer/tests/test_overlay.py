@@ -499,7 +499,8 @@ def test_prepare_without_rpm_overrides_never_probes_rpm_sources():
 
 @pytest.mark.parametrize('new_style', [False, True])
 @pytest.mark.parametrize('missing_public', [False, True])
-def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing_public):
+@pytest.mark.parametrize('consumer', ['enabled_repos', 'non_shipping_repos', 'rhcos'])
+def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing_public, consumer):
     from copy import deepcopy
 
     from doozerlib.runtime import Runtime
@@ -556,6 +557,19 @@ def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing
         group['repos']['rhel'] = external
         if missing_public:
             del group['repos'][public_name]
+    orphan = deepcopy(external)
+    orphan['conf']['baseurl'] = 'https://example.com/plashets/4.18/art27474/el9-embargoed/latest/x86_64/os/'
+    if new_style:
+        group['all_repos'].append({'name': 'unused-embargoed', 'type': 'external', **orphan})
+    else:
+        group['repos']['unused-embargoed'] = orphan
+    image = component()
+    image.config['enabled_repos'] = [public_name]
+    if consumer == 'rhcos':
+        group['rhcos'] = {'enabled_repos': [private_name]}
+    else:
+        image.config[consumer] = list(image.config.get(consumer, [])) + [private_name]
+    rt.image_metas = lambda: [image]
     rt.group_config = Model(group)
     stream_group = deepcopy(group)
     if not new_style:
@@ -576,6 +590,7 @@ def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing
         assert actual == rt.repos[public_name].baseurl('unsigned', arch)
         assert f'/stream/{slug}/latest/' in actual
         assert 'embargoed' not in actual
+    assert 'unused-embargoed' not in rt.repos.repo_file('unsigned', enabled_repos=[public_name, private_name])
     assert rt.assembly == 'art27474'
     rt._build_data_loader.load_group_config.assert_called_once_with(
         'stream', plan.releases, additional_vars={'runtime_assembly': 'stream'}

@@ -107,10 +107,14 @@ class OverlayPlan:
             plashet_config=self.runtime.get_plashet_config(),
             template_vars=self.runtime.get_replace_vars(self.runtime.group_config),
         )
+        required = set(self.runtime.group_config.get('rhcos', {}).get('enabled_repos', []))
+        for image in self.runtime.image_metas():
+            required.update(image.config.get('enabled_repos', []))
+            required.update(image.config.get('non_shipping_repos', []))
         for repo in configured.root:
-            if repo.disabled or (
-                repo.type != 'plashet' and '/plashets/' not in str((repo.conf or {}).get('baseurl', {}))
-            ):
+            if repo.disabled or repo.name not in required or not repos[repo.name].enabled:
+                continue
+            if repo.type != 'plashet' and '/plashets/' not in str((repo.conf or {}).get('baseurl', {})):
                 continue
             sibling = (repo.plashet.embargoed_sibling if repo.plashet else None) or repo.name.removesuffix('-embargoed')
             selected = public_repos.get(sibling)
