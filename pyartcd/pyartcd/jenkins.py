@@ -388,13 +388,6 @@ def start_build(
     return_build_url is True, also returns the URL for the started build.
     """
 
-    if str(params.get('ASSEMBLY', '')).startswith('art'):
-        credential = os.environ.get('ART_OVERLAY_CONFIG_CREDENTIAL_ID')
-        revision = os.environ.get('ART_OVERLAY_CONFIG_SHA256')
-        if credential:
-            params['OVERLAY_CONFIG_CREDENTIAL_ID'] = credential
-        if revision:
-            params['OVERLAY_CONFIG_SHA256'] = revision
     init_jenkins()
     job_name = job.value
     logger.info('Starting new build for job: %s', job_name)

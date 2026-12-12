@@ -208,9 +208,7 @@ def config_read_releases(runtime, as_len, as_yaml, out_file):
 
     CONFIG_RUNTIME_OPTS['group_only'] = True
     runtime.initialize(**CONFIG_RUNTIME_OPTS)
-    from artcommonlib.overlay_assemblies import merge_private_overlays
-
-    content = merge_private_overlays(get_releases(runtime))
+    content = get_releases(runtime)
 
     if as_len:
         output = len(content['releases'])

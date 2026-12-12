@@ -128,28 +128,6 @@ def test_overlay_inherits_content_without_shipping_metadata():
     assert assembly_field(data, 'art27474', 'issues', {}) == {}
 
 
-def test_private_config_merge_and_revision(tmp_path, monkeypatch):
-    import hashlib
-
-    import yaml
-    from artcommonlib.overlay_assemblies import merge_private_overlays
-
-    path = tmp_path / 'private.yml'
-    path.write_text(yaml.safe_dump(overlay_releases()['releases']['art27474']))
-    with pytest.raises(ValueError, match='releases mapping'):
-        merge_private_overlays({}, str(path))
-    data = overlay_releases()
-    data['releases'].pop('stream')
-    path.write_text(yaml.safe_dump(data))
-    original = {'releases': {'stream': {'assembly': {'type': 'stream'}}}}
-    monkeypatch.setenv('ART_OVERLAY_CONFIG_SHA256', hashlib.sha256(path.read_bytes()).hexdigest())
-    merged = merge_private_overlays(original, str(path))
-    assert 'art27474' in merged['releases'] and 'art27474' not in original['releases']
-    monkeypatch.setenv('ART_OVERLAY_CONFIG_SHA256', 'invalid')
-    with pytest.raises(ValueError, match='revision'):
-        merge_private_overlays(original, str(path))
-
-
 def test_jira_gate_requires_approved_restricted_level_on_each_run():
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -172,15 +150,6 @@ def test_jira_gate_requires_approved_restricted_level_on_each_run():
         verify_overlay_jira(data, 'art27474', client, ['123'])
     with pytest.raises(ValueError, match='SECURITY_LEVELS'):
         verify_overlay_jira(data, 'art27474', client, [])
-
-
-def test_pinned_private_configuration_cannot_silently_disappear(monkeypatch):
-    from artcommonlib.overlay_assemblies import merge_private_overlays
-
-    monkeypatch.delenv('ART_OVERLAY_CONFIG', raising=False)
-    monkeypatch.setenv('ART_OVERLAY_CONFIG_SHA256', 'a' * 64)
-    with pytest.raises(ValueError, match='must be mounted'):
-        merge_private_overlays({})
 
 
 def test_typo_in_activation_cannot_enable_an_overlay():

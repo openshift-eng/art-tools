@@ -69,7 +69,7 @@ per-overlay activation, and restricted Jira checks. The public-source control ch
 source fetching and origin-based visibility together. Disabling overlay execution
 does not delete resources or change normal source selection.
 
-See [the overlay workflow](../docs/overlay-assemblies.md) for private configuration,
+See [the overlay workflow](../docs/overlay-assemblies.md) for assembly configuration,
 runner prerequisites, and the code path through private ImageStream sync. Named
 release generation, release regression protection, source publication, and teardown
 remain separate work; the rollout controls must stay disabled until the pilot's
@@ -77,4 +77,5 @@ prerequisites are configured and reviewed.
 
 The initial test group is `openshift-4.12`. Land the controls disabled, enable the
 overlay pilot after its implementation is ready, then cut normal builds over to
-public source separately. Keep overlay definitions and pins in private build data.
+public source separately. Each job reads overlay definitions and pins from the
+selected group and revision of `releases.yml`.

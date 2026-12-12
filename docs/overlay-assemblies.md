@@ -37,8 +37,8 @@ selections or missing CVO entries fail before mirroring. Stream-based overlays
 inherit public RHCOS separately for each architecture; named bases retain their
 required inherited RHCOS pins.
 
-Production overlay definitions belong in a mounted private file, merged with the
-public release data:
+Each job reads overlay definitions and optional build pins from the selected
+group and revision of `releases.yml`:
 
 ```yaml
 releases:
@@ -62,18 +62,18 @@ Provide these values through private runner configuration:
 
 | Setting | Purpose |
 | --- | --- |
-| `ART_OVERLAY_CONFIG` | Path to the mounted private YAML file; optional for the public test definition. |
-| `ART_OVERLAY_CONFIG_SHA256` | Expected file digest, pinned through scan/build/sync. |
 | `ART_OVERLAY_JIRA_SECURITY_LEVELS` | Comma-separated IDs of centrally approved restricted Jira security levels. No default IDs are assumed. |
 | `JIRA_TOKEN` and existing Jira identity configuration | Read the tracker Security Level on every applicable invocation. |
 | `ART_OVERLAY_PRIVATE_PROW_JOBS` | Additional approved private job names beyond those in the private nightly template. |
 
-Jenkins jobs accept optional `OVERLAY_CONFIG_CREDENTIAL_ID` and
-`OVERLAY_CONFIG_SHA256` parameters. The credential is a YAML file. Its digest is
-propagated to downstream jobs, which fail if their mounted file differs. Supply
-the security-level allow-list centrally rather than as an assembly override.
-Tekton runners must mount the private file and provide the same environment and
-assembly identity. This change does not deploy credentials or runner manifests.
+Jobs pass the assembly name and existing build-data repository/revision parameters.
+Each job resolves that assembly from `releases.yml`; there is no separate overlay
+configuration file or file credential. Scan/build handoffs preserve the selected
+build-data commit so downstream jobs read the same assembly definition and pins.
+Supply the security-level allow-list centrally rather than as an assembly override.
+Jenkins binds the existing Jira token for overlay jobs that do not already have it.
+Tekton runners must provide Jira access and the same assembly/build-data identity.
+This change does not deploy credentials or runner manifests.
 
 The Jira tracker must already have an approved restricted Security Level. An
 unrestricted tracker, empty allow-list, lookup error, or inactive overlay stops the
@@ -97,7 +97,7 @@ selections are reused for the payload, reports, and markers. All newly generated
 overlay builds retain private p-flags, including dependent builds from public source.
 Actual source pull URLs are preserved separately from public-facing source labels.
 Overlay bundles retain private operand selections. Overlay FBC output requires
-`konflux.private_fixes_git_repo` in the private configuration and uses the existing
+`konflux.private_fixes_git_repo` in the selected build-data configuration and uses the existing
 private FBC repository path; a missing private source configuration is an error.
 
 RPM pins use existing assembly member/group dependency syntax and private plashets,

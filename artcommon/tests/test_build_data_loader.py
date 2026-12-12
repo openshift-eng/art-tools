@@ -147,3 +147,29 @@ class TestBuildDataLoader(TestCase):
             self.assertEqual(group_config["branch"], "rhaos-5.0-rhel-9")
             self.assertEqual(group_config["vars"]["MAJOR"], 5)
             self.assertEqual(group_config["vars"]["MINOR"], 0)
+
+
+def test_releases_config_keeps_overlay_definition_and_pins_in_selected_build_data(tmp_path):
+    releases = {
+        'releases': {
+            'art27474': {
+                'assembly': {
+                    'type': 'overlay',
+                    'active': True,
+                    'visibility': 'private',
+                    'basis': {'assembly': 'stream'},
+                    'members': {'images': [{'distgit_key': 'example', 'metadata': {'is': {'nvr': 'example-1-1'}}}]},
+                }
+            }
+        }
+    }
+    with (tmp_path / 'releases.yml').open('w') as file:
+        YAML().dump(releases, file)
+    loader = BuildDataLoader(
+        data_path=str(tmp_path),
+        clone_dir=str(tmp_path),
+        commitish='a' * 40,
+        build_system='konflux',
+        gitdata=_StubGitData(tmp_path),
+    )
+    assert loader.load_releases_config() == releases

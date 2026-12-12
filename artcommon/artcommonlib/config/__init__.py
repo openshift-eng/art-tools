@@ -5,7 +5,7 @@ from typing import Any, Literal
 
 from artcommonlib.assembly import assembly_field
 from artcommonlib.gitdata import GitData
-from artcommonlib.overlay_assemblies import get_overlay_assembly_config, merge_private_overlays
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.util import deep_merge
 from ruamel.yaml import YAML
 
@@ -221,9 +221,7 @@ class BuildDataLoader:
         :param config_file: If specified, this file will be used.
         """
         # We never support variable substitution in releases config
-        return merge_private_overlays(
-            self.load_config(key='releases', config_file=config_file, default={}, replace_vars=None)
-        )
+        return self.load_config(key='releases', config_file=config_file, default={}, replace_vars=None)
 
     def load_config(
         self, key: str, default: Any = None, config_file: str | None = None, replace_vars: dict[str, str] | None = None

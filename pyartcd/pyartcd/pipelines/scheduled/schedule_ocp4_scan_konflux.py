@@ -106,14 +106,13 @@ async def run_for(
 
 async def run_group(version, runtime, lock_manager, serial=False, *, tekton_namespace=None):
     group = f'openshift-{version}'
-    public_env = {key: value for key, value in os.environ.items() if not key.startswith('ART_OVERLAY_CONFIG')}
-    config = await util.load_group_config(group=group, assembly='stream', env=public_env)
+    config = await util.load_group_config(group=group, assembly='stream')
     overlays = []
     if get_overlay_assembly_config(group, config).enabled:
         try:
             releases = await util.load_releases_config(group)
             if not isinstance(releases, dict):
-                raise ValueError(f'{group}: unable to enumerate private overlay definitions')
+                raise ValueError(f'{group}: unable to enumerate overlay definitions from releases.yml')
             for name, entry in releases.get('releases', {}).items():
                 definition = entry.get('assembly', {})
                 if definition.get('type') == 'overlay' and definition.get('active', True):

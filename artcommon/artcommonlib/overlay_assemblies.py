@@ -117,45 +117,6 @@ def overlay_chain(releases: Mapping, assembly: str) -> list[str]:
     return chain
 
 
-def merge_private_overlays(releases: dict, config_file: str | None = None) -> dict:
-    """Merge a mounted private overlay file without replacing public release definitions.
-
-    ART_OVERLAY_CONFIG is supplied by the runner's private credential binding.
-    ART_OVERLAY_CONFIG_SHA256 can pin the same private data revision across jobs.
-    """
-    import copy
-    import hashlib
-    import os
-    from pathlib import Path
-
-    import yaml
-    from artcommonlib.assembly import _merger
-
-    config_file = config_file or os.environ.get('ART_OVERLAY_CONFIG')
-    if not config_file:
-        if os.environ.get('ART_OVERLAY_CONFIG_SHA256'):
-            raise ValueError('A pinned private overlay configuration must be mounted through ART_OVERLAY_CONFIG')
-        return releases
-    content = Path(config_file).read_bytes()
-    expected = os.environ.get('ART_OVERLAY_CONFIG_SHA256')
-    if expected and hashlib.sha256(content).hexdigest() != expected:
-        raise ValueError('Private overlay configuration revision does not match ART_OVERLAY_CONFIG_SHA256')
-    private = yaml.safe_load(content)
-    if not isinstance(private, dict) or set(private) != {'releases'} or not isinstance(private['releases'], dict):
-        raise ValueError('Private overlay configuration must contain a releases mapping')
-    result = copy.deepcopy(releases)
-    for name, entry in private['releases'].items():
-        if not isinstance(entry, dict) or entry.get('assembly', {}).get('type') != 'overlay':
-            raise ValueError('Private overlay configuration may only contain explicit overlay assemblies')
-        existing = result.setdefault('releases', {}).get(name)
-        if existing and existing.get('assembly', {}).get('type') != 'overlay':
-            raise ValueError(f'Private overlay configuration cannot replace release {name}')
-        result['releases'][name] = _merger(entry, existing or {})
-    for name in private['releases']:
-        overlay_chain(result, name)
-    return result
-
-
 def verify_overlay_jira(releases: Mapping, assembly: str, client, security_levels=None) -> None:
     """Require an allow-listed restricted security-level ID on every overlay in the chain."""
     import os
