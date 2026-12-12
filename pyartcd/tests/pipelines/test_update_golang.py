@@ -395,7 +395,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
         mock_runtime.new_slack_client.return_value = Mock(bind_channel=Mock(), say_in_thread=AsyncMock())
         return mock_runtime
 
-    def _make_pipeline(self, build_system="konflux", go_nvrs=None):
+    def _make_pipeline(self, go_nvrs=None):
         if go_nvrs is None:
             go_nvrs = ["golang-1.25.8-1.el9"]
         pipeline = UpdateGolangPipeline(
@@ -405,7 +405,6 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=go_nvrs,
             art_jira="ART-1234",
             tag_builds=True,
-            build_system=build_system,
         )
         _set_hosts(pipeline, "4.16")
         return pipeline
@@ -419,40 +418,8 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             assembly_param.type.convert("art-1234", assembly_param, None)
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    def test_init_brew_build_system(self, mock_konflux_db):
-        """Test initialization with Brew build system"""
-        mock_runtime = Mock(
-            dry_run=False,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=["CVE-2024-1234"],
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-            scratch=False,
-            force_image_build=False,
-            build_system="brew",
-        )
-        _set_hosts(pipeline, "4.16")
-
-        self.assertIsNone(pipeline.ocp_version)
-        self.assertEqual(pipeline.cves, ["CVE-2024-1234"])
-        self.assertEqual(pipeline.go_nvrs, ["golang-1.20.12-2.el8"])
-        self.assertEqual(pipeline.art_jira, "ART-1234")
-        self.assertEqual(pipeline.build_system, "brew")
-        self.assertFalse(pipeline.scratch)
-        self.assertFalse(pipeline.force_image_build)
-        self.assertTrue(pipeline.tag_builds)
-        self.assertIsInstance(pipeline.koji_session, koji.ClientSession)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    def test_init_konflux_build_system(self, mock_konflux_db):
-        """Test initialization with Konflux build system"""
+    def test_init_initializes_konflux_db(self, mock_konflux_db):
+        """KonfluxDb is always initialized; koji session stays for RPM handling"""
         mock_runtime = Mock(
             dry_run=False,
             working_dir=Path("/tmp/working"),
@@ -466,11 +433,10 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
-        self.assertEqual(pipeline.build_system, "konflux")
+        self.assertIsInstance(pipeline.koji_session, koji.ClientSession)
         self.assertIsNotNone(pipeline.konflux_db)
         mock_konflux_db.assert_called_once()
 
@@ -522,7 +488,7 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     def test_existing_build_lookup_treats_legacy_builds_as_stream(self, mock_konflux_db):
-        pipeline = self._make_pipeline(build_system="brew")
+        pipeline = self._make_pipeline()
 
         self.assertTrue(pipeline._existing_build_matches_assembly("202608071200.p0.el9"))
         self.assertTrue(pipeline._existing_build_matches_assembly("202608071200.p0.assembly.stream.el9"))
@@ -537,7 +503,6 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.25.8-1.el9"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "4.16")
@@ -556,26 +521,8 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
                 go_nvrs=["golang-1.25.8-1.el9"],
                 art_jira="ART-1234",
                 tag_builds=False,
-                build_system="brew",
                 assembly="art-1234",
             )
-
-    def test_test_assembly_rejects_brew_build_systems(self):
-        for build_system in ("brew", "both"):
-            with self.subTest(build_system=build_system):
-                with self.assertLogs("pyartcd.pipelines.update_golang", level="ERROR") as logs:
-                    with self.assertRaisesRegex(ValueError, "Brew floating tags are updated"):
-                        UpdateGolangPipeline(
-                            runtime=self._make_test_runtime(),
-                            cves=None,
-                            force_update_tracker=False,
-                            go_nvrs=["golang-1.26.5-1.el8"],
-                            art_jira="ART-1234",
-                            tag_builds=False,
-                            build_system=build_system,
-                            assembly="test",
-                        )
-                self.assertTrue(any("successful build" in message for message in logs.output), logs.output)
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     def test_brew_login_when_logged_out(self, mock_konflux_db):
@@ -660,7 +607,6 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.26.5-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "5.0")
@@ -679,7 +625,6 @@ class TestUpdateGolangPipeline(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.26.5-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "5.0")
@@ -708,7 +653,6 @@ repos:
             go_nvrs=["golang-1.26.5-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "5.0")
@@ -1031,87 +975,6 @@ repos:
         self.assertEqual(pipeline.koji_session.tagBuild.call_count, 3)
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("elliottlib.util.get_golang_container_nvrs_brew")
-    def test_get_existing_builders_brew(self, mock_get_golang_nvrs, mock_konflux_db):
-        """Test get_existing_builders_brew for Brew"""
-        mock_runtime = Mock(
-            dry_run=False,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-            build_system="brew",
-        )
-        _set_hosts(pipeline, "4.16")
-
-        pipeline.koji_session = Mock()
-        pipeline.koji_session.getPackage.return_value = {"id": 12345}
-        pipeline.koji_session.listBuilds.return_value = [
-            {
-                "name": "openshift-golang-builder-container",
-                "version": "v1.20.12",
-                "release": "202403212137.el8.g144a3f8",
-                "nvr": "openshift-golang-builder-container-v1.20.12-202403212137.el8.g144a3f8",
-            }
-        ]
-
-        mock_get_golang_nvrs.return_value = {
-            "1.20.12-2.el8": [("openshift-golang-builder-container", "v1.20.12", "202403212137.el8.g144a3f8")]
-        }
-
-        el_nvr_map = {8: "golang-1.20.12-2.el8"}
-        builder_nvrs = pipeline.get_existing_builders_brew(el_nvr_map, "1.20.12")
-
-        self.assertEqual(builder_nvrs, {8: "openshift-golang-builder-container-v1.20.12-202403212137.el8.g144a3f8"})
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("elliottlib.util.get_golang_container_nvrs_brew")
-    def test_get_existing_builders_brew_ignores_non_stream_assembly(self, mock_get_golang_nvrs, mock_konflux_db):
-        pipeline = UpdateGolangPipeline(
-            runtime=self._make_test_runtime(),
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=False,
-            build_system="brew",
-        )
-        _set_hosts(pipeline, "4.16")
-        pipeline.koji_session = Mock()
-        pipeline.koji_session.getPackage.return_value = {"id": 12345}
-        stream_nvr = "openshift-golang-builder-container-v1.20.12-2.assembly.stream.el8"
-        named_nvr = "openshift-golang-builder-container-v1.20.12-1.assembly.art-1234.el8"
-        pipeline.koji_session.listBuilds.return_value = [
-            {
-                "name": "openshift-golang-builder-container",
-                "version": "v1.20.12",
-                "release": "1.assembly.art-1234.el8",
-                "nvr": named_nvr,
-            },
-            {
-                "name": "openshift-golang-builder-container",
-                "version": "v1.20.12",
-                "release": "2.assembly.stream.el8",
-                "nvr": stream_nvr,
-            },
-        ]
-        mock_get_golang_nvrs.return_value = {
-            "1.20.12-2.el8": [("openshift-golang-builder-container", "v1.20.12", "2.assembly.stream.el8")]
-        }
-
-        builder_nvrs = pipeline.get_existing_builders_brew({8: "golang-1.20.12-2.el8"}, "1.20.12")
-
-        self.assertEqual(builder_nvrs, {8: stream_nvr})
-        self.assertEqual(mock_get_golang_nvrs.call_count, 1)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     @patch("pyartcd.pipelines.update_golang.elliottutil.get_golang_container_nvrs_for_konflux_record")
     async def test_get_existing_builders_konflux(self, mock_get_golang_nvrs, mock_konflux_db_class):
         """Test Konflux builder lookup falls back to the legacy name on exact RPM match"""
@@ -1132,7 +995,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
@@ -1192,7 +1054,6 @@ repos:
             go_nvrs=["golang-1.26.5-1.el8", "golang-1.26.5-1.el9"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "5.0")
 
@@ -1245,7 +1106,6 @@ repos:
             go_nvrs=["golang-1.26.5-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "5.0")
 
@@ -1293,7 +1153,6 @@ repos:
             go_nvrs=["golang-1.26.5-1.el8"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "5.0")
@@ -1336,7 +1195,6 @@ repos:
             go_nvrs=["golang-1.25.7-1.el9"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
@@ -1359,122 +1217,6 @@ repos:
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_rebase_brew(self, mock_cmd_assert, mock_konflux_db):
-        """Test _rebase_brew method for Brew"""
-        mock_runtime = Mock(
-            dry_run=False,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-        )
-        _set_hosts(pipeline, "4.16")
-
-        await pipeline._rebase_brew(8, "1.20.12", "golang-1.20.12-2.el8")
-
-        mock_cmd_assert.assert_called_once()
-        cmd = mock_cmd_assert.call_args[0][0]
-        self.assertIn("doozer", cmd)
-        self.assertEqual(cmd[cmd.index("--assembly") + 1], "stream")
-        self.assertIn("--var", cmd)
-        self.assertIn("MAJOR=4", cmd)
-        self.assertIn("MINOR=16", cmd)
-        self.assertIn("--group", cmd)
-        self.assertIn("golang", cmd)
-        self.assertIn("images:rebase", cmd)
-        self.assertIn("--version", cmd)
-        self.assertIn("v1.20.12", cmd)
-        self.assertIn("--push", cmd)
-        self.assertIn("--extra-label", cmd)
-        self.assertIn("io.openshift.build.golang-nvr=golang-1.20.12-2.el8", cmd)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_rebase_brew_dry_run(self, mock_cmd_assert, mock_konflux_db):
-        """Test _rebase_brew method in dry-run mode"""
-        mock_runtime = Mock(
-            dry_run=True,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-        )
-        _set_hosts(pipeline, "4.16")
-
-        await pipeline._rebase_brew(8, "1.20.12", "golang-1.20.12-2.el8")
-
-        cmd = mock_cmd_assert.call_args[0][0]
-        self.assertNotIn("--push", cmd)
-        self.assertIn("--extra-label", cmd)
-        self.assertIn("io.openshift.build.golang-nvr=golang-1.20.12-2.el8", cmd)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_build_brew(self, mock_cmd_assert, mock_konflux_db):
-        """Test _build_brew method for Brew"""
-        mock_runtime = Mock(
-            dry_run=False,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-            scratch=True,
-        )
-        _set_hosts(pipeline, "4.16")
-
-        await pipeline._build_brew(8, "1.20.12")
-
-        cmd = mock_cmd_assert.call_args[0][0]
-        self.assertIn("images:build", cmd)
-        self.assertEqual(cmd[cmd.index("--assembly") + 1], "stream")
-        self.assertIn("--repo-type", cmd)
-        self.assertIn("unsigned", cmd)
-        self.assertIn("--push-to-defaults", cmd)
-        self.assertIn("--scratch", cmd)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_build_brew_dry_run(self, mock_cmd_assert, mock_konflux_db):
-        runtime = self._make_test_runtime()
-        runtime.dry_run = True
-        pipeline = UpdateGolangPipeline(
-            runtime=runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-        )
-        _set_hosts(pipeline, "4.16")
-
-        await pipeline._build_brew(8, "1.20.12")
-
-        cmd = mock_cmd_assert.call_args.args[0]
-        self.assertIn("--dry-run", cmd)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("artcommonlib.exectools.cmd_assert_async")
     async def test_rebase_konflux(self, mock_cmd_assert, mock_konflux_db):
         """Test _rebase_konflux method"""
         mock_runtime = Mock(
@@ -1490,7 +1232,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "4.16")
@@ -1520,7 +1261,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
@@ -1548,7 +1288,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
             kubeconfig="/custom/kubeconfig",
         )
         _set_hosts(pipeline, "4.16")
@@ -1578,7 +1317,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
@@ -1599,7 +1337,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "4.16")
@@ -1613,31 +1350,6 @@ repos:
         self.assertNotIn("--push", konflux_rebase)
         self.assertNotIn("--dry-run", konflux_rebase)
         self.assertIn("--dry-run", konflux_build)
-
-    @patch("pyartcd.pipelines.update_golang.KonfluxDb")
-    @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_rebase_and_build_brew(self, mock_cmd_assert, mock_konflux_db):
-        """Test _rebase_and_build_brew combines rebase and build"""
-        mock_runtime = Mock(
-            dry_run=False,
-            working_dir=Path("/tmp/working"),
-        )
-        mock_runtime.new_slack_client.return_value = Mock()
-
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.20.12-2.el8"],
-            art_jira="ART-1234",
-            tag_builds=True,
-        )
-        _set_hosts(pipeline, "4.16")
-
-        await pipeline._rebase_and_build_brew(8, "1.20.12", "golang-1.20.12-2.el8")
-
-        # Should call both rebase and build
-        self.assertEqual(mock_cmd_assert.call_count, 2)
 
     @patch("pyartcd.pipelines.update_golang.KonfluxDb")
     @patch("artcommonlib.exectools.cmd_assert_async")
@@ -1656,7 +1368,6 @@ repos:
             go_nvrs=["golang-1.20.12-2.el8"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
         )
         _set_hosts(pipeline, "4.16")
 
@@ -1768,7 +1479,6 @@ class TestEnsureSigned(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.25.3-1.el9"],
             art_jira="ART-1234",
             tag_builds=False,
-            build_system="konflux",
             assembly="test",
         )
         _set_hosts(pipeline, "4.22")
@@ -1811,7 +1521,6 @@ class TestEnsurePlashetPackagesSigned(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.24.13-11.el10"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
             assembly=assembly,
         )
         _set_hosts(pipeline, "4.21")
@@ -1889,7 +1598,6 @@ class TestBuildGolangPlashets(IsolatedAsyncioTestCase):
             go_nvrs=["golang-1.22.9-1.el9"],
             art_jira="ART-1234",
             tag_builds=True,
-            build_system="konflux",
             assembly=assembly,
         )
         _set_hosts(pipeline, "4.18")
@@ -1952,14 +1660,15 @@ class TestMonobranchDispatch(IsolatedAsyncioTestCase):
     def _make_pipeline(self):
         mock_runtime = Mock(dry_run=False, working_dir=Path("/tmp/working"))
         mock_runtime.new_slack_client.return_value = Mock()
-        pipeline = UpdateGolangPipeline(
-            runtime=mock_runtime,
-            cves=None,
-            force_update_tracker=False,
-            go_nvrs=["golang-1.22.9-1.el9"],
-            art_jira="ART-1234",
-            tag_builds=True,
-        )
+        with patch("pyartcd.pipelines.update_golang.KonfluxDb"):
+            pipeline = UpdateGolangPipeline(
+                runtime=mock_runtime,
+                cves=None,
+                force_update_tracker=False,
+                go_nvrs=["golang-1.22.9-1.el9"],
+                art_jira="ART-1234",
+                tag_builds=True,
+            )
         _set_hosts(pipeline, "4.18")
         return pipeline
 
@@ -2118,7 +1827,6 @@ def _new_pipeline(
         go_nvrs=go_nvrs,
         art_jira="ART-23699",
         tag_builds=tag_builds,
-        build_system="konflux",
         external_golang_rpms=external_golang_rpms,
         assembly=assembly,
         ocp_version=ocp_version,
@@ -2594,6 +2302,27 @@ class TestVersionAgnosticRun(IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.el_targets[8].plashet_prefix, "golang")
         pipeline._rebase_and_build_konflux.assert_awaited_once_with(8, "1.25.11", "golang-1.25.11-1.el8_10")
 
+    async def test_run_dry_run_tolerates_builder_missing_after_build(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"], external_golang_rpms=True)
+        pipeline.dry_run = True
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value={})
+
+        await pipeline.run()
+
+        pipeline._rebase_and_build_konflux.assert_awaited_once_with(8, "1.25.11", "golang-1.25.11-1.el8_10")
+        self.assertEqual(pipeline.get_existing_builders_konflux.await_count, 2)
+
+    async def test_run_raises_when_builder_missing_after_build(self, mock_konflux_db, move_bugs, mock_kinit):
+        pipeline = _new_pipeline(["golang-1.25.11-1.el8_10"], external_golang_rpms=True)
+        _mock_targets(pipeline, active_vars=PRE_15268_GOLANG_VARS)
+        pipeline._rebase_and_build_konflux = AsyncMock()
+        pipeline.get_existing_builders_konflux = AsyncMock(return_value={})
+
+        with self.assertRaisesRegex(ValueError, "Failed to find existing Konflux builder"):
+            await pipeline.run()
+
     @patch("pyartcd.pipelines.update_golang.is_available", new_callable=AsyncMock, return_value=True)
     @patch("pyartcd.pipelines.update_golang.is_latest", return_value=False)
     async def test_run_go_1_24_el9_tags_only_4_20(
@@ -2917,33 +2646,37 @@ class TestExplicitOcpVersion(IsolatedAsyncioTestCase):
 
 
 class TestUpdateGolangCli(unittest.TestCase):
-    def test_deprecated_flags_are_hidden_and_build_system_defaults_to_konflux(self):
+    def test_deprecated_flags_are_hidden(self):
         params = {param.name: param for param in update_golang.params}
 
-        for name in ("skip_pr", "bump_go_latest"):
+        for name in ("skip_pr", "bump_go_latest", "build_system"):
             self.assertTrue(params[name].hidden, name)
             self.assertFalse(params[name].required, name)
         self.assertFalse(params["ocp_version"].hidden)
         self.assertFalse(params["ocp_version"].required)
-        self.assertEqual(params["build_system"].default, "konflux")
+        self.assertIsNone(params["build_system"].default)
+        self.assertEqual(tuple(params["build_system"].type.choices), ("konflux",))
+        self.assertNotIn("scratch", params)
 
-    def test_scratch_requires_brew(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        try:
-            with patch("pyartcd.pipelines.update_golang.UpdateGolangPipeline") as pipeline_class:
-                result = CliRunner().invoke(
-                    update_golang,
-                    ["--scratch", "--art-jira", "ART-23699", "golang-1.25.14-4.el9_6"],
-                    obj=Mock(spec=Runtime, dry_run=True),
-                )
-        finally:
-            loop.close()
-            asyncio.set_event_loop(None)
+    def test_cli_rejects_removed_brew_options(self):
+        for args in (["--build-system", "brew"], ["--build-system", "both"], ["--scratch"]):
+            with self.subTest(args=args):
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    with patch("pyartcd.pipelines.update_golang.UpdateGolangPipeline") as pipeline_class:
+                        result = CliRunner().invoke(
+                            update_golang,
+                            [*args, "--art-jira", "ART-23698", "golang-1.25.14-4.el9_6"],
+                            obj=Mock(spec=Runtime, dry_run=True),
+                        )
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
 
-        self.assertNotEqual(result.exit_code, 0)
-        self.assertIn("--scratch only applies to Brew image builds", result.output)
-        pipeline_class.assert_not_called()
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn(args[0], result.output)
+                pipeline_class.assert_not_called()
 
     def test_deprecated_flags_are_ignored(self):
         loop = asyncio.new_event_loop()
@@ -2959,6 +2692,7 @@ class TestUpdateGolangCli(unittest.TestCase):
                     [
                         "--skip-pr",
                         "--bump-go-latest",
+                        "--build-system=konflux",
                         "--art-jira",
                         "ART-23699",
                         "golang-1.25.14-4.el9_6",
@@ -2971,12 +2705,12 @@ class TestUpdateGolangCli(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output or str(result.exception))
         kwargs = pipeline_class.call_args.kwargs
-        self.assertFalse({"skip_pr", "bump_go_latest"} & kwargs.keys())
+        self.assertFalse({"skip_pr", "bump_go_latest", "build_system", "scratch"} & kwargs.keys())
         self.assertIsNone(pipeline_class.call_args.kwargs["ocp_version"])
-        self.assertEqual(kwargs["build_system"], "konflux")
         self.assertEqual(kwargs["go_nvrs"], ("golang-1.25.14-4.el9_6",))
         for flag in ("--skip-pr", "--bump-go-latest"):
             self.assertTrue(any(f"{flag} is deprecated and ignored" in line for line in logs.output), flag)
+        self.assertTrue(any("--build-system is deprecated and ignored" in line for line in logs.output), logs.output)
 
     def test_ocp_version_is_passed_to_pipeline(self):
         loop = asyncio.new_event_loop()
