@@ -374,7 +374,9 @@ def start_build(
     return_build_url: bool = False,
 ) -> Optional[str] | tuple[Optional[str], str]:
     """
-    Starts a new Jenkins build
+    Starts a new Jenkins build.
+
+    Inherit ART_TOOLS_COMMIT from the parent unless child parameters explicitly set it.
 
     :param job: one of Jobs enum
     :param params: a key-value collection to be passed to the build
@@ -392,6 +394,8 @@ def start_build(
     job_name = job.value
     logger.info('Starting new build for job: %s', job_name)
     job = jenkins_client.get_job(job_name)
+    if art_tools_commit := os.getenv('ART_TOOLS_COMMIT', '').strip():
+        params = {'ART_TOOLS_COMMIT': art_tools_commit, **params}
     queue_item = job.invoke(build_params=params)
 
     if not (block_until_building or block_until_complete):
