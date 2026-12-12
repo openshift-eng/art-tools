@@ -123,7 +123,9 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
         for reuse in (False, True):
             with self.subTest(reuse=reuse):
                 start_plashets.reset_mock()
-                pipeline = self.make_pipeline('art27475')
+                pipeline = self.make_pipeline(
+                    'art27475', data_path='https://github.com/openshift-priv/ocp-build-data', data_gitref='a' * 40
+                )
                 pipeline.runtime.dry_run = True
                 for method in (
                     'initialize',
@@ -151,6 +153,9 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                     await pipeline._run_pipeline()
                 query.assert_awaited_once()
                 self.assertEqual(start_plashets.call_count, 0 if reuse else 1)
+                if not reuse:
+                    self.assertEqual(start_plashets.call_args.kwargs['data_path'], pipeline.data_path)
+                    self.assertEqual(start_plashets.call_args.kwargs['data_gitref'], 'a' * 40)
                 pipeline.rebase_and_build_images.assert_awaited_once()
 
     @patch('pyartcd.util.is_manual_build')

@@ -99,7 +99,7 @@ async def scan_overlays(
 
 @cli.command('beta:konflux:ocp4-scan-overlays')
 @click.option('--version', required=True, help='OpenShift version whose active overlays should be scanned')
-@click.option('--data-path', default=constants.OCP_BUILD_DATA_URL, help='Build-data repository')
+@click.option('--data-path', default=constants.OCP_BUILD_DATA_PRIVATE_URL, help='Private build-data repository')
 @click.option('--data-gitref', default='', help='Build-data branch, tag, or commit; defaults to the group branch')
 @click.option('--image-list', default='', help='Optional image filter passed to each overlay scan')
 @click.option('--skip-rpms', is_flag=True, help='Skip RPM source checks')

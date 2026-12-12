@@ -148,7 +148,8 @@ class Ocp4ScanPipeline:
             if self.assembly != 'stream' and not self.is_overlay:
                 raise ValueError('non-stream assemblies are only allowed in dry-dun mode')
             pinned_overlay = self.is_overlay and bool(re.fullmatch(r'[0-9a-f]{40}', self.data_gitref or ''))
-            if self.data_path != constants.OCP_BUILD_DATA_URL or (self.data_gitref and not pinned_overlay):
+            expected_path = constants.OCP_BUILD_DATA_PRIVATE_URL if self.is_overlay else constants.OCP_BUILD_DATA_URL
+            if self.data_path != expected_path or (self.data_gitref and not pinned_overlay):
                 raise ValueError('Custom data paths can only be used in dry-run mode')
 
     @start_as_current_span_async(TRACER, "ocp4-scan-konflux.get-changes")

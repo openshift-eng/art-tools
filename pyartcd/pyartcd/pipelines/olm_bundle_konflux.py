@@ -527,6 +527,8 @@ async def olm_bundle_konflux(
                             dry_run=runtime.dry_run,
                             ocp_target_version=target_version,
                             force_build=True,
+                            doozer_data_path=data_path,
+                            doozer_data_gitref=data_gitref,
                             propagate_params=jenkins.get_propagatable_params(),
                         )
                     await asyncio.sleep(10)
@@ -558,6 +560,8 @@ async def olm_bundle_konflux(
                         assembly=assembly,
                         operator_nvrs=operator_nvrs,
                         dry_run=runtime.dry_run,
+                        doozer_data_path=data_path,
+                        doozer_data_gitref=data_gitref,
                         propagate_params=jenkins.get_propagatable_params(),
                     )
         else:
@@ -588,6 +592,8 @@ async def olm_bundle_konflux(
                     assembly=assembly,
                     operator_nvrs=operator_nvrs,
                     dry_run=runtime.dry_run,
+                    doozer_data_path=data_path,
+                    doozer_data_gitref=data_gitref,
                     propagate_params=jenkins.get_propagatable_params(),
                 )
 

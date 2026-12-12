@@ -76,22 +76,46 @@ class TestJenkinsStartBuild(unittest.TestCase):
     @mock.patch('pyartcd.jenkins.init_jenkins')
     @mock.patch('pyartcd.jenkins.jenkins_client')
     def test_overlay_handoffs_forward_art_tools_to_actual_job_invocations(self, client, _init, _wait):
+        private = 'https://github.com/openshift-priv/ocp-build-data'
+        revision = 'a' * 40
         with mock.patch.dict(os.environ, {'ART_TOOLS_COMMIT': 'ashwindasr@overlay-branch'}):
-            jenkins.start_ocp4_konflux('4.14', 'art27475', ['openshift-enterprise-cli'])
-            jenkins.start_build_plashets(group='openshift-4.14', release='test', assembly='art27475')
-            jenkins.start_build_sync('4.14', 'art27475')
-            jenkins.start_olm_bundle_konflux('4.14', 'art27475', ['operator-1-1'])
-        self.assertEqual(
-            [call.args[0] for call in client.get_job.call_args_list],
-            [
-                job.value
-                for job in (Jobs.OCP4_KONFLUX, Jobs.BUILD_PLASHETS, Jobs.BUILD_SYNC_KONFLUX, Jobs.OLM_BUNDLE_KONFLUX)
-            ],
+            jenkins.start_ocp4_konflux(
+                '4.14', 'art27475', ['openshift-enterprise-cli'], data_path=private, data_gitref=revision
+            )
+            jenkins.start_build_plashets(
+                group='openshift-4.14', release='test', assembly='art27475', data_path=private, data_gitref=revision
+            )
+            jenkins.start_build_sync('4.14', 'art27475', doozer_data_path=private, doozer_data_gitref=revision)
+            jenkins.start_build_sync_multi(
+                '4.14', assembly='art27475', doozer_data_path=private, doozer_data_gitref=revision
+            )
+            jenkins.start_olm_bundle_konflux(
+                '4.14', 'art27475', ['operator-1-1'], doozer_data_path=private, doozer_data_gitref=revision
+            )
+            jenkins.start_build_fbc(
+                '4.14',
+                'art27475',
+                ['operator-1-1=bundle-1-1'],
+                False,
+                doozer_data_path=private,
+                doozer_data_gitref=revision,
+            )
+        jobs = (
+            Jobs.OCP4_KONFLUX,
+            Jobs.BUILD_PLASHETS,
+            Jobs.BUILD_SYNC_KONFLUX,
+            Jobs.BUILD_SYNC_MULTI,
+            Jobs.OLM_BUNDLE_KONFLUX,
+            Jobs.BUILD_FBC,
         )
+        self.assertEqual([call.args[0] for call in client.get_job.call_args_list], [job.value for job in jobs])
         invocations = client.get_job.return_value.invoke.call_args_list
-        self.assertEqual(len(invocations), 4)
-        for invocation in invocations:
+        self.assertEqual(len(invocations), len(jobs))
+        for job, invocation in zip(jobs, invocations, strict=True):
             params = invocation.kwargs['build_params']
+            prefix = 'DATA' if job == Jobs.BUILD_PLASHETS else 'DOOZER_DATA'
+            self.assertEqual(params[f'{prefix}_PATH'], private)
+            self.assertEqual(params[f'{prefix}_GITREF'], revision)
             self.assertEqual(params['ART_TOOLS_COMMIT'], 'ashwindasr@overlay-branch')
             self.assertEqual(params['ASSEMBLY'], 'art27475')
 

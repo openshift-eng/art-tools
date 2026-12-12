@@ -21,10 +21,15 @@ normal OpenShift source fetching to public repositories. With both disabled,
 normal stream behavior is unchanged. Product engineering maintains overlay source
 branches manually; ART does not merge public updates into them.
 
-The test definition is `art27475` on `openshift-4.12` and `openshift-4.14`.
-Its public test definitions contain no embargoed source details or build pins.
-The 4.12 draft keeps both rollout flags disabled. The 4.14 draft enables overlays
-for job testing while keeping the public-source control disabled.
+Overlay definitions and pins belong in `openshift-priv/ocp-build-data` on the
+selected group branch or test revision. Keep them out of public `releases.yml`.
+The overlay discovery command and manual scan job default to this private
+repository. Discovery pins its commit and passes the same repository and revision
+through scan, build, plashet, bundle/FBC, and build-sync handoffs. Normal stream
+scans continue to use public build data.
+
+The 4.14 pilot enables overlays while keeping the public-source control disabled.
+The implementation also supports the single-architecture 4.12 group shape.
 
 | Pilot group | Configured CPU architectures | Normal multi-arch enabled |
 | --- | --- | --- |

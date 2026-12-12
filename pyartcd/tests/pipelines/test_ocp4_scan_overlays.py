@@ -10,7 +10,7 @@ from pyartcd.pipelines import ocp4_scan_overlays as overlays
 from pyartcd.pipelines.ocp4_scan_konflux import run_scan
 
 SHA = 'a' * 40
-DATA_PATH = 'https://github.com/ashwindasr/ocp-build-data'
+DATA_PATH = 'https://github.com/openshift-priv/ocp-build-data'
 
 
 def definition(active=True):
@@ -44,6 +44,7 @@ class TestOverlayDiscovery(TestCase):
         names, revision = overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, 'pilot-branch')
         self.assertEqual(names, ['art27475', 'art900'])
         self.assertEqual(revision, SHA)
+        self.assertEqual(self.git.call_args.kwargs['data_path'], DATA_PATH)
         self.assertEqual(self.git.call_args.kwargs['commitish'], 'pilot-branch')
         self.assertEqual(self.loader.load_releases_config.call_count, 1)
 
@@ -165,6 +166,7 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
 
                     result = await asyncio.to_thread(invoke)
                 self.assertEqual(result.exit_code, 0, f'{result.output}: {result.exception!r}')
+                self.assertEqual(scan.await_args.args[2], DATA_PATH)
                 self.assertEqual(scan.await_args.args[-1], skip)
 
     async def test_no_active_overlays_does_not_scan_stream(self):
