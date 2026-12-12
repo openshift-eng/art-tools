@@ -2174,3 +2174,63 @@ class TestScanBuildersChanges(TestScanSourcesKonflux):
         )
         self.assertFalse(ConfigScanSources.is_floating_builder_tag('golang-builder-v1.25-rhel9'))
         self.assertFalse(ConfigScanSources.is_floating_builder_tag(f'{self.FLOATING}-extra'))
+
+
+class TestOverlayReviewRegressions(TestScanSourcesKonflux):
+    def overlay(self):
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.runtime.assembly_type = AssemblyTypes.OVERLAY
+        self.runtime.assembly = 'art27474'
+        self.runtime.streams = Model({})
+        self.runtime.overlay_plan = MagicMock()
+        self.runtime.overlay_plan.explicit_pin.return_value = None
+        self.runtime.overlay_plan.owner.return_value = 'art27474'
+
+    def test_pinned_descendant_is_a_rebuild_propagation_boundary(self):
+        from doozerlib.metadata import RebuildHint
+
+        self.overlay()
+
+        def node(name, children=()):
+            return MagicMock(distgit_key=name, qualified_key='image:' + name, children=list(children))
+
+        grandchild = node('grandchild')
+        pinned = node('pinned', [grandchild])
+        sibling = node('sibling')
+        root = node('root', [pinned, sibling])
+        self.runtime.overlay_plan.explicit_pin.side_effect = lambda meta: (
+            'fixed' if meta.distgit_key == 'pinned' else None
+        )
+        self.scanner.add_image_meta_change(root, RebuildHint(RebuildHintCode.NEW_UPSTREAM_COMMIT, 'new source'))
+        self.assertEqual(self.scanner.changing_image_names, {'root', 'sibling'})
+
+    async def test_new_source_can_recover_an_unchanged_failed_rpm_installation(self):
+        self.overlay()
+        self.image_meta.config = Model({})
+        self.image_meta.calculate_config_digest.return_value = 'same'
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {'test-image': {'package': 'package-2-1'}}
+        self.scanner.fetch_config_digest = AsyncMock(return_value='same')
+
+        async def changed(meta):
+            self.scanner.changing_image_names.add(meta.distgit_key)
+
+        self.scanner.scan_for_upstream_changes = AsyncMock(side_effect=changed)
+        await self.scanner.scan_image(self.image_meta)
+        self.scanner.scan_for_upstream_changes.assert_awaited_once_with(self.image_meta)
+        self.assertIn('test-image', self.scanner.changing_image_names)
+        self.assertEqual(self.scanner.issues, [])
+
+    async def test_rpm_target_pin_does_not_hide_an_unpinned_target(self):
+        self.overlay()
+        rpm = MagicMock()
+        rpm.name, rpm.distgit_key, rpm.qualified_key = 'test-rpm', 'test-rpm', 'rpm:test-rpm'
+        rpm.config = Model({'targets': ['el8', 'el9']})
+        rpm.determine_rhel_targets.return_value = [8, 9]
+        self.runtime.overlay_plan.explicit_pin.side_effect = lambda meta, target: 'fixed' if target == 'el8' else None
+        self.scanner.all_rpm_metas = [rpm]
+        self.scanner.latest_rpm_build_records_map = {}
+        await self.scanner.check_changing_rpms()
+        self.assertIn('test-rpm', self.scanner.changing_rpm_names)
+        self.assertEqual(self.runtime.overlay_plan.explicit_pin.call_count, 2)

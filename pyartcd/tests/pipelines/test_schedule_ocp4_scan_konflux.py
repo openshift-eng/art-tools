@@ -195,3 +195,15 @@ class TestOverlayScheduling(IsolatedAsyncioTestCase):
             await scheduler.run_group('4.12', runtime, MagicMock())
         assert run.await_count == 2
         assert run.await_args_list[1].kwargs['assembly'] == 'art27474'
+
+
+class TestOverlayDiscoveryFailures(IsolatedAsyncioTestCase):
+    async def test_group_read_failure_still_dispatches_the_stream(self):
+        runtime = MagicMock()
+        with (
+            patch.object(scheduler.util, 'load_group_config', AsyncMock(side_effect=RuntimeError('unavailable'))),
+            patch.object(scheduler, 'run_for', AsyncMock()) as dispatch,
+        ):
+            await scheduler.run_group('4.14', runtime, MagicMock())
+        dispatch.assert_awaited_once()
+        self.assertNotIn('assembly', dispatch.await_args.kwargs)

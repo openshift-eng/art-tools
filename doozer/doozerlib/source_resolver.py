@@ -136,6 +136,11 @@ class SourceResolver:
             if managed:
                 git = meta.config.content.source.git
                 expected = art_util.convert_remote_git_to_https(git.get('url_pull', git.url))
+                expected_push = art_util.convert_remote_git_to_https(git.url)
+                if art_util.convert_remote_git_to_https(result.url) != expected_push:
+                    raise IOError(
+                        'Cached source push destination differs from the selected source; rerun with --upcycle'
+                    )
                 if result.https_pull_url != expected:
                     raise IOError('Cached source origin differs from the selected source; rerun with --upcycle')
                 if overlay and result.commit_hash and meta.commitish and result.commit_hash != meta.commitish:
@@ -229,7 +234,9 @@ class SourceResolver:
                 allow_unprotected = source_details.get("allow_unprotected_branch", False)
                 if not allow_unprotected:
                     # Check the public upstream URL if available, otherwise the source URL
-                    check_url = url if overlay else (meta.public_upstream_url if has_public_upstream else url)
+                    check_url = (
+                        (pull_url or url) if overlay else (meta.public_upstream_url if has_public_upstream else url)
+                    )
                     check_branch = (
                         (meta.public_upstream_branch or clone_branch) if has_public_upstream else clone_branch
                     )
@@ -353,7 +360,9 @@ class SourceResolver:
         url = art_util.convert_remote_git_to_https(url)
         if '/openshift-priv/' in url:
             return url
-        for mapping in sorted(mappings or [], key=lambda entry: len(entry['public']), reverse=True):
+        for mapping in sorted(
+            mappings or [], key=lambda entry: len(art_util.convert_remote_git_to_https(entry['public'])), reverse=True
+        ):
             public = art_util.convert_remote_git_to_https(mapping['public'])
             private = art_util.convert_remote_git_to_https(mapping['private'])
             if url == public or url.startswith(public + '/'):

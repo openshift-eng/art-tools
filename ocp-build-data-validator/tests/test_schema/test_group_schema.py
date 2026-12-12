@@ -330,3 +330,23 @@ def test_layered_product_group_fields_are_valid():
         )
         == ''
     )
+
+
+def test_rollout_merge_operators_are_rejected_before_runtime_loading():
+    for operator in ('!', '?', '-'):
+        result = group_schema.validate(
+            'group.yml',
+            {
+                'name': 'openshift-4.14',
+                'overlay_assemblies': {'enabled' + operator: True},
+            },
+        )
+        assert 'only supports enabled and public_source_enabled' in result
+        result = group_schema.validate(
+            'group.yml',
+            {
+                'name': 'openshift-4.14',
+                'overlay_assemblies' + operator: {'enabled': True},
+            },
+        )
+        assert 'does not support merge operators' in result

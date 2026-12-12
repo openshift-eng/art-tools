@@ -159,8 +159,11 @@ def test_private_payload_sync_cannot_emit_public_components_or_single_arch_strea
     )
     cli.base_imagestream = ('ocp', '4.12-art-assembly-art27474')
     cli.payload_permitted = True
+    cli.mismatched_siblings = []
     cli.payload_entries_for_arch = {}
-    cli.private_payload_entries_for_arch = {'x86_64': {'cluster-version-operator': Mock()}}
+    cvo = Mock()
+    cvo.image_meta.get_payload_tag_info.return_value = 'cluster-version-operator'
+    cli.private_payload_entries_for_arch = {'x86_64': {'cluster-version-operator': cvo}}
     cli.apply = True
     cli.apply_multi_arch = True
     cli.multi_model = None
@@ -203,9 +206,46 @@ def test_overlay_fbc_cannot_fall_back_to_public_source_or_output():
 
     cli = object.__new__(FbcRebaseAndBuildCli)
     cli._logger = Mock()
+    cli.skip_rebase = False
     cli.runtime = SimpleNamespace(
         initialize=Mock(), assembly='art27474', assembly_type=AssemblyTypes.OVERLAY, group_config=Model({'konflux': {}})
     )
     with pytest.raises(ValueError, match='private_fixes_git_repo'):
         asyncio.run(cli.run())
     assert cli.private_fixes is True and cli.image_repo == KONFLUX_PRIVATE_FBC_REPO
+
+
+def test_history_ignores_prefixed_overlay_lookalike_tags():
+    tag = {'name': 'backup.4.12.0-0.nightly-art27474-multi-priv-2099-12-11-000000'}
+    assert overlay_history([tag], datetime(2026, 12, 11, tzinfo=timezone.utc)) == ([tag], True)
+
+
+def test_due_update_clears_previous_top_level_inconsistency(tmp_path):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    import openshift_client as oc
+    from doozerlib.cli.release_gen_payload import GenPayloadCli
+
+    cli = object.__new__(GenPayloadCli)
+    obj = oc.APIObject(
+        dict_to_model={
+            'metadata': {'annotations': {'release.openshift.io/inconsistency': '["old"]'}},
+            'spec': {'tags': []},
+        }
+    )
+    cli.ensure_imagestream_apiobj = lambda _: obj
+    cli.is_imagestream_locked = lambda _: False
+    cli.overlay_rc_config = lambda: {'name': 'overlay'}
+    cli.payload_generator = SimpleNamespace(build_imagestream_annotations=lambda _: {})
+    cli.assembly_issues, cli.output_path, cli.moist_run = [], tmp_path, False
+    cli.apply, cli.apply_multi_arch, cli.logger = True, True, Mock()
+
+    async def update(stream, callback, path, dry_run):
+        callback(stream)
+
+    with patch('doozerlib.cli.release_gen_payload.modify_and_replace_api_object', side_effect=update):
+        asyncio.run(cli.apply_overlay_imagestream_update('private@sha256:new', 'overlay', 'new'))
+    assert 'release.openshift.io/inconsistency' not in obj.as_dict()['metadata']['annotations']
+    assert 'release.openshift.io/inconsistency' not in obj.as_dict()['spec']['tags'][0]['annotations']

@@ -399,7 +399,7 @@ class Runtime(GroupRuntime):
         replace_vars['release_name'] = ''
         if self.assembly:
             replace_vars['runtime_assembly'] = self.assembly
-            if self.assembly_type is not AssemblyTypes.STREAM:
+            if self.assembly_type not in (AssemblyTypes.STREAM, AssemblyTypes.OVERLAY):
                 release_name = replace_vars['release_name'] = util.get_release_name_for_assembly(
                     self.group, self.get_releases_config(), self.assembly
                 )

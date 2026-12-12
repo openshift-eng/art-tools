@@ -108,7 +108,7 @@
       "properties": {
         "branch_suffix": {
           "type": "string",
-          "pattern": "^--[A-Za-z0-9_.-]+$"
+          "pattern": "^--(?!.*\\.\\.)(?!.*\\.$)(?!.*\\.lock$)[A-Za-z0-9_.-]+$"
         },
         "fork_point": {
           "enum": [

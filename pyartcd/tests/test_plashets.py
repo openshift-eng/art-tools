@@ -1021,3 +1021,16 @@ class TestBuildPlashetFromTagsReplace(unittest.IsolatedAsyncioTestCase):
         from_tags = cmd.index('from-tags')
         self.assertEqual(cmd[cmd.index('--replace') :][:2], ['--replace', 'golang-1.25.14-4.el9_6'])
         self.assertGreater(cmd.index('--replace'), from_tags)
+
+
+def test_unreadable_releases_cannot_fall_back_to_public_plashets():
+    import asyncio
+
+    with (
+        patch('pyartcd.plashets.util.load_group_config', AsyncMock(return_value={'assemblies': {'enabled': True}})),
+        patch('pyartcd.plashets.util.load_releases_config', AsyncMock(return_value=None)),
+        patch('pyartcd.plashets.build_plashet_from_tags', AsyncMock()) as build,
+    ):
+        with pytest.raises(ValueError, match='refusing to build art27474'):
+            asyncio.run(build_plashets('openshift-4.14', '20261211', assembly='art27474', dry_run=True))
+    build.assert_not_awaited()

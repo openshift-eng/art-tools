@@ -104,3 +104,19 @@ class TestRuntime(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_overlay_group_variables_do_not_generate_a_named_release():
+    from artcommonlib.assembly import AssemblyTypes
+
+    rt = stub_runtime()
+    rt.group = 'openshift-4.14'
+    rt.assembly = 'art27474'
+    rt.assembly_type = AssemblyTypes.OVERLAY
+    rt.extra_vars = []
+    with mock.patch(
+        'doozerlib.runtime.util.get_release_name_for_assembly', side_effect=AssertionError('named release')
+    ):
+        result = rt.get_replace_vars(Model({'vars': {'MAJOR': 4, 'MINOR': 14}}))
+    assert result['runtime_assembly'] == 'art27474'
+    assert result['release_name'] == '' and 'PATCH' not in result

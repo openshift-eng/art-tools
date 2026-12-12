@@ -133,7 +133,9 @@ class OverlayPlan:
                 if meta.meta_type == 'image':
                     return pin['nvr'] if isinstance(pin, dict) else pin
                 target = str(el_target or meta.determine_rhel_targets()[0])
-                return pin.get(target if target.startswith('el') else 'el' + target)
+                selected = pin.get(target if target.startswith('el') else 'el' + target)
+                if selected:
+                    return selected
         return None
 
     def basis_metadata(self, meta):
@@ -156,7 +158,9 @@ class OverlayPlan:
         if self.basis == 'stream':
             kwargs['embargoed'] = False
         elif basis_meta.runtime.assembly_basis_event:
-            kwargs['completed_before'] = basis_meta.runtime.assembly_basis_event
+            cutoff = kwargs.get('completed_before')
+            event = basis_meta.runtime.assembly_basis_event
+            kwargs['completed_before'] = min(cutoff, event) if cutoff is not None else event
         record = await basis_meta.get_latest_konflux_build(assembly=self.basis, **kwargs)
         if record and self.basis == 'stream' and meta.meta_type == 'image' and meta.is_payload:
             record = await self.apply_stream_revert(meta, record)
@@ -169,14 +173,22 @@ class OverlayPlan:
         )
 
         if self.revert_tags is None:
-            self.revert_tags = {}
+            revert_tags = {}
             base = default_imagestream_base_name_generic(self.runtime.get_minor_version(), 'konflux')
             for arch in self.runtime.group_config.konflux.arches:
                 namespace, stream = payload_imagestream_namespace_and_name('ocp', base, arch, False)
-                _, raw, _ = await exectools.cmd_gather_async(['oc', '-n', namespace, 'get', 'is', stream, '-o', 'json'])
-                for tag in json.loads(raw).get('spec', {}).get('tags', []):
-                    if (tag.get('annotations') or {}).get('reverted-from'):
-                        self.revert_tags.setdefault(tag['name'], []).append(tag)
+                command = ['oc', '-n', namespace, 'get', 'is', stream, '-o', 'json']
+                try:
+                    rc, raw, error = await exectools.cmd_gather_async(command)
+                    if rc:
+                        raise IOError(error)
+                    tags = json.loads(raw).get('spec', {}).get('tags', [])
+                    for tag in tags:
+                        if (tag.get('annotations') or {}).get('reverted-from'):
+                            revert_tags.setdefault(tag['name'], []).append(tag)
+                except Exception as error:
+                    raise IOError(f'Unable to read public TRT reverts for {arch}: {command}: {error}') from error
+            self.revert_tags = revert_tags
         selected = record
         for tag in self.revert_tags.get(meta.get_payload_tag_info(), []):
             reverted_from = tag['annotations']['reverted-from']
@@ -217,6 +229,7 @@ class OverlayPlan:
         key = (meta.meta_type, meta.distgit_key, str(target).removeprefix('el'))
         cacheable = (
             honor_is
+            and completed_before is None
             and outcome == KonfluxBuildOutcome.SUCCESS
             and not extra_patterns
             and not (set(kwargs) - {'engine'})
@@ -238,17 +251,18 @@ class OverlayPlan:
         if not owner:
             record = await self.basis_build(
                 meta,
-                default=default,
+                default=None,
                 honor_is=honor_is,
                 el_target=el_target,
+                completed_before=completed_before,
                 outcome=outcome,
                 extra_patterns=extra_patterns,
                 exclude_large_columns=exclude_large_columns,
                 **kwargs,
             )
-            if cacheable:
+            if cacheable and record is not None:
                 self.build_cache[key] = record
-            return record
+            return record if record is not None else default
         patterns = dict(extra_patterns or {})
         source = await exectools.to_thread(self.source, meta)
         if 'commitish' not in patterns:
@@ -328,7 +342,7 @@ class OverlayPlan:
             except GitDataPathException:
                 entries = {}
             for entry in entries.values():
-                rpm = RPMMetadata(self.runtime, entry, prevent_cloning=True)
+                rpm = RPMMetadata(self.runtime, entry, clone_source=False, prevent_cloning=True)
                 if rpm.enabled:
                     self.runtime.rpm_map[rpm.distgit_key] = rpm
         for meta in self.runtime.rpm_metas():
@@ -360,7 +374,13 @@ class OverlayPlan:
                 if not meta.config.dependencies:
                     meta.config['dependencies'] = Model({})
                 # Persist the effective pin set in the existing config digest, not a separate ledger.
-                meta.config.dependencies['rpms'] = [{f'el{el}': nvr} for nvr in sorted(relevant.values())]
+                requirements = list(meta.config.dependencies.get('rpms', []))
+                requirements.extend(
+                    {f'el{el}': nvr}
+                    for nvr in sorted(relevant.values())
+                    if not any(entry.get(f'el{el}') == nvr for entry in requirements)
+                )
+                meta.config.dependencies['rpms'] = requirements
         for meta in self.runtime.image_metas():
             record = await self.get_build(meta)
             if hold_missing and self.owner(meta) and not record:

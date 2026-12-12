@@ -696,6 +696,9 @@ class ConfigScanSources:
                     previous_digest = await self.fetch_config_digest(latest_build_record)
                     current_digest = image_meta.calculate_config_digest(self.runtime.group_config, self.runtime.streams)
                     if previous_digest.strip() == current_digest.strip():
+                        await self.scan_for_upstream_changes(image_meta)
+                        if image_meta.distgit_key in self.changing_image_names:
+                            return
                         self.issues.append(
                             {
                                 'name': image_meta.distgit_key,
@@ -1946,6 +1949,10 @@ class ConfigScanSources:
                     raise DoozerFatalError('Could not determine commitish for rpm %s: %s', rpm.rpm_name, e)
 
         async def check_rpm_target(rpm_meta: RPMMetadata, el_target):
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY and self.runtime.overlay_plan.explicit_pin(
+                rpm_meta, el_target
+            ):
+                return
             rpm_name = rpm_meta.name
             self.logger.info('Checking %s changes in target %s', rpm_name, el_target)
             latest_build_record = self.latest_rpm_build_records_map.get(rpm_name, {}).get(el_target, None)
@@ -2089,7 +2096,7 @@ class ConfigScanSources:
         tasks = []
         for rpm_meta in self.all_rpm_metas:
             if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
-                if self.runtime.overlay_plan.explicit_pin(rpm_meta) or not self.runtime.overlay_plan.source(rpm_meta):
+                if not self.runtime.overlay_plan.source(rpm_meta):
                     continue
             if rpm_meta.config.targets:
                 tasks.extend(
@@ -2119,11 +2126,29 @@ class ConfigScanSources:
         if not rebuild_hint.rebuild:
             return
 
+        overlay_plan = self.runtime.overlay_plan if self.runtime.assembly_type is AssemblyTypes.OVERLAY else None
+        if overlay_plan and overlay_plan.explicit_pin(meta):
+            return
         self.changing_image_names.add(meta.distgit_key)
         self.add_assessment_reason(meta, rebuild_hint)
 
-        # Mark all descendants for rebuild, so to prevent redundant scans
-        for descendant_meta in meta.get_descendants():
+        # A pinned parent is a fixed build boundary; changes do not flow through it.
+        if overlay_plan:
+            descendants = []
+            pending = list(meta.children)
+            seen = {meta.distgit_key}
+            while pending:
+                child = pending.pop()
+                if child.distgit_key in seen:
+                    continue
+                seen.add(child.distgit_key)
+                if overlay_plan.explicit_pin(child):
+                    continue
+                descendants.append(child)
+                pending.extend(child.children)
+        else:
+            descendants = meta.get_descendants()
+        for descendant_meta in descendants:
             self.changing_image_names.add(descendant_meta.distgit_key)
             self.add_assessment_reason(
                 descendant_meta,

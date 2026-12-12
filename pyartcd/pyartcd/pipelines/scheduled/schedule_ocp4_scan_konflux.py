@@ -106,10 +106,10 @@ async def run_for(
 
 async def run_group(version, runtime, lock_manager, serial=False, *, tekton_namespace=None):
     group = f'openshift-{version}'
-    config = await util.load_group_config(group=group, assembly='stream')
     overlays = []
-    if get_overlay_assembly_config(group, config).enabled:
-        try:
+    try:
+        config = await util.load_group_config(group=group, assembly='stream')
+        if get_overlay_assembly_config(group, config).enabled:
             releases = await util.load_releases_config(group)
             if not isinstance(releases, dict):
                 raise ValueError(f'{group}: unable to enumerate overlay definitions from releases.yml')
@@ -118,10 +118,11 @@ async def run_group(version, runtime, lock_manager, serial=False, *, tekton_name
                 if definition.get('type') == 'overlay' and definition.get('active', True):
                     overlay_chain(releases, name)
                     overlays.append(name)
-        except Exception:
-            runtime.logger.error(
-                '[%s] Overlay enumeration failed; continuing public stream scheduling', version, exc_info=True
-            )
+    except Exception:
+        overlays = []
+        runtime.logger.error(
+            '[%s] Overlay discovery failed; continuing public stream scheduling', version, exc_info=True
+        )
     # An overlay scheduling failure cannot prevent the public stream from running.
     results = await asyncio.gather(
         *(

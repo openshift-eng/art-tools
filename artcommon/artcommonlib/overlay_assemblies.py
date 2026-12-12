@@ -98,7 +98,12 @@ def overlay_chain(releases: Mapping, assembly: str) -> list[str]:
         if options.get('fork_point', 'head') not in ('head', 'base'):
             raise ValueError(f'{current}: fork_point must be head or base')
         suffix = options.get('branch_suffix', '--' + current)
-        if not isinstance(suffix, str) or not re.fullmatch(r'--[A-Za-z0-9_.-]+', suffix):
+        if (
+            not isinstance(suffix, str)
+            or not re.fullmatch(r'--[A-Za-z0-9_.-]+', suffix)
+            or '..' in suffix
+            or suffix.endswith(('.', '.lock'))
+        ):
             raise ValueError(f'{current}: invalid overlay branch suffix')
         group = definition.get('group', {})
         forbidden = {key.rstrip('!?-') for key in group} & SHIPPING_FIELDS

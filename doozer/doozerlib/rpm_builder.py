@@ -80,7 +80,7 @@ class RPMBuilder:
                     source, Path(source.source_path)
                 )
             else:
-                rpm.private_fix = source.source_origin == 'openshift-priv'
+                rpm.private_fix = rpm.private_fix or source.source_origin == 'openshift-priv'
 
         # set .p? flag
         if self._runtime.group_config.public_upstreams:

@@ -288,8 +288,19 @@ class MetadataBase(object):
         if self.runtime.assembly_type is AssemblyTypes.OVERLAY and assembly in (None, self.runtime.assembly):
             if build_state != BuildStates.COMPLETE:
                 raise ValueError('Overlay Brew inspection only supports complete builds')
+            if isinstance(el_target, str):
+                if el_target.isdigit():
+                    el_target = int(el_target)
+                elif re.fullmatch(r'el[0-9]+', el_target):
+                    el_target = int(el_target[2:])
+                else:
+                    el_target = isolate_el_version_in_brew_tag(el_target)
+                    if not el_target:
+                        raise ValueError('Unable to determine rhel version from the specified Brew target')
             record = self.get_latest_build_sync(default=None, el_target=el_target, honor_is=honor_is)
             if record is None:
+                if default == -1:
+                    raise IOError(f'No builds detected for {self.distgit_key} in overlay {self.runtime.assembly}')
                 return default
             with self.runtime.pooled_koji_client_session(caching=True) as koji_api:
                 build = koji_api.getBuild(record.nvr)

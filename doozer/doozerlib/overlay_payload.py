@@ -72,7 +72,14 @@ def release_controller_config(template, version, assembly, basis, overrides=None
 def overlay_history(tags, now=None):
     """Return retained history and whether another payload may be emitted."""
     now = now or datetime.now(timezone.utc)
-    nightlies = [tag for tag in tags if re.search(r'\.nightly-art[0-9]+-multi-priv-', tag.get('name', ''))]
+    nightlies = [
+        tag
+        for tag in tags
+        if re.fullmatch(
+            r'[0-9]+\.[0-9]+\.0-0\.nightly-art[0-9]+-multi-priv-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}',
+            tag.get('name', ''),
+        )
+    ]
     other = [tag for tag in tags if tag not in nightlies]
     nightlies.sort(key=lambda tag: tag['name'])
     if nightlies:

@@ -611,3 +611,42 @@ Task info: https://brewweb.example.com/brew/taskinfo?taskID=123456
 
         # Combined: % should be escaped but \ should not
         self.assertEqual(RPMBuilder._escape_for_rpm_specfile("var%name\\\nnext"), "var%%name\\\nnext")
+
+
+class TestOverlayPublicSourceVisibility(IsolatedAsyncioTestCase):
+    async def test_public_source_preserves_an_explicit_private_rpm_selection(self):
+        from types import SimpleNamespace
+
+        from artcommonlib.assembly import AssemblyTypes
+
+        for forced in (True, False):
+            with self.subTest(forced=forced):
+                rt = SimpleNamespace(
+                    assembly_type=AssemblyTypes.STREAM,
+                    assembly='stream',
+                    group='openshift-4.14',
+                    build_system='konflux',
+                    group_config=Model(
+                        {
+                            'name': 'openshift-4.14',
+                            'overlay_assemblies': {'public_source_enabled': True},
+                            'public_upstreams': ['configured'],
+                        }
+                    ),
+                    source_resolver=SimpleNamespace(
+                        resolve_source=lambda rpm: SimpleNamespace(is_fork_build=False, source_origin='public')
+                    ),
+                )
+                rpm = SimpleNamespace(
+                    private_fix=forced,
+                    pre_init_sha='a' * 40,
+                    logger=mock.Mock(),
+                    clone_source=lambda: None,
+                    distgit_repo=lambda **kw: SimpleNamespace(sha=None, distgit_dir='/tmp/no-rpm-review-output'),
+                    set_nvr=mock.Mock(side_effect=RuntimeError('stop before file writes')),
+                )
+                with mock.patch('doozerlib.rpm_builder.exectools.cmd_assert_async', mock.AsyncMock()):
+                    with self.assertRaisesRegex(RuntimeError, 'stop before file writes'):
+                        await RPMBuilder(rt).rebase(rpm, '1.0', '1.p?')
+                release = rpm.set_nvr.call_args.args[1]
+                self.assertIn('.p3.' if forced else '.p2.', release)

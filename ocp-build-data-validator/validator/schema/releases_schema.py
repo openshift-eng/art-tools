@@ -53,7 +53,13 @@ def validate(_, data):
 
     try:
         for name, entry in demerged_data.get('releases', {}).items():
-            if entry.get('assembly', {}).get('type') == 'overlay':
+            definition = entry.get('assembly', {})
+            if definition.get('type') == 'overlay':
                 overlay_chain(demerged_data, name)
+            else:
+                parent = definition.get('basis', {}).get('assembly')
+                parent_type = demerged_data.get('releases', {}).get(parent, {}).get('assembly', {}).get('type')
+                if parent_type == 'overlay':
+                    raise ValueError(f'{name}: a non-overlay assembly cannot directly inherit an overlay')
     except ValueError as error:
         return str(error)

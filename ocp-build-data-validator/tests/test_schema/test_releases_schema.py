@@ -134,3 +134,32 @@ class TestReleasesSchema(unittest.TestCase):
         error = releases_schema.validate("releases.yml", invalid_data)
         self.assertIsNotNone(error)
         self.assertIn("123 is not of type 'string'", error)
+
+
+def test_non_overlay_assemblies_cannot_inherit_an_overlay():
+    for kind in ('standard', 'custom', 'candidate', 'preview'):
+        data = {
+            'releases': {
+                'art27474': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}},
+                '4.14.1': {'assembly': {'type': kind, 'basis': {'assembly': 'art27474'}}},
+            }
+        }
+        assert 'non-overlay assembly cannot directly inherit an overlay' in releases_schema.validate(
+            'releases.yml', data
+        )
+
+
+def test_overlay_branch_suffix_obeys_git_ref_rules():
+    for suffix in ('--fix..v2', '--fix.', '--fix.lock'):
+        data = {
+            'releases': {
+                'art27474': {
+                    'assembly': {
+                        'type': 'overlay',
+                        'basis': {'assembly': 'stream'},
+                        'overlay': {'branch_suffix': suffix},
+                    }
+                }
+            }
+        }
+        assert releases_schema.validate('releases.yml', data)

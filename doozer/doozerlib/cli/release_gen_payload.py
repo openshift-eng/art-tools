@@ -1778,11 +1778,16 @@ class GenPayloadCli:
             if not self.payload_permitted:
                 return
             expected_arches = set(self.runtime.group_config.konflux.arches)
+            if self.mismatched_siblings:
+                raise DoozerFatalError('Overlay sync cannot include mismatched sibling builds')
             if (
                 self.payload_entries_for_arch
                 or set(self.private_payload_entries_for_arch) != expected_arches
                 or any(
-                    'cluster-version-operator' not in entries
+                    not entries.get('cluster-version-operator')
+                    or not entries['cluster-version-operator'].image_meta
+                    or entries['cluster-version-operator'].image_meta.get_payload_tag_info()
+                    != 'cluster-version-operator'
                     for entries in self.private_payload_entries_for_arch.values()
                 )
             ):
@@ -2704,6 +2709,7 @@ class GenPayloadCli:
             if config_only or not due:
                 obj.model.metadata.annotations = {**existing, 'release.openshift.io/config': json.dumps(config)}
                 return True
+            existing = {key: value for key, value in existing.items() if key != 'release.openshift.io/inconsistency'}
             obj.model.metadata.annotations = {**existing, **annotations}
             obj.model.spec.tags = history + [
                 {
@@ -3330,7 +3336,9 @@ class PayloadGenerator:
         """
 
         members: Dict[str, PayloadEntry] = self._find_initial_payload_entries(assembly_inspector, arch, dest_repo)
-        members = self._replace_missing_payload_entries(members, arch)
+        members = self._replace_missing_payload_entries(
+            members, arch, require_cvo=assembly_inspector.runtime.assembly_type is AssemblyTypes.OVERLAY
+        )
         rhcos_members, issues = self._find_rhcos_payload_entries(
             assembly_inspector, arch, registry_config=registry_config
         )
@@ -3362,7 +3370,9 @@ class PayloadGenerator:
         return members
 
     @staticmethod
-    def _replace_missing_payload_entries(members: Dict[str, PayloadEntry], arch: str) -> Dict[str, PayloadEntry]:
+    def _replace_missing_payload_entries(
+        members: Dict[str, PayloadEntry], arch: str, require_cvo: bool = False
+    ) -> Dict[str, PayloadEntry]:
         """
         Members contains a complete map of payload tag keys, but some values may be None, indicating that the image
         does not build for this architecture. However, all architecture-specific release payloads must contain the
@@ -3377,6 +3387,8 @@ class PayloadGenerator:
         if not pod_entry:
             raise IOError(f"Unable to find 'pod' image archive for architecture: {arch}; unable to construct payload")
 
+        if require_cvo and not members.get('cluster-version-operator'):
+            raise IOError(f'Unable to find cluster-version-operator archive for architecture: {arch}')
         return {tag_name: entry or pod_entry for tag_name, entry in members.items()}
 
     @staticmethod

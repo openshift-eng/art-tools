@@ -162,7 +162,11 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
             image.get_manifest_list_digest.return_value = 'sha256:component-list'
             record = Mock()
             record.get_build_pullspec.return_value = f'source/{tag}@sha256:component-list'
+            meta = Mock()
+            meta.distgit_key = tag
+            meta.get_payload_tag_info.return_value = tag
             entries[tag] = PayloadEntry(
+                image_meta=meta,
                 image_inspector=image,
                 build_record_inspector=record,
                 dest_pullspec=f'quay.io/openshift-release-dev/ocp-v4.0-art-dev-priv:{tag}-{arch}',
@@ -273,3 +277,28 @@ def test_multiarch_overlay_rejects_a_build_missing_a_required_archive():
     inspector.get_group_release_images.return_value = {'pod': record}
     with pytest.raises(IOError, match='did not find aarch64 build'):
         PayloadGenerator(runtime).get_group_payload_tag_mapping(inspector, 'aarch64')
+
+
+def test_cvo_cannot_be_replaced_by_the_pod_standin():
+    from doozerlib.cli.release_gen_payload import PayloadGenerator
+
+    pod = Mock()
+    members = {'pod': pod, 'cluster-version-operator': None}
+    with pytest.raises(IOError, match='cluster-version-operator archive'):
+        PayloadGenerator._replace_missing_payload_entries(members, 'aarch64', require_cvo=True)
+    assert PayloadGenerator._replace_missing_payload_entries(members, 'aarch64')['cluster-version-operator'] is pod
+
+
+@pytest.mark.parametrize('problem', ['cvo_standin', 'sibling_mismatch'])
+def test_overlay_rejects_unsafe_entries_before_mirroring(tmp_path, problem):
+    cli = payload_cli(runtime_for(*CASES[0]), tmp_path)
+    cli.payload_permitted = True
+    cvo = Mock()
+    cvo.image_meta.get_payload_tag_info.return_value = 'pod' if problem == 'cvo_standin' else 'cluster-version-operator'
+    cli.private_payload_entries_for_arch = {'x86_64': {'cluster-version-operator': cvo}}
+    if problem == 'sibling_mismatch':
+        cli.mismatched_siblings = ['cli', 'deployer']
+    cli.mirror_payload_content = AsyncMock()
+    with pytest.raises(DoozerFatalError):
+        asyncio.run(cli.sync_payloads())
+    cli.mirror_payload_content.assert_not_awaited()

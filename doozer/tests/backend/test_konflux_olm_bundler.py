@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2959,3 +2960,52 @@ class TestNamedReleasePins(IsolatedAsyncioTestCase):
         self.operand.get_latest_konflux_build.assert_awaited_once_with(
             assembly='3.18.3', el_target='el9', exclude_large_columns=True, completed_before=cutoff
         )
+
+    def overlay_setup(self):
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.rebaser.assembly = 'art27474'
+        self.metadata.runtime.assembly_type = AssemblyTypes.OVERLAY
+        self.metadata.runtime.assembly = 'art27474'
+        self.releases = {'releases': {'art27474': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}}}
+        self.metadata.get_component_name.return_value = 'operator'
+        self.metadata.runtime.image_metas.return_value = [self.metadata]
+        self.metadata.runtime.image_map = {'operator': self.metadata}
+        self.metadata.runtime.image_name_map = {'operand': self.operand.distgit_key}
+        self.metadata.runtime.late_resolve_image.return_value = self.operand
+        self.metadata.runtime.overlay_plan.explicit_pin.side_effect = lambda meta: (
+            self.pin if meta is self.operand else None
+        )
+        self.operand.get_latest_konflux_build.return_value = self.build
+
+    def test_overlay_pin_includes_an_operand_not_loaded_as_an_operator(self):
+        self.overlay_setup()
+        self.assertEqual(self.rebaser._release_image_pins(self.metadata), {'quay-quay-container': self.pin})
+
+    @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
+    async def test_overlay_db_operand_keeps_its_private_source_repository(self, inspect):
+        self.overlay_setup()
+        inspect.return_value = self.info
+        result = await self.rebaser._resolve_operands_from_db(self.metadata, self.refs, {}, {})
+        self.assertEqual(result['quay-rhel9'][1], 'quay.io/private@sha256:pinned')
+
+    @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
+    async def test_overlay_legacy_operand_uses_the_selected_private_build(self, inspect):
+        self.overlay_setup()
+        inspect.return_value = self.info
+        content, found = await self.rebaser._replace_image_references(
+            'registry.redhat.io', 'image: registry.redhat.io/quay/quay-rhel9:old', Engine.KONFLUX, self.metadata
+        )
+        self.assertIn('quay.io/private@sha256:pinned', content)
+        self.assertEqual(found['quay-rhel9'][2], self.pin)
+
+    @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
+    async def test_unpinned_operand_repo_override_controls_inspection(self, inspect):
+        self.releases['releases']['3.18.3']['assembly']['members']['images'] = []
+        self.operand.config['konflux'] = {'image_repo': 'quay.io/override'}
+        self.build.image_pullspec = 'quay.io/override@sha256:pinned'
+        self.operand.get_latest_konflux_build.return_value = self.build
+        inspect.return_value = self.info
+        with patch('doozerlib.backend.konflux_olm_bundler.is_nvr_embargoed', return_value=False):
+            await self.rebaser._resolve_operands_from_db(self.metadata, self.refs, {}, {})
+        inspect.assert_awaited_once_with(self.build.image_pullspec, registry_config=os.getenv("QUAY_AUTH_FILE"))

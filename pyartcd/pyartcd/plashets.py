@@ -353,6 +353,8 @@ async def build_plashets(
     is_overlay = False
     if assembly not in ('stream', 'test'):
         releases = await util.load_releases_config(release_group, data_path)
+        if not isinstance(releases, dict):
+            raise ValueError(f'Cannot read releases config for {release_group}; refusing to build {assembly}')
         is_overlay = bool(
             releases and releases.get('releases', {}).get(assembly, {}).get('assembly', {}).get('type') == 'overlay'
         )
