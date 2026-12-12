@@ -258,6 +258,21 @@ class TestJenkinsStartBuild(unittest.TestCase):
                 )
 
     @mock.patch('pyartcd.jenkins.start_build')
+    def test_overlay_multi_sync_explicitly_clears_model_default(self, start_build_mock):
+        jenkins.start_build_sync_multi(
+            '4.14',
+            assembly='art27476',
+            multi_model='',
+            doozer_data_path='https://github.com/openshift-priv/ocp-build-data',
+            doozer_data_gitref='a' * 40,
+        )
+        params = start_build_mock.call_args.kwargs['params']
+        self.assertEqual(start_build_mock.call_args.kwargs['job'], Jobs.BUILD_SYNC_MULTI)
+        self.assertEqual(params['ASSEMBLY'], 'art27476')
+        self.assertEqual(params['MULTI_MODEL'], '')
+        self.assertEqual(params['DOOZER_DATA_GITREF'], 'a' * 40)
+
+    @mock.patch('pyartcd.jenkins.start_build')
     def test_start_build_plashets_forwards_freeze_override(self, start_build_mock):
         for options in ({}, {'ignore_automation_freeze': True}):
             with self.subTest(options=options):

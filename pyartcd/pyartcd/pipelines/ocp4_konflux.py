@@ -439,7 +439,7 @@ class KonfluxOcpPipeline:
             return
 
         if self.skip_build_sync_konflux:
-            LOGGER.warning("Skipping build-sync-konflux step because --skip-build-sync-konflux flag is set")
+            LOGGER.warning("Skipping payload sync because --skip-build-sync-konflux flag is set")
             return
 
         # Determine arches to be excluded as the difference between the group configured arches,
@@ -455,6 +455,22 @@ class KonfluxOcpPipeline:
             exclude_arches = new_roundtrip_yaml_handler().load(out.strip())
             for arch in self.arches:
                 exclude_arches.remove(arch)
+
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
+            releases = await util.load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            if releases.get('releases', {}).get(self.assembly, {}).get('assembly', {}).get('type') == 'overlay':
+                jenkins.start_build_sync_multi(
+                    version=self.version,
+                    assembly=self.assembly,
+                    multi_model='',
+                    doozer_data_path=self.data_path,
+                    doozer_data_gitref=self.data_gitref,
+                    exclude_arches=exclude_arches,
+                )
+                return
 
         jenkins.start_build_sync(
             build_version=self.version,
@@ -1161,7 +1177,7 @@ class KonfluxOcpPipeline:
 )
 @click.option("--skip-rebase", is_flag=True, help="(For testing) Skip the rebase step")
 @click.option("--skip-bundle-build", is_flag=True, help="(For testing) Skip the bundle build step")
-@click.option("--skip-build-sync-konflux", is_flag=True, help="(For testing) Skip the build-sync-konflux step")
+@click.option("--skip-build-sync-konflux", is_flag=True, help="(For testing) Skip the downstream payload sync")
 @click.option(
     "--skip-ec-verify", is_flag=True, default=False, help="Skip Enterprise Contract verification for built images"
 )

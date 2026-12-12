@@ -736,7 +736,7 @@ def start_build_sync_multi(
         'BUILD_VERSION': version,
         'ASSEMBLY': assembly,
     }
-    if multi_model:
+    if multi_model is not None:
         params['MULTI_MODEL'] = multi_model
     if doozer_data_path:
         params['DOOZER_DATA_PATH'] = doozer_data_path

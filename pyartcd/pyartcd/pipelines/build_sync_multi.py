@@ -4,12 +4,14 @@ import re
 import click
 import yaml
 from artcommonlib import exectools, redis
+from artcommonlib.assembly import assembly_is_private
 from artcommonlib.constants import (
     KONFLUX_DEFAULT_IMAGE_REPO,
     REGISTRY_CI_OPENSHIFT,
     REGISTRY_QUAY_OCP_RELEASE_DEV,
 )
 from artcommonlib.github_auth import get_github_client_for_org
+from artcommonlib.model import Model
 from artcommonlib.redis import RedisError
 from artcommonlib.registry_config import RegistryConfig
 from artcommonlib.release_util import SoftwareLifecyclePhase
@@ -21,7 +23,7 @@ from pyartcd import constants, jenkins, locks
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.jenkins import get_build_url
 from pyartcd.runtime import GroupRuntime, Runtime
-from pyartcd.util import branch_arches
+from pyartcd.util import branch_arches, load_releases_config
 
 TRACER = trace.get_tracer(__name__)
 GEN_PAYLOAD_ARTIFACTS_OUT_DIR = 'gen-payload-artifacts'
@@ -39,6 +41,24 @@ class BuildSyncMultiPipeline:
             self.data_path,
             self.doozer_data_gitref,
         )
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'{self.group}@{self.doozer_data_gitref}' if self.doozer_data_gitref else self.group
+            releases = await load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            self.private_only = assembly_is_private(Model(releases), self.assembly)
+            self.overlay_only = (
+                releases.get('releases', {}).get(self.assembly, {}).get('assembly', {}).get('type') == 'overlay'
+            )
+        if self.overlay_only:
+            if self.multi_model:
+                raise ValueError('Overlay sync does not support --multi-model; leave MULTI_MODEL empty')
+            if self.exclude_arches or self.emergency_ignore_issues or self.embargo_permit_ack:
+                raise ValueError(
+                    'Overlay sync requires all architectures and cannot bypass consistency or privacy checks'
+                )
+        elif not self.multi_model:
+            self.multi_model = 'amd64:0'
         return self
 
     def __init__(
@@ -64,6 +84,9 @@ class BuildSyncMultiPipeline:
         self.exclude_arches = [] if not exclude_arches else exclude_arches.replace(',', ' ').split()
         self.supported_arches = []
         self.embargo_permit_ack = embargo_permit_ack
+        self.private_only = False
+        self.overlay_only = False
+        self._registry_config: str | None = None
         self.logger = runtime.logger
         self.working_dir = self.runtime.working_dir
         self.fail_count_name = f'count:build-sync-multi-failure:{assembly}:{version}'
@@ -134,20 +157,20 @@ class BuildSyncMultiPipeline:
         current_span.set_attribute("build-sync-multi.assembly", self.assembly)
         current_span.set_attribute("build-sync-multi.multi_model", self.multi_model)
 
-        # For multi-model, we determine arches from the Konflux configuration
+        # Both modes use the configured Konflux architectures.
         self.supported_arches = await branch_arches(
             group=f'openshift-{self.version}',
             assembly=self.assembly,
-            build_system='konflux',  # Multi-model always uses Konflux
+            build_system='konflux',
             data_path=self.data_path,
             doozer_data_gitref=self.doozer_data_gitref,
         )
         current_span.set_attribute("build-sync-multi.supported_arches_count", len(self.supported_arches))
         self.logger.info('Supported arches for this build: %s', ', '.join(self.supported_arches))
 
-        jenkins.update_title(' [MULTI-MODEL]')
+        jenkins.update_title(' [OVERLAY MULTI]' if self.overlay_only else ' [MULTI-MODEL]')
 
-        if self.assembly not in ('stream', 'test') and not self.runtime.dry_run:
+        if self.assembly not in ('stream', 'test') and not self.private_only and not self.runtime.dry_run:
             # Comment on PR if triggered from gen assembly
             text_body = f"Multi-model build sync job [run]({self.job_run}) has been triggered"
             await self.comment_on_assembly_pr(text_body)
@@ -174,16 +197,14 @@ class BuildSyncMultiPipeline:
                 global_auth_file,
             )
 
-            # Generate multi-model nightly imagestream
-            self.logger.info('Generate multi-model nightly imagestream...')
-            await self._generate_multi_model_imagestream()
+            await self._generate_multi_imagestream()
 
     @start_as_current_span_async(TRACER, "build-sync-multi.handle-success")
     async def handle_success(self):
         current_span = trace.get_current_span()
         current_span.set_attribute("build-sync-multi.assembly", self.assembly)
 
-        if self.assembly != 'stream':
+        if self.assembly != 'stream' and not self.private_only:
             # Comment on the PR that the job succeeded
             await self.comment_on_assembly_pr(f"Multi-model build sync job [run]({self.job_run}) succeeded!")
             await self.slack_client.say(
@@ -200,11 +221,9 @@ class BuildSyncMultiPipeline:
             if res:
                 self.runtime.logger.debug('Fail count "%s" deleted', self.fail_count_name)
 
-    @start_as_current_span_async(TRACER, "build-sync-multi.generate-multi-model-imagestream")
-    async def _generate_multi_model_imagestream(self):
-        """
-        Generate multi-model payload using doozer release:gen-payload with --multi-model
-        """
+    @start_as_current_span_async(TRACER, "build-sync-multi.generate-multi-imagestream")
+    async def _generate_multi_imagestream(self):
+        """Generate an overlay directly, or model a stream nightly for ordinary multi sync."""
         current_span = trace.get_current_span()
         current_span.set_attribute("build-sync-multi.version", self.version)
         current_span.set_attribute("build-sync-multi.assembly", self.assembly)
@@ -212,15 +231,15 @@ class BuildSyncMultiPipeline:
 
         jenkins.init_jenkins()
 
-        self.logger.info('Generating multi-model payload')
+        self.logger.info('Generating multi-architecture payload for assembly %s', self.assembly)
         mirror_working = 'MIRROR_working'
 
-        # Run release:gen-payload with --multi-model
         cmd = ['doozer', f'--assembly={self.assembly}']
         cmd.extend(
             [
                 f'--working-dir={mirror_working}',
                 f'--data-path={self.data_path}',
+                '--build-system=konflux',
             ]
         )
         group_param = f'--group=openshift-{self.version}'
@@ -233,11 +252,17 @@ class BuildSyncMultiPipeline:
             [
                 'release:gen-payload',
                 f'--output-dir={GEN_PAYLOAD_ARTIFACTS_OUT_DIR}',
-                f'--multi-model={self.multi_model}',
-                '--apply',
-                '--apply-multi-arch',
             ]
         )
+        if self.overlay_only:
+            if not self.runtime.dry_run:
+                cmd.append('--apply-multi-arch')
+            else:
+                self.logger.info(
+                    'Overlay dry run validates payload selection and consistency without publishing images'
+                )
+        else:
+            cmd.extend([f'--multi-model={self.multi_model}', '--apply', '--apply-multi-arch'])
         if self.emergency_ignore_issues:
             cmd.append('--emergency-ignore-issues')
         if self.embargo_permit_ack:
@@ -276,7 +301,7 @@ class BuildSyncMultiPipeline:
         current_span.set_attribute("build-sync-multi.assembly", self.assembly)
         current_span.set_attribute("build-sync-multi.version", self.version)
 
-        if self.assembly != 'stream':
+        if self.assembly != 'stream' and not self.private_only:
             await self.comment_on_assembly_pr(f"Multi-model build sync job [run]({self.job_run}) failed!")
             await self.slack_client.say(f"Multi-model <{self.job_run}|build-sync> for assembly {self.assembly} failed!")
 
@@ -367,8 +392,7 @@ class BuildSyncMultiPipeline:
 @click.option(
     "--multi-model",
     required=False,
-    default="amd64:0",
-    help="Multi-model specification (e.g. 'amd64:0' for latest amd64 nightly)",
+    help="Stream nightly to model (default: amd64:0). Must be omitted for overlay assemblies.",
 )
 @click.option(
     "--exclude-arches",
@@ -408,9 +432,11 @@ async def build_sync_multi(
         embargo_permit_ack=embargo_permit_ack,
     )
 
-    # Multi-model uses a separate lock from regular build-sync
+    # Overlay locks are isolated from stream and from other overlays.
     lock = locks.Lock.BUILD_SYNC_MULTI
     lock_name = locks.Lock.BUILD_SYNC_MULTI.value.format(version=version)
+    if pipeline.overlay_only:
+        lock_name += ':' + assembly
 
     span = trace.get_current_span()
     span.set_attributes(
@@ -422,8 +448,7 @@ async def build_sync_multi(
         }
     )
     try:
-        # Only for stream assembly, lock the build to avoid parallel runs
-        if assembly == 'stream':
+        if assembly == 'stream' or pipeline.overlay_only:
             lock_identifier = jenkins.get_build_path_or_random()
             runtime.logger.info('Lock identifier: %s', lock_identifier)
 

@@ -126,13 +126,12 @@ class Ocp4ScanPipeline:
             await self.handle_rhcos_changes()
         elif not self.changes and not self.command_failed and not self.runtime.dry_run:
             # Inherited stream content can change without any overlay source rebuilds.
-            jenkins.start_build_sync(
-                build_version=self.version,
+            jenkins.start_build_sync_multi(
+                version=self.version,
                 assembly=self.assembly,
-                build_system='konflux',
+                multi_model='',
                 doozer_data_path=self.data_path,
                 doozer_data_gitref=self.data_gitref,
-                SKIP_MULTI_ARCH_PAYLOAD='false',
             )
 
         self._report_issues()

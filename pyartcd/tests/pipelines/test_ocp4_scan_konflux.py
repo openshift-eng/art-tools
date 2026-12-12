@@ -83,12 +83,15 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 'pyartcd.pipelines.ocp4_scan_konflux.util.load_releases_config',
                 AsyncMock(return_value={'releases': {'art27475': {'assembly': {'type': 'overlay'}}}}),
             ),
-            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync') as sync,
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync_multi') as sync,
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync') as single,
         ):
             await pipeline.run()
         self.assertEqual(sync.call_args.kwargs['doozer_data_path'], private)
         self.assertEqual(sync.call_args.kwargs['doozer_data_gitref'], 'a' * 40)
         self.assertEqual(sync.call_args.kwargs['assembly'], 'art27475')
+        self.assertEqual(sync.call_args.kwargs['multi_model'], '')
+        single.assert_not_called()
 
     @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
     async def test_overlay_always_passes_skip_rpms_while_stream_keeps_its_setting(self, mock_cmd_gather):

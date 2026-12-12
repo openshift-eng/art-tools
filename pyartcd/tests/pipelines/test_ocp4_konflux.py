@@ -16,6 +16,53 @@ from pyartcd.runtime import Runtime
 from pyartcd.util import update_build_fail_counters
 
 
+class TestPayloadSyncRouting(unittest.IsolatedAsyncioTestCase):
+    async def test_completed_overlay_build_routes_to_multi_and_preserves_private_data(self):
+        for assembly, kind in [('stream', 'stream'), ('art27476', 'overlay'), ('art123', 'custom')]:
+            with self.subTest(assembly=assembly):
+                private = 'https://github.com/openshift-priv/ocp-build-data'
+                pipeline = KonfluxOcpPipeline(
+                    runtime=MagicMock(dry_run=False),
+                    version='4.14',
+                    assembly=assembly,
+                    data_path=private,
+                    data_gitref='a' * 40,
+                    image_build_strategy='all',
+                    rpm_build_strategy='none',
+                    build_priority='auto',
+                )
+                pipeline.parse_record_log = MagicMock(
+                    return_value={'image_build_konflux': [{'name': 'configmap-reload', 'status': '0'}]}
+                )
+                with (
+                    patch('pyartcd.pipelines.ocp4_konflux.update_build_fail_counters', new_callable=AsyncMock),
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins') as jenkins,
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.util.load_releases_config',
+                        return_value={'releases': {assembly: {'assembly': {'type': kind}}}},
+                    ) as releases,
+                ):
+                    await pipeline.sync_images()
+                if kind == 'overlay':
+                    jenkins.start_build_sync.assert_not_called()
+                    jenkins.start_build_sync_multi.assert_called_once_with(
+                        version='4.14',
+                        assembly=assembly,
+                        multi_model='',
+                        doozer_data_path=private,
+                        doozer_data_gitref='a' * 40,
+                        exclude_arches=[],
+                    )
+                else:
+                    jenkins.start_build_sync_multi.assert_not_called()
+                    self.assertEqual(jenkins.start_build_sync.call_args.kwargs['assembly'], assembly)
+                    self.assertEqual(jenkins.start_build_sync.call_args.kwargs['SKIP_MULTI_ARCH_PAYLOAD'], 'auto')
+                if assembly == 'stream':
+                    releases.assert_not_awaited()
+                else:
+                    releases.assert_awaited_once_with('openshift-4.14@' + 'a' * 40, private)
+
+
 class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def make_pipeline(assembly='test', **kwargs):

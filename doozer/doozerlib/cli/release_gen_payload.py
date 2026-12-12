@@ -1865,7 +1865,7 @@ class GenPayloadCli:
             # In multi-model mode, still populate multi_specs for multi-arch creation
             # but don't write/update single-arch imagestreams
             self.logger.info(
-                "Multi-model mode: skipping single-arch imagestream updates, only creating multi-arch payload"
+                "Skipping single-architecture ImageStream updates; generating multi-architecture payload specifications"
             )
             for private_mode, payload_entries_for_each_arch_iter in [
                 (False, self.payload_entries_for_arch),

@@ -70,7 +70,8 @@ def payload_cli(runtime, tmp_path):
         release_repository='ocp-release-nightly',
         output_dir=str(tmp_path),
         exclude_arch=(),
-        apply=True,
+        apply=False,
+        apply_multi_arch=True,
     )
 
 

@@ -28,6 +28,17 @@ repository. Discovery pins its commit and passes the same repository and revisio
 through scan, build, plashet, bundle/FBC, and build-sync handoffs. Normal stream
 scans continue to use public build data.
 
+Overlay payload sync runs through `build-sync-multi`, with `MULTI_MODEL` empty.
+It selects directly from the overlay assembly and its basis, runs normal
+consistency checks, and creates only the private multi payload and ImageStream.
+Ordinary stream multi sync still models a nightly, defaulting to `amd64:0`.
+Regular `build-sync-konflux` rejects overlay assemblies. Both successful overlay
+image builds and unchanged overlay scans dispatch to `build-sync-multi`, retaining
+the private build-data repository/revision and selected art-tools revision.
+Its lock includes the overlay assembly, so stream and other overlays stay independent.
+Overlay dry runs validate payload selection and consistency without publishing
+images or updating ImageStreams; release-image creation requires a live run.
+
 The 4.14 pilot enables overlays while keeping the public-source control disabled.
 The implementation also supports the single-architecture 4.12 group shape.
 
