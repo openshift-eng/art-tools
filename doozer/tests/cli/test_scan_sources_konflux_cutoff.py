@@ -4,6 +4,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
@@ -40,6 +41,18 @@ class TestBuildCutoffOption(TestCase):
                 with config_scan_source_changes_konflux.make_context('scan', args) as ctx:
                     self.assertEqual(ctx.params['rebuild_before'], expected)
 
+    def test_skip_plashet_checks_option_reaches_scanner_and_defaults_off(self):
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                runtime = MagicMock(spec=Runtime)
+                runtime.variant = BuildVariant.OCP
+                with asyncio.Runner(), patch('doozerlib.cli.scan_sources_konflux.ConfigScanSources') as scanner:
+                    scanner.return_value.run = AsyncMock()
+                    args = ['--skip-plashet-checks'] if skip else []
+                    result = CliRunner().invoke(config_scan_source_changes_konflux, args, obj=runtime)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(scanner.call_args.kwargs['skip_plashet_checks'], skip)
+
     def test_invalid_cutoff_fails_before_initialization(self):
         runtime = MagicMock(spec=Runtime)
         for value in ['yesterday', '2026-02-30', '2026-11-16T12:00:00']:
@@ -67,6 +80,7 @@ class TestBuildCutoffOption(TestCase):
 class TestBuildCutoff(IsolatedAsyncioTestCase):
     def setUp(self):
         self.runtime = MagicMock(spec=Runtime)
+        self.runtime.assembly_type = AssemblyTypes.STREAM
         self.runtime.konflux_db = MagicMock()
         self.runtime.group = 'openshift-4.22'
         self.runtime.assembly = 'stream'

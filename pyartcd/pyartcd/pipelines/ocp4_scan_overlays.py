@@ -68,6 +68,7 @@ async def scan_overlays(
     image_list: str,
     skip_rpms: bool,
     ci_kubeconfig: str | None,
+    skip_plashet_checks: bool = False,
 ):
     assemblies, revision = await exectools.to_thread(discover_overlays, runtime, version, data_path, data_gitref)
     if not assemblies:
@@ -87,6 +88,7 @@ async def scan_overlays(
                 skip_rpms=skip_rpms,
                 rebuild_before=None,
                 ci_kubeconfig=ci_kubeconfig,
+                skip_plashet_checks=skip_plashet_checks,
             )
         except Exception:
             LOGGER.exception('Overlay scan failed for %s; continuing remaining overlays', assembly)
@@ -101,10 +103,15 @@ async def scan_overlays(
 @click.option('--data-gitref', default='', help='Build-data branch, tag, or commit; defaults to the group branch')
 @click.option('--image-list', default='', help='Optional image filter passed to each overlay scan')
 @click.option('--skip-rpms', is_flag=True, help='Skip RPM source checks')
+@click.option('--skip-plashet-checks', is_flag=True, help='Skip image and RHCOS RPM freshness checks')
 @click.option('--ci-kubeconfig', envvar='KUBECONFIG', help='CI cluster credentials')
 @pass_runtime
 @click_coroutine
-async def ocp4_scan_overlays(runtime, version, data_path, data_gitref, image_list, skip_rpms, ci_kubeconfig):
+async def ocp4_scan_overlays(
+    runtime, version, data_path, data_gitref, image_list, skip_rpms, ci_kubeconfig, skip_plashet_checks=False
+):
     if not re.fullmatch(r'[0-9]+\.[0-9]+', version):
         raise click.UsageError('--version must be MAJOR.MINOR')
-    await scan_overlays(runtime, version, data_path, data_gitref, image_list, skip_rpms, ci_kubeconfig)
+    await scan_overlays(
+        runtime, version, data_path, data_gitref, image_list, skip_rpms, ci_kubeconfig, skip_plashet_checks
+    )

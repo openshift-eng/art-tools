@@ -70,6 +70,7 @@ class ConfigScanSources:
         variant: str = 'ocp',
         skip_rpms: bool = False,
         rebuild_before: Optional[datetime] = None,
+        skip_plashet_checks: bool = False,
     ):
         if runtime.konflux_db is None:
             raise DoozerFatalError('Cannot run scan-sources without a valid Konflux DB connection')
@@ -86,6 +87,7 @@ class ConfigScanSources:
         self.dry_run = dry_run
         self.variant = BuildVariant(variant.lower())
         self.skip_rpms = skip_rpms or runtime.assembly_type is AssemblyTypes.OVERLAY
+        self.skip_plashet_checks = skip_plashet_checks
         if rebuild_before is not None:
             if rebuild_before.tzinfo is None:
                 rebuild_before = rebuild_before.replace(tzinfo=timezone.utc)
@@ -243,6 +245,9 @@ class ConfigScanSources:
         span.set_attribute("group", getattr(self.runtime, 'group', ''))
         span.set_attribute("assembly", getattr(self.runtime, 'assembly', ''))
         span.set_attribute("skip_rpms", self.skip_rpms)
+        span.set_attribute("skip_plashet_checks", self.skip_plashet_checks)
+        if self.skip_plashet_checks:
+            self.logger.info('Skipping image and RHCOS RPM freshness checks that read plashets')
         span.set_attribute("rebase_priv", self.rebase_priv)
         span.set_attribute("variant", str(self.variant))
 
@@ -745,10 +750,10 @@ class ConfigScanSources:
                 # Check for changes in the network mode (skip for OKD - it always uses open network)
                 stage = 'network mode checks'
                 await self.scan_network_mode_changes(image_meta)
-                # Check for RPM changes
-                stage = 'rpm checks'
-                await self.scan_rpm_changes(image_meta)
-                # Check for changes in extra packages
+                if not self.skip_plashet_checks:
+                    stage = 'rpm checks'
+                    await self.scan_rpm_changes(image_meta)
+                # Check for changes in extra packages using Brew tagging events.
                 stage = 'extra package checks'
                 await self.scan_extra_packages(image_meta)
                 # Check for outdated task bundles
@@ -2237,6 +2242,8 @@ class ConfigScanSources:
                         f"latest RHCOS build is {latest_rhcos_value} which differs from istag {tagged_rhcos_value}"
                     )
                     statuses.append(status)
+                if self.skip_plashet_checks:
+                    continue
                 # check outdate rpms in rhcos
                 pullspec_for_tag = dict()
                 build_id = ""
@@ -2451,10 +2458,16 @@ class ConfigScanSources:
 @click.option(
     '--skip-rpms', default=False, is_flag=True, help='Skip RPM checks and only scan images (useful for local testing)'
 )
+@click.option(
+    '--skip-plashet-checks',
+    is_flag=True,
+    default=False,
+    help='Skip image and RHCOS RPM freshness checks that read repository metadata',
+)
 @click_coroutine
 @pass_runtime
 async def config_scan_source_changes_konflux(
-    runtime: Runtime, ci_kubeconfig, as_yaml, rebase_priv, dry_run, skip_rpms, rebuild_before
+    runtime: Runtime, ci_kubeconfig, as_yaml, rebase_priv, dry_run, skip_rpms, rebuild_before, skip_plashet_checks
 ):
     """
     Determine if any rpms / images need to be rebuilt.
@@ -2501,4 +2514,5 @@ async def config_scan_source_changes_konflux(
             skip_rpms=skip_rpms,
             session=session,
             rebuild_before=rebuild_before,
+            skip_plashet_checks=skip_plashet_checks,
         ).run()

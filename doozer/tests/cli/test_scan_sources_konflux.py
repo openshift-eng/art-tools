@@ -2216,6 +2216,66 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
         rpm_builds.assert_not_awaited()
         rpm_changes.assert_not_awaited()
 
+    async def test_skip_plashet_checks_preserves_other_image_checks(self):
+        self.overlay()
+        self.image_meta.config = Model({})
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {}
+        for skip in (False, True):
+            with self.subTest(skip_plashet_checks=skip):
+                self.scanner.skip_plashet_checks = skip
+                with (
+                    patch.object(self.scanner, 'scan_for_config_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_for_upstream_changes', new_callable=AsyncMock) as source,
+                    patch.object(self.scanner, 'scan_build_cutoff_changes', AsyncMock(return_value=False)),
+                    patch.object(self.scanner, 'scan_dependency_changes', new_callable=AsyncMock) as dependencies,
+                    patch.object(self.scanner, 'scan_builders_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_external_image_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_arch_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_network_mode_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_rpm_changes', new_callable=AsyncMock) as rpms,
+                    patch.object(self.scanner, 'scan_extra_packages', new_callable=AsyncMock) as packages,
+                    patch.object(self.scanner, 'scan_task_bundle_changes', new_callable=AsyncMock) as bundles,
+                ):
+                    await self.scanner.scan_image(self.image_meta)
+                source.assert_awaited_once_with(self.image_meta)
+                dependencies.assert_awaited_once_with(self.image_meta)
+                bundles.assert_awaited_once_with(self.image_meta)
+                self.assertEqual(rpms.await_count, int(not skip))
+                packages.assert_awaited_once_with(self.image_meta)
+                self.assertEqual(self.scanner.issues, [])
+
+    async def test_skip_plashet_checks_preserves_rhcos_versions_on_every_arch(self):
+        self.overlay()
+        self.runtime.arches = ['x86_64', 'aarch64', 'ppc64le', 's390x']
+        self.runtime.get_minor_version.return_value = '4.14'
+        self.runtime.group_config = Model(
+            {'rhcos': {'layered_rhcos': False, 'payload_tags': [{'name': 'machine-os-content'}]}}
+        )
+        for skip in (False, True):
+            for latest in ('old', 'new'):
+                with self.subTest(skip_plashet_checks=skip, latest=latest):
+                    self.scanner.skip_plashet_checks = skip
+                    with (
+                        patch(
+                            'doozerlib.cli.scan_sources_konflux.get_primary_container_name',
+                            return_value='machine-os-content',
+                        ),
+                        patch.object(self.scanner, 'tagged_rhcos_id', return_value='old') as tagged,
+                        patch.object(self.scanner, 'latest_rhcos_build_id', return_value=latest),
+                        patch('doozerlib.cli.scan_sources_konflux.rhcos.RHCOSBuildFinder') as finder,
+                        patch('doozerlib.cli.scan_sources_konflux.rhcos.RHCOSBuildInspector') as inspector,
+                    ):
+                        finder.return_value.latest_container.return_value = ('build-id', 'quay.io/example/rhcos')
+                        inspector.return_value.find_non_latest_rpms = AsyncMock(return_value=[])
+                        await self.scanner.detect_rhcos_status()
+                    self.assertEqual(tagged.call_count, 8)
+                    expected_rpm_checks = 0 if skip else 8
+                    self.assertEqual(finder.call_count, expected_rpm_checks)
+                    self.assertEqual(inspector.call_count, expected_rpm_checks)
+                    self.assertEqual(inspector.return_value.find_non_latest_rpms.await_count, expected_rpm_checks)
+                    self.assertEqual(len(self.scanner.rhcos_status), 8 if latest == 'new' else 0)
+
     def test_pinned_descendant_is_a_rebuild_propagation_boundary(self):
         from doozerlib.metadata import RebuildHint
 

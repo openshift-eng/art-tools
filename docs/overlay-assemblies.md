@@ -93,6 +93,10 @@ with the existing per-assembly Konflux scan. Normal stream scheduling remains
 stream-only. The new job defaults to dry run and has no `ASSEMBLY` parameter.
 Overlay scans always skip RPM source checks, including RPM branch discovery during
 overlay preparation, regardless of the job's `SKIP_RPMS` setting.
+`SKIP_PLASHET_CHECKS=true` passes `--skip-plashet-checks` to skip image and RHCOS
+RPM freshness checks that read plashet metadata. It defaults to `false`. Image
+source/dependency checks and RHCOS container version checks still run; plashet
+creation in downstream builds is controlled separately.
 
 Discovery pins the checkout commit through each scan/build handoff. Existing
 assembly-scoped locks, Jira checks, source selection, and dry-run behavior apply.

@@ -31,6 +31,7 @@ class Ocp4ScanPipeline:
         skip_rpms,
         rebuild_before=None,
         ci_kubeconfig=None,
+        skip_plashet_checks=False,
     ):
         self.runtime = runtime
         self.version = version
@@ -40,6 +41,7 @@ class Ocp4ScanPipeline:
         self.image_list = image_list
         self.is_overlay = bool(re.fullmatch(r'art[0-9]+', assembly))
         self.skip_rpms = skip_rpms or self.is_overlay
+        self.skip_plashet_checks = skip_plashet_checks
         self.rebuild_before = rebuild_before
         self.ci_kubeconfig = ci_kubeconfig
 
@@ -171,6 +173,8 @@ class Ocp4ScanPipeline:
             cmd.append('--rebase-priv')
         if self.skip_rpms:
             cmd.append('--skip-rpms')
+        if self.skip_plashet_checks:
+            cmd.append('--skip-plashet-checks')
         if self.rebuild_before is not None:
             cmd.append(f'--rebuild-before={self.rebuild_before}')
         if self.runtime.dry_run:
@@ -447,6 +451,7 @@ class Ocp4ScanPipeline:
 @click.option('--data-gitref', required=False, default='', help='Doozer data path git [branch / tag / sha] to use')
 @click.option('--image-list', required=False, help='Comma/space-separated list to of images to scan, empty to scan all')
 @click.option('--skip-rpms', is_flag=True, default=False, help='Skip RPM checks and only scan images')
+@click.option('--skip-plashet-checks', is_flag=True, help='Skip image and RHCOS RPM freshness checks')
 @click.option('--rebuild-before', help='Override the build invalidation cutoff used by Doozer scan-sources')
 @click.option('--ci-kubeconfig', envvar='KUBECONFIG', help='CI cluster credentials (defaults to KUBECONFIG)')
 @pass_runtime
@@ -461,6 +466,7 @@ async def ocp4_scan(
     skip_rpms: bool,
     rebuild_before: str,
     ci_kubeconfig: str,
+    skip_plashet_checks: bool = False,
 ):
     await run_scan(
         runtime=runtime,
@@ -472,6 +478,7 @@ async def ocp4_scan(
         skip_rpms=skip_rpms,
         rebuild_before=rebuild_before,
         ci_kubeconfig=ci_kubeconfig,
+        skip_plashet_checks=skip_plashet_checks,
     )
 
 
@@ -485,6 +492,7 @@ async def run_scan(
     skip_rpms: bool,
     rebuild_before: str | None,
     ci_kubeconfig: str | None,
+    skip_plashet_checks: bool = False,
 ):
     # Keep CI reads separate from the local artc service-account context.
     if not ci_kubeconfig:
@@ -503,6 +511,7 @@ async def run_scan(
         skip_rpms=skip_rpms,
         rebuild_before=rebuild_before,
         ci_kubeconfig=ci_kubeconfig,
+        skip_plashet_checks=skip_plashet_checks,
     )
 
     if runtime.dry_run:

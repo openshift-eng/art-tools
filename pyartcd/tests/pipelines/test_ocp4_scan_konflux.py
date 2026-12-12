@@ -46,6 +46,18 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 await pipeline.get_changes()
                 self.assertEqual('--skip-rpms' in mock_cmd_gather.call_args.args[0], assembly != 'stream')
 
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
+    async def test_get_changes_passes_skip_plashet_checks_only_when_requested(self, command):
+        command.return_value = (0, '{}', '')
+        pipeline = self._make_pipeline()
+        pipeline.ci_kubeconfig = '/ci/kubeconfig'
+        self.assertFalse(pipeline.skip_plashet_checks)
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                pipeline.skip_plashet_checks = skip
+                await pipeline.get_changes()
+                self.assertEqual('--skip-plashet-checks' in command.call_args.args[0], skip)
+
     @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
     async def test_get_changes_passes_cutoff_override_or_uses_doozer_default(self, mock_cmd_gather):

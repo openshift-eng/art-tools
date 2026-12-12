@@ -106,9 +106,16 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
         )
         self.scan = self.enterContext(patch.object(overlays, 'run_scan', new_callable=AsyncMock))
 
-    async def run_overlays(self):
+    async def run_overlays(self, skip_plashet_checks=False):
         await overlays.scan_overlays(
-            self.runtime, '4.14', DATA_PATH, 'pilot-branch', 'openshift-enterprise-cli', True, '/ci/kubeconfig'
+            self.runtime,
+            '4.14',
+            DATA_PATH,
+            'pilot-branch',
+            'openshift-enterprise-cli',
+            True,
+            '/ci/kubeconfig',
+            skip_plashet_checks=skip_plashet_checks,
         )
 
     async def test_passes_overlay_names_snapshot_and_filters_to_existing_scan(self):
@@ -127,9 +134,38 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
                     'skip_rpms': True,
                     'rebuild_before': None,
                     'ci_kubeconfig': '/ci/kubeconfig',
+                    'skip_plashet_checks': False,
                 },
             )
         self.assertTrue(self.runtime.dry_run)
+
+    async def test_skip_plashet_checks_is_passed_to_every_overlay(self):
+        await self.run_overlays(skip_plashet_checks=True)
+        self.assertEqual(self.scan.await_count, 2)
+        for invocation in self.scan.await_args_list:
+            self.assertTrue(invocation.kwargs['skip_plashet_checks'])
+
+    async def test_cli_passes_optional_skip_plashet_checks(self):
+        import asyncio
+
+        from click.testing import CliRunner
+
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                args = ['--version=4.14', '--ci-kubeconfig=/ci/kubeconfig']
+                if skip:
+                    args.append('--skip-plashet-checks')
+                with patch.object(overlays, 'scan_overlays', new_callable=AsyncMock) as scan:
+                    # The synchronous Click wrapper owns its event loop.
+                    def invoke():
+                        with asyncio.Runner():
+                            return CliRunner().invoke(
+                                overlays.ocp4_scan_overlays, args, obj=Mock(spec=overlays.Runtime)
+                            )
+
+                    result = await asyncio.to_thread(invoke)
+                self.assertEqual(result.exit_code, 0, f'{result.output}: {result.exception!r}')
+                self.assertEqual(scan.await_args.args[-1], skip)
 
     async def test_no_active_overlays_does_not_scan_stream(self):
         self.discover.return_value = ([], SHA)
@@ -159,11 +195,23 @@ class TestSharedScanExecution(IsolatedAsyncioTestCase):
 
         with (
             patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.init_jenkins'),
-            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline) as constructor,
             patch('pyartcd.pipelines.ocp4_scan_konflux.locks.get_run_lock_owner', return_value='owner'),
             patch('pyartcd.pipelines.ocp4_scan_konflux.locks.run_with_lock', side_effect=locked) as lock,
         ):
-            await run_scan(runtime, '4.14', 'art27475', DATA_PATH, SHA, '', False, None, '/ci/kubeconfig')
+            await run_scan(
+                runtime,
+                '4.14',
+                'art27475',
+                DATA_PATH,
+                SHA,
+                '',
+                False,
+                None,
+                '/ci/kubeconfig',
+                skip_plashet_checks=True,
+            )
+        self.assertTrue(constructor.call_args.kwargs['skip_plashet_checks'])
         self.assertEqual(
             [item.kwargs['lock_name'] for item in lock.await_args_list],
             [
@@ -178,9 +226,21 @@ class TestSharedScanExecution(IsolatedAsyncioTestCase):
         pipeline = Mock(skipped=False, run=AsyncMock())
         with (
             patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.init_jenkins'),
-            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline) as constructor,
             patch('pyartcd.pipelines.ocp4_scan_konflux.locks.run_with_lock', new_callable=AsyncMock) as lock,
         ):
-            await run_scan(runtime, '4.14', 'art27475', DATA_PATH, SHA, '', False, None, '/ci/kubeconfig')
+            await run_scan(
+                runtime,
+                '4.14',
+                'art27475',
+                DATA_PATH,
+                SHA,
+                '',
+                False,
+                None,
+                '/ci/kubeconfig',
+                skip_plashet_checks=True,
+            )
+        self.assertTrue(constructor.call_args.kwargs['skip_plashet_checks'])
         lock.assert_not_awaited()
         pipeline.run.assert_awaited_once()
