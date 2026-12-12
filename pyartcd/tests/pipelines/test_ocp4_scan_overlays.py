@@ -1,0 +1,186 @@
+"""Local discovery and dispatch checks; no live Jenkins or source scans."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, Mock, patch
+
+from pyartcd.pipelines import ocp4_scan_overlays as overlays
+from pyartcd.pipelines.ocp4_scan_konflux import run_scan
+
+SHA = 'a' * 40
+DATA_PATH = 'https://github.com/ashwindasr/ocp-build-data'
+
+
+def definition(active=True):
+    return {'assembly': {'type': 'overlay', 'active': active, 'basis': {'assembly': 'stream'}}}
+
+
+class TestOverlayDiscovery(TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.runtime = SimpleNamespace(working_dir=Path(directory.name), dry_run=True)
+        self.git = self.enterContext(patch.object(overlays, 'GitData'))
+        self.git.return_value.commit_hash = SHA
+        self.loader = self.enterContext(patch.object(overlays, 'BuildDataLoader')).return_value
+        self.loader.load_group_config.return_value = {
+            'name': 'openshift-4.14',
+            'assemblies': {'enabled': True},
+            'overlay_assemblies': {'enabled': True},
+        }
+        self.loader.load_releases_config.return_value = {
+            'releases': {
+                'stream': {'assembly': {'type': 'stream'}},
+                '4.14.1': {'assembly': {'type': 'standard'}},
+                'art900': definition(),
+                'art27475': definition(),
+                'art123': definition(False),
+            }
+        }
+
+    def test_reads_active_overlays_and_pins_one_checkout_commit(self):
+        names, revision = overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, 'pilot-branch')
+        self.assertEqual(names, ['art27475', 'art900'])
+        self.assertEqual(revision, SHA)
+        self.assertEqual(self.git.call_args.kwargs['commitish'], 'pilot-branch')
+        self.assertEqual(self.loader.load_releases_config.call_count, 1)
+
+    def test_uses_the_real_loader_for_templated_group_metadata(self):
+        from artcommonlib.config import BuildDataLoader
+        from ruamel.yaml import YAML
+
+        directory = self.runtime.working_dir
+        (directory / 'group.yml').write_text(
+            'name: openshift-{MAJOR}.{MINOR}\nvars:\n  MAJOR: 4\n  MINOR: 14\n'
+            'assemblies:\n  enabled: true\noverlay_assemblies:\n  enabled: true\n'
+        )
+        with (directory / 'releases.yml').open('w') as file:
+            YAML().dump({'releases': {'art27475': definition()}}, file)
+
+        def load_data(key, replace_vars=None):
+            text = (directory / (key + '.yml')).read_text()
+            if replace_vars:
+                text = text.format(**replace_vars)
+            return SimpleNamespace(data=YAML(typ='safe').load(text))
+
+        self.git.return_value = SimpleNamespace(data_dir=str(directory), commit_hash=SHA, load_data=load_data)
+        with patch.object(overlays, 'BuildDataLoader', wraps=BuildDataLoader):
+            self.assertEqual(overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, ''), (['art27475'], SHA))
+
+    def test_disabled_assemblies_cannot_be_scanned_as_stream(self):
+        self.loader.load_group_config.return_value['assemblies']['enabled'] = False
+        with self.assertRaisesRegex(ValueError, 'assemblies.enabled: true'):
+            overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, '')
+
+    def test_defaults_to_the_group_branch(self):
+        overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, '')
+        self.assertEqual(self.git.call_args.kwargs['commitish'], 'openshift-4.14')
+
+    def test_disabled_group_is_a_noop(self):
+        self.loader.load_group_config.return_value['overlay_assemblies']['enabled'] = False
+        self.assertEqual(overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, ''), ([], SHA))
+        self.loader.load_releases_config.assert_not_called()
+
+    def test_rejects_wrong_group_or_invalid_overlay_before_dispatch(self):
+        self.loader.load_group_config.return_value['name'] = 'openshift-4.12'
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, '')
+        self.loader.load_group_config.return_value['name'] = 'openshift-4.14'
+        self.loader.load_releases_config.return_value['releases']['art900']['assembly']['active'] = 'false'
+        with self.assertRaisesRegex(ValueError, 'active must be a boolean'):
+            overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, '')
+
+    def test_rejects_an_unresolved_data_revision(self):
+        self.git.return_value.commit_hash = None
+        with self.assertRaisesRegex(ValueError, 'resolved build-data commit'):
+            overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, '')
+
+
+class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.runtime = SimpleNamespace(working_dir=Path('/tmp'), dry_run=True)
+        self.discover = self.enterContext(
+            patch.object(overlays, 'discover_overlays', return_value=(['art27475', 'art900'], SHA))
+        )
+        self.scan = self.enterContext(patch.object(overlays, 'run_scan', new_callable=AsyncMock))
+
+    async def run_overlays(self):
+        await overlays.scan_overlays(
+            self.runtime, '4.14', DATA_PATH, 'pilot-branch', 'openshift-enterprise-cli', True, '/ci/kubeconfig'
+        )
+
+    async def test_passes_overlay_names_snapshot_and_filters_to_existing_scan(self):
+        await self.run_overlays()
+        self.assertEqual(self.scan.await_count, 2)
+        for invocation, assembly in zip(self.scan.await_args_list, ['art27475', 'art900'], strict=True):
+            self.assertEqual(
+                invocation.kwargs,
+                {
+                    'runtime': self.runtime,
+                    'version': '4.14',
+                    'assembly': assembly,
+                    'data_path': DATA_PATH,
+                    'data_gitref': SHA,
+                    'image_list': 'openshift-enterprise-cli',
+                    'skip_rpms': True,
+                    'rebuild_before': None,
+                    'ci_kubeconfig': '/ci/kubeconfig',
+                },
+            )
+        self.assertTrue(self.runtime.dry_run)
+
+    async def test_no_active_overlays_does_not_scan_stream(self):
+        self.discover.return_value = ([], SHA)
+        await self.run_overlays()
+        self.scan.assert_not_awaited()
+
+    async def test_failed_overlay_does_not_prevent_remaining_scans(self):
+        self.scan.side_effect = [RuntimeError('security gate failed'), None]
+        with self.assertRaisesRegex(RuntimeError, 'Overlay scans failed: art27475'):
+            await self.run_overlays()
+        self.assertEqual([item.kwargs['assembly'] for item in self.scan.await_args_list], ['art27475', 'art900'])
+
+    async def test_discovery_error_does_not_start_any_scan(self):
+        self.discover.side_effect = RuntimeError('cannot read releases')
+        with self.assertRaisesRegex(RuntimeError, 'cannot read releases'):
+            await self.run_overlays()
+        self.scan.assert_not_awaited()
+
+
+class TestSharedScanExecution(IsolatedAsyncioTestCase):
+    async def test_live_overlay_scan_preserves_the_existing_scan_and_build_locks(self):
+        runtime = SimpleNamespace(dry_run=False)
+        pipeline = Mock(skipped=False, run=AsyncMock())
+
+        async def locked(**kwargs):
+            await kwargs['coro']
+
+        with (
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.init_jenkins'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.locks.get_run_lock_owner', return_value='owner'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.locks.run_with_lock', side_effect=locked) as lock,
+        ):
+            await run_scan(runtime, '4.14', 'art27475', DATA_PATH, SHA, '', False, None, '/ci/kubeconfig')
+        self.assertEqual(
+            [item.kwargs['lock_name'] for item in lock.await_args_list],
+            [
+                'lock:scan-konflux:4.14:art27475',
+                'lock:build-konflux:4.14:art27475',
+            ],
+        )
+        pipeline.run.assert_awaited_once()
+
+    async def test_dry_run_does_not_acquire_locks(self):
+        runtime = SimpleNamespace(dry_run=True)
+        pipeline = Mock(skipped=False, run=AsyncMock())
+        with (
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.init_jenkins'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.Ocp4ScanPipeline', return_value=pipeline),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.locks.run_with_lock', new_callable=AsyncMock) as lock,
+        ):
+            await run_scan(runtime, '4.14', 'art27475', DATA_PATH, SHA, '', False, None, '/ci/kubeconfig')
+        lock.assert_not_awaited()
+        pipeline.run.assert_awaited_once()

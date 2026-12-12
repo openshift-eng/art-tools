@@ -462,6 +462,30 @@ async def ocp4_scan(
     rebuild_before: str,
     ci_kubeconfig: str,
 ):
+    await run_scan(
+        runtime=runtime,
+        version=version,
+        assembly=assembly,
+        data_path=data_path,
+        data_gitref=data_gitref,
+        image_list=image_list,
+        skip_rpms=skip_rpms,
+        rebuild_before=rebuild_before,
+        ci_kubeconfig=ci_kubeconfig,
+    )
+
+
+async def run_scan(
+    runtime: Runtime,
+    version: str,
+    assembly: str,
+    data_path: str,
+    data_gitref: str,
+    image_list: str,
+    skip_rpms: bool,
+    rebuild_before: str | None,
+    ci_kubeconfig: str | None,
+):
     # Keep CI reads separate from the local artc service-account context.
     if not ci_kubeconfig:
         raise RuntimeError('--ci-kubeconfig or environment variable KUBECONFIG must be defined')

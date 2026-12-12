@@ -84,6 +84,19 @@ Issue` or `Red Hat Employee`). An
 unrestricted tracker, other Security Level, lookup error, or inactive overlay
 stops the run before overlay builds or mirroring.
 
+## Manual overlay discovery
+
+The unscheduled `ocp4-scan-overlays-konflux` Jenkins job runs
+`artcd beta:konflux:ocp4-scan-overlays --version 4.14`. It reads the selected
+build-data checkout, checks the group gate, and scans each active explicit overlay
+with the existing per-assembly Konflux scan. Normal stream scheduling remains
+stream-only. The new job defaults to dry run and has no `ASSEMBLY` parameter.
+
+Discovery pins the checkout commit through each scan/build handoff. Existing
+assembly-scoped locks, Jira checks, source selection, and dry-run behavior apply.
+An overlay scan failure does not prevent attempts for the remaining overlays.
+Until the command is merged, select this art-tools PR through `ART_TOOLS_COMMIT`.
+
 ## Source and build selection
 
 An overlay branch is `<configured public target branch>--<overlay name>`, such as

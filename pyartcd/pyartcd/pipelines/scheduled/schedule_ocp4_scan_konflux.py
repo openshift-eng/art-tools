@@ -4,7 +4,6 @@ import os
 
 import click
 from artcommonlib import exectools, redis
-from artcommonlib.overlay_assemblies import get_overlay_assembly_config, overlay_chain
 from artcommonlib.telemetry import start_as_current_span_async
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
@@ -25,7 +24,6 @@ async def run_for(
     serial: bool = False,
     *,
     tekton_namespace: str | None = None,
-    assembly: str = 'stream',
 ):
     span = trace.get_current_span()
     span.set_attribute("version", version)
@@ -33,15 +31,13 @@ async def run_for(
 
     # Skip if locked on scan
     scan_lock_name = Lock.SCAN_KONFLUX.value.format(version=version)
-    if assembly != 'stream':
-        scan_lock_name += ':' + assembly
     if await lock_manager.is_locked(scan_lock_name):
         runtime.logger.info(f'[{version}] Locked on {scan_lock_name}, skipping')
         span.set_attribute("skipped_reason", "scan_locked")
         return
 
     # Skip if locked on build
-    build_lock_name = Lock.BUILD_KONFLUX.value.format(version=version, assembly=assembly)
+    build_lock_name = Lock.BUILD_KONFLUX.value.format(version=version, assembly='stream')
     if await lock_manager.is_locked(build_lock_name):
         runtime.logger.info(f'[{version}] Locked on {build_lock_name}, skipping')
         span.set_attribute("skipped_reason", "build_locked")
@@ -64,8 +60,6 @@ async def run_for(
         job_name = os.getenv('K8S_JOB_NAME')
         job_namespace = os.getenv('POD_NAMESPACE')
         run_name = f'{job_name}-{version.replace(".", "-")}' if job_name else None
-        if run_name and assembly != 'stream':
-            run_name += '-' + assembly
         if run_name and len(run_name) > 63:
             # Tekton uses the PipelineRun name as a label value on child resources.
             digest = hashlib.sha256(run_name.encode()).hexdigest()[:12]
@@ -73,7 +67,7 @@ async def run_for(
         await exectools.to_thread(
             tekton.start_pipeline_run,
             'ocp4-scan-konflux',
-            {'version': version, **({'assembly': assembly} if assembly != 'stream' else {})},
+            {'version': version},
             namespace=tekton_namespace,
             run_name=run_name,
             scheduler_job=f'{job_namespace}/{job_name}' if job_namespace and job_name else None,
@@ -86,10 +80,7 @@ async def run_for(
         runtime.logger.info('[%s] Scheduling ocp4-scan-konflux (serial: waiting for completion)', version)
         try:
             result = jenkins.start_ocp4_scan_konflux(
-                version=version,
-                block_until_building=True,
-                block_until_complete=True,
-                **({'assembly': assembly} if assembly != 'stream' else {}),
+                version=version, block_until_building=True, block_until_complete=True
             )
             runtime.logger.info('[%s] Scan completed with result: %s', version, result)
             span.set_attribute("scan_result", str(result))
@@ -99,51 +90,7 @@ async def run_for(
             span.set_status(StatusCode.ERROR, str(e)[:500])
     else:
         runtime.logger.info('[%s] Scheduling ocp4-scan-konflux', version)
-        jenkins.start_ocp4_scan_konflux(
-            version=version, block_until_building=False, **({'assembly': assembly} if assembly != 'stream' else {})
-        )
-
-
-async def run_group(version, runtime, lock_manager, serial=False, *, tekton_namespace=None):
-    group = f'openshift-{version}'
-    overlays = []
-    try:
-        config = await util.load_group_config(group=group, assembly='stream')
-        if get_overlay_assembly_config(group, config).enabled:
-            releases = await util.load_releases_config(group)
-            if not isinstance(releases, dict):
-                raise ValueError(f'{group}: unable to enumerate overlay definitions from releases.yml')
-            for name, entry in releases.get('releases', {}).items():
-                definition = entry.get('assembly', {})
-                if definition.get('type') == 'overlay' and definition.get('active', True):
-                    overlay_chain(releases, name)
-                    overlays.append(name)
-    except Exception:
-        overlays = []
-        runtime.logger.error(
-            '[%s] Overlay discovery failed; continuing public stream scheduling', version, exc_info=True
-        )
-    # An overlay scheduling failure cannot prevent the public stream from running.
-    results = await asyncio.gather(
-        *(
-            run_for(
-                version,
-                runtime,
-                lock_manager,
-                serial=serial,
-                tekton_namespace=tekton_namespace,
-                **({'assembly': name} if name != 'stream' else {}),
-            )
-            for name in ['stream', *overlays]
-        ),
-        return_exceptions=True,
-    )
-    for name, result in zip(['stream', *overlays], results):
-        if isinstance(result, BaseException):
-            if name != 'stream':
-                runtime.logger.error('[%s/%s] Overlay scheduling failed', version, name, exc_info=result)
-    if isinstance(results[0], BaseException):
-        raise results[0]
+        jenkins.start_ocp4_scan_konflux(version=version, block_until_building=False)
 
 
 @cli.command('schedule-ocp4-scan-konflux')
@@ -171,7 +118,7 @@ async def ocp4_scan_konflux(runtime: Runtime, version: tuple, serial: bool, tekt
             lock_manager = LockManager([redis.redis_url()])
             if tekton_namespace is not None:
                 results = await asyncio.gather(
-                    *(run_group(v, runtime, lock_manager, tekton_namespace=tekton_namespace) for v in version),
+                    *(run_for(v, runtime, lock_manager, tekton_namespace=tekton_namespace) for v in version),
                     return_exceptions=True,
                 )
                 failures = [
@@ -186,9 +133,9 @@ async def ocp4_scan_konflux(runtime: Runtime, version: tuple, serial: bool, tekt
             elif serial:
                 runtime.logger.info('Running scans serially for versions: %s', ', '.join(version))
                 for v in version:
-                    await run_group(v, runtime, lock_manager, serial=True)
+                    await run_for(v, runtime, lock_manager, serial=True)
             else:
-                await asyncio.gather(*[run_group(v, runtime, lock_manager) for v in version])
+                await asyncio.gather(*[run_for(v, runtime, lock_manager) for v in version])
         except Exception:
             if tekton_namespace is not None and not runtime.dry_run:
                 try:
