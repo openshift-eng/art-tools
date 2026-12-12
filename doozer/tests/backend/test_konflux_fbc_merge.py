@@ -1374,6 +1374,25 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.merger.db.add_build.assert_not_called()
         self.merger._konflux_client.start_pipeline_run_for_image_build.assert_not_called()
 
+    @parameterized.expand(
+        [
+            ('https', 'https://github.com/openshift-priv/art-fbc', True),
+            ('https_suffix', 'https://github.com/openshift-priv/art-fbc.git/', True),
+            ('scp', 'git@github.com:openshift-priv/art-fbc.git', True),
+            ('ssh', 'ssh://git@github.com/openshift-priv/art-fbc.git', True),
+            ('different_host', 'git@example.com:openshift-priv/art-fbc.git', False),
+            ('different_owner', 'git@github.com:other/art-fbc.git', False),
+            ('different_repo', 'git@github.com:openshift-priv/other.git', False),
+        ]
+    )
+    async def test_reuse_normalizes_equivalent_source_repository_urls(self, name, repository, reusable):
+        _, record, _, _, info = await self._reuse_fixture()
+        record.rebase_repo_url = 'https://github.com/openshift-priv/art-fbc'
+        self.merger.fbc_git_repo = repository
+        with patch.object(self.merger, '_inspect_reuse_output', info):
+            result = await self.merger._find_reusable_build('quay.io/test/fbc')
+        self.assertEqual(result is not None, reusable)
+
     async def test_preparation_reuses_before_rendering_the_production_baseline(self):
         selected, record, _, _, _ = await self._reuse_fixture()
         self.baseline_render.reset_mock()

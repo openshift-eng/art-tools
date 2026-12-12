@@ -26,7 +26,7 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.product_catalog import find_product_config
-from artcommonlib.util import extract_ocp_version_from_fbc_nvr
+from artcommonlib.util import convert_remote_git_to_https, extract_ocp_version_from_fbc_nvr
 from artcommonlib.variants import get_build_variant_for_product
 from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
@@ -492,7 +492,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         if not _pullspec_digest(record.image_pullspec) or record.image_pullspec.split('@')[0] != image_repo:
             return 'output image is missing or uses a different repository'
         if (
-            record.rebase_repo_url.removesuffix('.git') != self.fbc_git_repo.removesuffix('.git')
+            convert_remote_git_to_https(record.rebase_repo_url) != convert_remote_git_to_https(self.fbc_git_repo)
             or not re.fullmatch(r'[0-9a-f]{40}', record.rebase_commitish or '')
             or not record.build_pipeline_url
             or not record.build_id
