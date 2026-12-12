@@ -6,7 +6,7 @@ Tests for centralized JIRA configuration module.
 
 import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from artcommonlib import jira_config
 
@@ -15,6 +15,102 @@ class TestJiraConfig(unittest.TestCase):
     """
     Test the centralized JIRA configuration module.
     """
+
+    def test_oauth_credentials_configured(self):
+        """
+        Test that OAuth mode is selected when client credentials are configured.
+        """
+
+        env = {"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}
+        with patch.dict(os.environ, env):
+            self.assertTrue(jira_config.oauth_credentials_configured())
+
+        with patch.dict(os.environ, {"JIRA_CLIENT_ID": "", "JIRA_CLIENT_SECRET": ""}):
+            self.assertFalse(jira_config.oauth_credentials_configured())
+
+    def test_oauth_authorization_adds_bearer_header(self):
+        """
+        Test that the OAuth authenticator mints and injects a Bearer token.
+        """
+
+        response = Mock()
+        response.json.return_value = {"access_token": "token", "expires_in": 3600}
+        response.raise_for_status.return_value = None
+        request = Mock()
+        request.headers = {}
+        auth = jira_config.JiraOAuthAuth("client-id", "client-secret")
+
+        with patch.object(jira_config.requests, "post", return_value=response):
+            request = auth(request)
+
+        self.assertEqual(request.headers["Authorization"], "Bearer token")
+
+    def test_oauth_access_token_refreshes_after_expiry(self):
+        """
+        Test that expired OAuth access tokens are refreshed automatically.
+        """
+
+        first_response = Mock()
+        first_response.json.return_value = {"access_token": "first-token", "expires_in": 0}
+        first_response.raise_for_status.return_value = None
+        second_response = Mock()
+        second_response.json.return_value = {"access_token": "second-token", "expires_in": 3600}
+        second_response.raise_for_status.return_value = None
+        auth = jira_config.JiraOAuthAuth("client-id", "client-secret")
+
+        with (
+            patch.object(jira_config.requests, "post", side_effect=[first_response, second_response]),
+            patch.object(jira_config.time, "time", return_value=100.0),
+        ):
+            self.assertEqual(auth.access_token(), "first-token")
+            self.assertEqual(auth.access_token(), "second-token")
+
+    def test_build_jira_client_uses_oauth_gateway(self):
+        """
+        Test that OAuth clients are routed through the Atlassian API gateway.
+        """
+
+        env = {"JIRA_CLIENT_ID": "client-id", "JIRA_CLIENT_SECRET": "client-secret"}
+        mock_client = Mock()
+        mock_auth = Mock()
+        mock_auth.access_token.return_value = "token"
+
+        with (
+            patch.dict(os.environ, env),
+            patch.object(jira_config, "JIRA_CLOUD_ID", None),
+            patch.object(jira_config.JiraOAuthAuth, "from_env", return_value=mock_auth),
+            patch.object(jira_config, "_discover_cloud_id", return_value="cloud-id") as discover_cloud_id,
+            patch.object(jira_config, "JIRA", return_value=mock_client) as jira,
+        ):
+            client = jira_config.build_jira_client("https://redhat.atlassian.net")
+
+        self.assertEqual(client, mock_client)
+        discover_cloud_id.assert_called_once_with(mock_auth, "https://redhat.atlassian.net")
+        jira.assert_called_once_with(
+            options={"server": "https://api.atlassian.com/ex/jira/cloud-id", "check_update": False},
+            token_auth="token",
+            get_server_info=False,
+            validate=False,
+        )
+        self.assertEqual(mock_client._session.auth, mock_auth)
+
+    def test_build_jira_client_uses_basic_auth(self):
+        """
+        Test that the original API-token basic-auth path is preserved.
+        """
+
+        basic_auth = ("user@example.com", "token")
+        with (
+            patch.object(jira_config, "oauth_credentials_configured", return_value=False),
+            patch.object(jira_config, "JIRA") as jira,
+        ):
+            client = jira_config.build_jira_client("https://redhat.atlassian.net", basic_auth=basic_auth)
+
+        self.assertEqual(client, jira.return_value)
+        jira.assert_called_once_with(
+            options={"server": "https://redhat.atlassian.net"},
+            basic_auth=basic_auth,
+        )
 
     def test_default_jira_server_url(self):
         """
@@ -155,7 +251,7 @@ class TestJiraConfig(unittest.TestCase):
             jira_config.verify_jira_client(mock_client)
 
         error_message = str(context.exception)
-        self.assertIn("matches your JIRA_TOKEN", error_message)
+        self.assertIn("Please verify JIRA_EMAIL/JIRA_TOKEN or OAuth credentials.", error_message)
 
     def test_verify_jira_client_other_error(self):
         """

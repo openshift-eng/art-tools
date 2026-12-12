@@ -37,7 +37,7 @@ from artcommonlib.constants import (
 )
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
-from artcommonlib.jira_config import JIRA_EMAIL
+from artcommonlib.jira_config import JIRA_EMAIL, oauth_credentials_configured
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBundleBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.model import Model
@@ -362,7 +362,7 @@ class PrepareReleaseKonfluxPipeline:
         self.gitlab_token = gitlab_token
 
         jira_token = os.environ.get("JIRA_TOKEN")
-        if not self.runtime.dry_run and not jira_token:
+        if not self.runtime.dry_run and not oauth_credentials_configured() and not jira_token:
             raise ValueError("JIRA_TOKEN environment variable is not set")
         self.jira_token = jira_token
 

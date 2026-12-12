@@ -18,7 +18,7 @@ import bugzilla
 import requests
 from artcommonlib import logutil
 from artcommonlib.assembly import AssemblyTypes
-from artcommonlib.jira_config import JIRA_EMAIL, verify_jira_client
+from artcommonlib.jira_config import JIRA_EMAIL, build_jira_client, oauth_credentials_configured, verify_jira_client
 from artcommonlib.util import is_ocp_delivery_repo
 from errata_tool import Erratum
 from errata_tool.bug import Bug as ErrataBug
@@ -767,16 +767,22 @@ class JIRABugTracker(BugTracker):
         return bug_config
 
     def login(self, token_auth=None) -> JIRA:
+        if oauth_credentials_configured():
+            client = build_jira_client(self._server)
+            verify_jira_client(client)
+            return client
+
         if not token_auth:
             token_auth = os.environ.get("JIRA_TOKEN")
 
             if not token_auth:
                 raise ValueError(f"elliott requires login credentials for {self._server}. Set a JIRA_TOKEN env var ")
+
         username = self.config.get('user') or JIRA_EMAIL
         if username is None:
             raise ValueError(f"elliott requires login credentials for {self._server}. Set a JIRA_EMAIL env var ")
 
-        client = JIRA(server=self._server, basic_auth=(username, token_auth))
+        client = build_jira_client(self._server, basic_auth=(username, token_auth))
         verify_jira_client(client)
 
         return client
