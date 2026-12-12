@@ -1343,7 +1343,9 @@ class KonfluxImageBuilder:
         df_path = build_repo.local_dir.joinpath("Dockerfile")
         df = DockerfileParser(str(df_path))
 
-        source_repo = df.labels['io.openshift.build.source-location']
+        source_repo = df.labels.get(
+            'io.openshift.build.source-pull-url', df.labels['io.openshift.build.source-location']
+        )
         commitish = df.labels['io.openshift.build.commit.id']
 
         component_name = df.labels['com.redhat.component']

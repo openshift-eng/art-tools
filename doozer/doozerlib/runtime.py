@@ -33,6 +33,7 @@ from artcommonlib.constants import (
     FREEZE_AUTOMATION_YES,
 )
 from artcommonlib.model import Missing, Model
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config, verify_overlay_jira
 from artcommonlib.pushd import Dir
 from artcommonlib.runtime import GroupRuntime
 from artcommonlib.util import isolate_el_version_in_brew_tag, isolate_major_minor_in_group
@@ -232,6 +233,7 @@ class Runtime(GroupRuntime):
 
         # holds untouched group config
         self.raw_group_config = {}
+        self.overlay_plan = None
 
         # Used to capture missing packages for 4.x build
         self.missing_pkgs = set()
@@ -397,7 +399,7 @@ class Runtime(GroupRuntime):
         replace_vars['release_name'] = ''
         if self.assembly:
             replace_vars['runtime_assembly'] = self.assembly
-            if self.assembly_type is not AssemblyTypes.STREAM:
+            if self.assembly_type not in (AssemblyTypes.STREAM, AssemblyTypes.OVERLAY):
                 release_name = replace_vars['release_name'] = util.get_release_name_for_assembly(
                     self.group, self.get_releases_config(), self.assembly
                 )
@@ -593,6 +595,24 @@ class Runtime(GroupRuntime):
                 "may have copied this group without updating group.yml (make sure to check branch)"
             )
         self.product = self.group_config.product or "ocp"
+        overlay_controls = get_overlay_assembly_config(self.group, self.group_config)
+        if (
+            overlay_controls.enabled
+            and self.assembly
+            and re.fullmatch(r'art[0-9]+', self.assembly)
+            and self.assembly not in self.releases_config.releases
+        ):
+            raise ValueError('An overlay must be explicitly defined in the resolved releases configuration')
+        if self.assembly_type is AssemblyTypes.OVERLAY:
+            from doozerlib.overlay import OverlayPlan
+
+            get_overlay_assembly_config(self.group, self.group_config).require_enabled()
+            if (not config_only and self.build_system != 'konflux') or self.variant != BuildVariant.OCP:
+                raise ValueError('Overlay execution requires OpenShift Konflux builds')
+            if self.releases_config.releases[self.assembly].assembly.get('active', True) is not True:
+                raise ValueError(f'Overlay {self.assembly} is inactive')
+            verify_overlay_jira(self.releases_config, self.assembly, self.build_jira_client())
+            self.overlay_plan = OverlayPlan(self)
 
         self.hotfix = (
             False  # True indicates builds should be tagged with associated hotfix tag for the artifacts branch
@@ -624,7 +644,7 @@ class Runtime(GroupRuntime):
         major, minor = isolate_major_minor_in_group(self.group)
         is_openshift_group = major is not None and minor is not None
         if (
-            self.assembly_type == AssemblyTypes.STREAM
+            self.assembly_type in (AssemblyTypes.STREAM, AssemblyTypes.OVERLAY)
             or not self.assembly
             or self.assembly in ['stream', 'test', 'microshift']
             or not is_openshift_group

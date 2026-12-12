@@ -410,6 +410,40 @@ class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
         mock_stage_release.assert_not_called()
         mock_jenkins.start_build_fbc.assert_called_once()
 
+    async def test_jenkins_children_keep_private_build_data_source(self):
+        module = 'pyartcd.pipelines.olm_bundle_konflux'
+        for group, extra, targets in (
+            ('external-secrets-1.1', {'OCP_TARGET_VERSIONS': ['4.18', '4.19']}, ['4.18', '4.19']),
+            ('external-secrets-1.1', {}, ['']),
+            ('openshift-4.18', {}, ['']),
+        ):
+            with (
+                self.subTest(group=group),
+                mock.patch(f'{module}.jenkins') as jenkins,
+                mock.patch(f'{module}.locks') as locks,
+                mock.patch(f'{module}.exectools.cmd_assert_async', new_callable=mock.AsyncMock),
+                mock.patch(f'{module}.load_group_config', new_callable=mock.AsyncMock) as load_group,
+                mock.patch(f'{module}._stage_release_related_images', new_callable=mock.AsyncMock) as stage,
+                mock.patch(f'{module}.tekton.is_tekton_context', return_value=False),
+                mock.patch(f'{module}.asyncio.sleep', new_callable=mock.AsyncMock),
+            ):
+                await self._run_pipeline(
+                    stage,
+                    load_group,
+                    locks,
+                    jenkins,
+                    group=group,
+                    group_config_extra=extra,
+                    data_path='https://github.com/openshift-priv/ocp-build-data',
+                    data_gitref='a' * 40,
+                )
+                self.assertEqual(jenkins.start_build_fbc.call_count, len(targets))
+                for call in jenkins.start_build_fbc.call_args_list:
+                    self.assertEqual(
+                        call.kwargs['doozer_data_path'], 'https://github.com/openshift-priv/ocp-build-data'
+                    )
+                    self.assertEqual(call.kwargs['doozer_data_gitref'], 'a' * 40)
+
     async def test_tekton_children_keep_build_data_source(self):
         """Every Tekton FBC trigger must use the same build-data repository and ref as its bundle."""
         module = 'pyartcd.pipelines.olm_bundle_konflux'
@@ -420,6 +454,7 @@ class TestOlmBundleKonfluxStageReleaseGating(unittest.IsolatedAsyncioTestCase):
         ):
             for data_path, data_gitref in (
                 ('https://github.com/fbladilo/ocp-build-data', 'test-policy-ref'),
+                ('https://github.com/openshift-priv/ocp-build-data', 'a' * 40),
                 ('https://github.com/openshift-eng/ocp-build-data', ''),
             ):
                 with (

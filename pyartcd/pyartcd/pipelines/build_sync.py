@@ -53,6 +53,13 @@ class BuildSyncPipeline:
             if not isinstance(releases, dict):
                 raise ValueError(f"Unable to load assembly visibility from {group_ref}")
             self.private_only = assembly_is_private(Model(releases), self.assembly)
+            self.overlay_only = (
+                releases.get('releases', {}).get(self.assembly, {}).get('assembly', {}).get('type') == 'overlay'
+            )
+            if self.overlay_only:
+                self.skip_multiarch_payload = False
+                if self.images or self.exclude_arches:
+                    raise ValueError('Overlay sync requires the complete component and architecture selection')
             if self.private_only and (self.publish or self.retrigger_current_nightly or self.embargo_permit_ack):
                 raise ValueError(
                     "visibility: private is incompatible with --publish, --retrigger-current-nightly, "
@@ -94,6 +101,7 @@ class BuildSyncPipeline:
         self.skip_multiarch_payload = skip_multiarch_payload
         self.embargo_permit_ack = embargo_permit_ack
         self.private_only = False
+        self.overlay_only = False
         self.build_system = build_system
         self.logger = runtime.logger
         self.working_dir = self.runtime.working_dir
@@ -776,6 +784,8 @@ async def build_sync(
 
     lock = locks.Lock.BUILD_SYNC_KONFLUX
     lock_name = lock.value.format(version=version)
+    if pipeline.overlay_only:
+        lock_name += ':' + assembly
 
     span = trace.get_current_span()
     span.set_attributes(
@@ -787,7 +797,7 @@ async def build_sync(
     )
     try:
         # Only for stream assembly, lock the build to avoid parallel runs
-        if assembly == 'stream':
+        if assembly == 'stream' or pipeline.overlay_only:
             # Use get_build_path_or_random() to handle cases where BUILD_URL is not set
             lock_identifier = jenkins.get_build_path_or_random()
             runtime.logger.info('Lock identifier: %s', lock_identifier)

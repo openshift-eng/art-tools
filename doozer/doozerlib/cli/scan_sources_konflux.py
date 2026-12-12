@@ -16,12 +16,14 @@ import pycares
 import yaml
 from artcommonlib import exectools
 from artcommonlib.arch_util import brew_arch_for_go_arch, go_arch_for_brew_arch
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.constants import SCAN_SOURCES_CONCURRENCY_LIMIT
 from artcommonlib.exectools import cmd_gather_async
 from artcommonlib.github_auth import get_github_client_for_org, get_github_git_auth_env, get_github_git_pat_env
 from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildRecord
 from artcommonlib.konflux.package_rpm_finder import PackageRpmFinder
 from artcommonlib.model import Missing, Model
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.pushd import Dir
 from artcommonlib.release_util import isolate_timestamp_in_release, split_el_suffix_in_release
 from artcommonlib.rhcos import get_latest_layered_rhcos_build, get_primary_container_name
@@ -68,6 +70,7 @@ class ConfigScanSources:
         variant: str = 'ocp',
         skip_rpms: bool = False,
         rebuild_before: Optional[datetime] = None,
+        skip_plashet_checks: bool = False,
     ):
         if runtime.konflux_db is None:
             raise DoozerFatalError('Cannot run scan-sources without a valid Konflux DB connection')
@@ -83,7 +86,8 @@ class ConfigScanSources:
         self.rebase_priv = rebase_priv
         self.dry_run = dry_run
         self.variant = BuildVariant(variant.lower())
-        self.skip_rpms = skip_rpms
+        self.skip_rpms = skip_rpms or runtime.assembly_type is AssemblyTypes.OVERLAY
+        self.skip_plashet_checks = skip_plashet_checks
         if rebuild_before is not None:
             if rebuild_before.tzinfo is None:
                 rebuild_before = rebuild_before.replace(tzinfo=timezone.utc)
@@ -241,11 +245,18 @@ class ConfigScanSources:
         span.set_attribute("group", getattr(self.runtime, 'group', ''))
         span.set_attribute("assembly", getattr(self.runtime, 'assembly', ''))
         span.set_attribute("skip_rpms", self.skip_rpms)
+        span.set_attribute("skip_plashet_checks", self.skip_plashet_checks)
+        if self.skip_plashet_checks:
+            self.logger.info('Skipping image and RHCOS RPM freshness checks that read plashets')
         span.set_attribute("rebase_priv", self.rebase_priv)
         span.set_attribute("variant", str(self.variant))
 
         # Try to rebase into openshift-priv to reduce upstream merge -> downstream build time
-        if self.rebase_priv:
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            await self.runtime.overlay_plan.prepare(skip_rpms=self.skip_rpms)
+
+        public_source = get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled
+        if self.rebase_priv and self.runtime.assembly_type is not AssemblyTypes.OVERLAY and not public_source:
             if self.runtime.group.startswith("openshift-"):
                 # For OCP groups, only rebase when the version uses the Konflux imagestream override
                 # (i.e. versions that have fully migrated to Konflux, >= 4.12). Older OCP versions
@@ -660,6 +671,12 @@ class ConfigScanSources:
         stage = 'initialization'
         try:
             self.logger.info(f'Scanning {image_meta.distgit_key} for changes')
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                if self.runtime.overlay_plan.explicit_pin(image_meta):
+                    return
+                if not await exectools.to_thread(self.runtime.overlay_plan.owner, image_meta):
+                    return
+                await exectools.to_thread(self.runtime.overlay_plan.configure_source, image_meta)
             if image_meta.config.konflux is not Missing:
                 image_meta.config = Model(
                     deep_merge(image_meta.config.primitive(), image_meta.config.konflux.primitive())
@@ -677,6 +694,27 @@ class ConfigScanSources:
                     ),
                 )
                 return
+
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                pins = self.runtime.overlay_plan.effective_pins.get(image_meta.distgit_key, {})
+                if not set(pins.values()).issubset(set(latest_build_record.installed_packages)):
+                    previous_digest = await self.fetch_config_digest(latest_build_record)
+                    current_digest = image_meta.calculate_config_digest(self.runtime.group_config, self.runtime.streams)
+                    if previous_digest.strip() == current_digest.strip():
+                        await self.scan_for_upstream_changes(image_meta)
+                        if image_meta.distgit_key in self.changing_image_names:
+                            return
+                        self.issues.append(
+                            {
+                                'name': image_meta.distgit_key,
+                                'issue': 'The existing overlay build did not install its unchanged RPM pins; manual correction is required',
+                            }
+                        )
+                        return
+                    self.add_image_meta_change(
+                        image_meta, RebuildHint(RebuildHintCode.CONFIG_CHANGE, 'Effective overlay RPM pins changed')
+                    )
+                    return
 
             # Check if there has been a config change since last build
             stage = 'config digest checks'
@@ -712,10 +750,10 @@ class ConfigScanSources:
                 # Check for changes in the network mode (skip for OKD - it always uses open network)
                 stage = 'network mode checks'
                 await self.scan_network_mode_changes(image_meta)
-                # Check for RPM changes
-                stage = 'rpm checks'
-                await self.scan_rpm_changes(image_meta)
-                # Check for changes in extra packages
+                if not self.skip_plashet_checks:
+                    stage = 'rpm checks'
+                    await self.scan_rpm_changes(image_meta)
+                # Check for changes in extra packages using Brew tagging events.
                 stage = 'extra package checks'
                 await self.scan_extra_packages(image_meta)
                 # Check for outdated task bundles
@@ -801,6 +839,17 @@ class ConfigScanSources:
         """
         Get the upstream latest commit hash using git ls-remote
         """
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            source = self.runtime.overlay_plan.source(meta)
+            if source:
+                return source.commit
+            basis = self.runtime.overlay_plan.basis_metadata(meta)
+            record = basis.get_latest_build_sync(default=None, embargoed=False)
+            if not record or not record.commitish:
+                raise ValueError(f'{meta.distgit_key}: missing basis source provenance')
+            return record.commitish
+        if get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled:
+            self.runtime.source_resolver.configure_public_source(meta)
         source_git = meta.config.content.source.git
         if source_git is Missing:
             raise IOError(
@@ -1905,6 +1954,10 @@ class ConfigScanSources:
                     raise DoozerFatalError('Could not determine commitish for rpm %s: %s', rpm.rpm_name, e)
 
         async def check_rpm_target(rpm_meta: RPMMetadata, el_target):
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY and self.runtime.overlay_plan.explicit_pin(
+                rpm_meta, el_target
+            ):
+                return
             rpm_name = rpm_meta.name
             self.logger.info('Checking %s changes in target %s', rpm_name, el_target)
             latest_build_record = self.latest_rpm_build_records_map.get(rpm_name, {}).get(el_target, None)
@@ -2047,6 +2100,9 @@ class ConfigScanSources:
 
         tasks = []
         for rpm_meta in self.all_rpm_metas:
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                if not self.runtime.overlay_plan.source(rpm_meta):
+                    continue
             if rpm_meta.config.targets:
                 tasks.extend(
                     [check_rpm_target(rpm_meta, f'el{target}') for target in rpm_meta.determine_rhel_targets()]
@@ -2075,11 +2131,29 @@ class ConfigScanSources:
         if not rebuild_hint.rebuild:
             return
 
+        overlay_plan = self.runtime.overlay_plan if self.runtime.assembly_type is AssemblyTypes.OVERLAY else None
+        if overlay_plan and overlay_plan.explicit_pin(meta):
+            return
         self.changing_image_names.add(meta.distgit_key)
         self.add_assessment_reason(meta, rebuild_hint)
 
-        # Mark all descendants for rebuild, so to prevent redundant scans
-        for descendant_meta in meta.get_descendants():
+        # A pinned parent is a fixed build boundary; changes do not flow through it.
+        if overlay_plan:
+            descendants = []
+            pending = list(meta.children)
+            seen = {meta.distgit_key}
+            while pending:
+                child = pending.pop()
+                if child.distgit_key in seen:
+                    continue
+                seen.add(child.distgit_key)
+                if overlay_plan.explicit_pin(child):
+                    continue
+                descendants.append(child)
+                pending.extend(child.children)
+        else:
+            descendants = meta.get_descendants()
+        for descendant_meta in descendants:
             self.changing_image_names.add(descendant_meta.distgit_key)
             self.add_assessment_reason(
                 descendant_meta,
@@ -2168,6 +2242,8 @@ class ConfigScanSources:
                         f"latest RHCOS build is {latest_rhcos_value} which differs from istag {tagged_rhcos_value}"
                     )
                     statuses.append(status)
+                if self.skip_plashet_checks:
+                    continue
                 # check outdate rpms in rhcos
                 pullspec_for_tag = dict()
                 build_id = ""
@@ -2339,6 +2415,8 @@ class ConfigScanSources:
         if self.as_yaml:
             click.echo('---')
             results['issues'] = self.issues
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                results['data_gitref'] = self.runtime.gitdata.commit_hash
             click.echo(yaml.dump(results, indent=4, Dumper=util.NoAliasSafeDumper))
         else:
             # Log change results
@@ -2380,10 +2458,16 @@ class ConfigScanSources:
 @click.option(
     '--skip-rpms', default=False, is_flag=True, help='Skip RPM checks and only scan images (useful for local testing)'
 )
+@click.option(
+    '--skip-plashet-checks',
+    is_flag=True,
+    default=False,
+    help='Skip image and RHCOS RPM freshness checks that read repository metadata',
+)
 @click_coroutine
 @pass_runtime
 async def config_scan_source_changes_konflux(
-    runtime: Runtime, ci_kubeconfig, as_yaml, rebase_priv, dry_run, skip_rpms, rebuild_before
+    runtime: Runtime, ci_kubeconfig, as_yaml, rebase_priv, dry_run, skip_rpms, rebuild_before, skip_plashet_checks
 ):
     """
     Determine if any rpms / images need to be rebuilt.
@@ -2430,4 +2514,5 @@ async def config_scan_source_changes_konflux(
             skip_rpms=skip_rpms,
             session=session,
             rebuild_before=rebuild_before,
+            skip_plashet_checks=skip_plashet_checks,
         ).run()

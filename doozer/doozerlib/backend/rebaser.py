@@ -208,7 +208,11 @@ class KonfluxRebaser:
 
             # Clone the build repository
             build_repo = BuildRepo(
-                url=source.url, branch=dest_branch, local_dir=dest_dir, logger=self._logger, pull_url=source.pull_url
+                url=source.url,
+                branch=dest_branch,
+                local_dir=dest_dir,
+                logger=self._logger,
+                pull_url=None if source.managed_source else source.pull_url,
             )
             await build_repo.ensure_source(upcycle=self.upcycle)
 
@@ -280,7 +284,7 @@ class KonfluxRebaser:
 
         # Whether or not the source contains private fixes; None means we don't know yet
         private_fix = None
-        if self.force_private_bit:  # --embargoed is set, force private_fix to True
+        if self.force_private_bit or self._runtime.assembly_type.value == 'overlay':
             private_fix = True
 
         dest_dir = build_repo.local_dir
@@ -1081,6 +1085,8 @@ class KonfluxRebaser:
                 )
 
     async def _source_contains_private_fixes(self, source: SourceResolution, source_dir: Path) -> bool | None:
+        if source.managed_source:
+            return self._runtime.assembly_type.value == 'overlay' or source.source_origin == 'openshift-priv'
         if source.is_fork_build:
             if await SourceResolver.is_fork_commit_public(source, source_dir):
                 return None  # Keep the Dockerfile release and parent embargo checks.
@@ -1484,6 +1490,9 @@ class KonfluxRebaser:
         # set with new source if known, otherwise leave alone for a refresh
         srclab = self.source_labels['now']
         if source:
+            if source.managed_source:
+                dfp.labels['io.openshift.build.source-origin'] = source.source_origin
+                dfp.labels['io.openshift.build.source-pull-url'] = source.https_pull_url
             dfp.labels[srclab['sha']] = source.commit_hash
             if source.public_upstream_url:
                 dfp.labels[srclab['source']] = source.public_upstream_url

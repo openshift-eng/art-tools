@@ -40,6 +40,85 @@ class TestJenkinsStartBuild(unittest.TestCase):
         mock_client.get_job.assert_called_once_with(job.value)
         mock_job.invoke.assert_called_once_with(build_params=params)
 
+    @mock.patch('pyartcd.jenkins.init_jenkins')
+    @mock.patch('pyartcd.jenkins.jenkins_client')
+    def test_start_build_inherits_art_tools_without_mutating_child_params(self, client, _init):
+        params = {'ASSEMBLY': 'art27475'}
+        with mock.patch.dict(os.environ, {'ART_TOOLS_COMMIT': ' ashwindasr@overlay-branch '}):
+            jenkins.start_build(Jobs.OCP4_KONFLUX, params, block_until_building=False)
+        client.get_job.return_value.invoke.assert_called_once_with(
+            build_params={'ART_TOOLS_COMMIT': 'ashwindasr@overlay-branch', 'ASSEMBLY': 'art27475'}
+        )
+        self.assertEqual(params, {'ASSEMBLY': 'art27475'})
+
+    @mock.patch('pyartcd.jenkins.init_jenkins')
+    @mock.patch('pyartcd.jenkins.jenkins_client')
+    def test_explicit_child_art_tools_override_wins_including_empty(self, client, _init):
+        with mock.patch.dict(os.environ, {'ART_TOOLS_COMMIT': 'ashwindasr@overlay-branch'}):
+            for child_override in ('another-user@another-branch', ''):
+                with self.subTest(child_override=child_override):
+                    params = {'ART_TOOLS_COMMIT': child_override, 'ASSEMBLY': 'art27475'}
+                    jenkins.start_build(Jobs.BUILD_PLASHETS, params, block_until_building=False)
+                    self.assertEqual(client.get_job.return_value.invoke.call_args.kwargs['build_params'], params)
+
+    @mock.patch('pyartcd.jenkins.init_jenkins')
+    @mock.patch('pyartcd.jenkins.jenkins_client')
+    def test_blank_parent_override_is_not_forwarded(self, client, _init):
+        for parent_override in ('', '   '):
+            with self.subTest(parent_override=parent_override):
+                with mock.patch.dict(os.environ, {'ART_TOOLS_COMMIT': parent_override}):
+                    jenkins.start_build(Jobs.OCP4_KONFLUX, {'ASSEMBLY': 'art27475'}, block_until_building=False)
+                self.assertEqual(
+                    client.get_job.return_value.invoke.call_args.kwargs['build_params'], {'ASSEMBLY': 'art27475'}
+                )
+
+    @mock.patch('pyartcd.jenkins.wait_until_building')
+    @mock.patch('pyartcd.jenkins.init_jenkins')
+    @mock.patch('pyartcd.jenkins.jenkins_client')
+    def test_overlay_handoffs_forward_art_tools_to_actual_job_invocations(self, client, _init, _wait):
+        private = 'https://github.com/openshift-priv/ocp-build-data'
+        revision = 'a' * 40
+        with mock.patch.dict(os.environ, {'ART_TOOLS_COMMIT': 'ashwindasr@overlay-branch'}):
+            jenkins.start_ocp4_konflux(
+                '4.14', 'art27475', ['openshift-enterprise-cli'], data_path=private, data_gitref=revision
+            )
+            jenkins.start_build_plashets(
+                group='openshift-4.14', release='test', assembly='art27475', data_path=private, data_gitref=revision
+            )
+            jenkins.start_build_sync('4.14', 'art27475', doozer_data_path=private, doozer_data_gitref=revision)
+            jenkins.start_build_sync_multi(
+                '4.14', assembly='art27475', doozer_data_path=private, doozer_data_gitref=revision
+            )
+            jenkins.start_olm_bundle_konflux(
+                '4.14', 'art27475', ['operator-1-1'], doozer_data_path=private, doozer_data_gitref=revision
+            )
+            jenkins.start_build_fbc(
+                '4.14',
+                'art27475',
+                ['operator-1-1=bundle-1-1'],
+                False,
+                doozer_data_path=private,
+                doozer_data_gitref=revision,
+            )
+        jobs = (
+            Jobs.OCP4_KONFLUX,
+            Jobs.BUILD_PLASHETS,
+            Jobs.BUILD_SYNC_KONFLUX,
+            Jobs.BUILD_SYNC_MULTI,
+            Jobs.OLM_BUNDLE_KONFLUX,
+            Jobs.BUILD_FBC,
+        )
+        self.assertEqual([call.args[0] for call in client.get_job.call_args_list], [job.value for job in jobs])
+        invocations = client.get_job.return_value.invoke.call_args_list
+        self.assertEqual(len(invocations), len(jobs))
+        for job, invocation in zip(jobs, invocations, strict=True):
+            params = invocation.kwargs['build_params']
+            prefix = 'DATA' if job == Jobs.BUILD_PLASHETS else 'DOOZER_DATA'
+            self.assertEqual(params[f'{prefix}_PATH'], private)
+            self.assertEqual(params[f'{prefix}_GITREF'], revision)
+            self.assertEqual(params['ART_TOOLS_COMMIT'], 'ashwindasr@overlay-branch')
+            self.assertEqual(params['ASSEMBLY'], 'art27475')
+
     @mock.patch("pyartcd.jenkins.Build")
     @mock.patch("pyartcd.jenkins.init_jenkins")
     @mock.patch("pyartcd.jenkins.jenkins_client")

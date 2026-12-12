@@ -22,6 +22,7 @@ MIRROR_CLIENTS = {
 }
 
 OCP_BUILD_DATA_URL = 'https://github.com/openshift-eng/ocp-build-data'
+OCP_BUILD_DATA_PRIVATE_URL = 'https://github.com/openshift-priv/ocp-build-data'
 
 CDN_BINARIES = ("openshift-install", "opm")
 

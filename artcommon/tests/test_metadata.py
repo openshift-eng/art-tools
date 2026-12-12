@@ -173,3 +173,27 @@ class TestBridgeBugMirroringEnabled(unittest.TestCase):
             comp_config={"bridge_release": {"bug_mirroring": {"enabled": True}}},
         )
         self.assertFalse(meta.bridge_bug_mirroring_enabled)
+
+
+class TestOverlayBrewLookup(unittest.TestCase):
+    def meta(self):
+        from types import SimpleNamespace
+
+        from artcommonlib.assembly import AssemblyTypes
+
+        meta = object.__new__(MetadataBase)
+        meta.runtime = SimpleNamespace(assembly_type=AssemblyTypes.OVERLAY, assembly='art27474')
+        meta.distgit_key = 'example'
+        meta.get_latest_build_sync = MagicMock(return_value=None)
+        return meta
+
+    def test_normalizes_numeric_and_brew_targets(self):
+        for target in (8, '8', 'el8', 'rhaos-4.12-rhel-8-candidate'):
+            with self.subTest(target=target):
+                meta = self.meta()
+                self.assertIsNone(meta.get_latest_brew_build(default=None, el_target=target))
+                self.assertEqual(meta.get_latest_build_sync.call_args.kwargs['el_target'], 8)
+
+    def test_default_missing_build_raises_instead_of_returning_minus_one(self):
+        with self.assertRaisesRegex(IOError, 'No builds detected'):
+            self.meta().get_latest_brew_build()

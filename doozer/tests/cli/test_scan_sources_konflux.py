@@ -19,6 +19,9 @@ class TestScanSourcesKonflux(IsolatedAsyncioTestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.runtime = MagicMock(spec=Runtime)
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.runtime.assembly_type = AssemblyTypes.STREAM
         self.runtime.konflux_db = MagicMock()
         self.runtime.group = 'openshift-4.20'  # Default to OCP group for tests
         self.runtime.load_disabled = False
@@ -2171,3 +2174,152 @@ class TestScanBuildersChanges(TestScanSourcesKonflux):
         )
         self.assertFalse(ConfigScanSources.is_floating_builder_tag('golang-builder-v1.25-rhel9'))
         self.assertFalse(ConfigScanSources.is_floating_builder_tag(f'{self.FLOATING}-extra'))
+
+
+class TestOverlayReviewRegressions(TestScanSourcesKonflux):
+    def overlay(self):
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.runtime.assembly_type = AssemblyTypes.OVERLAY
+        self.runtime.assembly = 'art27474'
+        self.runtime.streams = Model({})
+        self.runtime.overlay_plan = MagicMock()
+        self.runtime.overlay_plan.explicit_pin.return_value = None
+        self.runtime.overlay_plan.owner.return_value = 'art27474'
+
+    async def test_overlay_scan_always_skips_rpm_sources_and_preparation(self):
+        self.overlay()
+        self.runtime.rpm_metas.reset_mock()
+        self.runtime.rpm_metas.side_effect = AssertionError('RPM metadata must not be scanned')
+        self.runtime.image_tree = {}
+        self.runtime.overlay_plan.prepare = AsyncMock()
+        scanner = ConfigScanSources(
+            runtime=self.runtime,
+            ci_kubeconfig=None,
+            session=self.session,
+            as_yaml=False,
+            skip_rpms=False,
+        )
+        with (
+            patch.object(scanner, 'find_latest_rpms_builds', new_callable=AsyncMock) as rpm_builds,
+            patch.object(scanner, 'check_changing_rpms', new_callable=AsyncMock) as rpm_changes,
+            patch.object(scanner, 'get_current_task_bundle_shas', new_callable=AsyncMock, return_value={}),
+            patch.object(scanner, 'generate_dependency_tree', return_value={}),
+            patch.object(scanner, 'generate_report'),
+        ):
+            await scanner.run()
+
+        self.assertTrue(scanner.skip_rpms)
+        self.assertEqual(scanner.all_rpm_metas, set())
+        self.runtime.rpm_metas.assert_not_called()
+        self.runtime.overlay_plan.prepare.assert_awaited_once_with(skip_rpms=True)
+        rpm_builds.assert_not_awaited()
+        rpm_changes.assert_not_awaited()
+
+    async def test_skip_plashet_checks_preserves_other_image_checks(self):
+        self.overlay()
+        self.image_meta.config = Model({})
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {}
+        for skip in (False, True):
+            with self.subTest(skip_plashet_checks=skip):
+                self.scanner.skip_plashet_checks = skip
+                with (
+                    patch.object(self.scanner, 'scan_for_config_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_for_upstream_changes', new_callable=AsyncMock) as source,
+                    patch.object(self.scanner, 'scan_build_cutoff_changes', AsyncMock(return_value=False)),
+                    patch.object(self.scanner, 'scan_dependency_changes', new_callable=AsyncMock) as dependencies,
+                    patch.object(self.scanner, 'scan_builders_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_external_image_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_arch_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_network_mode_changes', new_callable=AsyncMock),
+                    patch.object(self.scanner, 'scan_rpm_changes', new_callable=AsyncMock) as rpms,
+                    patch.object(self.scanner, 'scan_extra_packages', new_callable=AsyncMock) as packages,
+                    patch.object(self.scanner, 'scan_task_bundle_changes', new_callable=AsyncMock) as bundles,
+                ):
+                    await self.scanner.scan_image(self.image_meta)
+                source.assert_awaited_once_with(self.image_meta)
+                dependencies.assert_awaited_once_with(self.image_meta)
+                bundles.assert_awaited_once_with(self.image_meta)
+                self.assertEqual(rpms.await_count, int(not skip))
+                packages.assert_awaited_once_with(self.image_meta)
+                self.assertEqual(self.scanner.issues, [])
+
+    async def test_skip_plashet_checks_preserves_rhcos_versions_on_every_arch(self):
+        self.overlay()
+        self.runtime.arches = ['x86_64', 'aarch64', 'ppc64le', 's390x']
+        self.runtime.get_minor_version.return_value = '4.14'
+        self.runtime.group_config = Model(
+            {'rhcos': {'layered_rhcos': False, 'payload_tags': [{'name': 'machine-os-content'}]}}
+        )
+        for skip in (False, True):
+            for latest in ('old', 'new'):
+                with self.subTest(skip_plashet_checks=skip, latest=latest):
+                    self.scanner.skip_plashet_checks = skip
+                    with (
+                        patch(
+                            'doozerlib.cli.scan_sources_konflux.get_primary_container_name',
+                            return_value='machine-os-content',
+                        ),
+                        patch.object(self.scanner, 'tagged_rhcos_id', return_value='old') as tagged,
+                        patch.object(self.scanner, 'latest_rhcos_build_id', return_value=latest),
+                        patch('doozerlib.cli.scan_sources_konflux.rhcos.RHCOSBuildFinder') as finder,
+                        patch('doozerlib.cli.scan_sources_konflux.rhcos.RHCOSBuildInspector') as inspector,
+                    ):
+                        finder.return_value.latest_container.return_value = ('build-id', 'quay.io/example/rhcos')
+                        inspector.return_value.find_non_latest_rpms = AsyncMock(return_value=[])
+                        await self.scanner.detect_rhcos_status()
+                    self.assertEqual(tagged.call_count, 8)
+                    expected_rpm_checks = 0 if skip else 8
+                    self.assertEqual(finder.call_count, expected_rpm_checks)
+                    self.assertEqual(inspector.call_count, expected_rpm_checks)
+                    self.assertEqual(inspector.return_value.find_non_latest_rpms.await_count, expected_rpm_checks)
+                    self.assertEqual(len(self.scanner.rhcos_status), 8 if latest == 'new' else 0)
+
+    def test_pinned_descendant_is_a_rebuild_propagation_boundary(self):
+        from doozerlib.metadata import RebuildHint
+
+        self.overlay()
+
+        def node(name, children=()):
+            return MagicMock(distgit_key=name, qualified_key='image:' + name, children=list(children))
+
+        grandchild = node('grandchild')
+        pinned = node('pinned', [grandchild])
+        sibling = node('sibling')
+        root = node('root', [pinned, sibling])
+        self.runtime.overlay_plan.explicit_pin.side_effect = lambda meta: (
+            'fixed' if meta.distgit_key == 'pinned' else None
+        )
+        self.scanner.add_image_meta_change(root, RebuildHint(RebuildHintCode.NEW_UPSTREAM_COMMIT, 'new source'))
+        self.assertEqual(self.scanner.changing_image_names, {'root', 'sibling'})
+
+    async def test_new_source_can_recover_an_unchanged_failed_rpm_installation(self):
+        self.overlay()
+        self.image_meta.config = Model({})
+        self.image_meta.calculate_config_digest.return_value = 'same'
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {'test-image': {'package': 'package-2-1'}}
+        self.scanner.fetch_config_digest = AsyncMock(return_value='same')
+
+        async def changed(meta):
+            self.scanner.changing_image_names.add(meta.distgit_key)
+
+        self.scanner.scan_for_upstream_changes = AsyncMock(side_effect=changed)
+        await self.scanner.scan_image(self.image_meta)
+        self.scanner.scan_for_upstream_changes.assert_awaited_once_with(self.image_meta)
+        self.assertIn('test-image', self.scanner.changing_image_names)
+        self.assertEqual(self.scanner.issues, [])
+
+    async def test_rpm_target_pin_does_not_hide_an_unpinned_target(self):
+        self.overlay()
+        rpm = MagicMock()
+        rpm.name, rpm.distgit_key, rpm.qualified_key = 'test-rpm', 'test-rpm', 'rpm:test-rpm'
+        rpm.config = Model({'targets': ['el8', 'el9']})
+        rpm.determine_rhel_targets.return_value = [8, 9]
+        self.runtime.overlay_plan.explicit_pin.side_effect = lambda meta, target: 'fixed' if target == 'el8' else None
+        self.scanner.all_rpm_metas = [rpm]
+        self.scanner.latest_rpm_build_records_map = {}
+        await self.scanner.check_changing_rpms()
+        self.assertIn('test-rpm', self.scanner.changing_rpm_names)
+        self.assertEqual(self.runtime.overlay_plan.explicit_pin.call_count, 2)

@@ -116,6 +116,58 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                 pipeline.rebase_and_build_rpms.assert_awaited_once()
                 pipeline.rebase_and_build_images.assert_awaited_once()
 
+    @patch('pyartcd.pipelines.ocp4_konflux.uses_konflux_imagestream_override', return_value=True)
+    @patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description')
+    @patch('pyartcd.pipelines.ocp4_konflux.jenkins.start_build_plashets')
+    async def test_overlay_reuses_stream_only_after_rpm_builds(self, start_plashets, _description, _override):
+        for reuse in (False, True):
+            with self.subTest(reuse=reuse):
+                start_plashets.reset_mock()
+                pipeline = self.make_pipeline(
+                    'art27475', data_path='https://github.com/openshift-priv/ocp-build-data', data_gitref='a' * 40
+                )
+                pipeline.runtime.dry_run = True
+                for method in (
+                    'initialize',
+                    'rebase_and_build_rpms',
+                    'rebase_and_build_images',
+                    'sync_images',
+                    'sweep_bugs',
+                    'sweep_golang_bugs',
+                    'mirror_streams_to_ci',
+                    'mirror_test_builds_to_quay',
+                    'clean_up',
+                ):
+                    setattr(pipeline, method, AsyncMock())
+                pipeline.trigger_bundle_build = MagicMock()
+
+                async def plan(**kwargs):
+                    pipeline.rebase_and_build_rpms.assert_awaited_once()
+                    pipeline.rebase_and_build_images.assert_not_awaited()
+                    self.assertEqual(kwargs['assembly'], 'art27475')
+                    self.assertEqual(kwargs['data_path'], pipeline.data_path)
+                    self.assertEqual(kwargs['data_gitref'], pipeline.data_gitref)
+                    return reuse
+
+                with patch('pyartcd.pipelines.ocp4_konflux.util.can_reuse_stream_plashets', side_effect=plan) as query:
+                    await pipeline._run_pipeline()
+                query.assert_awaited_once()
+                self.assertEqual(start_plashets.call_count, 0 if reuse else 1)
+                if not reuse:
+                    self.assertEqual(start_plashets.call_args.kwargs['data_path'], pipeline.data_path)
+                    self.assertEqual(start_plashets.call_args.kwargs['data_gitref'], 'a' * 40)
+                pipeline.rebase_and_build_images.assert_awaited_once()
+
+    async def test_overlay_does_not_run_stream_bug_cleanup(self):
+        for assembly in ('stream', '4.14.1', 'art27475'):
+            with self.subTest(assembly=assembly):
+                pipeline = self.make_pipeline(assembly)
+                with patch(
+                    'pyartcd.pipelines.ocp4_konflux.exectools.cmd_assert_async', new_callable=AsyncMock
+                ) as command:
+                    await pipeline.sweep_second_fix_bugs()
+                self.assertEqual(command.await_count, int(assembly != 'art27475'))
+
     @patch('pyartcd.util.is_manual_build')
     @patch('pyartcd.util.get_global_freeze_automation', new_callable=AsyncMock, return_value='scheduled')
     @patch.dict(os.environ, {}, clear=True)
@@ -132,6 +184,74 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
         pipeline = self.make_pipeline('stream')
         with self.assertRaisesRegex(ValueError, 'QUAY_AUTH_FILE'):
             await pipeline.run()
+
+
+class TestBuildPlanRpmDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_disabled_rpm_builds_skip_discovery_for_stream_and_overlay(self):
+        for assembly in ('stream', 'art27475'):
+            with self.subTest(assembly=assembly), tempfile.TemporaryDirectory() as directory:
+                pipeline = KonfluxOcpPipeline(
+                    runtime=MagicMock(doozer_working=directory),
+                    version='4.14',
+                    assembly=assembly,
+                    image_build_strategy='only',
+                    image_list='openshift-enterprise-cli',
+                    rpm_build_strategy='none',
+                    build_priority='auto',
+                )
+                with (
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.get_group_images',
+                        AsyncMock(return_value=['openshift-enterprise-cli']),
+                    ),
+                    patch('pyartcd.pipelines.ocp4_konflux.get_group_rpms', new_callable=AsyncMock) as rpms,
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_title'),
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description'),
+                ):
+                    rpms.side_effect = AssertionError('Disabled RPM builds must not enumerate RPMs')
+                    await pipeline.init_build_plan()
+                rpms.assert_not_awaited()
+                self.assertEqual(pipeline.build_plan.active_rpm_count, 0)
+                self.assertEqual(pipeline.build_plan.images_included, ['openshift-enterprise-cli'])
+                self.assertEqual(pipeline.build_plan.rpms_included, [])
+
+    async def test_requested_rpm_builds_enumerate_with_konflux_context(self):
+        for strategy in ('only', 'all', 'except'):
+            with self.subTest(strategy=strategy), tempfile.TemporaryDirectory() as directory:
+                pipeline = KonfluxOcpPipeline(
+                    runtime=MagicMock(doozer_working=directory),
+                    version='4.14',
+                    assembly='art27475',
+                    data_path='https://github.com/ashwindasr/ocp-build-data',
+                    data_gitref='a' * 40,
+                    image_build_strategy='none',
+                    rpm_build_strategy=strategy,
+                    rpm_list='rpm-a',
+                    build_priority='auto',
+                )
+                with (
+                    patch('pyartcd.pipelines.ocp4_konflux.get_group_images', AsyncMock(return_value=[])),
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.get_group_rpms', AsyncMock(return_value=['rpm-a', 'rpm-b'])
+                    ) as rpms,
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_title'),
+                    patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description'),
+                    patch('pyartcd.pipelines.ocp4_konflux.uses_konflux_imagestream_override', return_value=True),
+                ):
+                    await pipeline.init_build_plan()
+                rpms.assert_awaited_once_with(
+                    group='openshift-4.14',
+                    assembly='art27475',
+                    working_dir=Path(directory),
+                    doozer_data_path='https://github.com/ashwindasr/ocp-build-data',
+                    doozer_data_gitref='a' * 40,
+                    build_system='konflux',
+                )
+                self.assertEqual(pipeline.build_plan.active_rpm_count, 2)
+                if strategy == 'only':
+                    self.assertEqual(pipeline.build_plan.rpms_included, ['rpm-a'])
+                elif strategy == 'except':
+                    self.assertEqual(pipeline.build_plan.rpms_excluded, ['rpm-a'])
 
 
 class TestAutomationFreezeOption(unittest.TestCase):

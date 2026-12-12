@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_visibility import (
     BuildVisibility,
     bundle_matches_stream_visibility,
@@ -575,6 +576,8 @@ class FbcRebaseAndBuildCli:
             # Load image metas for the given operators
             self.runtime.images = list(dgk_records.keys())
             self.runtime.initialize(mode='images', clone_distgits=False)
+            if getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+                await self.runtime.overlay_plan.prepare()
             for dgk in dgk_records.keys():
                 metadata = self.runtime.image_map[dgk]
                 if not metadata.is_olm_operator:
@@ -582,6 +585,8 @@ class FbcRebaseAndBuildCli:
         else:
             # Get latest build records for all specified operators
             self.runtime.initialize(mode='images', clone_distgits=False)
+            if getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+                await self.runtime.overlay_plan.prepare()
             LOGGER.info("Fetching latest operator builds from Konflux DB...")
             operator_metas: List[ImageMetadata] = [
                 operator_meta for operator_meta in self.runtime.ordered_image_metas() if operator_meta.is_olm_operator
@@ -618,21 +623,16 @@ class FbcRebaseAndBuildCli:
         exact_nvr = self.bundle_nvrs.get(operator_build.nvr)
         if exact_nvr:
             where.update(nvr=exact_nvr, assembly=self.runtime.assembly)
-        bundle_build = await anext(
-            (
-                build
-                async for build in self._db_for_bundles.search_builds_by_fields(where=where)
-                if exact_nvr
-                or self.runtime.assembly != "stream"
-                or bundle_matches_stream_visibility(
-                    build.nvr,
-                    build.operator_nvr,
-                    build.operand_nvrs,
-                    BuildVisibility.PRIVATE if self.private_fixes else BuildVisibility.PUBLIC,
-                )
-            ),
-            None,
-        )
+        is_overlay = getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        if is_overlay:
+            candidates = self._db_for_bundles.search_builds_by_fields(where=where)
+            bundle_build = None
+            async for candidate in candidates:
+                if await self._overlay_bundle_matches(candidate, operator_build):
+                    bundle_build = candidate
+                    break
+        else:
+            bundle_build = await self._find_bundle_build(where, exact_nvr)
         if not bundle_build:
             if strict or exact_nvr:
                 raise IOError(f"Bundle build not found for {operator_build.name}. Please build the bundle first.")
@@ -648,6 +648,50 @@ class FbcRebaseAndBuildCli:
             if has_private_input != self.private_fixes:
                 raise ValueError(f"Bundle {bundle_build.nvr} references images for a different build visibility")
         return bundle_build
+
+    async def _overlay_bundle_matches(self, bundle, operator_build):
+        from artcommonlib.rpm_utils import parse_nvr
+
+        from doozerlib.backend.konflux_olm_bundler import KonfluxOlmBundleRebaser
+
+        plan = self.runtime.overlay_plan
+        if bundle.assembly not in {*plan.chain, plan.basis, 'stream'}:
+            return False
+        if bundle.assembly in plan.chain:
+            if get_konflux_nvr_visibility(bundle.nvr) is not BuildVisibility.PRIVATE:
+                return False
+        elif plan.basis == 'stream' and not bundle_matches_stream_visibility(
+            bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, BuildVisibility.PUBLIC
+        ):
+            return False
+        metas = KonfluxOlmBundleRebaser._build_component_to_meta_map(self.runtime)
+        for nvr in [operator_build.nvr, *bundle.operand_nvrs]:
+            if nvr == 'external':
+                continue
+            meta = metas.get(parse_nvr(nvr)['name'])
+            if meta is None:
+                return False
+            selected = await meta.get_latest_konflux_build(exclude_large_columns=True)
+            if not selected or selected.nvr != nvr:
+                return False
+        return True
+
+    async def _find_bundle_build(self, where, exact_nvr):
+        return await anext(
+            (
+                build
+                async for build in self._db_for_bundles.search_builds_by_fields(where=where)
+                if exact_nvr
+                or self.runtime.assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr,
+                    build.operator_nvr,
+                    build.operand_nvrs,
+                    BuildVisibility.PRIVATE if self.private_fixes else BuildVisibility.PUBLIC,
+                )
+            ),
+            None,
+        )
 
     async def get_bundle_builds(
         self, operator_builds: Sequence[KonfluxBuildRecord], strict: bool = True
@@ -811,6 +855,16 @@ class FbcRebaseAndBuildCli:
         runtime = self.runtime
         runtime.initialize(config_only=True)
         assembly = runtime.assembly
+        is_overlay = getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        if is_overlay:
+            if self.skip_rebase:
+                raise ValueError('Overlay FBC builds require rebasing the selected private bundle inputs')
+            self.private_fixes = True
+            self.image_repo = KONFLUX_PRIVATE_FBC_REPO
+            private_repo = runtime.group_config.konflux.private_fixes_git_repo
+            if not private_repo:
+                raise ValueError('Overlay FBC builds require konflux.private_fixes_git_repo in private configuration')
+            self.fbc_repo = str(private_repo)
         if assembly is None:
             raise ValueError("Assemblies feature is disabled for this group. This is no longer supported.")
         assert runtime.konflux_db is not None, "konflux_db is not initialized. Doozer bug?"
@@ -821,9 +875,9 @@ class FbcRebaseAndBuildCli:
             raise ValueError("Exact bundle NVRs require rebasing")
         git_auth_options = {}
         if self.private_fixes:
-            if assembly != "stream" or runtime.group.startswith(("openshift-", "okd-")):
+            if not is_overlay and (assembly != "stream" or runtime.group.startswith(("openshift-", "okd-"))):
                 raise ValueError("Private fixes FBCs are only supported for layered product stream")
-            if not self.bundle_nvrs or not self.reset_to_prod:
+            if (not self.bundle_nvrs and not is_overlay) or not self.reset_to_prod:
                 raise ValueError("Private fixes FBCs require exact bundle NVRs and a production catalog baseline")
             org = await exectools.to_thread(require_private_github_repository, self.fbc_repo)
             git_auth_options["org"] = org

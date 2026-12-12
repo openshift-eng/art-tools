@@ -114,6 +114,47 @@ class TestBuildSync(IsolatedAsyncioTestCase):
         pipeline._update_ci_rhcos_tags.assert_not_awaited()
         pipeline.slack_client.say.assert_not_called()
 
+    @patch('pyartcd.pipelines.build_sync.jenkins')
+    @patch('pyartcd.pipelines.build_sync.exectools.cmd_assert_async')
+    @patch('pyartcd.pipelines.build_sync.branch_arches')
+    @patch('pyartcd.pipelines.build_sync.GroupRuntime.create')
+    @patch('pyartcd.pipelines.build_sync.load_releases_config')
+    async def test_overlay_sync_keeps_all_architectures_and_forces_multi(
+        self, releases, _group_runtime, branch_arches, execute, _jenkins
+    ):
+        releases.return_value = {
+            'releases': {
+                'art27474': {
+                    'assembly': {
+                        'type': 'overlay',
+                        'active': True,
+                        'visibility': 'private',
+                        'basis': {'assembly': 'stream'},
+                    }
+                }
+            }
+        }
+        for version, arches in [('4.12', ['x86_64']), ('4.14', ['x86_64', 'aarch64', 's390x', 'ppc64le'])]:
+            with self.subTest(version=version):
+                branch_arches.return_value = arches
+                pipeline = await BuildSyncPipeline.create(
+                    **self.pipeline_args(
+                        version=version,
+                        assembly='art27474',
+                        skip_multiarch_payload=True,
+                    )
+                )
+                pipeline._update_ci_rhcos_tags = AsyncMock()
+                await pipeline._run_pipeline()
+                self.assertTrue(pipeline.overlay_only and pipeline.private_only)
+                self.assertEqual(pipeline.supported_arches, arches)
+                command = execute.await_args.args[0]
+                self.assertIn('--assembly=art27474', command)
+                self.assertIn(f'--group=openshift-{version}', command)
+                self.assertIn('--apply-multi-arch', command)
+                self.assertFalse(any(arg.startswith(('--arches', '--exclude-arch', '--images')) for arg in command))
+                pipeline._update_ci_rhcos_tags.assert_not_awaited()
+
     @patch('pyartcd.pipelines.build_sync.GroupRuntime.create')
     @patch('pyartcd.pipelines.build_sync.load_releases_config')
     async def test_private_assembly_rejects_public_options(self, load_releases_config, _group_runtime):

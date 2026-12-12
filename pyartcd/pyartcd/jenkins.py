@@ -374,7 +374,9 @@ def start_build(
     return_build_url: bool = False,
 ) -> Optional[str] | tuple[Optional[str], str]:
     """
-    Starts a new Jenkins build
+    Starts a new Jenkins build.
+
+    Inherit ART_TOOLS_COMMIT from the parent unless child parameters explicitly set it.
 
     :param job: one of Jobs enum
     :param params: a key-value collection to be passed to the build
@@ -392,6 +394,8 @@ def start_build(
     job_name = job.value
     logger.info('Starting new build for job: %s', job_name)
     job = jenkins_client.get_job(job_name)
+    if art_tools_commit := os.getenv('ART_TOOLS_COMMIT', '').strip():
+        params = {'ART_TOOLS_COMMIT': art_tools_commit, **params}
     queue_item = job.invoke(build_params=params)
 
     if not (block_until_building or block_until_complete):
@@ -445,12 +449,19 @@ def start_ocp4_konflux(
     rpm_list: list = None,
     limit_arches: list = None,
     dry_run: bool = False,
+    data_path: str = '',
+    data_gitref: str = '',
     **kwargs,
 ) -> Optional[str]:
     params = {
         'BUILD_VERSION': build_version,
         'ASSEMBLY': assembly,
     }
+
+    if data_path:
+        params['DOOZER_DATA_PATH'] = data_path
+    if data_gitref:
+        params['DOOZER_DATA_GITREF'] = data_gitref
 
     # Build only changed images or none
     if image_list:
@@ -477,9 +488,10 @@ def start_ocp4_konflux(
     )
 
 
-def start_ocp4_scan_konflux(version: str, **kwargs) -> Optional[str]:
+def start_ocp4_scan_konflux(version: str, assembly: str = 'stream', **kwargs) -> Optional[str]:
     params = {
         'VERSION': version,
+        'ASSEMBLY': assembly,
     }
     return start_build(
         job=Jobs.OCP4_SCAN_KONFLUX,

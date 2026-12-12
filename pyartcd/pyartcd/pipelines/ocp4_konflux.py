@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from enum import Enum
@@ -130,6 +131,7 @@ class KonfluxOcpPipeline:
         self.plr_template = plr_template
         self.lock_identifier = lock_identifier
         self.skip_plashets = skip_plashets
+        self.reuse_stream_plashets = False
         self.build_priority = build_priority
         self.use_mass_rebuild_locks = use_mass_rebuild_locks
         self.network_mode = network_mode
@@ -552,6 +554,9 @@ class KonfluxOcpPipeline:
             await self.slack_client.say(f'Golang bug sweep failed for {self.version}. Please investigate')
 
     async def sweep_second_fix_bugs(self):
+        if re.fullmatch(r'art[0-9]+', self.assembly):
+            LOGGER.info('Skipping stream second-fix bug cleanup for overlay %s', self.assembly)
+            return
         # find-bugs:second-fix closes CVE trackers that are not first-fix in pre-release branches
         # The command itself checks the software lifecycle phase and only runs for pre-release/signing phases
         cmd = [
@@ -579,15 +584,18 @@ class KonfluxOcpPipeline:
         )
         self.build_plan.active_image_count = len(self.group_images)
 
-        # Get the number of RPMs in the current group (microshift is excluded by default)
-        group_rpms = await get_group_rpms(
-            group=f'openshift-{self.version}',
-            assembly=self.assembly,
-            working_dir=Path(self.runtime.doozer_working),
-            doozer_data_path=self.data_path,
-            doozer_data_gitref=self.data_gitref,
-        )
-        self.build_plan.active_rpm_count = len(group_rpms)
+        self.build_plan.active_rpm_count = 0
+        if self.build_plan.rpm_build_strategy != BuildStrategy.NONE:
+            # Get the number of RPMs only when RPM builds are requested.
+            group_rpms = await get_group_rpms(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                doozer_data_path=self.data_path,
+                doozer_data_gitref=self.data_gitref,
+                build_system='konflux',
+            )
+            self.build_plan.active_rpm_count = len(group_rpms)
 
         # Set the image and RPM lists based on the build strategies
         self.check_building_images()
@@ -996,8 +1004,19 @@ class KonfluxOcpPipeline:
         # Rebase and build RPMs
         await self.rebase_and_build_rpms(self.release)
 
+        if self.assembly not in ('stream', 'test'):
+            self.reuse_stream_plashets = await util.can_reuse_stream_plashets(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                data_path=self.data_path,
+                data_gitref=self.data_gitref,
+            )
+
         # Build plashets if needed
-        if not self.skip_plashets and uses_konflux_imagestream_override(self.version):
+        if self.reuse_stream_plashets:
+            LOGGER.info('Using public stream plashets for %s; no overlay RPM overrides', self.assembly)
+        elif not self.skip_plashets and uses_konflux_imagestream_override(self.version):
             group_param = f"openshift-{self.version}"
             jenkins.start_build_plashets(
                 group=group_param,

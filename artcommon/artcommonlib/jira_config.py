@@ -53,6 +53,10 @@ JIRA_SECURITY_ALLOWLIST = {
 }
 
 
+# Tracker security levels approved for the overlay rollout, independent of general bug filtering.
+JIRA_OVERLAY_SECURITY_ALLOWLIST = frozenset({"Embargoed Security Issue", "Red Hat Employee"})
+
+
 def get_jira_browse_url(issue_key: str) -> str:
     """
     Get the full browse URL for a JIRA issue.
