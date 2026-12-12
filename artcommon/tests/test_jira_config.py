@@ -91,6 +91,9 @@ class TestJiraConfig(unittest.TestCase):
 
         self.assertEqual(jira_config.JIRA_SECURITY_ALLOWLIST, expected_security_levels)
 
+    def test_overlay_security_allowlist_is_embargo_specific(self):
+        self.assertEqual(jira_config.JIRA_OVERLAY_SECURITY_ALLOWLIST, {'Embargoed Security Issue'})
+
     def test_env_var_override(self):
         """
         Test that JIRA_SERVER_URL environment variable can override the default.

@@ -23,7 +23,8 @@ branches manually; ART does not merge public updates into them.
 
 The test definition is `art27474` on `openshift-4.12` and `openshift-4.14`.
 Its public test definitions contain no embargoed source details or build pins.
-Both groups keep both rollout flags disabled.
+The 4.12 draft keeps both rollout flags disabled. The 4.14 draft enables overlays
+for job testing while keeping the public-source control disabled.
 
 | Pilot group | Configured CPU architectures | Normal multi-arch enabled |
 | --- | --- | --- |
@@ -62,7 +63,6 @@ Provide these values through private runner configuration:
 
 | Setting | Purpose |
 | --- | --- |
-| `ART_OVERLAY_JIRA_SECURITY_LEVELS` | Comma-separated IDs of centrally approved restricted Jira security levels. No default IDs are assumed. |
 | `JIRA_TOKEN` and existing Jira identity configuration | Read the tracker Security Level on every applicable invocation. |
 | `ART_OVERLAY_PRIVATE_PROW_JOBS` | Additional approved private job names beyond those in the private nightly template. |
 
@@ -70,15 +70,18 @@ Jobs pass the assembly name and existing build-data repository/revision paramete
 Each job resolves that assembly from `releases.yml`; there is no separate overlay
 configuration file or file credential. Scan/build handoffs preserve the selected
 build-data commit so downstream jobs read the same assembly definition and pins.
-Supply the security-level allow-list centrally rather than as an assembly override.
+The overlay Security Level allow-list lives in art-tools at
+`artcommon/artcommonlib/jira_config.py` as `JIRA_OVERLAY_SECURITY_ALLOWLIST`.
+Its current sole entry is `Embargoed Security Issue`; no allow-list environment
+variable or per-assembly override is required.
 The Jira check runs in art-tools using the existing `JIRA_TOKEN` and Jira identity
 configuration. Jenkins and Tekton supply the same environment through normal runner
 configuration, together with the assembly/build-data identity. No overlay-specific
 Groovy helper is required. This change does not deploy credentials or runner manifests.
 
-The Jira tracker must already have an approved restricted Security Level. An
-unrestricted tracker, empty allow-list, lookup error, or inactive overlay stops the
-run before overlay builds or mirroring.
+The Jira tracker must have Security Level `Embargoed Security Issue`. An
+unrestricted tracker, other Security Level, lookup error, or inactive overlay
+stops the run before overlay builds or mirroring.
 
 ## Source and build selection
 
@@ -143,6 +146,7 @@ Local tests mock GitHub, Jira, build records, registries, and ImageStreams. They
 exercise missing builds, private selection, source/dependency membership, security
 failures, and atomic private sync without running builds or pipelines.
 
-The pilot still requires deployment verification of credentials, the selected Jira
-security IDs, private RC template/job compatibility, and runner environment wiring.
-Both group flags remain disabled in the OpenShift 4.12 and 4.14 build-data drafts.
+The pilot still requires deployment verification of Jira authentication, private
+RC template/job compatibility, and runner environment wiring. The 4.12 draft
+remains disabled; the 4.14 draft enables overlays for testing. Both retain the
+disabled public-source control.

@@ -128,7 +128,7 @@ def test_overlay_inherits_content_without_shipping_metadata():
     assert assembly_field(data, 'art27474', 'issues', {}) == {}
 
 
-def test_jira_gate_requires_approved_restricted_level_on_each_run():
+def test_jira_gate_requires_embargoed_security_issue_on_each_run():
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -136,20 +136,46 @@ def test_jira_gate_requires_approved_restricted_level_on_each_run():
 
     client = Mock()
     data = overlay_releases()
-    client.issue.return_value = SimpleNamespace(raw={'fields': {'security': {'id': '123'}}})
-    verify_overlay_jira(data, 'art27474', client, ['123'])
-    verify_overlay_jira(data, 'art27474', client, ['123'])
+    client.issue.return_value = SimpleNamespace(
+        raw={'fields': {'security': {'id': '10038', 'name': 'Embargoed Security Issue'}}}
+    )
+    verify_overlay_jira(data, 'art27474', client)
+    verify_overlay_jira(data, 'art27474', client)
     assert client.issue.call_count == 2
     client.issue.assert_called_with('ART-27474', fields='security')
-    for security in (None, {'id': 'unapproved'}, {}):
+    for security in (
+        None,
+        {},
+        {'id': '10038'},
+        {'name': ''},
+        {'name': []},
+        {'id': '10038', 'name': 'Restricted'},
+        {'name': 'Red Hat Employee'},
+    ):
         client.issue.return_value.raw['fields']['security'] = security
-        with pytest.raises(ValueError, match='restricted Security Level'):
-            verify_overlay_jira(data, 'art27474', client, ['123'])
+        with pytest.raises(ValueError, match='Security Level must be Embargoed Security Issue'):
+            verify_overlay_jira(data, 'art27474', client)
     client.issue.side_effect = RuntimeError('API unavailable')
     with pytest.raises(RuntimeError, match='API unavailable'):
-        verify_overlay_jira(data, 'art27474', client, ['123'])
-    with pytest.raises(ValueError, match='SECURITY_LEVELS'):
-        verify_overlay_jira(data, 'art27474', client, [])
+        verify_overlay_jira(data, 'art27474', client)
+
+
+def test_jira_gate_checks_the_security_level_of_overlay_ancestors():
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    from artcommonlib.overlay_assemblies import verify_overlay_jira
+
+    data = overlay_releases(basis={'assembly': 'art123'})
+    data['releases']['art123'] = {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}
+    client = Mock()
+    client.issue.side_effect = [
+        SimpleNamespace(raw={'fields': {'security': {'name': 'Embargoed Security Issue'}}}),
+        SimpleNamespace(raw={'fields': {'security': {'name': 'Restricted'}}}),
+    ]
+    with pytest.raises(ValueError, match='art123: Jira tracker Security Level must be Embargoed Security Issue'):
+        verify_overlay_jira(data, 'art27474', client)
+    assert client.issue.call_args_list == [call('ART-27474', fields='security'), call('ART-123', fields='security')]
 
 
 def test_typo_in_activation_cannot_enable_an_overlay():

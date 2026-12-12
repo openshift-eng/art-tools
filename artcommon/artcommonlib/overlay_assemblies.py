@@ -117,17 +117,13 @@ def overlay_chain(releases: Mapping, assembly: str) -> list[str]:
     return chain
 
 
-def verify_overlay_jira(releases: Mapping, assembly: str, client, security_levels=None) -> None:
-    """Require an allow-listed restricted security-level ID on every overlay in the chain."""
-    import os
+def verify_overlay_jira(releases: Mapping, assembly: str, client) -> None:
+    """Require the centrally allow-listed Security Level on every overlay in the chain."""
+    from artcommonlib.jira_config import JIRA_OVERLAY_SECURITY_ALLOWLIST
 
-    if security_levels is None:
-        security_levels = os.environ.get('ART_OVERLAY_JIRA_SECURITY_LEVELS', '').split(',')
-    allowed = {str(level).strip() for level in security_levels if str(level).strip()}
-    if not allowed:
-        raise ValueError('ART_OVERLAY_JIRA_SECURITY_LEVELS must list approved restricted security-level IDs')
     for name in overlay_chain(releases, assembly):
         issue = client.issue(f'ART-{name[3:]}', fields='security')
         security = issue.raw.get('fields', {}).get('security')
-        if not isinstance(security, dict) or str(security.get('id', '')) not in allowed:
-            raise ValueError(f'{name}: Jira tracker must have an approved restricted Security Level')
+        level_name = security.get('name') if isinstance(security, dict) else None
+        if not isinstance(level_name, str) or level_name not in JIRA_OVERLAY_SECURITY_ALLOWLIST:
+            raise ValueError(f'{name}: Jira tracker Security Level must be Embargoed Security Issue')

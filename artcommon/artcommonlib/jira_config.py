@@ -53,6 +53,10 @@ JIRA_SECURITY_ALLOWLIST = {
 }
 
 
+# Private overlays require the embargo-specific level, independent of general bug filtering.
+JIRA_OVERLAY_SECURITY_ALLOWLIST = frozenset({"Embargoed Security Issue"})
+
+
 def get_jira_browse_url(issue_key: str) -> str:
     """
     Get the full browse URL for a JIRA issue.
