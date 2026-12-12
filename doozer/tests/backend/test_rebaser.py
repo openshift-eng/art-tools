@@ -1597,6 +1597,65 @@ class TestRebaserResolveMemberParentRegistryRedhat(IsolatedAsyncioTestCase):
         )
         self.assertFalse(emb)
 
+    async def test_filtered_overlay_parent_lookup_uses_real_metadata_and_overlay_selection(self):
+        from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildOutcome
+        from doozerlib.image import ImageMetadata
+        from doozerlib.overlay import OverlayPlan
+
+        for participating in (False, True):
+            with self.subTest(participating=participating):
+                runtime = MagicMock()
+                runtime.group = 'openshift-4.14'
+                runtime.assembly = 'art27475'
+                runtime.assembly_type = AssemblyTypes.OVERLAY
+                runtime.assembly_basis_event = None
+                runtime.build_system = 'konflux'
+                runtime.variant = BuildVariant.OCP
+                runtime.group_config = Model({'konflux': {}})
+                runtime.releases_config = Model(
+                    {'releases': {'art27475': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}}}
+                )
+                runtime.get_releases_config = lambda: runtime.releases_config
+                runtime.resolve_image.return_value = None
+                runtime.ignore_missing_base = True
+                runtime.latest_parent_version = True
+
+                parent = object.__new__(ImageMetadata)
+                parent.runtime = runtime
+                parent.meta_type = 'image'
+                parent.distgit_key = 'openshift-enterprise-cli' if participating else 'openshift-enterprise-base'
+                parent.mode = 'enabled'
+                parent.raw_config = parent.config = Model({'name': 'openshift4/ose-cli', 'for_payload': participating})
+                parent.branch_el_target = MagicMock(return_value=8)
+                parent.should_trigger_base_image_release = MagicMock(return_value=True)
+                runtime.late_resolve_image.return_value = parent
+
+                released_pullspec = 'registry.redhat.io/openshift/art-images-base@sha256:released'
+                record = SimpleNamespace(
+                    nvr='parent-v4.14-1',
+                    released_pullspec=released_pullspec,
+                    embargoed=participating,
+                )
+                runtime.konflux_db.get_latest_build = AsyncMock(return_value=record)
+                plan = runtime.overlay_plan = OverlayPlan(runtime)
+                plan.owner = MagicMock(return_value=runtime.assembly if participating else None)
+                plan.source = MagicMock(return_value=SimpleNamespace(commit='a' * 40))
+
+                rebaser = KonfluxRebaser(runtime, self.base_dir, MagicMock(), 'unsigned')
+                self.assertEqual(
+                    await rebaser._resolve_member_parent(parent.distgit_key, 'original'),
+                    (released_pullspec, participating),
+                )
+                runtime.konflux_db.get_latest_build.assert_awaited_once()
+                params = runtime.konflux_db.get_latest_build.await_args.kwargs
+                self.assertEqual(params['group'], 'openshift-4.14')
+                self.assertEqual(params['name'], parent.distgit_key)
+                self.assertEqual(params['assembly'], 'art27475' if participating else 'stream')
+                self.assertEqual(params['engine'], Engine.KONFLUX)
+                self.assertEqual(params['outcome'], KonfluxBuildOutcome.SUCCESS)
+                self.assertEqual(params['el_target'], 'el8')
+                self.assertEqual(params['embargoed'], participating)
+
     async def test_resolve_member_parent_late_resolve_fails_when_art_base_missing(self):
         """Late-resolved base-image-release parent fails clearly when the image was never published."""
         parent = MagicMock()

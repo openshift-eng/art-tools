@@ -386,16 +386,19 @@ class OverlayPlan:
                 patterns['commitish'] = base.commitish
         target = str(el_target or meta.branch_el_target())
         target = target if target.startswith('el') else 'el' + target
-        record = await self.runtime.konflux_db.get_latest_build(
-            name=meta.distgit_key if meta.meta_type == 'image' else meta.config.name,
-            group=self.runtime.group,
-            assembly=owner,
-            outcome=outcome,
-            el_target=target,
-            extra_patterns=patterns,
-            exclude_large_columns=exclude_large_columns,
-            **{'engine': 'brew' if meta.meta_type == 'rpm' else self.runtime.build_system, **kwargs, 'embargoed': True},
-        )
+        search_params = {
+            'name': meta.distgit_key if meta.meta_type == 'image' else meta.config.name,
+            'group': self.runtime.group,
+            'assembly': owner,
+            'outcome': outcome,
+            'el_target': target,
+            'extra_patterns': patterns,
+            'exclude_large_columns': exclude_large_columns,
+            'engine': 'brew' if meta.meta_type == 'rpm' else self.runtime.build_system,
+            **kwargs,
+            'embargoed': True,
+        }
+        record = await self.runtime.konflux_db.get_latest_build(**search_params)
         if record and outcome == KonfluxBuildOutcome.SUCCESS:
             self.selected.setdefault((meta.meta_type, meta.distgit_key), {})[record.nvr] = record
         if cacheable and record is not None:
