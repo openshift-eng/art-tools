@@ -2,6 +2,7 @@ import copy
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -17,7 +18,12 @@ from dockerfile_parse import DockerfileParser
 from doozerlib import opm
 from doozerlib.backend.konflux_client import KonfluxClient
 from doozerlib.backend.konflux_fbc import get_target_fbc_arches
-from doozerlib.backend.konflux_fbc_merge import LayeredFbcInput, LayeredFbcMerger, merge_layered_catalogs
+from doozerlib.backend.konflux_fbc_merge import (
+    UNIFIED_BUILD_ANNOTATION,
+    LayeredFbcInput,
+    LayeredFbcMerger,
+    merge_layered_catalogs,
+)
 from parameterized import parameterized
 
 from conftest import subprocess_calls_legit
@@ -487,6 +493,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
 
     async def test_skip_rebase_preserves_source_and_dry_run_has_no_writes(self):
         repo = self._existing_source()
+        self.merger._generation_mode = 'generated'
         before = {path: path.read_bytes() for path in repo.local_dir.rglob('*') if path.is_file()}
         with (
             patch('doozerlib.backend.konflux_fbc_merge.BuildRepo', return_value=repo) as build_repo,
@@ -503,6 +510,8 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         repo.push.assert_not_awaited()
         self.assertEqual(before, {path: path.read_bytes() for path in before})
         self.assertEqual(result['nvr'], 'quay-fbc-unified-4.20-20261028010000.ocp4.20')
+        execution = json.loads(self.merger._get_build_annotations()[UNIFIED_BUILD_ANNOTATION])
+        self.assertEqual(execution['generation_mode'], 'existing')
         self.assertTrue(result['dry_run'])
         self.assertIsNone(result['pullspec'])
         self.merger._konflux_client.ensure_git_auth_secret.assert_not_called()
@@ -826,6 +835,11 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 )
                 await self.merger._start_build(repo, f'quay.io/test/fbc:{self.merger.nvr}')
                 submitted = client.start_pipeline_run_for_image_build.await_args.kwargs
+                execution = json.loads(submitted['build_params'].annotations[UNIFIED_BUILD_ANNOTATION])
+                self.assertEqual(execution['generation_mode'], 'generated')
+                self.assertFalse(execution['skip_checks'])
+                self.assertFalse(execution['skip_fips_check'])
+                self.assertEqual(execution['skip_tasks'], [])
                 identity = f'quay-fbc-unified-{target.replace(".", "-")}'
                 self.assertEqual(submitted['generate_name'], f'{identity}-')
                 self.assertEqual(submitted['component_name'], identity)
@@ -1225,7 +1239,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, 'not a successful FBC for OCP 4.20'):
             await self._prepare_inputs(selected)
 
-    async def _prepare_inputs(self, selected, assembly_inputs=None):
+    async def _prepare_inputs(self, selected, assembly_inputs=None, image_repo=None):
         async def search(**kwargs):
             yield next(item.record for item in selected if item.record.nvr == kwargs['where']['nvr'])
 
@@ -1263,9 +1277,287 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             if assembly_inputs is None:
-                await self.merger.prepare(tuple(item.record.nvr for item in selected))
+                await self.merger.prepare(tuple(item.record.nvr for item in selected), image_repo=image_repo)
             else:
-                await self.merger.prepare(tuple(item.record.nvr for item in selected), assembly_inputs=assembly_inputs)
+                await self.merger.prepare(
+                    tuple(item.record.nvr for item in selected), assembly_inputs=assembly_inputs, image_repo=image_repo
+                )
+
+    async def _reuse_fixture(self):
+        selected = [
+            source(
+                version,
+                [
+                    package(default=f'stable-{version}'),
+                    channel(f'stable-{version}', [{'name': f'quay.v{version}.1'}]),
+                    bundle(f'quay.v{version}.1'),
+                ],
+            )
+            for version in ('3.17', '3.18')
+        ]
+        await self._prepare_inputs(selected)
+        record = KonfluxFbcBuildRecord(
+            name=self.merger.name,
+            group=self.runtime.group,
+            assembly='stream',
+            version='4.20',
+            nvr='quay-fbc-unified-4.20-previous.ocp4.20',
+            image_pullspec='quay.io/test/fbc@sha256:' + 'd' * 64,
+            rebase_repo_url=self.merger.fbc_git_repo,
+            rebase_commitish='f' * 40,
+            build_id='quay-fbc-unified-4-20-previous',
+            build_pipeline_url='https://konflux.example/previous',
+            bundle_nvrs=self.merger._get_bundle_nvrs(),
+            arches=['x86_64'],
+            end_time=datetime.now(timezone.utc),
+        )
+        provenance = copy.deepcopy(self.merger.provenance)
+        read = Mock(return_value=provenance)
+        self.merger._read_build_provenance = read
+
+        async def candidates(**kwargs):
+            self.assertEqual(kwargs['where']['name'], self.merger.name)
+            self.assertEqual(kwargs['where']['outcome'], 'success')
+            yield record
+
+        self.merger.db.search_builds_by_fields = candidates
+        self.reuse_execution = {
+            'version': 1,
+            'generation_mode': 'generated',
+            'skip_checks': False,
+            'skip_fips_check': False,
+            'skip_tasks': [],
+            'template': self.merger.plr_template,
+        }
+        self.reuse_native_build = {
+            'metadata': {'annotations': {UNIFIED_BUILD_ANNOTATION: json.dumps(self.reuse_execution)}},
+            'status': {
+                'conditions': [{'type': 'Succeeded', 'status': 'True'}],
+                'results': [{'name': 'IMAGE_DIGEST', 'value': 'sha256:' + 'd' * 64}],
+            },
+        }
+        self.merger._konflux_client._get = AsyncMock(
+            return_value=SimpleNamespace(to_dict=lambda: self.reuse_native_build)
+        )
+        info = AsyncMock(
+            return_value={
+                'listDigest': 'sha256:' + 'd' * 64,
+                'config': {
+                    'architecture': 'amd64',
+                    'config': {
+                        'Labels': {
+                            'com.redhat.art.nvr': record.nvr,
+                            'com.redhat.art.name': self.merger.name,
+                        }
+                    },
+                },
+            }
+        )
+        return selected, record, provenance, read, info
+
+    async def test_reuses_exact_inputs_in_any_order_without_building_or_writing(self):
+        _, record, provenance, _, info = await self._reuse_fixture()
+        provenance['inputs'].reverse()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                self.merger.dry_run = dry_run
+                with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+                    self.merger.reused_build = await self.merger._find_reusable_build('quay.io/test/fbc')
+                with patch.object(self.merger, 'run', new_callable=AsyncMock) as build:
+                    result = await self.merger.merge('quay.io/test/fbc')
+                build.assert_not_awaited()
+                self.assertEqual(result['nvr'], record.nvr)
+                self.assertEqual(result['source_commit'], record.rebase_commitish)
+                self.assertEqual(result['provenance'], provenance)
+                self.assertEqual(result['dry_run'], dry_run)
+                self.assertTrue(result['reused'])
+        self.merger.db.add_build.assert_not_called()
+        self.merger._konflux_client.start_pipeline_run_for_image_build.assert_not_called()
+
+    async def test_preparation_reuses_before_rendering_the_production_baseline(self):
+        selected, record, _, _, _ = await self._reuse_fixture()
+        self.baseline_render.reset_mock()
+        reused = {'nvr': record.nvr, 'reused': True}
+        with patch.object(self.merger, '_find_reusable_build', new=AsyncMock(return_value=reused)):
+            await self._prepare_inputs(selected, image_repo='quay.io/test/fbc')
+        self.baseline_render.assert_not_awaited()
+        self.assertEqual(self.merger.reused_build, reused)
+
+    @parameterized.expand(
+        [
+            ('missing_fbc', 'inputs', 'remove'),
+            ('additional_fbc', 'inputs', 'add'),
+            ('different_fbc', 'inputs', 'digest'),
+            ('different_baseline', 'production_index', 'changed'),
+            ('different_product', 'product', 'changed'),
+            ('different_target', 'ocp_target_version', 'changed'),
+            ('different_build_data', 'build_data_repo', 'changed'),
+            ('different_assembly', 'inputs', 'assembly'),
+            ('different_assembly_revision', 'inputs', 'assembly_group_revision'),
+            ('different_image_pins', 'image_digests', 'changed'),
+        ]
+    )
+    async def test_changed_provenance_requires_rebuilding(self, name, field, change):
+        _, _, provenance, _, info = await self._reuse_fixture()
+        if field == 'inputs':
+            if change == 'remove':
+                provenance['inputs'].pop()
+            elif change == 'add':
+                provenance['inputs'].append({**provenance['inputs'][0], 'nvr': 'extra-fbc'})
+            elif change == 'digest':
+                provenance['inputs'][0]['pullspec'] = 'quay.io/test/fbc@sha256:' + 'e' * 64
+            else:
+                provenance['inputs'][0][change] = 'changed'
+        else:
+            if field == 'image_digests':
+                self.merger.provenance[field] = {'quay-3.18': {'operand-nvr': 'sha256:' + 'a' * 64}}
+            provenance[field] = change
+        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+            result = await self.merger._find_reusable_build('quay.io/test/fbc')
+        self.assertIsNone(result)
+        info.assert_not_awaited()
+        self.assertIn(field, self.merger.reuse_reason)
+
+    async def test_changed_architectures_or_bundle_selection_require_rebuilding(self):
+        _, record, _, _, _ = await self._reuse_fixture()
+        for field, value, reason in (
+            ('arches', ['x86_64', 'aarch64'], 'architectures'),
+            ('bundle_nvrs', [], 'bundle selection'),
+            ('end_time', None, 'incomplete'),
+            ('image_pullspec', None, 'output image'),
+        ):
+            with self.subTest(field=field):
+                original = getattr(record, field)
+                setattr(record, field, value)
+                self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+                self.assertIn(reason, self.merger.reuse_reason)
+                setattr(record, field, original)
+
+    async def test_checks_every_output_architecture_and_rejects_missing_image(self):
+        _, record, _, _, info = await self._reuse_fixture()
+        self.merger._build_arches = record.arches = ['x86_64', 'aarch64', 's390x', 'ppc64le']
+
+        def image_info(*args, go_arch, **kwargs):
+            return {**info.return_value, 'config': {**info.return_value['config'], 'architecture': go_arch}}
+
+        info.side_effect = image_info
+        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+            self.assertIsNotNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        self.assertEqual(
+            [call.kwargs['go_arch'] for call in info.await_args_list], ['amd64', 'arm64', 's390x', 'ppc64le']
+        )
+        info.side_effect = ChildProcessError('image no longer exists')
+        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+            self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    async def test_older_matching_candidate_can_be_reused(self):
+        _, record, provenance, read, info = await self._reuse_fixture()
+        newer = copy.deepcopy(record)
+        newer.nvr = 'newer-unified-build'
+
+        async def candidates(**kwargs):
+            self.assertEqual(kwargs['where']['outcome'], 'success')
+            yield newer
+            yield record
+
+        self.merger.db.search_builds_by_fields = candidates
+        read.side_effect = [{**provenance, 'inputs': []}, provenance]
+        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+            result = await self.merger._find_reusable_build('quay.io/test/fbc')
+        self.assertEqual(result['nvr'], record.nvr)
+
+    @parameterized.expand(['nvr', 'name', 'digest', 'architecture'])
+    async def test_mismatched_output_metadata_requires_rebuilding(self, field):
+        _, _, _, _, info = await self._reuse_fixture()
+        if field == 'digest':
+            info.return_value['listDigest'] = 'sha256:' + 'e' * 64
+        elif field == 'architecture':
+            info.return_value['config']['architecture'] = 'arm64'
+        else:
+            info.return_value['config']['config']['Labels']['com.redhat.art.' + field] = 'different'
+        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+            self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    async def test_provenance_is_read_from_the_recorded_commit(self):
+        _, record, provenance, _, _ = await self._reuse_fixture()
+        repo = Mock()
+        repo.get_contents.return_value.decoded_content = json.dumps(provenance).encode()
+        with patch('doozerlib.backend.konflux_fbc_merge.get_github_client_for_org') as github:
+            github.return_value.get_repo.return_value = repo
+            result = LayeredFbcMerger._read_build_provenance(self.merger, record)
+        github.assert_called_once_with('openshift-priv')
+        github.return_value.get_repo.assert_called_once_with('openshift-priv/art-fbc')
+        repo.get_contents.assert_called_once_with('unified-provenance.json', ref=record.rebase_commitish)
+        self.assertEqual(result, provenance)
+
+    async def test_invalid_or_unavailable_provenance_falls_back_to_building(self):
+        _, _, _, read, _ = await self._reuse_fixture()
+        for invalid in (None, [], {'inputs': None}):
+            with self.subTest(invalid=invalid):
+                read.return_value = invalid
+                self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        read.side_effect = OSError('source commit unavailable')
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    @parameterized.expand(
+        [
+            ('existing_sources', 'generation_mode', 'existing'),
+            ('missing_generation_mode', 'generation_mode', None),
+            ('skipped_checks', 'skip_checks', True),
+            ('skipped_fips', 'skip_fips_check', True),
+            ('skipped_tasks', 'skip_tasks', ['validate-fbc']),
+            ('custom_template', 'template', 'https://custom/template'),
+            ('missing_check_settings', 'skip_checks', None),
+        ]
+    )
+    async def test_reuse_rejects_nonstandard_or_unverified_build_attempts(self, name, field, value):
+        await self._reuse_fixture()
+        if value is None:
+            self.reuse_execution.pop(field)
+        else:
+            self.reuse_execution[field] = value
+        self.reuse_native_build['metadata']['annotations'][UNIFIED_BUILD_ANNOTATION] = json.dumps(self.reuse_execution)
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    async def test_old_or_pruned_builds_without_execution_evidence_require_rebuilding(self):
+        await self._reuse_fixture()
+        self.reuse_native_build['metadata']['annotations'].clear()
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        self.merger._konflux_client._get.return_value = None
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    async def test_execution_evidence_requires_the_recorded_successful_output(self):
+        await self._reuse_fixture()
+        self.reuse_native_build['status']['results'][0]['value'] = 'sha256:' + 'f' * 64
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        self.reuse_native_build['status']['results'][0]['value'] = 'sha256:' + 'd' * 64
+        self.reuse_native_build['status']['conditions'][0]['status'] = 'False'
+        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    def test_attempt_annotations_record_all_effective_skipped_checks_and_tasks(self):
+        self.merger.skip_checks = True
+        self.merger.skip_fips_check = True
+        self.merger.skip_tasks = ('cli-task', 'shared-task')
+        self.merger.group_config['konflux']['skip_tasks'] = ['group-task', 'shared-task']
+        execution = json.loads(self.merger._get_build_annotations()[UNIFIED_BUILD_ANNOTATION])
+        self.assertTrue(execution['skip_checks'])
+        self.assertTrue(execution['skip_fips_check'])
+        self.assertEqual(execution['skip_tasks'], ['cli-task', 'group-task', 'shared-task'])
+
+    async def test_build_overrides_bypass_reuse(self):
+        _, _, _, read, _ = await self._reuse_fixture()
+        for field, value in (
+            ('skip_checks', True),
+            ('skip_fips_check', True),
+            ('skip_tasks', ('task',)),
+            ('plr_template', 'https://custom/template'),
+        ):
+            with self.subTest(field=field):
+                original = getattr(self.merger, field)
+                setattr(self.merger, field, value)
+                self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+                setattr(self.merger, field, original)
+        read.assert_not_called()
 
     async def test_retries_and_records_failed_attempt_before_success(self):
         self.merger.dry_run = False

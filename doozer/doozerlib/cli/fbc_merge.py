@@ -93,9 +93,9 @@ async def fbc_merge_layered(
     if not skip_rebase:
         if assembly_inputs_file:
             inputs = json.loads(Path(assembly_inputs_file).read_text())
-            await merger.prepare(builds, assembly_inputs=inputs)
+            await merger.prepare(builds, assembly_inputs=inputs, image_repo=image_repo)
         else:
-            await merger.prepare(builds)
+            await merger.prepare(builds, image_repo=image_repo)
     result = await merger.merge(image_repo, skip_rebase=skip_rebase)
     output = json.dumps(result, indent=2) + '\n'
     if output_file:
