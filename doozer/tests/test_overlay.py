@@ -74,7 +74,7 @@ def test_branch_siblings_and_dependency_membership(auth):
     sibling = component('sibling', 'shared')
     child = component('child')
     child.config['from'] = {'member': 'parent'}
-    rt.resolve_image = lambda key: parent
+    rt.late_resolve_image = lambda key, add=False: parent
     plan = OverlayPlan(rt)
 
     def lookup(args, **kwargs):
@@ -595,3 +595,85 @@ def test_public_stream_plashets_preserve_names_and_all_arches(new_style, missing
     rt._build_data_loader.load_group_config.assert_called_once_with(
         'stream', plan.releases, additional_vars={'runtime_assembly': 'stream'}
     )
+
+
+@pytest.mark.parametrize('parent_participates', [False, True])
+def test_filtered_overlay_resolves_unselected_parent_metadata_without_adding_builds(parent_participates):
+    from doozerlib.runtime import Runtime
+
+    rt = Runtime()
+    rt._logger = Mock()
+    rt.assembly = 'art27474'
+    rt.group_config = runtime().group_config
+    rt.releases_config = runtime().releases_config
+    rt.clone_source = True
+    rt.prevent_cloning = False
+    rt.get_replace_vars = Mock(return_value={})
+    child = component('child')
+    child.config['from'] = {'member': 'base', 'builder': [{'member': 'builder'}]}
+    base, builder, root = component('base'), component('builder'), component('root')
+    base.config['from'] = {'member': 'root'}
+    root.get_component_name = lambda: 'root-container'
+    base.get_component_name = lambda: 'base-container'
+    builder.get_component_name = lambda: 'builder-container'
+    entries = {name: SimpleNamespace(key=name, data=Model({})) for name in ('base', 'builder', 'root')}
+    rt.gitdata = SimpleNamespace(load_data=Mock(side_effect=lambda **kw: entries[kw['key']]))
+    rt.image_map = {'child': child}
+    rt.image_order = ['child']
+    plan = OverlayPlan(rt)
+    plan.source = Mock(
+        side_effect=lambda meta: SimpleNamespace(assembly='art27474') if parent_participates and meta is base else None
+    )
+    parents = {'base': base, 'builder': builder, 'root': root}
+    with patch(
+        'doozerlib.runtime.ImageMetadata', side_effect=lambda reader, entry, *args, **kw: parents[entry.key]
+    ) as metadata:
+        assert plan.owner(child) == ('art27474' if parent_participates else None)
+        assert plan.owner(child) == ('art27474' if parent_participates else None)
+    assert rt.image_metas() == [child]
+    assert rt.ordered_image_metas() == [child]
+    assert metadata.call_count == 3
+    for call in metadata.call_args_list:
+        reader = call.args[0]
+        assert reader is not rt
+        assert reader.clone_source is False
+        assert reader.prevent_cloning is True
+        assert call.kwargs == {'clone_source': False, 'prevent_cloning': True, 'process_dependents': False}
+    assert rt.clone_source is True and rt.prevent_cloning is False
+
+
+@pytest.mark.parametrize('parent_in_build', [False, True])
+def test_payload_parent_validation_uses_unselected_metadata(parent_in_build):
+    rt = runtime()
+    child, parent = component('child'), component('parent')
+    child.config['from'] = {'member': 'parent'}
+    child.get_assembly_rpm_package_dependencies = lambda _: ({}, {})
+    rt.image_metas = lambda: [child]
+    rt.late_resolve_image = Mock(return_value=parent)
+    plan = OverlayPlan(rt)
+    plan.source = Mock(return_value=SimpleNamespace(assembly='art27474'))
+    child_build = SimpleNamespace(
+        nvr='child-1-1.p3', installed_packages=[], parent_images=['parent-1-1.p3'] if parent_in_build else []
+    )
+    parent_build = SimpleNamespace(nvr='parent-1-1.p3')
+    plan.get_build = AsyncMock(side_effect=lambda meta: child_build if meta is child else parent_build)
+    if parent_in_build:
+        asyncio.run(plan.prepare(hold_missing=True))
+    else:
+        with pytest.raises(ValueError, match='waiting for rebuild with selected overlay parent'):
+            asyncio.run(plan.prepare(hold_missing=True))
+    rt.late_resolve_image.assert_called_once_with('parent', add=False)
+    assert rt.image_metas() == [child]
+
+
+def test_unselected_missing_parent_is_still_fatal():
+    from doozerlib.exceptions import DoozerFatalError
+
+    rt = runtime()
+    rt.late_resolve_image = Mock(side_effect=DoozerFatalError('Unable to resolve image metadata for missing'))
+    plan = OverlayPlan(rt)
+    child = component('child')
+    child.config['from'] = {'member': 'missing'}
+    plan.source = Mock(return_value=None)
+    with pytest.raises(DoozerFatalError, match='Unable to resolve image metadata'):
+        plan.owner(child)

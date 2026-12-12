@@ -38,6 +38,7 @@ class OverlayPlan:
         self.revert_tags = None
         self.image_nvrs = {}
         self.effective_pins = {}
+        self.parent_metas = {}
         self._reuse_stream_plashets = None
 
     async def can_reuse_stream_plashets(self):
@@ -198,6 +199,15 @@ class OverlayPlan:
         self.sources[key] = result
         return result
 
+    def parent_metadata(self, name):
+        """Resolve parents without cloning sources or expanding the build selection."""
+        if name not in self.parent_metas:
+            reader = copy.copy(self.runtime)
+            reader.clone_source = False
+            reader.prevent_cloning = True
+            self.parent_metas[name] = reader.late_resolve_image(name, add=False)
+        return self.parent_metas[name]
+
     def owner(self, meta, visiting=None):
         """Source siblings participate together; member-parent consumers rebuild transitively."""
         visiting = set() if visiting is None else set(visiting)
@@ -211,7 +221,7 @@ class OverlayPlan:
         parent = meta.config.get('from', {})
         for entry in [parent, *parent.get('builder', [])]:
             if entry.get('member'):
-                parent_meta = self.runtime.resolve_image(entry['member'])
+                parent_meta = self.parent_metadata(entry['member'])
                 owner = self.owner(parent_meta, visiting)
                 if owner:
                     owners.append(owner)
@@ -497,7 +507,7 @@ class OverlayPlan:
                 parent = meta.config.get('from', {})
                 for entry in [parent, *parent.get('builder', [])]:
                     if entry.get('member'):
-                        parent_meta = self.runtime.resolve_image(entry['member'])
+                        parent_meta = self.parent_metadata(entry['member'])
                         if self.owner(parent_meta):
                             selected_parent = await self.get_build(parent_meta)
                             if not selected_parent or selected_parent.nvr not in record.parent_images:
