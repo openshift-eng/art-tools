@@ -55,7 +55,7 @@ class MergeLayeredFbcPipeline:
         skip_rebase: bool = False,
         skip_tasks: tuple[str, ...] = (),
         output_file: str | None = None,
-        max_concurrent_targets: int = 4,
+        max_concurrent_targets: int = 8,
         create_mr: bool = False,
     ):
         if max_concurrent_targets < 1:
@@ -409,7 +409,7 @@ class MergeLayeredFbcPipeline:
 @click.option(
     '--max-concurrent-targets',
     type=click.IntRange(min=1),
-    default=4,
+    default=8,
     show_default=True,
     help='Maximum assembly targets built at once; set to 1 for serial execution.',
 )
