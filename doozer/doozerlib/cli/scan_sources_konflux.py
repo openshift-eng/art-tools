@@ -85,7 +85,7 @@ class ConfigScanSources:
         self.rebase_priv = rebase_priv
         self.dry_run = dry_run
         self.variant = BuildVariant(variant.lower())
-        self.skip_rpms = skip_rpms
+        self.skip_rpms = skip_rpms or runtime.assembly_type is AssemblyTypes.OVERLAY
         if rebuild_before is not None:
             if rebuild_before.tzinfo is None:
                 rebuild_before = rebuild_before.replace(tzinfo=timezone.utc)
@@ -248,7 +248,7 @@ class ConfigScanSources:
 
         # Try to rebase into openshift-priv to reduce upstream merge -> downstream build time
         if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
-            await self.runtime.overlay_plan.prepare()
+            await self.runtime.overlay_plan.prepare(skip_rpms=self.skip_rpms)
 
         public_source = get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled
         if self.rebase_priv and self.runtime.assembly_type is not AssemblyTypes.OVERLAY and not public_source:

@@ -28,6 +28,24 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             skip_rpms=False,
         )
 
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
+    async def test_overlay_always_passes_skip_rpms_while_stream_keeps_its_setting(self, mock_cmd_gather):
+        mock_cmd_gather.return_value = (0, yaml.safe_dump({'images': [], 'rpms': []}), '')
+        for assembly in ('stream', 'art27475'):
+            with self.subTest(assembly=assembly):
+                pipeline = Ocp4ScanPipeline(
+                    runtime=self.runtime,
+                    version='4.14',
+                    data_path='https://github.com/openshift-eng/ocp-build-data',
+                    assembly=assembly,
+                    data_gitref='',
+                    image_list='openshift-enterprise-cli',
+                    skip_rpms=False,
+                    ci_kubeconfig='/ci/kubeconfig',
+                )
+                await pipeline.get_changes()
+                self.assertEqual('--skip-rpms' in mock_cmd_gather.call_args.args[0], assembly != 'stream')
+
     @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
     async def test_get_changes_passes_cutoff_override_or_uses_doozer_default(self, mock_cmd_gather):

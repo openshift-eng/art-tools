@@ -314,6 +314,26 @@ def test_prepare_loads_rpm_metadata_without_cloning_sources():
     metadata.assert_called_once_with(rt, entry, clone_source=False, prevent_cloning=True)
 
 
+@pytest.mark.parametrize('loaded_rpms', [False, True])
+def test_prepare_skips_rpm_metadata_and_sources_but_still_selects_images(loaded_rpms):
+    rt = runtime()
+    rt.rpm_map = {'openshift4-aws-iso': object()} if loaded_rpms else {}
+    rt.rpm_metas = Mock(side_effect=AssertionError('RPM discovery must be skipped'))
+    rt.gitdata = SimpleNamespace(load_data=Mock(side_effect=AssertionError('RPM metadata must not be loaded')))
+    image = component()
+    image.get_assembly_rpm_package_dependencies = lambda _: ({}, {})
+    rt.image_metas = lambda: [image]
+    plan = OverlayPlan(rt)
+    plan.get_build = AsyncMock(return_value=None)
+
+    asyncio.run(plan.prepare(skip_rpms=True))
+
+    rt.rpm_metas.assert_not_called()
+    rt.gitdata.load_data.assert_not_called()
+    plan.get_build.assert_awaited_once_with(image)
+    assert plan.rpm_pins == {}
+
+
 def test_effective_pin_digest_preserves_explicit_missing_package_requirements():
     rt = runtime()
     rt.rpm_map = {'sentinel': object()}

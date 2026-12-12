@@ -38,8 +38,8 @@ class Ocp4ScanPipeline:
         self.assembly = assembly
         self.data_gitref = data_gitref
         self.image_list = image_list
-        self.skip_rpms = skip_rpms
         self.is_overlay = bool(re.fullmatch(r'art[0-9]+', assembly))
+        self.skip_rpms = skip_rpms or self.is_overlay
         self.rebuild_before = rebuild_before
         self.ci_kubeconfig = ci_kubeconfig
 

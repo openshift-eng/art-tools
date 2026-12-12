@@ -2187,6 +2187,35 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
         self.runtime.overlay_plan.explicit_pin.return_value = None
         self.runtime.overlay_plan.owner.return_value = 'art27474'
 
+    async def test_overlay_scan_always_skips_rpm_sources_and_preparation(self):
+        self.overlay()
+        self.runtime.rpm_metas.reset_mock()
+        self.runtime.rpm_metas.side_effect = AssertionError('RPM metadata must not be scanned')
+        self.runtime.image_tree = {}
+        self.runtime.overlay_plan.prepare = AsyncMock()
+        scanner = ConfigScanSources(
+            runtime=self.runtime,
+            ci_kubeconfig=None,
+            session=self.session,
+            as_yaml=False,
+            skip_rpms=False,
+        )
+        with (
+            patch.object(scanner, 'find_latest_rpms_builds', new_callable=AsyncMock) as rpm_builds,
+            patch.object(scanner, 'check_changing_rpms', new_callable=AsyncMock) as rpm_changes,
+            patch.object(scanner, 'get_current_task_bundle_shas', new_callable=AsyncMock, return_value={}),
+            patch.object(scanner, 'generate_dependency_tree', return_value={}),
+            patch.object(scanner, 'generate_report'),
+        ):
+            await scanner.run()
+
+        self.assertTrue(scanner.skip_rpms)
+        self.assertEqual(scanner.all_rpm_metas, set())
+        self.runtime.rpm_metas.assert_not_called()
+        self.runtime.overlay_plan.prepare.assert_awaited_once_with(skip_rpms=True)
+        rpm_builds.assert_not_awaited()
+        rpm_changes.assert_not_awaited()
+
     def test_pinned_descendant_is_a_rebuild_propagation_boundary(self):
         from doozerlib.metadata import RebuildHint
 

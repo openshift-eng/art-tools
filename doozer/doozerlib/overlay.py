@@ -325,32 +325,33 @@ class OverlayPlan:
         meta.config.content.source['git'] = Model(git)
         meta.config.content.source.pop('alias', None)
 
-    async def prepare(self, hold_missing=False):
+    async def prepare(self, hold_missing=False, skip_rpms=False):
         """Resolve pin-driven membership before scanning or selecting a payload."""
         if self.prepared:
             return
-        # Image-only commands still need the RPM selections that feed their private plashets.
-        if not self.runtime.rpm_map:
-            from artcommonlib.gitdata import GitDataPathException
+        if not skip_rpms:
+            # Image-only commands still need the RPM selections that feed their private plashets.
+            if not self.runtime.rpm_map:
+                from artcommonlib.gitdata import GitDataPathException
 
-            from doozerlib.rpmcfg import RPMMetadata
+                from doozerlib.rpmcfg import RPMMetadata
 
-            try:
-                entries = self.runtime.gitdata.load_data(
-                    path='rpms', replace_vars=self.runtime.get_replace_vars(self.runtime.group_config)
-                )
-            except GitDataPathException:
-                entries = {}
-            for entry in entries.values():
-                rpm = RPMMetadata(self.runtime, entry, clone_source=False, prevent_cloning=True)
-                if rpm.enabled:
-                    self.runtime.rpm_map[rpm.distgit_key] = rpm
-        for meta in self.runtime.rpm_metas():
-            for target in meta.determine_rhel_targets():
-                if self.source(meta) or self.explicit_pin(meta, target):
-                    record = await self.get_build(meta, el_target=target)
-                    if record:
-                        self.rpm_pins[(target, parse_nvr(record.nvr)['name'])] = record.nvr
+                try:
+                    entries = self.runtime.gitdata.load_data(
+                        path='rpms', replace_vars=self.runtime.get_replace_vars(self.runtime.group_config)
+                    )
+                except GitDataPathException:
+                    entries = {}
+                for entry in entries.values():
+                    rpm = RPMMetadata(self.runtime, entry, clone_source=False, prevent_cloning=True)
+                    if rpm.enabled:
+                        self.runtime.rpm_map[rpm.distgit_key] = rpm
+            for meta in self.runtime.rpm_metas():
+                for target in meta.determine_rhel_targets():
+                    if self.source(meta) or self.explicit_pin(meta, target):
+                        record = await self.get_build(meta, el_target=target)
+                        if record:
+                            self.rpm_pins[(target, parse_nvr(record.nvr)['name'])] = record.nvr
         for meta in self.runtime.image_metas():
             el = meta.branch_el_target()
             _, pins = meta.get_assembly_rpm_package_dependencies(el)
