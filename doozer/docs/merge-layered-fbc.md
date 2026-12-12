@@ -148,8 +148,9 @@ is reused only when its complete FBC NVR/pullspec set, production-index digest,
 target architectures, source configuration, and assembly provenance match.
 Shipment image pins must also match when requested. Input ordering does not
 matter, but an added, missing, or changed FBC input rebuilds that target. Output
-images must still exist for every target architecture and have the recorded
-digest and ART identity labels. Missing or unreadable provenance and unavailable
+images are inspected directly in the registry without metadata caches for every
+target architecture and must have the recorded digest and ART identity labels.
+Missing or unreadable provenance and unavailable
 outputs fall back to a new build. No DB schema changes are needed.
 
 Each native Konflux build attempt records its generation mode, template, and

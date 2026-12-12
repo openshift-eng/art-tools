@@ -1361,7 +1361,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         for dry_run in (True, False):
             with self.subTest(dry_run=dry_run):
                 self.merger.dry_run = dry_run
-                with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+                with patch.object(self.merger, '_inspect_reuse_output', info):
                     self.merger.reused_build = await self.merger._find_reusable_build('quay.io/test/fbc')
                 with patch.object(self.merger, 'run', new_callable=AsyncMock) as build:
                     result = await self.merger.merge('quay.io/test/fbc')
@@ -1412,7 +1412,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             if field == 'image_digests':
                 self.merger.provenance[field] = {'quay-3.18': {'operand-nvr': 'sha256:' + 'a' * 64}}
             provenance[field] = change
-        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+        with patch.object(self.merger, '_inspect_reuse_output', info):
             result = await self.merger._find_reusable_build('quay.io/test/fbc')
         self.assertIsNone(result)
         info.assert_not_awaited()
@@ -1441,14 +1441,41 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             return {**info.return_value, 'config': {**info.return_value['config'], 'architecture': go_arch}}
 
         info.side_effect = image_info
-        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+        with patch.object(self.merger, '_inspect_reuse_output', info):
             self.assertIsNotNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
         self.assertEqual(
             [call.kwargs['go_arch'] for call in info.await_args_list], ['amd64', 'arm64', 's390x', 'ppc64le']
         )
         info.side_effect = ChildProcessError('image no longer exists')
-        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+        with patch.object(self.merger, '_inspect_reuse_output', info):
             self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+
+    async def test_reuse_checks_live_registry_even_when_cached_metadata_is_valid(self):
+        _, record, _, _, info = await self._reuse_fixture()
+        self.merger._build_arches = record.arches = ['x86_64', 'aarch64', 's390x', 'ppc64le']
+        self.merger.registry_auth = '/tmp/test-registry-auth.json'
+
+        async def inspect(cmd, **kwargs):
+            self.assertTrue(kwargs['check'])
+            self.assertEqual(cmd[:5], ['oc', 'image', 'info', '-o', 'json'])
+            self.assertEqual(cmd[-1], record.image_pullspec)
+            self.assertIn('--registry-config=/tmp/test-registry-auth.json', cmd)
+            arch = next(arg.split('=', 1)[1] for arg in cmd if arg.startswith('--filter-by-os='))
+            output = copy.deepcopy(info.return_value)
+            output['config']['architecture'] = arch
+            return 0, json.dumps(output), ''
+
+        with (
+            patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info) as cached,
+            patch(
+                'doozerlib.backend.konflux_fbc_merge.exectools.cmd_gather_async', new=AsyncMock(side_effect=inspect)
+            ) as live,
+        ):
+            self.assertIsNotNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+            self.assertEqual(live.await_count, 4)
+            live.side_effect = ChildProcessError('image deleted from registry')
+            self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
+        cached.assert_not_awaited()
 
     async def test_older_matching_candidate_can_be_reused(self):
         _, record, provenance, read, info = await self._reuse_fixture()
@@ -1462,7 +1489,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
 
         self.merger.db.search_builds_by_fields = candidates
         read.side_effect = [{**provenance, 'inputs': []}, provenance]
-        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+        with patch.object(self.merger, '_inspect_reuse_output', info):
             result = await self.merger._find_reusable_build('quay.io/test/fbc')
         self.assertEqual(result['nvr'], record.nvr)
 
@@ -1475,7 +1502,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             info.return_value['config']['architecture'] = 'arm64'
         else:
             info.return_value['config']['config']['Labels']['com.redhat.art.' + field] = 'different'
-        with patch('doozerlib.backend.konflux_fbc_merge.util.oc_image_info_for_arch_async', info):
+        with patch.object(self.merger, '_inspect_reuse_output', info):
             self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
 
     async def test_provenance_is_read_from_the_recorded_commit(self):

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from artcommonlib import exectools
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.config import BuildDataLoader
 from artcommonlib.git_helper import validate_git_branch, validate_git_group_name, validate_git_remote_url
@@ -503,6 +504,15 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 return f'{key} changed'
         return None
 
+    async def _inspect_reuse_output(self, pullspec: str, go_arch: str) -> dict:
+        """Inspect the registry directly; cached metadata cannot prove availability."""
+        cmd = ['oc', 'image', 'info', '-o', 'json', f'--filter-by-os={go_arch}']
+        if self.registry_auth:
+            cmd.append(f'--registry-config={self.registry_auth}')
+        cmd.append(pullspec)
+        _, stdout, _ = await exectools.cmd_gather_async(cmd, check=True)
+        return json.loads(stdout)
+
     async def _find_reusable_build(self, image_repo: str) -> dict | None:
         """Reuse only a successful output with the complete current input provenance.
 
@@ -564,10 +574,9 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                         raise ValueError('build lacks verified normal generation with all checks enabled')
                     for arch in self._get_build_arches():
                         go_arch = go_arch_for_brew_arch(arch)
-                        info = await util.oc_image_info_for_arch_async(
+                        info = await self._inspect_reuse_output(
                             record.image_pullspec,
                             go_arch=go_arch,
-                            registry_config=self.registry_auth,
                         )
                         labels = info['config']['config']['Labels']
                         if (
