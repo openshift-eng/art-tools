@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from enum import Enum
@@ -553,6 +554,9 @@ class KonfluxOcpPipeline:
             await self.slack_client.say(f'Golang bug sweep failed for {self.version}. Please investigate')
 
     async def sweep_second_fix_bugs(self):
+        if re.fullmatch(r'art[0-9]+', self.assembly):
+            LOGGER.info('Skipping stream second-fix bug cleanup for overlay %s', self.assembly)
+            return
         # find-bugs:second-fix closes CVE trackers that are not first-fix in pre-release branches
         # The command itself checks the software lifecycle phase and only runs for pre-release/signing phases
         cmd = [

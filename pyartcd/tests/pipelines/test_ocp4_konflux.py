@@ -158,6 +158,16 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(start_plashets.call_args.kwargs['data_gitref'], 'a' * 40)
                 pipeline.rebase_and_build_images.assert_awaited_once()
 
+    async def test_overlay_does_not_run_stream_bug_cleanup(self):
+        for assembly in ('stream', '4.14.1', 'art27475'):
+            with self.subTest(assembly=assembly):
+                pipeline = self.make_pipeline(assembly)
+                with patch(
+                    'pyartcd.pipelines.ocp4_konflux.exectools.cmd_assert_async', new_callable=AsyncMock
+                ) as command:
+                    await pipeline.sweep_second_fix_bugs()
+                self.assertEqual(command.await_count, int(assembly != 'art27475'))
+
     @patch('pyartcd.util.is_manual_build')
     @patch('pyartcd.util.get_global_freeze_automation', new_callable=AsyncMock, return_value='scheduled')
     @patch.dict(os.environ, {}, clear=True)
