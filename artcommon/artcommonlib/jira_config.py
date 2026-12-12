@@ -53,8 +53,8 @@ JIRA_SECURITY_ALLOWLIST = {
 }
 
 
-# Private overlays require the embargo-specific level, independent of general bug filtering.
-JIRA_OVERLAY_SECURITY_ALLOWLIST = frozenset({"Embargoed Security Issue"})
+# Tracker security levels approved for the overlay rollout, independent of general bug filtering.
+JIRA_OVERLAY_SECURITY_ALLOWLIST = frozenset({"Embargoed Security Issue", "Red Hat Employee"})
 
 
 def get_jira_browse_url(issue_key: str) -> str:

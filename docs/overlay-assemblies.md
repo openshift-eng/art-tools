@@ -21,7 +21,7 @@ normal OpenShift source fetching to public repositories. With both disabled,
 normal stream behavior is unchanged. Product engineering maintains overlay source
 branches manually; ART does not merge public updates into them.
 
-The test definition is `art27474` on `openshift-4.12` and `openshift-4.14`.
+The test definition is `art27475` on `openshift-4.12` and `openshift-4.14`.
 Its public test definitions contain no embargoed source details or build pins.
 The 4.12 draft keeps both rollout flags disabled. The 4.14 draft enables overlays
 for job testing while keeping the public-source control disabled.
@@ -43,7 +43,7 @@ group and revision of `releases.yml`:
 
 ```yaml
 releases:
-  art27474:
+  art27475:
     assembly:
       type: overlay
       active: true
@@ -52,8 +52,8 @@ releases:
         assembly: stream
 ```
 
-Overlay definitions require explicit type and basis. Names map `art27474` to
-`ART-27474`. Public overlays are rejected. Shipping metadata is not inherited from
+Overlay definitions require explicit type and basis. Names map `art27475` to
+`ART-27475`. Public overlays are rejected. Shipping metadata is not inherited from
 a named basis and cannot be supplied directly. Overlay composition follows child
 source branch, ancestor overlay branches, then the underlying stream/named basis.
 
@@ -72,21 +72,22 @@ configuration file or file credential. Scan/build handoffs preserve the selected
 build-data commit so downstream jobs read the same assembly definition and pins.
 The overlay Security Level allow-list lives in art-tools at
 `artcommon/artcommonlib/jira_config.py` as `JIRA_OVERLAY_SECURITY_ALLOWLIST`.
-Its current sole entry is `Embargoed Security Issue`; no allow-list environment
-variable or per-assembly override is required.
+Its current entries are `Embargoed Security Issue` and `Red Hat Employee`; no
+allow-list environment variable or per-assembly override is required.
 The Jira check runs in art-tools using the existing `JIRA_TOKEN` and Jira identity
 configuration. Jenkins and Tekton supply the same environment through normal runner
 configuration, together with the assembly/build-data identity. No overlay-specific
 Groovy helper is required. This change does not deploy credentials or runner manifests.
 
-The Jira tracker must have Security Level `Embargoed Security Issue`. An
+The Jira tracker must have an allow-listed Security Level (`Embargoed Security
+Issue` or `Red Hat Employee`). An
 unrestricted tracker, other Security Level, lookup error, or inactive overlay
 stops the run before overlay builds or mirroring.
 
 ## Source and build selection
 
 An overlay branch is `<configured public target branch>--<overlay name>`, such as
-`release-4.12--art27474`. Repository mappings and public branch overrides are honored.
+`release-4.12--art27475`. Repository mappings and public branch overrides are honored.
 Private engineering source branches remain separate from generated ART build branches.
 
 Selection precedence is explicit overlay pin, successful participating overlay
@@ -118,9 +119,9 @@ For the pilot, sync writes only to private component/release repositories and:
 
 ```text
 namespace: ocp-multi-priv
-ImageStream: 4.12-art-assembly-art27474-multi-priv
-RC stream: 4.12.0-0.nightly-art27474-multi-priv
-tag: 4.12.0-0.nightly-art27474-multi-priv-<UTC timestamp>
+ImageStream: 4.12-art-assembly-art27475-multi-priv
+RC stream: 4.12.0-0.nightly-art27475-multi-priv
+tag: 4.12.0-0.nightly-art27475-multi-priv-<UTC timestamp>
 ```
 
 Overlay payloads are multi-only, even if normal group multi payloads are disabled.

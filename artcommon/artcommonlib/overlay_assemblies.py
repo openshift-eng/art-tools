@@ -131,4 +131,5 @@ def verify_overlay_jira(releases: Mapping, assembly: str, client) -> None:
         security = issue.raw.get('fields', {}).get('security')
         level_name = security.get('name') if isinstance(security, dict) else None
         if not isinstance(level_name, str) or level_name not in JIRA_OVERLAY_SECURITY_ALLOWLIST:
-            raise ValueError(f'{name}: Jira tracker Security Level must be Embargoed Security Issue')
+            allowed = ', '.join(sorted(JIRA_OVERLAY_SECURITY_ALLOWLIST))
+            raise ValueError(f'{name}: Jira tracker Security Level must be one of: {allowed}')

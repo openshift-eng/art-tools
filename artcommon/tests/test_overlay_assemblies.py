@@ -64,7 +64,7 @@ def test_okd_variant_cannot_opt_in_through_an_openshift_group():
 def overlay_releases(**overrides):
     return {
         'releases': {
-            'art27474': {
+            'art27475': {
                 'assembly': {
                     'type': 'overlay',
                     'basis': {'assembly': 'stream'},
@@ -80,12 +80,12 @@ def test_overlay_model_defaults_and_privacy():
     from artcommonlib.assembly import AssemblyTypes, assembly_field, assembly_is_private, assembly_type
 
     data = overlay_releases()
-    assert assembly_type(Model(data), 'art27474') is AssemblyTypes.OVERLAY
-    assert assembly_is_private(data, 'art27474') is True
-    assert assembly_field(data, 'art27474', 'active', None) is True
-    assert assembly_field(data, 'art27474', 'visibility', None) == 'private'
+    assert assembly_type(Model(data), 'art27475') is AssemblyTypes.OVERLAY
+    assert assembly_is_private(data, 'art27475') is True
+    assert assembly_field(data, 'art27475', 'active', None) is True
+    assert assembly_field(data, 'art27475', 'visibility', None) == 'private'
     with pytest.raises(TypeError):
-        assembly_is_private(None, 'art27474')
+        assembly_is_private(None, 'art27475')
 
 
 @pytest.mark.parametrize(
@@ -95,7 +95,7 @@ def test_overlay_model_defaults_and_privacy():
         {'active': 'true'},
         {'basis': {}},
         {'basis': {'assembly': 'missing'}},
-        {'basis': {'assembly': 'art27474'}},
+        {'basis': {'assembly': 'art27475'}},
         {'group': {'shipment!': {}}},
         {'issues': {}},
         {'basis': {'assembly': 'stream', 'reference_releases!': {}}},
@@ -105,7 +105,7 @@ def test_overlay_definition_rejects_unsafe_configuration(overrides):
     from artcommonlib.overlay_assemblies import overlay_chain
 
     with pytest.raises(ValueError):
-        overlay_chain(overlay_releases(**overrides), 'art27474')
+        overlay_chain(overlay_releases(**overrides), 'art27475')
 
 
 def test_overlay_inherits_content_without_shipping_metadata():
@@ -123,12 +123,19 @@ def test_overlay_inherits_content_without_shipping_metadata():
             'issues': {'include': [{'id': 'EXAMPLE-1'}]},
         }
     }
-    group = assembly_field(data, 'art27474', 'group', {})
+    group = assembly_field(data, 'art27475', 'group', {})
     assert group == {'dependencies': {'rpms': [{'el8': 'example-1-1'}]}}
-    assert assembly_field(data, 'art27474', 'issues', {}) == {}
+    assert assembly_field(data, 'art27475', 'issues', {}) == {}
 
 
-def test_jira_gate_requires_embargoed_security_issue_on_each_run():
+@pytest.mark.parametrize(
+    'approved_security',
+    [
+        {'id': '10038', 'name': 'Embargoed Security Issue'},
+        {'id': '10034', 'name': 'Red Hat Employee'},
+    ],
+)
+def test_jira_gate_requires_an_allow_listed_level_on_each_run(approved_security):
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -136,13 +143,11 @@ def test_jira_gate_requires_embargoed_security_issue_on_each_run():
 
     client = Mock()
     data = overlay_releases()
-    client.issue.return_value = SimpleNamespace(
-        raw={'fields': {'security': {'id': '10038', 'name': 'Embargoed Security Issue'}}}
-    )
-    verify_overlay_jira(data, 'art27474', client)
-    verify_overlay_jira(data, 'art27474', client)
+    client.issue.return_value = SimpleNamespace(raw={'fields': {'security': approved_security}})
+    verify_overlay_jira(data, 'art27475', client)
+    verify_overlay_jira(data, 'art27475', client)
     assert client.issue.call_count == 2
-    client.issue.assert_called_with('ART-27474', fields='security')
+    client.issue.assert_called_with('ART-27475', fields='security')
     for security in (
         None,
         {},
@@ -150,14 +155,14 @@ def test_jira_gate_requires_embargoed_security_issue_on_each_run():
         {'name': ''},
         {'name': []},
         {'id': '10038', 'name': 'Restricted'},
-        {'name': 'Red Hat Employee'},
+        {'name': 'Red Hat Partner'},
     ):
         client.issue.return_value.raw['fields']['security'] = security
-        with pytest.raises(ValueError, match='Security Level must be Embargoed Security Issue'):
-            verify_overlay_jira(data, 'art27474', client)
+        with pytest.raises(ValueError, match='Security Level must be one of:'):
+            verify_overlay_jira(data, 'art27475', client)
     client.issue.side_effect = RuntimeError('API unavailable')
     with pytest.raises(RuntimeError, match='API unavailable'):
-        verify_overlay_jira(data, 'art27474', client)
+        verify_overlay_jira(data, 'art27475', client)
 
 
 def test_jira_gate_checks_the_security_level_of_overlay_ancestors():
@@ -173,13 +178,13 @@ def test_jira_gate_checks_the_security_level_of_overlay_ancestors():
         SimpleNamespace(raw={'fields': {'security': {'name': 'Embargoed Security Issue'}}}),
         SimpleNamespace(raw={'fields': {'security': {'name': 'Restricted'}}}),
     ]
-    with pytest.raises(ValueError, match='art123: Jira tracker Security Level must be Embargoed Security Issue'):
-        verify_overlay_jira(data, 'art27474', client)
-    assert client.issue.call_args_list == [call('ART-27474', fields='security'), call('ART-123', fields='security')]
+    with pytest.raises(ValueError, match='art123: Jira tracker Security Level must be one of:'):
+        verify_overlay_jira(data, 'art27475', client)
+    assert client.issue.call_args_list == [call('ART-27475', fields='security'), call('ART-123', fields='security')]
 
 
 def test_typo_in_activation_cannot_enable_an_overlay():
     from artcommonlib.overlay_assemblies import overlay_chain
 
     with pytest.raises(ValueError, match='unsupported overlay assembly fields'):
-        overlay_chain(overlay_releases(acive=False), 'art27474')
+        overlay_chain(overlay_releases(acive=False), 'art27475')
