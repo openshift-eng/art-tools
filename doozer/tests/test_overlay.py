@@ -190,7 +190,8 @@ def test_longest_private_prefix_wins_even_when_public_prefix_is_longer():
     assert matched and url == 'https://github.com/openshift/component' and branch == 'release-4.12'
 
 
-def test_pin_consumer_without_private_delivery_repo_is_rejected():
+@pytest.mark.parametrize('resolve_repos', [False, True])
+def test_pin_consumer_without_private_delivery_repo_is_rejected(resolve_repos):
     rt = runtime()
     rt.rpm_map = {}
     rt.rpm_metas = lambda: []
@@ -202,10 +203,11 @@ def test_pin_consumer_without_private_delivery_repo_is_rejected():
     plan = OverlayPlan(rt)
     plan.basis_build = AsyncMock(return_value=SimpleNamespace(installed_packages=['example-1-1']))
     with pytest.raises(ValueError, match='no enabled private delivery plashet'):
-        asyncio.run(plan.prepare())
+        asyncio.run(plan.prepare(resolve_repos=resolve_repos))
 
 
-def test_payload_holds_missing_overlay_build_without_selecting_basis():
+@pytest.mark.parametrize('resolve_repos', [False, True])
+def test_payload_holds_missing_overlay_build_without_selecting_basis(resolve_repos):
     rt = runtime()
     rt.rpm_map = {'sentinel': object()}
     rt.rpm_metas = lambda: []
@@ -216,7 +218,7 @@ def test_payload_holds_missing_overlay_build_without_selecting_basis():
     plan.owner = Mock(return_value='art27474')
     plan.source = Mock(return_value=SimpleNamespace(commit='a' * 40))
     with pytest.raises(ValueError, match='waiting for a successful overlay build'):
-        asyncio.run(plan.prepare(hold_missing=True))
+        asyncio.run(plan.prepare(hold_missing=True, resolve_repos=resolve_repos))
 
 
 def test_conditional_stream_revert_follows_public_selection():
@@ -497,6 +499,56 @@ def test_prepare_without_rpm_overrides_never_probes_rpm_sources():
     rt.gitdata.load_data.assert_not_called()
 
 
+@pytest.mark.parametrize('payload', [False, True])
+def test_payload_planning_keeps_build_repo_requirements_out_of_existing_build_selection(payload):
+    from doozerlib.cli.release_gen_payload import GenPayloadCli
+    from doozerlib.runtime import Runtime
+
+    rt = Runtime()
+    rt._logger = Mock()
+    rt.group = 'openshift-4.12'
+    rt.assembly = 'art27474'
+    rt.assembly_type = AssemblyTypes.OVERLAY
+    rt.releases_config = runtime().releases_config
+    rt.arches = ['x86_64', 'aarch64', 's390x', 'ppc64le']
+    rt.gpgcheck = True
+    rt.repos = object()
+    rt.konflux_db = runtime().konflux_db
+    rt.get_replace_vars = Mock(return_value={'runtime_assembly': rt.assembly})
+    group = {
+        'repos': {
+            'rhel-94-server-ose-rpms-embargoed': {
+                'conf': {'baseurl': 'https://example.com/plashets/4.18/stream/el9-embargoed/latest/$basearch/os/'},
+                'content_set': {'default': 'test-content-set'},
+            }
+        }
+    }
+    rt.group_config = Model(group)
+    rt._build_data_loader = SimpleNamespace(load_group_config=Mock(return_value=group))
+    image = component('local-storage-mustgather')
+    image.config['for_payload'] = False
+    image.config['enabled_repos'] = ['rhel-94-server-ose-rpms-embargoed']
+    image.get_assembly_rpm_package_dependencies = lambda _: ({}, {})
+    rt.image_metas = lambda: [image]
+    plan = rt.overlay_plan = OverlayPlan(rt)
+    plan.owner = Mock(return_value=rt.assembly)
+    plan.get_build = AsyncMock(return_value=None)
+    original_repos = rt.repos
+
+    if payload:
+        cli = object.__new__(GenPayloadCli)
+        cli.runtime = rt
+        cli.validate_parameters = Mock()
+        with pytest.raises(ValueError, match='local-storage-mustgather: waiting for a successful overlay build'):
+            asyncio.run(cli.run())
+        plan.get_build.assert_awaited_once_with(image)
+        assert rt.repos is original_repos
+    else:
+        with pytest.raises(ValueError, match='rhel-94-server-ose-rpms-embargoed: no public stream plashet sibling'):
+            asyncio.run(plan.prepare())
+        plan.get_build.assert_not_awaited()
+
+
 @pytest.mark.parametrize('new_style', [False, True])
 @pytest.mark.parametrize('missing_public', [False, True])
 @pytest.mark.parametrize('consumer', ['enabled_repos', 'non_shipping_repos', 'rhcos'])
@@ -643,7 +695,8 @@ def test_filtered_overlay_resolves_unselected_parent_metadata_without_adding_bui
 
 
 @pytest.mark.parametrize('parent_in_build', [False, True])
-def test_payload_parent_validation_uses_unselected_metadata(parent_in_build):
+@pytest.mark.parametrize('resolve_repos', [False, True])
+def test_payload_parent_validation_uses_unselected_metadata(parent_in_build, resolve_repos):
     rt = runtime()
     child, parent = component('child'), component('parent')
     child.config['from'] = {'member': 'parent'}
@@ -658,10 +711,10 @@ def test_payload_parent_validation_uses_unselected_metadata(parent_in_build):
     parent_build = SimpleNamespace(nvr='parent-1-1.p3')
     plan.get_build = AsyncMock(side_effect=lambda meta: child_build if meta is child else parent_build)
     if parent_in_build:
-        asyncio.run(plan.prepare(hold_missing=True))
+        asyncio.run(plan.prepare(hold_missing=True, resolve_repos=resolve_repos))
     else:
         with pytest.raises(ValueError, match='waiting for rebuild with selected overlay parent'):
-            asyncio.run(plan.prepare(hold_missing=True))
+            asyncio.run(plan.prepare(hold_missing=True, resolve_repos=resolve_repos))
     rt.late_resolve_image.assert_called_once_with('parent', add=False)
     assert rt.image_metas() == [child]
 

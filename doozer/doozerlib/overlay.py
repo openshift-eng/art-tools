@@ -436,12 +436,12 @@ class OverlayPlan:
         meta.config.content.source['git'] = Model(git)
         meta.config.content.source.pop('alias', None)
 
-    async def prepare(self, hold_missing=False, skip_rpms=False):
+    async def prepare(self, hold_missing=False, skip_rpms=False, resolve_repos=True):
         """Resolve pin-driven membership before scanning or selecting a payload."""
         if self.prepared:
             return
         reuse_stream_plashets = await self.can_reuse_stream_plashets()
-        if reuse_stream_plashets:
+        if reuse_stream_plashets and resolve_repos:
             self.use_public_stream_repos()
         if not skip_rpms and not reuse_stream_plashets:
             # Image-only commands still need the RPM selections that feed their private plashets.

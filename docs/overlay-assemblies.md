@@ -145,6 +145,10 @@ while retaining the configured repository names. Only repositories referenced by
 the loaded images (including non-shipping entries) or RHCOS need public siblings.
 Missing required public siblings or failed RPM build lookups stop the run.
 Named-basis overlays retain their own plashets.
+Payload generation selects existing image builds without mapping their build-time
+download repositories. A repository used only when rebuilding an inspected image
+does not require a public sibling during sync. RPM pin, successful-build, and
+selected-parent checks still apply to payload planning.
 
 RPM pins use existing assembly member/group dependency syntax and private plashets,
 without overlay Brew tags. Only images installing a different pinned package are

@@ -547,7 +547,8 @@ class GenPayloadCli:
 
         self.validate_parameters()
         if rt.assembly_type is AssemblyTypes.OVERLAY:
-            await rt.overlay_plan.prepare(hold_missing=True)
+            # Payloads select existing builds; they do not consume build-time download repositories.
+            await rt.overlay_plan.prepare(hold_missing=True, resolve_repos=False)
 
         # Multi-model mode: use gen-assembly to create assembly definition, then build multi-arch payload
         if self.multi_model:
