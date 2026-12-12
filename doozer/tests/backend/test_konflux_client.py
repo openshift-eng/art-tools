@@ -17,6 +17,8 @@ from doozerlib.backend.konflux_client import (
     KonfluxClient,
     parse_github_api_url,
 )
+from kubernetes.client import ApiException
+from kubernetes.dynamic import exceptions, resource
 
 # Shared minimal PLR template used by all _new_pipelinerun_for_image_build tests
 _MINIMAL_PLR_TEMPLATE = """
@@ -2018,6 +2020,100 @@ def _make_existing_component(
     mock = MagicMock()
     mock.to_dict.return_value = d
     return mock
+
+
+class TestCreateOrReplace(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = KonfluxClient.__new__(KonfluxClient)
+        self.client.default_namespace = "test-ns"
+        self.manifest = self.client._new_component(
+            "test-component",
+            "test-app",
+            "test-component",
+            "quay.io/test/image",
+            "https://github.com/org/repo",
+            "new-sha",
+        )
+        self.owner_references = [
+            {
+                "apiVersion": API_VERSION,
+                "kind": KIND_APPLICATION,
+                "name": "test-app",
+                "uid": "application-uid",
+                "controller": True,
+                "blockOwnerDeletion": False,
+            }
+        ]
+        self.existing = resource.ResourceInstance(
+            None,
+            {
+                **self.manifest,
+                "metadata": {"resourceVersion": "1", "ownerReferences": self.owner_references},
+            },
+        )
+        self.client._get = AsyncMock(return_value=self.existing)
+        self.client._replace = AsyncMock()
+        self.client._create = AsyncMock()
+
+    async def test_preserves_owner_references_when_updating_component(self):
+        await self.client._create_or_replace(self.manifest)
+
+        sent = self.client._replace.call_args.args[0]
+        self.assertEqual(sent["metadata"]["ownerReferences"], self.owner_references)
+        self.assertEqual(sent["metadata"]["resourceVersion"], "1")
+        self.assertEqual(sent["spec"]["source"]["git"]["revision"], "new-sha")
+        self.client._create.assert_not_awaited()
+
+    async def test_refreshes_owner_references_after_conflict(self):
+        latest_owners = [{**self.owner_references[0], "uid": "new-application-uid"}]
+        latest = resource.ResourceInstance(
+            None,
+            {
+                **self.manifest,
+                "metadata": {"resourceVersion": "2", "ownerReferences": latest_owners},
+            },
+        )
+        self.client._get.side_effect = [self.existing, latest]
+        self.client._replace.side_effect = [exceptions.ConflictError(ApiException(status=409)), latest]
+
+        result = await self.client._create_or_replace(self.manifest)
+
+        self.assertIs(result, latest)
+        self.assertEqual(self.client._replace.await_count, 2)
+        self.assertEqual(self.manifest["metadata"]["ownerReferences"], latest_owners)
+        self.assertEqual(self.manifest["metadata"]["resourceVersion"], "2")
+
+    async def test_honors_explicit_owner_references(self):
+        for owners in ([], [{**self.owner_references[0], "name": "other-app"}]):
+            with self.subTest(owners=owners):
+                self.manifest["metadata"]["ownerReferences"] = owners
+
+                await self.client._create_or_replace(self.manifest)
+
+                self.assertEqual(self.manifest["metadata"]["ownerReferences"], owners)
+
+    async def test_updates_component_without_existing_owner_references(self):
+        self.client._get.return_value = resource.ResourceInstance(
+            None,
+            {
+                **self.manifest,
+                "metadata": {"resourceVersion": "1"},
+            },
+        )
+
+        await self.client._create_or_replace(self.manifest)
+
+        self.assertFalse(self.manifest["metadata"].get("ownerReferences"))
+        self.client._replace.assert_awaited_once()
+
+    async def test_creates_component_without_inventing_owner_references(self):
+        self.client._get.return_value = None
+
+        result = await self.client._create_or_replace(self.manifest)
+
+        self.assertIs(result, self.client._create.return_value)
+        self.assertNotIn("ownerReferences", self.manifest["metadata"])
+        self.client._replace.assert_not_awaited()
 
 
 class TestComponentMatches(TestCase):
