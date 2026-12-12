@@ -304,7 +304,12 @@ class TestTektonScanner(unittest.IsolatedAsyncioTestCase):
         update_title.assert_not_called()
         update_description.assert_not_called()
         jenkins.start_ocp4_konflux.assert_called_once_with(
-            build_version='5.1', assembly='stream', image_list=['operator'], rpm_list=['rpm']
+            build_version='5.1',
+            assembly='stream',
+            image_list=['operator'],
+            rpm_list=['rpm'],
+            data_path='',
+            data_gitref='',
         )
         annotate.assert_any_call({'art.openshift.io/scan-status': '[SOURCE CHANGES]'})
         annotate.assert_called_with({'art.openshift.io/scan-summary': 'Changed 1 RPMs; Changed 1 OCP images'})

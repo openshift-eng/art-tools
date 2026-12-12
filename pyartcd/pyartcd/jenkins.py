@@ -388,6 +388,13 @@ def start_build(
     return_build_url is True, also returns the URL for the started build.
     """
 
+    if str(params.get('ASSEMBLY', '')).startswith('art'):
+        credential = os.environ.get('ART_OVERLAY_CONFIG_CREDENTIAL_ID')
+        revision = os.environ.get('ART_OVERLAY_CONFIG_SHA256')
+        if credential:
+            params['OVERLAY_CONFIG_CREDENTIAL_ID'] = credential
+        if revision:
+            params['OVERLAY_CONFIG_SHA256'] = revision
     init_jenkins()
     job_name = job.value
     logger.info('Starting new build for job: %s', job_name)
@@ -445,12 +452,19 @@ def start_ocp4_konflux(
     rpm_list: list = None,
     limit_arches: list = None,
     dry_run: bool = False,
+    data_path: str = '',
+    data_gitref: str = '',
     **kwargs,
 ) -> Optional[str]:
     params = {
         'BUILD_VERSION': build_version,
         'ASSEMBLY': assembly,
     }
+
+    if data_path:
+        params['DOOZER_DATA_PATH'] = data_path
+    if data_gitref:
+        params['DOOZER_DATA_GITREF'] = data_gitref
 
     # Build only changed images or none
     if image_list:
@@ -477,9 +491,10 @@ def start_ocp4_konflux(
     )
 
 
-def start_ocp4_scan_konflux(version: str, **kwargs) -> Optional[str]:
+def start_ocp4_scan_konflux(version: str, assembly: str = 'stream', **kwargs) -> Optional[str]:
     params = {
         'VERSION': version,
+        'ASSEMBLY': assembly,
     }
     return start_build(
         job=Jobs.OCP4_SCAN_KONFLUX,

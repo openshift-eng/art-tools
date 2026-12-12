@@ -102,6 +102,8 @@ class AssemblyInspector:
         is actually permitted when it is time to construct a payload.
         :return: Returns True if the issue is permitted to exist in the assembly payload.
         """
+        if self.assembly_type is AssemblyTypes.OVERLAY and issue.code is AssemblyIssueCode.OVERLAID_COMPONENT:
+            return True
         for permit in self._permits:
             if issue.code == AssemblyIssueCode.IMPERMISSIBLE:
                 # permitting '*' still doesn't permit impermissible

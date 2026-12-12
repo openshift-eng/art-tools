@@ -13,7 +13,8 @@
         "standard",
         "candidate",
         "custom",
-        "preview"
+        "preview",
+        "overlay"
       ]
     },
     "visibility": {
@@ -28,7 +29,8 @@
       "description": "Group configuration overrides for the assembly",
       "$ref": "assembly_group_config.schema.json",
       "properties": {
-        "art_yaml_overrides_enabled": false
+        "art_yaml_overrides_enabled": false,
+        "overlay_assemblies": false
       }
     },
     "members": {
@@ -96,14 +98,77 @@
     "issues": {
       "description": "Bugs and JIRA issues to included or exclude for advisories",
       "$ref": "assembly_issues.schema.json"
+    },
+    "active": {
+      "type": "boolean",
+      "default": true
+    },
+    "overlay": {
+      "type": "object",
+      "properties": {
+        "branch_suffix": {
+          "type": "string",
+          "pattern": "^--[A-Za-z0-9_.-]+$"
+        },
+        "fork_point": {
+          "enum": [
+            "head",
+            "base"
+          ]
+        },
+        "upgrade_from": {
+          "type": "object"
+        },
+        "release_controller": {
+          "type": "object",
+          "properties": {
+            "verify": {
+              "type": "object"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     }
   },
   "dependentSchemas": {
     "visibility": {
       "properties": {
-        "type": { "const": "custom" }
+        "type": {
+          "enum": [
+            "custom",
+            "overlay"
+          ]
+        }
       }
     }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "overlay"
+          }
+        },
+        "required": [
+          "type"
+        ]
+      },
+      "then": {
+        "required": [
+          "basis"
+        ],
+        "properties": {
+          "basis": {
+            "required": [
+              "assembly"
+            ]
+          }
+        }
+      }
+    }
+  ]
 }

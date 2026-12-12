@@ -64,12 +64,16 @@ Enabled controls are restricted to OpenShift groups.
 | true | true | Overlays and normal builds from public sources |
 | false | true | Overlay execution stopped; normal builds still use public sources |
 
-This configuration foundation does not implement overlay execution or switch source
-fetching. Those consumers must adopt the shared controls as they are implemented.
-The public-source consumer must switch source fetching and origin-based visibility
-together. Overlay consumers must additionally enforce per-overlay `active` and
-restricted Jira checks. Disabling overlay execution does not delete resources or
-prevent publication and cleanup of existing artifacts.
+Doozer overlay scan, rebase/build, and payload entry points enforce the group gate,
+per-overlay activation, and restricted Jira checks. The public-source control changes
+source fetching and origin-based visibility together. Disabling overlay execution
+does not delete resources or change normal source selection.
+
+See [the overlay workflow](../docs/overlay-assemblies.md) for private configuration,
+runner prerequisites, and the code path through private ImageStream sync. Named
+release generation, release regression protection, source publication, and teardown
+remain separate work; the rollout controls must stay disabled until the pilot's
+prerequisites are configured and reviewed.
 
 The initial test group is `openshift-4.12`. Land the controls disabled, enable the
 overlay pilot after its implementation is ready, then cut normal builds over to

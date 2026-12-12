@@ -498,6 +498,11 @@
       "description": "Konflux configuration",
       "type": "object",
       "properties": {
+        "private_fixes_git_repo": {
+          "description": "Private source repository for private bundle/FBC outputs; verified as private at execution.",
+          "type": "string",
+          "minLength": 1
+        },
         "image_repo": {
           "description": "Default Konflux build repository for images in this group.",
           "type": "string",

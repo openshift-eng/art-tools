@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase, mock
 
 from artcommonlib import gitdata
 from artcommonlib.exectools import RetryException
+from artcommonlib.model import Model
 from doozerlib import distgit, rpmcfg
 from doozerlib.rpm_builder import RPMBuilder
 
@@ -16,6 +17,7 @@ class TestRPMBuilder(IsolatedAsyncioTestCase):
     def _make_runtime(self, assembly=None):
         runtime = mock.MagicMock()
         runtime.build_system = 'brew'
+        runtime.group_config = Model({})
         runtime.group_config.public_upstreams = [
             {"private": "https://github.com/openshift-priv", "public": "https://github.com/openshift"}
         ]

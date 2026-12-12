@@ -12,6 +12,7 @@ import yaml
 from artcommonlib import exectools
 from artcommonlib.config.plashet import PlashetConfig
 from artcommonlib.config.repo import BrewSource, BrewTag, PlashetRepo, Repo, RepoList
+from artcommonlib.overlay_assemblies import overlay_chain
 from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import isolate_el_version_in_brew_tag, isolate_major_minor_in_group
@@ -348,6 +349,16 @@ async def build_plashets(
         assembly = 'stream'
         logger.warning("Assembly name reset to 'stream' because assemblies are not enabled in ocp-build-data.")
 
+    release_group = group + (f'@{data_gitref}' if data_gitref else '')
+    is_overlay = False
+    if assembly not in ('stream', 'test'):
+        releases = await util.load_releases_config(release_group, data_path)
+        is_overlay = bool(
+            releases and releases.get('releases', {}).get(assembly, {}).get('assembly', {}).get('type') == 'overlay'
+        )
+        if is_overlay:
+            overlay_chain(releases, assembly)
+
     # Get plashet repo configs
     if override_nvrs and "all_repos" in group_config:
         raise ValueError("Override NVRs are only supported for golang groups with old-style plashet configs")
@@ -472,6 +483,11 @@ async def build_plashets(
     # so repos that opt into the symlink optimization (which are always the embargoed
     # flavor) are deferred until after their public siblings have been built.
     plashet_repos = sorted(plashet_repos, key=lambda r: bool(r.plashet and r.plashet.symlink_when_unembargoed))
+
+    if is_overlay:
+        plashet_repos = [repo for repo in plashet_repos if repo.plashet.include_embargoed]
+        for repo in plashet_repos:
+            repo.plashet.symlink_when_unembargoed = False
 
     for repo in plashet_repos:
         logger.info('Building plashet repo for %s', repo.name)

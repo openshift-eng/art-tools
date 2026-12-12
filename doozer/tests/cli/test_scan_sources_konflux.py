@@ -19,6 +19,9 @@ class TestScanSourcesKonflux(IsolatedAsyncioTestCase):
     def setUp(self):
         """Set up test fixtures."""
         self.runtime = MagicMock(spec=Runtime)
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.runtime.assembly_type = AssemblyTypes.STREAM
         self.runtime.konflux_db = MagicMock()
         self.runtime.group = 'openshift-4.20'  # Default to OCP group for tests
         self.runtime.load_disabled = False

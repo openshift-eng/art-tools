@@ -26,6 +26,7 @@ from artcommonlib.assembly import (
     AssemblyTypes,
     assembly_basis,
     assembly_basis_event,
+    assembly_config_struct,
     assembly_is_private,
 )
 from artcommonlib.constants import (
@@ -545,6 +546,8 @@ class GenPayloadCli:
         )
 
         self.validate_parameters()
+        if rt.assembly_type is AssemblyTypes.OVERLAY:
+            await rt.overlay_plan.prepare(hold_missing=True)
 
         # Multi-model mode: use gen-assembly to create assembly definition, then build multi-arch payload
         if self.multi_model:
@@ -582,6 +585,9 @@ class GenPayloadCli:
         self.payload_entries_for_arch, self.private_payload_entries_for_arch = await self.generate_payload_entries(
             assembly_inspector
         )
+
+        if rt.assembly_type is AssemblyTypes.OVERLAY:
+            self.assembly_issues.extend(rt.overlay_plan.markers())
 
         if self.multi_model:
             # The model nightly already passed consistency checks in regular build-sync;
@@ -800,6 +806,11 @@ class GenPayloadCli:
         """
 
         rt = self.runtime
+
+        if rt.assembly_type is AssemblyTypes.OVERLAY:
+            if self.multi_model or self.embargo_permit_ack or self.emergency_ignore_issues:
+                raise DoozerFatalError('Overlay payloads cannot model stream, bypass checks, or publish publicly')
+            self.apply_multi_arch = self.apply_multi_arch or self.apply
 
         # Validate --multi-model parameter
         if self.multi_model:
@@ -1761,6 +1772,23 @@ class GenPayloadCli:
         "multi" payloads, and create those.
         """
 
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            if not self.payload_permitted:
+                return
+            from doozerlib.overlay_payload import overlay_history
+
+            namespace, name = payload_imagestream_namespace_and_name(*self.base_imagestream, 'multi', True)
+            with oc.project(namespace):
+                stream = oc.selector('is/' + name).object(ignore_not_found=True)
+                if stream:
+                    if self.is_imagestream_locked(stream):
+                        return
+                    _, due = overlay_history(stream.as_dict().get('spec', {}).get('tags', []))
+                    if not due:
+                        # This path refreshes the test template but preserves all existing payload tags.
+                        await self.apply_overlay_imagestream_update('', name, '', config_only=True)
+                        return
+
         # When we are building a heterogeneous / multiarch payload, we need to
         # keep track of images that are going into each single-arch
         # imagestream. Maps [is_private] -> [tag_name] -> [arch] -> PayloadEntry
@@ -1801,7 +1829,7 @@ class GenPayloadCli:
 
         # Updating public and private image streams
         # Skip single-arch imagestream updates in multi-model mode - only create multi-arch payload
-        if not self.multi_model:
+        if not self.multi_model and self.runtime.assembly_type is not AssemblyTypes.OVERLAY:
             for private_mode, payload_entries_for_each_arch_iter in [
                 (False, self.payload_entries_for_arch),
                 (True, self.private_payload_entries_for_arch),
@@ -1829,7 +1857,7 @@ class GenPayloadCli:
                         multi_specs[private_mode][payload_tag_name][arch] = payload_entry
 
         if self.apply_multi_arch:
-            if self.runtime.group_config.multi_arch.enabled:
+            if self.runtime.group_config.multi_arch.enabled or self.runtime.assembly_type is AssemblyTypes.OVERLAY:
                 await self.sync_heterogeneous_payloads(multi_specs)
             else:
                 self.logger.info(
@@ -2407,6 +2435,12 @@ class GenPayloadCli:
         else:
             multi_ts = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d-%H%M%S")
 
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            if not private_mode:
+                raise DoozerFatalError('Overlay payloads may only use private repositories')
+            name = f'{self.runtime.get_minor_version()}.0-0.nightly-{self.runtime.assembly}-multi-priv-{multi_ts}'
+            return name, name
+
         if self.runtime.assembly_type is AssemblyTypes.STREAM:
             # We are publicizing a nightly. Unlike single-arch payloads, the release controller does
             # not react to 4.x-art-latest updates and create a timestamp-based name. We create the
@@ -2620,6 +2654,58 @@ class GenPayloadCli:
         sha = await find_manifest_list_sha(multi_release_dest, registry_config=self.runtime.registry_config)
         return exchange_pullspec_tag_for_shasum(multi_release_dest, sha)
 
+    def overlay_rc_config(self):
+        from doozerlib.overlay_payload import release_controller_config
+
+        version = self.runtime.get_minor_version()
+        template_name = default_imagestream_base_name_generic(version, self.runtime.build_system) + '-multi-priv'
+        with oc.project('ocp-multi-priv'):
+            template = oc.selector('is/' + template_name).object().as_dict()
+        raw = template.get('metadata', {}).get('annotations', {}).get('release.openshift.io/config')
+        if not raw:
+            raise DoozerFatalError('The private multi nightly template has no release-controller configuration')
+        overrides = assembly_config_struct(
+            self.runtime.releases_config, self.runtime.assembly, 'overlay', {}
+        ).primitive()
+        return release_controller_config(
+            json.loads(raw), version, self.runtime.assembly, self.runtime.overlay_plan.basis, overrides
+        )
+
+    async def apply_overlay_imagestream_update(self, pullspec, name, tag_name, config_only=False):
+        from doozerlib.overlay_payload import overlay_history
+
+        stream = self.ensure_imagestream_apiobj(name)
+        if self.is_imagestream_locked(stream):
+            self.logger.warning('Overlay ImageStream is locked by TRT; preserving the current payload')
+            return
+        config = self.overlay_rc_config()
+        annotations = self.payload_generator.build_imagestream_annotations(self.assembly_issues)
+        annotations['release.openshift.io/config'] = json.dumps(config)
+
+        def update(obj):
+            current = obj.as_dict()
+            history, due = overlay_history(current.get('spec', {}).get('tags', []))
+            # Refresh RC configuration on every run. Payload markers change only with a new tag.
+            existing = current.get('metadata', {}).get('annotations', {})
+            if config_only or not due:
+                obj.model.metadata.annotations = {**existing, 'release.openshift.io/config': json.dumps(config)}
+                return True
+            obj.model.metadata.annotations = {**existing, **annotations}
+            obj.model.spec.tags = history + [
+                {
+                    'name': tag_name,
+                    'from': {'kind': 'DockerImage', 'name': pullspec},
+                    'referencePolicy': {'type': 'Source'},
+                    'importPolicy': {'importMode': 'PreserveOriginal'},
+                    'annotations': {**annotations, 'release.openshift.io/rewrite': 'false'},
+                }
+            ]
+            return True
+
+        await modify_and_replace_api_object(
+            stream, update, self.output_path, self.moist_run or not (self.apply or self.apply_multi_arch)
+        )
+
     async def apply_multi_imagestream_update(
         self, final_multi_pullspec: str, imagestream_name: str, multi_release_istag: str
     ):
@@ -2629,6 +2715,11 @@ class GenPayloadCli:
         When running for non-stream, creates 4.x-art-assembly-$name with the pullspec to contain the newly created
         pullspec.
         """
+
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            return await self.apply_overlay_imagestream_update(
+                final_multi_pullspec, imagestream_name, multi_release_istag
+            )
 
         multi_art_latest_is = self.ensure_imagestream_apiobj(imagestream_name)
 
@@ -3392,6 +3483,7 @@ class PayloadGenerator:
                  Returns emtpy {} if there are no inconsistencies in the parameter.
         """
 
+        inconsistencies = list(inconsistencies)
         # given a list of strings, build the annotation for inconsistencies
         if not inconsistencies:
             return {}
@@ -3399,15 +3491,20 @@ class PayloadGenerator:
         # Some codes aren't critical to be marked as a blocking inconsistency for payloads
         exclude_assembly_issues = [AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD]
 
-        msgs = sorted([i.msg for i in inconsistencies if i.code not in exclude_assembly_issues])
+        markers = sorted(i.msg for i in inconsistencies if i.code is AssemblyIssueCode.OVERLAID_COMPONENT)
+        msgs = sorted(
+            i.msg
+            for i in inconsistencies
+            if i.code not in exclude_assembly_issues and i.code is not AssemblyIssueCode.OVERLAID_COMPONENT
+        )
 
-        if not msgs:
+        if not msgs and not markers:
             return {}
 
         if len(msgs) > 5:
             # an exhaustive list of the problems may be too large; that goes in the state file.
             msgs[5:] = ["(...and more)"]
-        return {"release.openshift.io/inconsistency": json.dumps(msgs)}
+        return {"release.openshift.io/inconsistency": json.dumps(msgs + markers)}
 
     def build_imagestream_annotations(self, inconsistencies: Iterable[AssemblyIssue]) -> Dict:
         annotations = {}

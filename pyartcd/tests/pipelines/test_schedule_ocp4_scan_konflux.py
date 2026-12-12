@@ -70,6 +70,9 @@ class TestOcpScanScheduler(IsolatedAsyncioTestCase):
 
 class TestOcpScanSchedulerCli(TestCase):
     def setUp(self):
+        group_config = patch.object(scheduler.util, 'load_group_config', new_callable=AsyncMock, return_value={})
+        group_config.start()
+        self.addCleanup(group_config.stop)
         self.runtime = MagicMock(spec=scheduler.Runtime, dry_run=False, logger=MagicMock())
         self.slack = MagicMock(say=AsyncMock())
         self.runtime.new_slack_client.return_value = self.slack
@@ -167,3 +170,28 @@ class TestOcpScanSchedulerCli(TestCase):
         self.slack.say.assert_awaited_once()
         lock_manager_class.return_value.destroy.assert_awaited_once()
         self.runtime.logger.exception.assert_called_once()
+
+
+class TestOverlayScheduling(IsolatedAsyncioTestCase):
+    async def test_active_overlays_have_separate_dispatch_and_failures(self):
+        runtime = MagicMock()
+        config = {'overlay_assemblies': {'enabled': True}}
+        releases = {
+            'releases': {
+                'art27474': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}},
+                'art123': {'assembly': {'type': 'overlay', 'active': False, 'basis': {'assembly': 'stream'}}},
+            }
+        }
+
+        async def dispatch(*args, **kwargs):
+            if kwargs.get('assembly') == 'art27474':
+                raise RuntimeError('overlay unavailable')
+
+        with (
+            patch.object(scheduler.util, 'load_group_config', AsyncMock(return_value=config)),
+            patch.object(scheduler.util, 'load_releases_config', AsyncMock(return_value=releases)),
+            patch.object(scheduler, 'run_for', AsyncMock(side_effect=dispatch)) as run,
+        ):
+            await scheduler.run_group('4.12', runtime, MagicMock())
+        assert run.await_count == 2
+        assert run.await_args_list[1].kwargs['assembly'] == 'art27474'

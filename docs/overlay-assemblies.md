@@ -1,0 +1,132 @@
+# Private OpenShift overlay assemblies
+
+This implementation covers configuration, scan/build selection, and private multi
+payload ImageStream sync. It does not release an overlay to customers. Named-release
+generation, previous-release continuity checks, post-release source publication,
+branch provisioning, and lifecycle cleanup are separate work. Do not use the pilot
+for a production release before those safeguards are implemented.
+
+## Rollout
+
+Keep the controls in public `group.yml`, initially disabled:
+
+```yaml
+overlay_assemblies:
+  enabled: false
+  public_source_enabled: false
+```
+
+`enabled` admits active overlays. `public_source_enabled` independently switches
+normal OpenShift source fetching to public repositories. With both disabled,
+normal stream behavior is unchanged. Product engineering maintains overlay source
+branches manually; ART does not merge public updates into them.
+
+The initial test definition is `art27474` on `openshift-4.12`. Its public test
+definition contains no embargoed source details or build pins. Production overlay
+definitions belong in a mounted private file, merged with the public release data:
+
+```yaml
+releases:
+  art27474:
+    assembly:
+      type: overlay
+      active: true
+      visibility: private
+      basis:
+        assembly: stream
+```
+
+Overlay definitions require explicit type and basis. Names map `art27474` to
+`ART-27474`. Public overlays are rejected. Shipping metadata is not inherited from
+a named basis and cannot be supplied directly. Overlay composition follows child
+source branch, ancestor overlay branches, then the underlying stream/named basis.
+
+## Runner configuration
+
+Provide these values through private runner configuration:
+
+| Setting | Purpose |
+| --- | --- |
+| `ART_OVERLAY_CONFIG` | Path to the mounted private YAML file; optional for the public test definition. |
+| `ART_OVERLAY_CONFIG_SHA256` | Expected file digest, pinned through scan/build/sync. |
+| `ART_OVERLAY_JIRA_SECURITY_LEVELS` | Comma-separated IDs of centrally approved restricted Jira security levels. No default IDs are assumed. |
+| `JIRA_TOKEN` and existing Jira identity configuration | Read the tracker Security Level on every applicable invocation. |
+| `ART_OVERLAY_PRIVATE_PROW_JOBS` | Additional approved private job names beyond those in the private nightly template. |
+
+Jenkins jobs accept optional `OVERLAY_CONFIG_CREDENTIAL_ID` and
+`OVERLAY_CONFIG_SHA256` parameters. The credential is a YAML file. Its digest is
+propagated to downstream jobs, which fail if their mounted file differs. Supply
+the security-level allow-list centrally rather than as an assembly override.
+Tekton runners must mount the private file and provide the same environment and
+assembly identity. This change does not deploy credentials or runner manifests.
+
+The Jira tracker must already have an approved restricted Security Level. An
+unrestricted tracker, empty allow-list, lookup error, or inactive overlay stops the
+run before overlay builds or mirroring.
+
+## Source and build selection
+
+An overlay branch is `<configured public target branch>--<overlay name>`, such as
+`release-4.12--art27474`. Repository mappings and public branch overrides are honored.
+Private engineering source branches remain separate from generated ART build branches.
+
+Selection precedence is explicit overlay pin, successful participating overlay
+build, then basis content. A missing/deleted branch removes that component from
+the overlay; stale overlay builds are ignored. Branch lookup errors fail the run.
+A participating component without a successful build holds the payload update.
+Named-basis cutoffs do not restrict overlay build queries.
+
+Source siblings, member-parent consumers, and declared image dependents participate together. Public stream
+fallback selects public artifacts and honors conditional TRT reverts. Component
+selections are reused for the payload, reports, and markers. All newly generated
+overlay builds retain private p-flags, including dependent builds from public source.
+Actual source pull URLs are preserved separately from public-facing source labels.
+Overlay bundles retain private operand selections. Overlay FBC output requires
+`konflux.private_fixes_git_repo` in the private configuration and uses the existing
+private FBC repository path; a missing private source configuration is an error.
+
+RPM pins use existing assembly member/group dependency syntax and private plashets,
+without overlay Brew tags. Only images installing a different pinned package are
+selected for pin-driven rebuilding. A missing enabled private delivery plashet is
+an error. The effective pin set participates in existing build config digests;
+an unchanged failed installation is reported rather than repeatedly rebuilt.
+Conflicting image-specific package versions require separate delivery plashets
+and are rejected by shared composition. Private RHCOS builds are unsupported.
+
+## ImageStream output
+
+For the pilot, sync writes only to private component/release repositories and:
+
+```text
+namespace: ocp-multi-priv
+ImageStream: 4.12-art-assembly-art27474-multi-priv
+RC stream: 4.12.0-0.nightly-art27474-multi-priv
+tag: 4.12.0-0.nightly-art27474-multi-priv-<UTC timestamp>
+```
+
+Overlay payloads are multi-only, even if normal group multi payloads are disabled.
+They do not create single-architecture RC streams or copy public publishing actions.
+The corresponding private multi nightly ImageStream and usable private verification
+jobs must exist before the pilot can sync. The code fails if its RC template is missing.
+
+Each sync refreshes the private nightly RC configuration, then applies inherited
+overlay verification overrides. Additional private jobs require an approved entry
+in the runner allow-list. Copied private-template jobs remain trusted. Existing
+`Previous` iteration selectors remain intact. Extra blocking upgrade-test policy
+and exact named-base selectors remain deferred with Test Platform.
+
+Payload emission has a six-hour minimum interval. History retains the latest five
+tags plus at least two Accepted payloads. TRT locks are honored. Informational
+component markers follow real consistency issues without hiding them and are
+written atomically with the release tag. Permanent artifacts are not subject to
+RC alternate-repository pruning.
+
+## Verification and deployment boundary
+
+Local tests mock GitHub, Jira, build records, registries, and ImageStreams. They
+exercise missing builds, private selection, source/dependency membership, security
+failures, and atomic private sync without running builds or pipelines.
+
+The pilot still requires deployment verification of credentials, the selected Jira
+security IDs, private RC template/job compatibility, and runner environment wiring.
+Both OpenShift 4.12 group flags remain disabled in the build-data draft.

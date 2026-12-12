@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_priority import load_build_priority_policy
 from artcommonlib.build_visibility import (
     KONFLUX_PUBLIC_IMAGE_PATTERNS,
@@ -166,6 +167,8 @@ class KonfluxRebaseCli:
         else:
             runtime.initialize(mode='images', clone_distgits=False, build_system='konflux')
             metas = runtime.ordered_image_metas()
+        if getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+            await runtime.overlay_plan.prepare()
         assert runtime.source_resolver is not None, "source_resolver is required for this command"
 
         # Update span name to include metas count

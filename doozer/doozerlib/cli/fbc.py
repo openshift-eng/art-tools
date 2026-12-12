@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_visibility import (
     BuildVisibility,
     bundle_matches_stream_visibility,
@@ -811,6 +812,14 @@ class FbcRebaseAndBuildCli:
         runtime = self.runtime
         runtime.initialize(config_only=True)
         assembly = runtime.assembly
+        is_overlay = getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        if is_overlay:
+            self.private_fixes = True
+            self.image_repo = KONFLUX_PRIVATE_FBC_REPO
+            private_repo = runtime.group_config.konflux.private_fixes_git_repo
+            if not private_repo:
+                raise ValueError('Overlay FBC builds require konflux.private_fixes_git_repo in private configuration')
+            self.fbc_repo = str(private_repo)
         if assembly is None:
             raise ValueError("Assemblies feature is disabled for this group. This is no longer supported.")
         assert runtime.konflux_db is not None, "konflux_db is not initialized. Doozer bug?"
@@ -821,9 +830,9 @@ class FbcRebaseAndBuildCli:
             raise ValueError("Exact bundle NVRs require rebasing")
         git_auth_options = {}
         if self.private_fixes:
-            if assembly != "stream" or runtime.group.startswith(("openshift-", "okd-")):
+            if not is_overlay and (assembly != "stream" or runtime.group.startswith(("openshift-", "okd-"))):
                 raise ValueError("Private fixes FBCs are only supported for layered product stream")
-            if not self.bundle_nvrs or not self.reset_to_prod:
+            if (not self.bundle_nvrs and not is_overlay) or not self.reset_to_prod:
                 raise ValueError("Private fixes FBCs require exact bundle NVRs and a production catalog baseline")
             org = await exectools.to_thread(require_private_github_repository, self.fbc_repo)
             git_auth_options["org"] = org

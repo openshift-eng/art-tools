@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, cast
 import aiohttp
 from artcommonlib import assertion, constants, exectools
 from artcommonlib import util as art_util
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.git_helper import git_clone
 from artcommonlib.github_auth import get_github_client_for_org, get_github_git_auth_env
 from artcommonlib.lock import get_named_semaphore
 from artcommonlib.model import ListModel, Missing, MissingModel, Model
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from github import GithubException, UnknownObjectException
 
 from doozerlib.record_logger import RecordLogger
@@ -55,6 +57,8 @@ class SourceResolution:
     """ The public upstream URL of the source code repository. If the source code repository does not have a public upstream, this will be the same as the https_url. """
     public_upstream_branch: str
     """ The public upstream branch name of the source code repository. If the source code repository does not have a public upstream, this will be the same as the branch. """
+    source_origin: Optional[str] = None
+    managed_source: bool = False
     pull_url: Optional[str] = None
     """ The URL to pull from. If None, uses url for both pull and push. """
 
@@ -72,7 +76,7 @@ class SourceResolution:
         When url_pull is set in image metadata to a different URL than url,
         it indicates a fork-based test build.
         """
-        return self.pull_url is not None and self.pull_url != self.url
+        return not self.managed_source and self.pull_url is not None and self.pull_url != self.url
 
 
 class SourceResolver:
@@ -118,6 +122,28 @@ class SourceResolver:
         :return: A SourceResolution instance containing the information of the resolved source code repository.
         """
         LOGGER.debug("Resolving source for {}".format(meta.qualified_key))
+        overlay = getattr(meta.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        public_source = get_overlay_assembly_config(
+            self._group_config.get('name'), self._group_config
+        ).public_source_enabled
+        managed = overlay
+        if public_source and not overlay:
+            managed = self.configure_public_source(meta)
+        if overlay:
+            meta.runtime.overlay_plan.configure_source(meta)
+
+        def resolved(result):
+            if managed:
+                git = meta.config.content.source.git
+                expected = art_util.convert_remote_git_to_https(git.get('url_pull', git.url))
+                if result.https_pull_url != expected:
+                    raise IOError('Cached source origin differs from the selected source; rerun with --upcycle')
+                if overlay and result.commit_hash and meta.commitish and result.commit_hash != meta.commitish:
+                    raise IOError('Cached overlay source revision changed; rerun with --upcycle')
+                result.managed_source = True
+                result.source_origin = 'openshift-priv' if '/openshift-priv/' in result.https_pull_url else 'public'
+            return result
+
         source = cast(Optional[Model], meta.config.content.source)
         if not source:
             raise ValueError(f"No source defined in metadata config for {meta.qualified_key}")
@@ -145,7 +171,7 @@ class SourceResolver:
             meta.public_upstream_url = r.public_upstream_url
             meta.public_upstream_branch = r.public_upstream_branch
             LOGGER.debug("returning previously resolved path for alias {}: {}".format(alias, path))
-            return self.source_resolutions[alias]
+            return resolved(self.source_resolutions[alias])
 
         # Where the source will land, check early so we know if old or new style
         if not source_details:  # old style alias was given
@@ -165,7 +191,7 @@ class SourceResolver:
                 meta.public_upstream_url = r.public_upstream_url
                 meta.public_upstream_branch = r.public_upstream_branch
                 LOGGER.debug("returning previously resolved path for alias {}: {}".format(alias, path))
-                return self.source_resolutions[alias]
+                return resolved(self.source_resolutions[alias])
 
             # If this source has already been extracted for this working directory
             if os.path.isdir(source_dir):
@@ -176,7 +202,7 @@ class SourceResolver:
                     LOGGER.info("Source '{}' already exists in (skipping clone): {}".format(alias, source_dir))
                     meta.public_upstream_url = r.public_upstream_url
                     meta.public_upstream_branch = r.public_upstream_branch
-                    return self.source_resolutions[alias]
+                    return resolved(self.source_resolutions[alias])
                 if self.local:
                     raise IOError("--upcycle mode doesn't work with --local.")
                 LOGGER.info("Refreshing source for '{}' due to --upcycle: {}".format(alias, source_dir))
@@ -203,10 +229,12 @@ class SourceResolver:
                 allow_unprotected = source_details.get("allow_unprotected_branch", False)
                 if not allow_unprotected:
                     # Check the public upstream URL if available, otherwise the source URL
-                    check_url = meta.public_upstream_url if has_public_upstream else url
+                    check_url = url if overlay else (meta.public_upstream_url if has_public_upstream else url)
                     check_branch = (
                         (meta.public_upstream_branch or clone_branch) if has_public_upstream else clone_branch
                     )
+                    if overlay:
+                        check_branch = clone_branch
                     is_protected = self._check_branch_protection(check_url, check_branch)
                     if not is_protected:
                         owners = list(meta.config.owners or [])
@@ -228,18 +256,20 @@ class SourceResolver:
 
             if no_clone:
                 https_url = art_util.convert_remote_git_to_https(url)
-                return SourceResolution(
-                    source_path=source_dir,
-                    url=url,
-                    branch=clone_branch,
-                    https_url=https_url,
-                    commit_hash="",
-                    committer_date=datetime.fromtimestamp(0, timezone.utc),
-                    latest_tag="",
-                    has_public_upstream=has_public_upstream,
-                    public_upstream_url=meta.public_upstream_url or https_url,
-                    public_upstream_branch=meta.public_upstream_branch or clone_branch,
-                    pull_url=pull_url,
+                return resolved(
+                    SourceResolution(
+                        source_path=source_dir,
+                        url=url,
+                        branch=clone_branch,
+                        https_url=https_url,
+                        commit_hash="",
+                        committer_date=datetime.fromtimestamp(0, timezone.utc),
+                        latest_tag="",
+                        has_public_upstream=has_public_upstream,
+                        public_upstream_url=meta.public_upstream_url or https_url,
+                        public_upstream_branch=meta.public_upstream_branch or clone_branch,
+                        pull_url=pull_url,
+                    )
                 )
 
             clone_url = pull_url or url  # Use pull URL for cloning if available
@@ -289,7 +319,7 @@ class SourceResolver:
                 if meta.commitish:
                     # With the alias registered, check out the commit we want
                     LOGGER.info(f"Determining if commit-ish {meta.commitish} exists")
-                    cmd = ["git", "-C", source_dir, "branch", "--contains", meta.commitish]
+                    cmd = ["git", "-C", source_dir, "cat-file", "-e", meta.commitish + "^{commit}"]
                     exectools.cmd_assert(cmd, set_env=git_checkout_env)
                     LOGGER.info(f"Checking out commit-ish {meta.commitish}")
                     exectools.cmd_assert(
@@ -300,7 +330,7 @@ class SourceResolver:
                 # fetch public upstream source (skip for fork builds — the fork's
                 # branch likely doesn't exist on the public upstream repo)
                 is_fork = pull_url is not None and pull_url != url
-                if has_public_upstream and not is_fork:
+                if has_public_upstream and not is_fork and not overlay:
                     self.setup_and_fetch_public_upstream_source(
                         meta.public_upstream_url,
                         meta.public_upstream_branch or clone_branch,
@@ -316,7 +346,46 @@ class SourceResolver:
             # Store so that the next attempt to resolve the source hits the map
             self.register_source_alias(alias, source_dir)
 
-            return self.source_resolutions[alias]
+            return resolved(self.source_resolutions[alias])
+
+    @staticmethod
+    def private_build_url(url, mappings):
+        url = art_util.convert_remote_git_to_https(url)
+        if '/openshift-priv/' in url:
+            return url
+        for mapping in sorted(mappings or [], key=lambda entry: len(entry['public']), reverse=True):
+            public = art_util.convert_remote_git_to_https(mapping['public'])
+            private = art_util.convert_remote_git_to_https(mapping['private'])
+            if url == public or url.startswith(public + '/'):
+                suffix = url[len(public) :]
+                public_org = public.rsplit('/', 1)[-1]
+                if private.endswith('/openshift-priv') and public_org != 'openshift' and suffix:
+                    suffix = '/' + public_org + '-' + suffix.lstrip('/')
+                return private + suffix
+        raise ValueError('A mapped private ART build destination is required')
+
+    def configure_public_source(self, meta):
+        source = meta.config.content.source
+        if source.git:
+            git = source.git.primitive()
+        elif source.alias:
+            git = self._group_config.sources[source.alias].primitive()
+        else:
+            raise ValueError(f'{meta.distgit_key}: a public source is required')
+        original_pull = git.get('url_pull')
+        public_url, branch, _ = self.get_public_upstream(git['url'], self._group_config.public_upstreams)
+        if '/openshift-priv/' in public_url:
+            raise ValueError(f'{meta.distgit_key}: no mapped public source; private fallback is forbidden')
+        # External fork test builds retain their anonymous-readability visibility check.
+        if original_pull and original_pull != public_url:
+            return False
+        git['url'] = self.private_build_url(git['url'], self._group_config.public_upstreams)
+        git['url_pull'] = public_url
+        if branch:
+            git['branch'] = {**git['branch'], 'target': branch}
+        source['git'] = Model(git)
+        source.pop('alias', None)
+        return True
 
     @staticmethod
     async def is_fork_commit_public(source: SourceResolution, source_dir: Path) -> bool:
@@ -665,7 +734,7 @@ class SourceResolver:
                 https_pub_prefix = art_util.convert_remote_git_to_https(pub)
                 if remote_https.startswith(f'{https_priv_prefix}/') or remote_https == https_priv_prefix:
                     # If we have not set the prefix yet, or if it is longer than the current contender
-                    if not target_priv_prefix or len(https_priv_prefix) > len(target_pub_prefix):
+                    if not target_priv_prefix or len(https_priv_prefix) > len(target_priv_prefix):
                         target_priv_prefix = https_priv_prefix
                         target_pub_prefix = https_pub_prefix
                         target_pub_branch = upstream.get("public_branch")

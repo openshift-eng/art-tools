@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from artcommonlib import logutil
-from artcommonlib.assembly import assembly_basis_event, assembly_metadata_config
+from artcommonlib.assembly import AssemblyTypes, assembly_basis_event, assembly_metadata_config
 from artcommonlib.brew import BuildStates
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Missing, Model
@@ -285,6 +285,17 @@ class MetadataBase(object):
         :return: Returns the most recent build object from koji for the specified component & assembly.
                  Example https://gist.github.com/jupierce/57e99b80572336e8652df3c6be7bf664
         """
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY and assembly in (None, self.runtime.assembly):
+            if build_state != BuildStates.COMPLETE:
+                raise ValueError('Overlay Brew inspection only supports complete builds')
+            record = self.get_latest_build_sync(default=None, el_target=el_target, honor_is=honor_is)
+            if record is None:
+                return default
+            with self.runtime.pooled_koji_client_session(caching=True) as koji_api:
+                build = koji_api.getBuild(record.nvr)
+            if not build:
+                raise ValueError(f'Overlay build {record.nvr} is unavailable in Brew')
+            return build
         if not component_name:
             component_name = self.get_component_name()
         builds = []
@@ -533,6 +544,19 @@ class MetadataBase(object):
 
         if extra_patterns is None:
             extra_patterns = {}
+
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY and assembly in (None, self.runtime.assembly):
+            return await self.runtime.overlay_plan.get_build(
+                self,
+                default=default,
+                honor_is=honor_is,
+                el_target=el_target,
+                outcome=outcome,
+                completed_before=completed_before,
+                extra_patterns=extra_patterns,
+                exclude_large_columns=exclude_large_columns,
+                **kwargs,
+            )
 
         # Is the component pinned in config?
         if honor_is and self.config['is']:

@@ -814,6 +814,12 @@ class KonfluxOlmBundleRebaser:
         releases = metadata.runtime.get_releases_config()
         if assembly_type(releases, self.assembly) == AssemblyTypes.STREAM:
             return {}
+        if metadata.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            return {
+                meta.get_component_name(): pin
+                for meta in metadata.runtime.image_metas()
+                if (pin := metadata.runtime.overlay_plan.explicit_pin(meta))
+            }
         # gen-assembly-lp uses component names as member keys, which can differ
         # from image YAML filenames (e.g. quay-quay-container vs quay-quay).
         pins = {}
@@ -922,7 +928,11 @@ class KonfluxOlmBundleRebaser:
             pin = pins.get(meta.get_component_name())
             if pin and build.nvr != pin:
                 raise KonfluxOlmBundleRebaseError(f"Expected assembly pin {pin}, resolved {build.nvr}")
-            if not pin and build.assembly not in {self.assembly, "stream"}:
+            if (
+                metadata.runtime.assembly_type is not AssemblyTypes.OVERLAY
+                and not pin
+                and build.assembly not in {self.assembly, "stream"}
+            ):
                 raise KonfluxOlmBundleRebaseError(
                     f"Assembly mismatch: resolved operand {build.nvr} for operator "
                     f"{metadata.distgit_key} has assembly '{build.assembly}', "
@@ -931,7 +941,12 @@ class KonfluxOlmBundleRebaser:
 
             # An explicit release pin takes precedence over automatic public selection.
             try:
-                embargoed = self.stream_visibility is None and not pin and is_nvr_embargoed(build.nvr)
+                embargoed = (
+                    metadata.runtime.assembly_type is not AssemblyTypes.OVERLAY
+                    and self.stream_visibility is None
+                    and not pin
+                    and is_nvr_embargoed(build.nvr)
+                )
             except ValueError as e:
                 raise KonfluxOlmBundleRebaseError(
                     f"Unable to determine embargo status for operand {build.nvr} referenced "
@@ -1155,7 +1170,8 @@ class KonfluxOlmBundleRebaser:
             # Preserve explicit release pins. Otherwise retain public-build substitution.
             try:
                 operand_is_embargoed = (
-                    self.stream_visibility is None
+                    metadata.runtime.assembly_type is not AssemblyTypes.OVERLAY
+                    and self.stream_visibility is None
                     and engine is Engine.KONFLUX
                     and not pin
                     and is_nvr_embargoed(image_nvr)
@@ -1360,7 +1376,7 @@ class KonfluxOlmBundleRebaser:
 
         component_name = metadata.get_olm_bundle_brew_component_name()
         bundle_version = f'{operator_df.labels["version"]}.{operator_df.labels["release"]}'
-        if self.stream_visibility is BuildVisibility.PRIVATE:
+        if self.stream_visibility is BuildVisibility.PRIVATE or metadata.runtime.assembly_type is AssemblyTypes.OVERLAY:
             bundle_version = re.sub(r"\.p2(?=\.|$)", ".p3", bundle_version)
         bundle_name = metadata.get_olm_bundle_delivery_repo_name()
 

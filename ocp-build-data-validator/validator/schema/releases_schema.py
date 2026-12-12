@@ -1,6 +1,7 @@
 import importlib.resources as importlib_resources
 import json
 
+from artcommonlib.overlay_assemblies import overlay_chain
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
 from schema import SchemaError
@@ -49,3 +50,10 @@ def validate(_, data):
     except ValidationError:
         errors = validator.iter_errors(demerged_data)
         return '\n'.join([f"{e.json_path}: {e.message}" for e in errors])
+
+    try:
+        for name, entry in demerged_data.get('releases', {}).items():
+            if entry.get('assembly', {}).get('type') == 'overlay':
+                overlay_chain(demerged_data, name)
+    except ValueError as error:
+        return str(error)

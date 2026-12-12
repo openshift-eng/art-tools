@@ -12,8 +12,10 @@ from typing import Dict, List, Optional
 import aiofiles
 import aiofiles.os
 from artcommonlib import exectools
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_visibility import BuildVisibility, get_visibility_suffix, is_release_embargoed
 from artcommonlib.model import Missing
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.release_util import isolate_assembly_in_release
 
 from doozerlib import brew, util
@@ -66,6 +68,19 @@ class RPMBuilder:
             ["git", "rm", "--ignore-unmatch", "-rf", "."],
             cwd=dg.distgit_dir,
         )
+
+        if self._runtime.assembly_type is AssemblyTypes.OVERLAY:
+            rpm.private_fix = True
+        elif get_overlay_assembly_config(self._runtime.group, self._runtime.group_config).public_source_enabled:
+            from doozerlib.source_resolver import SourceResolver
+
+            source = self._runtime.source_resolver.resolve_source(rpm)
+            if source.is_fork_build:
+                rpm.private_fix = rpm.private_fix or not await SourceResolver.is_fork_commit_public(
+                    source, Path(source.source_path)
+                )
+            else:
+                rpm.private_fix = source.source_origin == 'openshift-priv'
 
         # set .p? flag
         if self._runtime.group_config.public_upstreams:

@@ -16,12 +16,14 @@ import pycares
 import yaml
 from artcommonlib import exectools
 from artcommonlib.arch_util import brew_arch_for_go_arch, go_arch_for_brew_arch
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.constants import SCAN_SOURCES_CONCURRENCY_LIMIT
 from artcommonlib.exectools import cmd_gather_async
 from artcommonlib.github_auth import get_github_client_for_org, get_github_git_auth_env, get_github_git_pat_env
 from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildRecord
 from artcommonlib.konflux.package_rpm_finder import PackageRpmFinder
 from artcommonlib.model import Missing, Model
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.pushd import Dir
 from artcommonlib.release_util import isolate_timestamp_in_release, split_el_suffix_in_release
 from artcommonlib.rhcos import get_latest_layered_rhcos_build, get_primary_container_name
@@ -245,7 +247,11 @@ class ConfigScanSources:
         span.set_attribute("variant", str(self.variant))
 
         # Try to rebase into openshift-priv to reduce upstream merge -> downstream build time
-        if self.rebase_priv:
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            await self.runtime.overlay_plan.prepare()
+
+        public_source = get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled
+        if self.rebase_priv and self.runtime.assembly_type is not AssemblyTypes.OVERLAY and not public_source:
             if self.runtime.group.startswith("openshift-"):
                 # For OCP groups, only rebase when the version uses the Konflux imagestream override
                 # (i.e. versions that have fully migrated to Konflux, >= 4.12). Older OCP versions
@@ -660,6 +666,12 @@ class ConfigScanSources:
         stage = 'initialization'
         try:
             self.logger.info(f'Scanning {image_meta.distgit_key} for changes')
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                if self.runtime.overlay_plan.explicit_pin(image_meta):
+                    return
+                if not await exectools.to_thread(self.runtime.overlay_plan.owner, image_meta):
+                    return
+                await exectools.to_thread(self.runtime.overlay_plan.configure_source, image_meta)
             if image_meta.config.konflux is not Missing:
                 image_meta.config = Model(
                     deep_merge(image_meta.config.primitive(), image_meta.config.konflux.primitive())
@@ -677,6 +689,24 @@ class ConfigScanSources:
                     ),
                 )
                 return
+
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                pins = self.runtime.overlay_plan.effective_pins.get(image_meta.distgit_key, {})
+                if not set(pins.values()).issubset(set(latest_build_record.installed_packages)):
+                    previous_digest = await self.fetch_config_digest(latest_build_record)
+                    current_digest = image_meta.calculate_config_digest(self.runtime.group_config, self.runtime.streams)
+                    if previous_digest.strip() == current_digest.strip():
+                        self.issues.append(
+                            {
+                                'name': image_meta.distgit_key,
+                                'issue': 'The existing overlay build did not install its unchanged RPM pins; manual correction is required',
+                            }
+                        )
+                        return
+                    self.add_image_meta_change(
+                        image_meta, RebuildHint(RebuildHintCode.CONFIG_CHANGE, 'Effective overlay RPM pins changed')
+                    )
+                    return
 
             # Check if there has been a config change since last build
             stage = 'config digest checks'
@@ -801,6 +831,17 @@ class ConfigScanSources:
         """
         Get the upstream latest commit hash using git ls-remote
         """
+        if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+            source = self.runtime.overlay_plan.source(meta)
+            if source:
+                return source.commit
+            basis = self.runtime.overlay_plan.basis_metadata(meta)
+            record = basis.get_latest_build_sync(default=None, embargoed=False)
+            if not record or not record.commitish:
+                raise ValueError(f'{meta.distgit_key}: missing basis source provenance')
+            return record.commitish
+        if get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled:
+            self.runtime.source_resolver.configure_public_source(meta)
         source_git = meta.config.content.source.git
         if source_git is Missing:
             raise IOError(
@@ -2047,6 +2088,9 @@ class ConfigScanSources:
 
         tasks = []
         for rpm_meta in self.all_rpm_metas:
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                if self.runtime.overlay_plan.explicit_pin(rpm_meta) or not self.runtime.overlay_plan.source(rpm_meta):
+                    continue
             if rpm_meta.config.targets:
                 tasks.extend(
                     [check_rpm_target(rpm_meta, f'el{target}') for target in rpm_meta.determine_rhel_targets()]
@@ -2339,6 +2383,8 @@ class ConfigScanSources:
         if self.as_yaml:
             click.echo('---')
             results['issues'] = self.issues
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                results['data_gitref'] = self.runtime.gitdata.commit_hash
             click.echo(yaml.dump(results, indent=4, Dumper=util.NoAliasSafeDumper))
         else:
             # Log change results
