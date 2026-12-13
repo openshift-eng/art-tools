@@ -44,8 +44,24 @@ class TestFbcMergeLayeredCli(unittest.IsolatedAsyncioTestCase):
                 if skip_rebase or branch:
                     merger.prepare.assert_not_awaited()
                 else:
-                    merger.prepare.assert_awaited_once_with(options['builds'])
+                    merger.prepare.assert_awaited_once_with(options['builds'], image_repo=options['image_repo'])
                 merger.merge.assert_awaited_once_with(options['image_repo'], skip_rebase=skip_rebase or bool(branch))
+
+    async def test_force_rebuild_is_forwarded_without_skipping_checks(self):
+        runtime = Mock(spec=Runtime, product='quay', group='quay-3.18', upcycle=False)
+        args = ['--major-minor=4.22', '--fbc-build=source-fbc', '--force-rebuild']
+        with fbc_merge_layered.make_context('beta:fbc:merge-layered', args) as context:
+            options = context.params
+        merger = Mock(prepare=AsyncMock(), merge=AsyncMock(return_value={}))
+        with (
+            patch('doozerlib.cli.fbc_merge.LayeredFbcMerger', return_value=merger) as factory,
+            patch('doozerlib.cli.fbc_merge.resolve_konflux_kubeconfig_by_product', return_value=None),
+            patch('doozerlib.cli.fbc_merge.click.echo'),
+        ):
+            await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+        self.assertTrue(factory.call_args.kwargs['force_rebuild'])
+        self.assertFalse(factory.call_args.kwargs['skip_checks'])
+        self.assertEqual(factory.call_args.kwargs['skip_tasks'], ())
 
     async def test_empty_build_inputs_require_custom_branch(self):
         runtime = Mock(spec=Runtime, product='quay', group='quay-3.16', upcycle=False)
@@ -92,7 +108,9 @@ class TestFbcMergeLayeredCli(unittest.IsolatedAsyncioTestCase):
                 patch('doozerlib.cli.fbc_merge.click.echo'),
             ):
                 await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
-            merger.prepare.assert_awaited_once_with(('fbc-nvr',), assembly_inputs=inputs)
+            merger.prepare.assert_awaited_once_with(
+                ('fbc-nvr',), assembly_inputs=inputs, image_repo=options['image_repo']
+            )
 
     async def test_unsafe_repository_or_branch_is_rejected_before_runtime_initialization(self):
         for mode in ('rebase', 'existing'):

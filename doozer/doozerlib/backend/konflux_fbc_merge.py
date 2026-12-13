@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from artcommonlib import exectools
+from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.config import BuildDataLoader
 from artcommonlib.git_helper import validate_git_branch, validate_git_group_name, validate_git_remote_url
 from artcommonlib.gitdata import GitData
@@ -24,10 +26,10 @@ from artcommonlib.konflux.konflux_build_record import (
 )
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.product_catalog import find_product_config
-from artcommonlib.util import extract_ocp_version_from_fbc_nvr
+from artcommonlib.util import convert_remote_git_to_https, extract_ocp_version_from_fbc_nvr
 from artcommonlib.variants import get_build_variant_for_product
 from dockerfile_parse import DockerfileParser
-from doozerlib import opm, util
+from doozerlib import constants, opm, util
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_fbc import (
     LIFECYCLE_SCHEMA,
@@ -36,6 +38,8 @@ from doozerlib.backend.konflux_fbc import (
     KonfluxFbcRebaser,
     get_target_fbc_arches,
 )
+
+UNIFIED_BUILD_ANNOTATION = 'art.openshift.io/unified-fbc-build'
 
 
 @dataclass
@@ -175,7 +179,14 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
     """Reuse the FBC image builder with channel-aware content and release metadata."""
 
     def __init__(
-        self, *, runtime, target_version: str, registry_auth: str | None, fbc_branch: str | None = None, **kwargs
+        self,
+        *,
+        runtime,
+        target_version: str,
+        registry_auth: str | None,
+        fbc_branch: str | None = None,
+        force_rebuild: bool = False,
+        **kwargs,
     ):
         if not re.fullmatch(r'\d+\.\d+', target_version):
             raise ValueError('OCP target must have MAJOR.MINOR format')
@@ -186,6 +197,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         self.runtime = runtime
         self.target_version = target_version
         self.fbc_branch = fbc_branch
+        self.force_rebuild = force_rebuild
         self.product = runtime.product
         self.identity = None
         self.name = None
@@ -195,6 +207,9 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         self.inputs: list[LayeredFbcInput] = []
         self.catalog: list[dict] = []
         self.provenance = {}
+        self.reused_build: dict | None = None
+        self.reuse_reason = 'No matching successful unified build'
+        self._generation_mode = 'existing'
         self._build_arches: list[str] | None = None
         self.db = KonfluxDb()
         self.db.bind(KonfluxFbcBuildRecord)
@@ -223,6 +238,30 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         if self._build_arches is None:
             raise ValueError('Prepare the target architectures before building a unified FBC')
         return self._build_arches
+
+    def _build_settings(self) -> dict:
+        return {
+            'skip_checks': self.skip_checks,
+            'skip_fips_check': self.skip_fips_check,
+            'skip_tasks': sorted(
+                set(self.skip_tasks) | set(self.group_config.get('konflux', {}).get('skip_tasks', []))
+            ),
+            'template': self.plr_template,
+        }
+
+    def _get_build_annotations(self) -> dict[str, str]:
+        # Record the actual execution mode on each attempt, independently of
+        # provenance retained by an existing or manually edited source branch.
+        return {
+            UNIFIED_BUILD_ANNOTATION: json.dumps(
+                {
+                    'version': 1,
+                    'generation_mode': self._generation_mode,
+                    **self._build_settings(),
+                },
+                sort_keys=True,
+            )
+        }
 
     def _set_product_identity(self):
         """Name unified outputs using the configured group prefix or product name."""
@@ -271,7 +310,9 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             raise ValueError(f'{group} does not support product {self.product} on OCP {self.target_version}')
         return config, gitdata.commit_hash
 
-    async def prepare(self, builds: tuple[str, ...], assembly_inputs: dict | None = None):
+    async def prepare(
+        self, builds: tuple[str, ...], assembly_inputs: dict | None = None, image_repo: str | None = None
+    ):
         if not builds:
             raise ValueError('At least one FBC build is required')
         if assembly_inputs is not None and not isinstance(assembly_inputs, dict):
@@ -281,6 +322,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             self.runtime.data_path, self.major_minor_override, self._logger
         )
         self.inputs = []
+        self.reused_build = None
         seen = set()
         revisions = {}
         group_selections = {}
@@ -395,10 +437,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 major=self.major_minor_override[0], minor=self.major_minor_override[1]
             )
         )
-        baseline_blobs = await opm.render_packages(
-            baseline, packages={source.package for source in self.inputs}, auth=auth, migrate_level=migrate_level
-        )
-        self.catalog = merge_layered_catalogs(baseline_blobs, self.inputs)
         self._set_product_identity()
         self.provenance = {
             'product': self.product,
@@ -428,6 +466,160 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 source['assembly_group_revision'] = selected['group_revision']
             if any('operand_nvrs' in selected for selected in assembly_inputs.values()):
                 self.provenance['image_digests'] = await self._resolve_shipment_image_digests(assembly_inputs)
+
+        if image_repo:
+            self.reused_build = await self._find_reusable_build(image_repo)
+            if self.reused_build:
+                self._logger.info('OCP %s plan: Reuse %s', self.target_version, self.reused_build['nvr'])
+                return
+        self._logger.info('OCP %s plan: Build (%s)', self.target_version, self.reuse_reason)
+        baseline_blobs = await opm.render_packages(
+            baseline, packages={source.package for source in self.inputs}, auth=auth, migrate_level=migrate_level
+        )
+        self.catalog = merge_layered_catalogs(baseline_blobs, self.inputs)
+        self._generation_mode = 'generated'
+
+    def _read_build_provenance(self, record: KonfluxFbcBuildRecord) -> dict:
+        """Read provenance from the immutable source commit recorded for a build."""
+        url = urlparse(record.rebase_repo_url)
+        if url.scheme != 'https' or url.netloc != 'github.com':
+            raise ValueError('Unified FBC provenance requires a GitHub HTTPS source')
+        owner, repository = url.path.strip('/').removesuffix('.git').split('/')
+        repo = get_github_client_for_org(owner).get_repo(f'{owner}/{repository}')
+        return json.loads(repo.get_contents('unified-provenance.json', ref=record.rebase_commitish).decoded_content)
+
+    def _reuse_mismatch(self, record: KonfluxFbcBuildRecord, provenance: dict, image_repo: str) -> str | None:
+        if not _pullspec_digest(record.image_pullspec) or record.image_pullspec.split('@')[0] != image_repo:
+            return 'output image is missing or uses a different repository'
+        if (
+            convert_remote_git_to_https(record.rebase_repo_url) != convert_remote_git_to_https(self.fbc_git_repo)
+            or not re.fullmatch(r'[0-9a-f]{40}', record.rebase_commitish or '')
+            or not record.build_pipeline_url
+            or not record.build_id
+            or not record.nvr
+            or not record.end_time
+        ):
+            return 'successful build metadata is incomplete or uses a different source repository'
+        if sorted(record.arches) != sorted(self._get_build_arches()):
+            return 'target architectures changed'
+        if sorted(record.bundle_nvrs) != self._get_bundle_nvrs():
+            return 'source bundle selection changed'
+        for key, expected in self.provenance.items():
+            actual = provenance.get(key)
+            if key == 'inputs' and isinstance(actual, list):
+                actual = sorted(actual, key=lambda item: item['nvr'])
+            if actual != expected:
+                return f'{key} changed'
+        return None
+
+    async def _inspect_reuse_output(self, pullspec: str, go_arch: str) -> dict:
+        """Inspect the registry directly; cached metadata cannot prove availability."""
+        cmd = ['oc', 'image', 'info', '-o', 'json', f'--filter-by-os={go_arch}']
+        if self.registry_auth:
+            cmd.append(f'--registry-config={self.registry_auth}')
+        cmd.append(pullspec)
+        _, stdout, _ = await exectools.cmd_gather_async(cmd, check=True)
+        return json.loads(stdout)
+
+    async def _find_reusable_build(self, image_repo: str) -> dict | None:
+        """Reuse only a successful output with the complete current input provenance.
+
+        ARTCD calls this inside its product/target lock. A missing, invalid or
+        unavailable cache entry falls back to building a new catalog.
+        """
+        if self.force_rebuild:
+            self.reuse_reason = 'force-rebuild requested'
+            return None
+        settings = self._build_settings()
+        if (
+            settings['skip_checks']
+            or settings['skip_fips_check']
+            or settings['skip_tasks']
+            or self.plr_template != constants.KONFLUX_DEFAULT_FBC_BUILD_PLR_TEMPLATE_URL
+        ):
+            self.reuse_reason = 'build/check overrides require a fresh build'
+            return None
+        try:
+            async for record in self.db.search_builds_by_fields(
+                where={
+                    'name': self.name,
+                    'group': self.group,
+                    'assembly': self.runtime.assembly,
+                    'version': self.version,
+                    'outcome': str(KonfluxBuildOutcome.SUCCESS),
+                    'build_variant': get_build_variant_for_product(self.product).value,
+                },
+                limit=100,
+            ):
+                try:
+                    provenance = await asyncio.to_thread(self._read_build_provenance, record)
+                    mismatch = self._reuse_mismatch(record, provenance, image_repo)
+                    if mismatch:
+                        self.reuse_reason = mismatch
+                        self._logger.info('Cannot reuse %s: %s', record.nvr, mismatch)
+                        continue
+                    build = await self._konflux_client._get(
+                        'tekton.dev/v1',
+                        'PipelineRun',
+                        record.build_id,
+                        namespace=self.konflux_namespace,
+                        strict=False,
+                    )
+                    if build is None:
+                        raise ValueError('build execution metadata is no longer available')
+                    build = build.to_dict()
+                    execution = json.loads(
+                        build.get('metadata', {}).get('annotations', {}).get(UNIFIED_BUILD_ANNOTATION, 'null')
+                    )
+                    expected_execution = {'version': 1, 'generation_mode': 'generated', **settings}
+                    results = {r['name']: r['value'] for r in build.get('status', {}).get('results', [])}
+                    succeeded = any(
+                        c.get('type') == 'Succeeded' and c.get('status') == 'True'
+                        for c in build.get('status', {}).get('conditions', [])
+                    )
+                    if (
+                        execution != expected_execution
+                        or not succeeded
+                        or results.get('IMAGE_DIGEST') != _pullspec_digest(record.image_pullspec)
+                    ):
+                        raise ValueError('build lacks verified normal generation with all checks enabled')
+                    for arch in self._get_build_arches():
+                        go_arch = go_arch_for_brew_arch(arch)
+                        info = await self._inspect_reuse_output(
+                            record.image_pullspec,
+                            go_arch=go_arch,
+                        )
+                        labels = info['config']['config']['Labels']
+                        if (
+                            (info.get('listDigest') or info.get('digest')) != _pullspec_digest(record.image_pullspec)
+                            or info['config'].get('architecture') != go_arch
+                            or labels.get('com.redhat.art.nvr') != record.nvr
+                            or labels.get('com.redhat.art.name') != self.name
+                        ):
+                            raise ValueError(f'{arch} output metadata does not match the recorded build')
+                    return {
+                        'nvr': record.nvr,
+                        'application': self.get_application_name(self.group),
+                        'component': self.get_component_name(self.group),
+                        'source_repo': record.rebase_repo_url,
+                        'source_commit': record.rebase_commitish,
+                        'pullspec': record.image_pullspec,
+                        'build_url': record.build_pipeline_url,
+                        'dry_run': self.dry_run,
+                        'reused': True,
+                        'provenance': provenance,
+                        'provenance_url': (
+                            f'{record.rebase_repo_url.removesuffix(".git")}/blob/'
+                            f'{record.rebase_commitish}/unified-provenance.json'
+                        ),
+                    }
+                except Exception as exc:
+                    self.reuse_reason = 'candidate provenance or output could not be verified'
+                    self._logger.warning('Cannot reuse %s: %s', record.nvr, exc)
+        except Exception as exc:
+            self.reuse_reason = 'unified build lookup unavailable'
+            self._logger.warning('Cannot look up reusable OCP %s builds: %s', self.target_version, exc)
+        return None
 
     async def _resolve_shipment_image_digests(self, assembly_inputs: dict) -> dict:
         """Map each contributing group's pinned build NVRs to their Konflux image digests.
@@ -477,6 +669,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
 
     async def _prepare_existing_source(self):
         """Read build metadata from the remote branch without regenerating any files."""
+        self._generation_mode = 'existing'
         self._set_product_identity()
         self._logger.warning('Skipping rebase; building existing FBC branch %s', self.fbc_git_branch)
         build_repo = BuildRepo(
@@ -644,6 +837,8 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 self._logger.exception('Failed to clean up unified FBC git-auth secret')
 
     async def merge(self, image_repo: str, skip_rebase: bool = False) -> dict:
+        if self.reused_build and not skip_rebase and not self.fbc_branch:
+            return self.reused_build
         if skip_rebase or self.fbc_branch:
             await self._prepare_existing_source()
             plr_info = await self._build(self.build_source, f'{image_repo}:{self.nvr}', None)
@@ -660,6 +855,8 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             'pullspec': None,
             'build_url': None,
             'dry_run': self.dry_run,
+            'reused': False,
+            'reuse_reason': self.reuse_reason,
             'provenance': self.provenance,
             'provenance_url': None,
         }
