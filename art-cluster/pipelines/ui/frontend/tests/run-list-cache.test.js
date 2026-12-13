@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { build } from 'vite';
@@ -27,7 +28,7 @@ const loaded = build({
       `;
     },
   }],
-  build: { ssr: new URL('../src/RunListCache.jsx', import.meta.url).pathname, write: false },
+  build: { ssr: fileURLToPath(new URL('../src/RunListCache.jsx', import.meta.url)), write: false },
 }).then((bundle) => {
   const code = bundle.output.find((output) => output.type === 'chunk').code;
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
