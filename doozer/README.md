@@ -97,6 +97,8 @@ collection, with logs in `containers[].log_output`. Each row retains the ITS
 PipelineRun and TaskRun identifiers and links to the owning build's `build_id`
 and final `record_id`. BigQuery remains authoritative and Firestore copies are
 best effort. No schema migration or warning/violation extraction is included.
+The ART job log reports separately whether each ITS run's logs were saved to
+BigQuery and Firestore, including partial saves and disabled Firestore copying.
 
 Collection reads the available pod logs when verification finishes or stops
 waiting. Missing logs or storage errors are reported without changing the

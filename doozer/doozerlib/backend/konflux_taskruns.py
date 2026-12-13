@@ -14,7 +14,7 @@ LOGGER = logging.getLogger(__name__)
 TASKRUN_INSERT_TIMEOUT_SECONDS = 60
 
 
-def insert_taskrun_rows(rows: List[Dict]) -> None:
+def insert_taskrun_rows(rows: List[Dict]) -> tuple[int, bool | None]:
     taskrun_db_client = bigquery.BigQueryClient()
     taskrun_db_client.bind(artlib_constants.TASKRUN_TABLE_ID)
     errors = taskrun_db_client.client.insert_rows_json(
@@ -27,7 +27,8 @@ def insert_taskrun_rows(rows: List[Dict]) -> None:
         failed_indices = {error['index'] for error in errors}
         LOGGER.warning('BigQuery rejected %s TaskRun rows; skipping their Firestore copies', len(failed_indices))
         rows = [row for index, row in enumerate(rows) if index not in failed_indices]
-    firestore.mirror_records(artlib_constants.TASKRUN_TABLE_ID, rows)
+    mirrored = firestore.mirror_records(artlib_constants.TASKRUN_TABLE_ID, rows)
+    return len(rows), mirrored
 
 
 def build_taskrun_records(
@@ -197,12 +198,33 @@ async def collect_its_pipeline_run(client, name, namespace, fallback=None):
 
 async def record_its_taskruns(pipeline_runs, build_record, logger=LOGGER):
     """Persist captured ITS tasks with their owning build; storage never changes its outcome."""
-    if build_record is None:
-        return
     for pipeline_run in pipeline_runs:
+        if build_record is None:
+            for database in ('BigQuery', 'Firestore'):
+                logger.warning('ITS logs not saved to %s for %s (no build record)', database, pipeline_run.name)
+            continue
         try:
             rows = build_taskrun_records(pipeline_run, build_id=build_record.build_id, record_id=build_record.record_id)
-            if rows:
-                await asyncio.to_thread(insert_taskrun_rows, rows)
-        except Exception:
-            logger.exception('Failed recording ITS TaskRuns for %s', pipeline_run.name)
+            if not rows:
+                for database in ('BigQuery', 'Firestore'):
+                    logger.warning('ITS logs not saved to %s for %s (no taskrun data)', database, pipeline_run.name)
+                continue
+            saved, mirrored = await asyncio.to_thread(insert_taskrun_rows, rows)
+        except Exception as exc:
+            for database in ('BigQuery', 'Firestore'):
+                logger.warning('ITS logs not saved to %s for %s (%s)', database, pipeline_run.name, type(exc).__name__)
+            continue
+
+        containers = [container for row in rows for container in row.get('containers', [])]
+        captured = sum(container.get('log_output') is not None for container in containers)
+        complete = saved == len(rows) and bool(containers) and captured == len(containers)
+        status = 'saved' if complete else 'partially saved' if saved and captured else 'not saved'
+        log = logger.info if complete else logger.warning
+        log('ITS logs %s to BigQuery for %s', status, pipeline_run.name)
+        if mirrored is True:
+            log('ITS logs %s to Firestore for %s', status, pipeline_run.name)
+        elif mirrored is False:
+            logger.warning('ITS logs not fully saved to Firestore for %s', pipeline_run.name)
+        else:
+            reason = 'disabled' if saved else 'no rows accepted by BigQuery'
+            logger.info('ITS logs not saved to Firestore for %s (%s)', pipeline_run.name, reason)

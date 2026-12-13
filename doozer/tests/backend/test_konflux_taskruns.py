@@ -76,6 +76,7 @@ class TestItsTaskruns(IsolatedAsyncioTestCase):
         self.bq = self.enterContext(patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient')).return_value
         self.bq.client.insert_rows_json.return_value = []
         self.mirror = self.enterContext(patch('doozerlib.backend.konflux_taskruns.firestore.mirror_records'))
+        self.mirror.return_value = True
 
     def read_log(self, **kwargs):
         response = HTTPResponse(body=BytesIO(self.logs[kwargs['container']].encode()), preload_content=False)
@@ -150,6 +151,75 @@ class TestItsTaskruns(IsolatedAsyncioTestCase):
         )
         self.mirror.assert_called_once_with('taskruns', rows)
 
+    async def test_reports_database_results_separately(self):
+        captured = await self.capture()
+        for mirrored, expected in (
+            (True, 'ITS logs saved to Firestore for its-run'),
+            (False, 'ITS logs not fully saved to Firestore for its-run'),
+            (None, 'ITS logs not saved to Firestore for its-run (disabled)'),
+        ):
+            with self.subTest(mirrored=mirrored):
+                self.mirror.return_value = mirrored
+                with self.assertLogs('doozerlib.backend.konflux_taskruns', level='INFO') as output:
+                    await record_its_taskruns([captured], self.build)
+                messages = [record.getMessage() for record in output.records]
+                self.assertEqual(messages, ['ITS logs saved to BigQuery for its-run', expected])
+
+    async def test_partial_bigquery_insert_is_not_logged_as_full_success(self):
+        captured = await self.capture()
+        captured = PipelineRunInfo(
+            {'metadata': {'name': 'its-run'}},
+            {
+                'first': captured.get_pods()[0],
+                'second': captured.get_pods()[0],
+            },
+        )
+        self.bq.client.insert_rows_json.return_value = [{'index': 1}]
+        with self.assertLogs('doozerlib.backend.konflux_taskruns', level='WARNING') as output:
+            await record_its_taskruns([captured], self.build)
+        messages = [record.getMessage() for record in output.records]
+        self.assertIn('ITS logs partially saved to BigQuery for its-run', messages)
+        self.assertIn('ITS logs partially saved to Firestore for its-run', messages)
+        self.assertEqual(len(self.mirror.call_args.args[1]), 1)
+
+    async def test_bigquery_rejection_reports_both_destinations_without_success(self):
+        captured = await self.capture()
+        self.bq.client.insert_rows_json.return_value = [{'index': 0}]
+        self.mirror.return_value = None
+        with self.assertLogs('doozerlib.backend.konflux_taskruns', level='INFO') as output:
+            await record_its_taskruns([captured], self.build)
+        messages = [record.getMessage() for record in output.records]
+        self.assertIn('ITS logs not saved to BigQuery for its-run', messages)
+        self.assertIn('ITS logs not saved to Firestore for its-run (no rows accepted by BigQuery)', messages)
+        self.assertFalse(any('ITS logs saved' in message for message in messages))
+
+    async def test_bigquery_exception_reports_both_destinations_without_success(self):
+        captured = await self.capture()
+        self.bq.client.insert_rows_json.side_effect = TimeoutError('BigQuery unavailable')
+        with self.assertLogs('doozerlib.backend.konflux_taskruns', level='WARNING') as output:
+            await record_its_taskruns([captured], self.build)
+        messages = [record.getMessage() for record in output.records]
+        self.assertEqual(
+            messages,
+            [
+                'ITS logs not saved to BigQuery for its-run (TimeoutError)',
+                'ITS logs not saved to Firestore for its-run (TimeoutError)',
+            ],
+        )
+        self.mirror.assert_not_called()
+
+    async def test_metadata_without_logs_does_not_report_logs_saved(self):
+        captured = PipelineRunInfo({'metadata': {'name': 'its-run'}}, {'pod': PodInfo(self.pod)})
+        with self.assertLogs('doozerlib.backend.konflux_taskruns', level='WARNING') as output:
+            await record_its_taskruns([captured], self.build)
+        self.assertEqual(
+            [record.getMessage() for record in output.records],
+            [
+                'ITS logs not saved to BigQuery for its-run',
+                'ITS logs not saved to Firestore for its-run',
+            ],
+        )
+
     async def test_failed_its_also_captures_successful_report_steps(self):
         self.pod = make_pod(exit_code=1)
         self.pod_api.get.return_value = SimpleNamespace(items=[self.pod])
@@ -168,7 +238,15 @@ class TestItsTaskruns(IsolatedAsyncioTestCase):
     async def test_one_missing_log_does_not_discard_other_steps_or_status(self):
         del self.logs['prepare']
         captured = await self.capture()
-        await record_its_taskruns([captured], self.build)
+        with self.assertLogs('doozerlib.backend.konflux_taskruns', level='WARNING') as output:
+            await record_its_taskruns([captured], self.build)
+        self.assertEqual(
+            [record.getMessage() for record in output.records],
+            [
+                'ITS logs partially saved to BigQuery for its-run',
+                'ITS logs partially saved to Firestore for its-run',
+            ],
+        )
         row = self.bq.client.insert_rows_json.call_args.args[1][0]
         self.assertTrue(row['success'])
         self.assertIsNone(row['containers'][0]['log_output'])
