@@ -19,7 +19,6 @@ from doozerlib import opm
 from doozerlib.backend.konflux_client import KonfluxClient
 from doozerlib.backend.konflux_fbc import get_target_fbc_arches
 from doozerlib.backend.konflux_fbc_merge import (
-    UNIFIED_BUILD_ANNOTATION,
     LayeredFbcInput,
     LayeredFbcMerger,
     merge_layered_catalogs,
@@ -493,7 +492,6 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
 
     async def test_skip_rebase_preserves_source_and_dry_run_has_no_writes(self):
         repo = self._existing_source()
-        self.merger._generation_mode = 'generated'
         before = {path: path.read_bytes() for path in repo.local_dir.rglob('*') if path.is_file()}
         with (
             patch('doozerlib.backend.konflux_fbc_merge.BuildRepo', return_value=repo) as build_repo,
@@ -510,8 +508,6 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         repo.push.assert_not_awaited()
         self.assertEqual(before, {path: path.read_bytes() for path in before})
         self.assertEqual(result['nvr'], 'quay-fbc-unified-4.20-20261028010000.ocp4.20')
-        execution = json.loads(self.merger._get_build_annotations()[UNIFIED_BUILD_ANNOTATION])
-        self.assertEqual(execution['generation_mode'], 'existing')
         self.assertTrue(result['dry_run'])
         self.assertIsNone(result['pullspec'])
         self.merger._konflux_client.ensure_git_auth_secret.assert_not_called()
@@ -835,11 +831,6 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 )
                 await self.merger._start_build(repo, f'quay.io/test/fbc:{self.merger.nvr}')
                 submitted = client.start_pipeline_run_for_image_build.await_args.kwargs
-                execution = json.loads(submitted['build_params'].annotations[UNIFIED_BUILD_ANNOTATION])
-                self.assertEqual(execution['generation_mode'], 'generated')
-                self.assertFalse(execution['skip_checks'])
-                self.assertFalse(execution['skip_fips_check'])
-                self.assertEqual(execution['skip_tasks'], [])
                 identity = f'quay-fbc-unified-{target.replace(".", "-")}'
                 self.assertEqual(submitted['generate_name'], f'{identity}-')
                 self.assertEqual(submitted['component_name'], identity)
@@ -1321,23 +1312,8 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             yield record
 
         self.merger.db.search_builds_by_fields = candidates
-        self.reuse_execution = {
-            'version': 1,
-            'generation_mode': 'generated',
-            'skip_checks': False,
-            'skip_fips_check': False,
-            'skip_tasks': [],
-            'template': self.merger.plr_template,
-        }
-        self.reuse_native_build = {
-            'metadata': {'annotations': {UNIFIED_BUILD_ANNOTATION: json.dumps(self.reuse_execution)}},
-            'status': {
-                'conditions': [{'type': 'Succeeded', 'status': 'True'}],
-                'results': [{'name': 'IMAGE_DIGEST', 'value': 'sha256:' + 'd' * 64}],
-            },
-        }
         self.merger._konflux_client._get = AsyncMock(
-            return_value=SimpleNamespace(to_dict=lambda: self.reuse_native_build)
+            side_effect=AssertionError('Reuse must not query native PipelineRuns')
         )
         info = AsyncMock(
             return_value={
@@ -1393,6 +1369,23 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             result = await self.merger._find_reusable_build('quay.io/test/fbc')
         self.assertEqual(result is not None, reusable)
 
+    @parameterized.expand(['pruned', 'unavailable'])
+    async def test_reuses_successful_record_without_native_pipelinerun(self, native_state):
+        _, record, _, _, info = await self._reuse_fixture()
+        record.outcome = KonfluxBuildOutcome.SUCCESS
+        lookup = AsyncMock(return_value=None)
+        if native_state == 'unavailable':
+            lookup.side_effect = OSError('native PipelineRun API is unavailable')
+        self.merger._konflux_client._get = lookup
+        with patch.object(self.merger, '_inspect_reuse_output', info):
+            result = await self.merger._find_reusable_build('quay.io/test/fbc')
+        self.assertIsNotNone(result)
+        self.assertTrue(result['reused'])
+        self.assertEqual(result['nvr'], record.nvr)
+        self.assertEqual(result['pullspec'], record.image_pullspec)
+        lookup.assert_not_awaited()
+        info.assert_awaited_once_with(record.image_pullspec, go_arch='amd64')
+
     async def test_preparation_reuses_before_rendering_the_production_baseline(self):
         selected, record, _, _, _ = await self._reuse_fixture()
         self.baseline_render.reset_mock()
@@ -1419,7 +1412,6 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.merger.skip_checks)
         self.assertFalse(self.merger.skip_fips_check)
         self.assertEqual(self.merger.skip_tasks, ())
-        self.assertEqual(self.merger._generation_mode, 'generated')
 
     @parameterized.expand(
         [
@@ -1563,51 +1555,6 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
         read.side_effect = OSError('source commit unavailable')
         self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-
-    @parameterized.expand(
-        [
-            ('existing_sources', 'generation_mode', 'existing'),
-            ('missing_generation_mode', 'generation_mode', None),
-            ('skipped_checks', 'skip_checks', True),
-            ('skipped_fips', 'skip_fips_check', True),
-            ('skipped_tasks', 'skip_tasks', ['validate-fbc']),
-            ('custom_template', 'template', 'https://custom/template'),
-            ('missing_check_settings', 'skip_checks', None),
-        ]
-    )
-    async def test_reuse_rejects_nonstandard_or_unverified_build_attempts(self, name, field, value):
-        await self._reuse_fixture()
-        if value is None:
-            self.reuse_execution.pop(field)
-        else:
-            self.reuse_execution[field] = value
-        self.reuse_native_build['metadata']['annotations'][UNIFIED_BUILD_ANNOTATION] = json.dumps(self.reuse_execution)
-        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-
-    async def test_old_or_pruned_builds_without_execution_evidence_require_rebuilding(self):
-        await self._reuse_fixture()
-        self.reuse_native_build['metadata']['annotations'].clear()
-        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-        self.merger._konflux_client._get.return_value = None
-        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-
-    async def test_execution_evidence_requires_the_recorded_successful_output(self):
-        await self._reuse_fixture()
-        self.reuse_native_build['status']['results'][0]['value'] = 'sha256:' + 'f' * 64
-        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-        self.reuse_native_build['status']['results'][0]['value'] = 'sha256:' + 'd' * 64
-        self.reuse_native_build['status']['conditions'][0]['status'] = 'False'
-        self.assertIsNone(await self.merger._find_reusable_build('quay.io/test/fbc'))
-
-    def test_attempt_annotations_record_all_effective_skipped_checks_and_tasks(self):
-        self.merger.skip_checks = True
-        self.merger.skip_fips_check = True
-        self.merger.skip_tasks = ('cli-task', 'shared-task')
-        self.merger.group_config['konflux']['skip_tasks'] = ['group-task', 'shared-task']
-        execution = json.loads(self.merger._get_build_annotations()[UNIFIED_BUILD_ANNOTATION])
-        self.assertTrue(execution['skip_checks'])
-        self.assertTrue(execution['skip_fips_check'])
-        self.assertEqual(execution['skip_tasks'], ['cli-task', 'group-task', 'shared-task'])
 
     async def test_build_overrides_bypass_reuse(self):
         _, _, _, read, _ = await self._reuse_fixture()
