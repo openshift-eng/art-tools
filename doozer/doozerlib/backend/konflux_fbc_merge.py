@@ -39,8 +39,6 @@ from doozerlib.backend.konflux_fbc import (
     get_target_fbc_arches,
 )
 
-UNIFIED_BUILD_ANNOTATION = 'art.openshift.io/unified-fbc-build'
-
 
 @dataclass
 class LayeredFbcInput:
@@ -209,7 +207,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         self.provenance = {}
         self.reused_build: dict | None = None
         self.reuse_reason = 'No matching successful unified build'
-        self._generation_mode = 'existing'
         self._build_arches: list[str] | None = None
         self.db = KonfluxDb()
         self.db.bind(KonfluxFbcBuildRecord)
@@ -247,20 +244,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                 set(self.skip_tasks) | set(self.group_config.get('konflux', {}).get('skip_tasks', []))
             ),
             'template': self.plr_template,
-        }
-
-    def _get_build_annotations(self) -> dict[str, str]:
-        # Record the actual execution mode on each attempt, independently of
-        # provenance retained by an existing or manually edited source branch.
-        return {
-            UNIFIED_BUILD_ANNOTATION: json.dumps(
-                {
-                    'version': 1,
-                    'generation_mode': self._generation_mode,
-                    **self._build_settings(),
-                },
-                sort_keys=True,
-            )
         }
 
     def _set_product_identity(self):
@@ -477,7 +460,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             baseline, packages={source.package for source in self.inputs}, auth=auth, migrate_level=migrate_level
         )
         self.catalog = merge_layered_catalogs(baseline_blobs, self.inputs)
-        self._generation_mode = 'generated'
 
     def _read_build_provenance(self, record: KonfluxFbcBuildRecord) -> dict:
         """Read provenance from the immutable source commit recorded for a build."""
@@ -525,7 +507,8 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         """Reuse only a successful output with the complete current input provenance.
 
         ARTCD calls this inside its product/target lock. A missing, invalid or
-        unavailable cache entry falls back to building a new catalog.
+        unavailable cache entry falls back to building a new catalog. Native
+        PipelineRuns may be pruned; the successful DB record is authoritative.
         """
         if self.force_rebuild:
             self.reuse_reason = 'force-rebuild requested'
@@ -558,31 +541,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
                         self.reuse_reason = mismatch
                         self._logger.info('Cannot reuse %s: %s', record.nvr, mismatch)
                         continue
-                    build = await self._konflux_client._get(
-                        'tekton.dev/v1',
-                        'PipelineRun',
-                        record.build_id,
-                        namespace=self.konflux_namespace,
-                        strict=False,
-                    )
-                    if build is None:
-                        raise ValueError('build execution metadata is no longer available')
-                    build = build.to_dict()
-                    execution = json.loads(
-                        build.get('metadata', {}).get('annotations', {}).get(UNIFIED_BUILD_ANNOTATION, 'null')
-                    )
-                    expected_execution = {'version': 1, 'generation_mode': 'generated', **settings}
-                    results = {r['name']: r['value'] for r in build.get('status', {}).get('results', [])}
-                    succeeded = any(
-                        c.get('type') == 'Succeeded' and c.get('status') == 'True'
-                        for c in build.get('status', {}).get('conditions', [])
-                    )
-                    if (
-                        execution != expected_execution
-                        or not succeeded
-                        or results.get('IMAGE_DIGEST') != _pullspec_digest(record.image_pullspec)
-                    ):
-                        raise ValueError('build lacks verified normal generation with all checks enabled')
                     for arch in self._get_build_arches():
                         go_arch = go_arch_for_brew_arch(arch)
                         info = await self._inspect_reuse_output(
@@ -669,7 +627,6 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
 
     async def _prepare_existing_source(self):
         """Read build metadata from the remote branch without regenerating any files."""
-        self._generation_mode = 'existing'
         self._set_product_identity()
         self._logger.warning('Skipping rebase; building existing FBC branch %s', self.fbc_git_branch)
         build_repo = BuildRepo(

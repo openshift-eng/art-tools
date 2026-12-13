@@ -739,9 +739,6 @@ class KonfluxFbcFragmentMerger:
     def _get_build_arches(self) -> list[str]:
         return self.group_config.get("arches", list(KonfluxClient.SUPPORTED_ARCHES.keys()))
 
-    def _get_build_annotations(self) -> dict[str, str] | None:
-        return None
-
     async def _start_build(self, build_repo: BuildRepo, output_image: str, git_auth_secret: Optional[str] = None):
         logger = self._logger
         konflux_client = self._konflux_client
@@ -798,7 +795,6 @@ class KonfluxFbcFragmentMerger:
             building_arches=arches,
             pipelinerun_template_url=self.plr_template,
             build_params=ImageBuildParams(
-                annotations=self._get_build_annotations(),
                 hermetic=True,
                 dockerfile="catalog.Dockerfile",
                 fetch_tags=False,

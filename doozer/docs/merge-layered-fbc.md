@@ -153,14 +153,10 @@ target architecture and must have the recorded digest and ART identity labels.
 Missing or unreadable provenance and unavailable
 outputs fall back to a new build. No DB schema changes are needed.
 
-Each native Konflux build attempt records its generation mode, template, and
-effective skipped checks/tasks in the `art.openshift.io/unified-fbc-build`
-annotation. Reuse requires a successful PipelineRun with this evidence showing
-normal catalog generation and no skipped checks (including FIPS) or tasks.
-Existing-source builds remain ineligible even if they retain a generated
-catalog's provenance. Older or pruned PipelineRuns whose execution settings
-cannot be verified are rebuilt. The first build after this change records the
-evidence needed for later reuse.
+Reuse relies on the successful DB record, matching committed provenance, and
+live output image verification. The original native Konflux PipelineRun and its
+execution annotations are not required. Older builds and builds whose
+PipelineRuns have been pruned remain eligible when these checks pass.
 
 The task log reports an OCP target plan of `Reuse <NVR>` or `Build (<reason>)`.
 Results include `reused`; fresh results also include `reuse_reason`. Reused
