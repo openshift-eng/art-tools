@@ -1,10 +1,13 @@
 import json
+from io import BytesIO
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 
 from doozerlib.backend.konflux_taskruns import build_taskrun_records, collect_its_pipeline_run, record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo, PodInfo
+from kubernetes.client import ApiClient
+from urllib3.response import HTTPResponse
 
 
 def make_pod(exit_code=0, run='its-run'):
@@ -68,11 +71,27 @@ class TestItsTaskruns(IsolatedAsyncioTestCase):
             }
         )
         self.logs = {'prepare': 'prepared', 'step-assert': 'true', 'step-report-json': self.report}
-        self.client.corev1_client.read_namespaced_pod_log.side_effect = lambda **kw: self.logs[kw['container']]
+        self.client.corev1_client.read_namespaced_pod_log.side_effect = self.read_log
         self.build = SimpleNamespace(build_id='image-build-uid', record_id='final-build-record')
         self.bq = self.enterContext(patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient')).return_value
         self.bq.client.insert_rows_json.return_value = []
         self.mirror = self.enterContext(patch('doozerlib.backend.konflux_taskruns.firestore.mirror_records'))
+
+    def read_log(self, **kwargs):
+        response = HTTPResponse(body=BytesIO(self.logs[kwargs['container']].encode()), preload_content=False)
+        if kwargs.get('_preload_content', True):
+            return ApiClient().deserialize(response, 'str')
+        return response
+
+    async def test_json_report_preserves_raw_text_instead_of_python_representation(self):
+        raw = '{\n  "success": true, "optional": null, "warnings": []\n}\n'
+        self.logs['step-report-json'] = raw
+        captured = await self.capture()
+        report = captured.get_pods()[0].get_log_content('step-report-json')
+        self.assertEqual(report, raw)
+        self.assertEqual(json.loads(report), {'success': True, 'optional': None, 'warnings': []})
+        for args in self.client.corev1_client.read_namespaced_pod_log.call_args_list:
+            self.assertIs(args.kwargs['_preload_content'], False)
 
     def test_non_successful_pods_without_container_statuses_are_not_successful(self):
         for phase in ('Pending', 'Running', 'Failed', 'Unknown', None):

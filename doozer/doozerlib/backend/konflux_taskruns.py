@@ -178,12 +178,15 @@ async def collect_its_pipeline_run(client, name, namespace, fallback=None):
                 if state not in ('running', 'terminated'):
                     continue
                 try:
-                    logs[container.name] = client.corev1_client.read_namespaced_pod_log(
+                    # Bypass Kubernetes client deserialization, which stringifies JSON as a Python dict.
+                    with client.corev1_client.read_namespaced_pod_log(
                         name=pod.name,
                         namespace=namespace,
                         container=container.name,
                         _request_timeout=60,
-                    )
+                        _preload_content=False,
+                    ) as response:
+                        logs[container.name] = response.data.decode('utf-8', errors='replace')
                 except Exception:
                     LOGGER.warning('Could not capture ITS log %s/%s/%s', namespace, pod.name, container.name)
             captured[pod.name] = PodInfo(pod.to_dict(), logs)
