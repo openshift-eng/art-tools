@@ -45,6 +45,6 @@
 .wu-content > footer p { margin: 0; }
 .wu-content > footer p + p { margin-top: 6px; }
 .wu-empty { padding: 24px 16px; color: var(--ui-muted); font-size: 12px; }
-.wu-warning { padding: 12px 16px; background: var(--ui-warning-bg); color: var(--ui-warning-text); font-size: 12px; }
+.wu-notice { margin: 12px 16px; }
 @media (max-width: 600px) { .wu-tile { padding: 12px; } .wu-tile h3 { min-height: 37px; } }
 @media (pointer: coarse) { .wu-actions button { min-height: 44px; } }

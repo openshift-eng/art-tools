@@ -1,5 +1,6 @@
 import React from 'react';
 import TimeDisplay from './TimeDisplay';
+import Alert from './CompactAlert';
 import useKonfluxActivity from './useKonfluxActivity';
 import { age } from './KonfluxActivity';
 import './sharedClusterLoad.css';
@@ -12,8 +13,8 @@ export function SharedClusterSummary({ data, loading = false, error = '' }) {
   const limit = data?.capacity?.available ? data.capacity.minimum : null;
   const ratio = <>{count(running)} <span className="scl-denominator">/ {count(limit)}</span></>;
   return <section className="shared-cluster-load" aria-label="Shared cluster load">
-    {error && <div className="ka-error" role="alert">{error}{data && ' · Showing the previous shared snapshot.'} Retrying automatically.</div>}
-    {data && !data.coverage.complete && <p className="ka-warning" role="status">Partial shared coverage · Builds: {data.coverage.available} / {data.coverage.configured} tenants. Unavailable reads are not counted as zero.</p>}
+    {error && <Alert variant="danger" title={error}>{data && 'Showing the previous shared snapshot. '}Retrying automatically.</Alert>}
+    {data && !data.coverage.complete && <Alert variant="warning" title={`Partial shared coverage · Builds: ${data.coverage.available} / ${data.coverage.configured} tenants`}>Unavailable reads are not counted as zero.</Alert>}
     <details className="scl-disclosure">
       <summary className="scl-heading">
         <div className="scl-label"><h2>Shared cluster load</h2><p>Across all tracked ART tenants · Includes your builds</p></div>

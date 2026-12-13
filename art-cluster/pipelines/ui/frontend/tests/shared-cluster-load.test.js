@@ -74,3 +74,18 @@ test('unknown capacity is explicit and never replaced with a hardcoded denominat
     assert.throws(() => validateSharedLoad({ ...data, capacity: { available: true, minimum } }), /invalid shared cluster capacity/);
   }
 });
+
+
+test('refresh failures keep snapshot context in a compact alert and partial coverage stays polite', () => {
+  const failed = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data, error: 'Refresh failed' }));
+  assert.match(failed, /compact-alert-danger/);
+  assert.match(failed, /role="alert"/);
+  assert.match(failed, /Refresh failed/);
+  assert.match(failed, /Showing the previous shared snapshot/);
+  assert.match(failed, /Retrying automatically/);
+  assert.match(failed, /Running<\/span><strong>112/);
+  const partial = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: { ...data, coverage: { configured: 14, available: 13, complete: false } } }));
+  assert.match(partial, /compact-alert-warning/);
+  assert.match(partial, /role="status"/);
+  assert.match(partial, /Unavailable reads are not counted as zero/);
+});

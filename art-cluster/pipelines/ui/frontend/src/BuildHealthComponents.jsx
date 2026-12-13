@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Spinner } from '@patternfly/react-core';
+import { Spinner } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
 import { count, duration, queryParams, series } from './buildHealthUtils';
 import TimeDisplay, { TimezoneLabel } from './TimeDisplay';
@@ -46,7 +47,7 @@ export default function BuildHealthComponents({ data, namespace, request, filter
     <aside className="bh-component-detail" aria-label="Selected component">{selected ? <><div className="bh-component-eyebrow">Selected component</div><h2>{selected.name}</h2><p>{selected.group} / {selected.type === 'fbc' ? 'FBC' : selected.type}</p><div className="bh-component-numbers"><div><b className="bh-component-bad">{count(selected.counts.Failure)}</b><span>failed</span></div><div><b>{percent(selected.successRate)}</b><span>success</span></div><div><b>{duration(selected.p95Seconds)}</b><span>P95 duration</span></div></div>
       <div className="bh-component-outcomes" role="img" aria-label={Object.entries(selected.counts).map(([key, value]) => `${value} ${key}`).join(', ')}>{Object.entries(selected.counts).filter(([, value]) => value > 0).map(([key, value]) => <i key={key} className={`bh-component-${key.toLowerCase()}`} style={{ width: `${100 * value / selected.total}%` }} />)}</div>
       <div className="bh-component-attempts-title"><h3>Build attempts</h3><span><TimezoneLabel /></span></div>
-      {error ? <div><Alert isInline variant="danger" title={error} /><button type="button" className="bh-component-link" onClick={() => setRetry(retry + 1)}>Retry</button></div> : loading || !detail ? <div className="bh-component-loading"><Spinner aria-label="Loading component builds" /></div> : <><div className="bh-component-attempts" key={`${keyOf(selected)}/${page}`}>
+      {error ? <Alert variant="danger" title={error} actionLinks={<button type="button" onClick={() => setRetry(retry + 1)}>Retry</button>} /> : loading || !detail ? <div className="bh-component-loading"><Spinner aria-label="Loading component builds" /></div> : <><div className="bh-component-attempts" key={`${keyOf(selected)}/${page}`}>
         {detail.builds.map((build) => { const key = outcomeKey(build.outcome); return <a key={`${build.type}/${build.record_id}`} href={viewHref({ kind: 'build-history', filterNamespace: namespace, recordId: build.record_id, buildType: build.type })} className="bh-component-attempt" title={build.nvr || build.name}><TimeDisplay value={build.start_time} /><span className={`bh-build-status bh-${key}`}><i />{series.find(([value]) => value === key)?.[1] || build.outcome}</span><span aria-hidden="true">›</span></a>; })}
         {!detail.builds.length && <p>No builds match this component.</p>}
       </div><div className="bh-component-pagination"><span>{detail.builds.length ? `${page * detail.pageSize + 1}–${Math.min((page + 1) * detail.pageSize, detail.summary.total)} of ${count(detail.summary.total)}` : '0 builds'}</span><button type="button" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button><button type="button" disabled={!detail.hasMore} onClick={() => setPage(page + 1)}>Next</button></div></>}

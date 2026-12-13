@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import BuildHealth from './BuildHealth';
+import Alert from './CompactAlert';
 import { ActivitySummary, TenantBuilds } from './KonfluxActivity';
 import TimeDisplay from './TimeDisplay';
 import useKonfluxActivity from './useKonfluxActivity';
@@ -64,8 +65,8 @@ export default function BuildHealthWorkspace({ namespace, namespaces, request, v
           <div className="bhw-source"><span className="bhw-source-label"><SourceIcon live={live} />Source: <b>{live ? 'Konflux cluster API' : 'Firestore'}</b></span><span>{live ? 'kflux-ocp-p01 · current PipelineRun state' : 'Tenant-authorized image, bundle, and FBC build records'}</span></div>
           {live ? <div className="konflux-activity">
             <div className="ka-toolbar"><span>Refreshes every 60s · cached up to 60s</span><span className="ka-updated" role="status">{data ? <>Last snapshot · <TimeDisplay value={data.fetchedAt} /></> : loading ? 'Reading Konflux…' : 'No snapshot available'}</span></div>
-            {error && <div className="ka-error" role="alert">{error}{data && ' · Showing the previous snapshot.'} Retrying automatically.</div>}
-            {summaryData && !summaryData.coverage.complete && <div className="ka-warning" role="status">Incomplete coverage · {summaryData.coverage.available} / {summaryData.coverage.configured} tenants readable. Totals include readable tenants only; unavailable tenants are not counted as zero.</div>}
+            {error && <Alert variant="danger" title={error}>{data && 'Showing the previous snapshot. '}Retrying automatically.</Alert>}
+            {summaryData && !summaryData.coverage.complete && <Alert variant="warning" title={`Incomplete coverage · ${summaryData.coverage.available} / ${summaryData.coverage.configured} tenants readable`}>Totals include readable tenants only; unavailable tenants are not counted as zero.</Alert>}
             <div className="bhw-queue-scope">{namespace ? `${title} builds` : 'Your accessible tenant builds'}</div>
             <ActivitySummary data={summaryData} />
             <SharedClusterLoad request={request} accessNamespace={namespace || namespaces[0] || ''} />

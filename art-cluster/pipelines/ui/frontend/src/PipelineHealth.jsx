@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
+import { Button, Label, Spinner, Title } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
 
 const stageNames = ['Scan', 'Images', 'Bundle', 'FBC'];
@@ -192,7 +193,7 @@ function E2EResult({ item }) {
 export function ChainDetails({ chain, recoveryId }) {
   return <div className="health-chain-detail">
     <div className="health-chain-meta"><span>Scan-rooted chain · {date(chain.root.started || chain.root.created)}{chain.recovered && ' · Linked retries'}</span><RunLink run={chain.root}>Open root scan</RunLink></div>
-    {chain.issues.length > 0 && <Alert variant="warning" title={chain.issues.join('. ')} isInline className="notice" />}
+    {chain.issues.length > 0 && <Alert variant="warning" title={chain.issues.join('. ')} className="notice" />}
     <div className="health-step-grid">{chain.stages.map((stage, index) => <section className="health-step" key={stage.pipeline} aria-label={stageNames[index]}>
       <div className="health-step-number">STAGE {index + 1}</div><h3>{stageNames[index]}</h3>
       {stage.runs.length === 0 ? <span className="health-subline">{(index >= 2 && operatorStageLabels[chain.operatorStages]) || (chain.stages.slice(index + 1).some((later) => later.runs.length) ? 'Not triggered by this scan' : chain.failures.length ? 'Blocked by upstream failure' : 'Not started')}</span> : index === 3 ? <div className="health-targets">{stage.runs.map((run) => <div className="health-target" key={run.uid}><div><RunLink run={run}>OCP {run.target || 'default'}{run.rebuiltFrom && ' · Retry'}</RunLink>{(run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && <span className="health-subline">Triggered directly by scan</span>}<RecoveryRequest run={run} /></div><HealthStatus status={run.status} /></div>)}</div> : stage.runs.map((run) => <div className="health-step-run" key={run.uid}><HealthStatus status={run.status} /><RunLink run={run} /><span className="health-subline">{date(run.started || run.created)}{run.rebuiltFrom && ' · Retry'}{index === 2 && (run.parent === chain.root.name || chain.root.triggered?.includes(run.name)) && ' · Triggered directly by scan'}</span><RecoveryRequest run={run} /></div>)}
@@ -279,7 +280,7 @@ export function ChainHistory({ item, request }) {
   if (!chains.length && !nextCursor) return null;
   return <div className="health-history">
     {chains.map((chain) => <div key={chain.root.uid} className="health-earlier-chain"><HealthStatus status={chain.status} /><ChainDetails chain={chain} /></div>)}
-    {error && <Alert variant="warning" title={error} isInline className="notice" />}
+    {error && <Alert variant="warning" title={error} className="notice" />}
     {nextCursor && <Button variant="secondary" size="sm" className="health-show-more" isLoading={loading} isDisabled={loading} onClick={showMore}>Show more chains</Button>}
   </div>;
 }
