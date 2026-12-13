@@ -86,7 +86,7 @@ class ConfigScanSources:
         self.rebase_priv = rebase_priv
         self.dry_run = dry_run
         self.variant = BuildVariant(variant.lower())
-        self.skip_rpms = skip_rpms or runtime.assembly_type is AssemblyTypes.OVERLAY
+        self.skip_rpms = skip_rpms
         self.skip_plashet_checks = skip_plashet_checks
         if rebuild_before is not None:
             if rebuild_before.tzinfo is None:

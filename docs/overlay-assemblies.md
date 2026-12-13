@@ -107,8 +107,11 @@ The unscheduled `ocp4-scan-overlays-konflux` Jenkins job runs
 build-data checkout, checks the group gate, and scans each active explicit overlay
 with the existing per-assembly Konflux scan. Normal stream scheduling remains
 stream-only. The new job defaults to dry run and has no `ASSEMBLY` parameter.
-Overlay scans always skip RPM source checks, including RPM branch discovery during
-overlay preparation, regardless of the job's `SKIP_RPMS` setting.
+Overlay scans include RPM source checks by default. `SKIP_RPMS=true` explicitly
+skips them. RPM overlay branches are discovered only for configured
+`openshift-priv` source URLs; other URLs are skipped with the same INFO warning
+used during builds, explaining that embargo support requires a private fork and
+an updated source URL. Changed RPMs are passed to the existing image/RPM build job.
 `SKIP_PLASHET_CHECKS=true` passes `--skip-plashet-checks` to skip image and RHCOS
 RPM freshness checks that read plashet metadata. It defaults to `false`. Image
 source/dependency checks and RHCOS container version checks still run; plashet

@@ -71,6 +71,94 @@ class TestScanSourcesKonflux(IsolatedAsyncioTestCase):
         super().tearDown()
 
 
+class TestOverlayRpmScanning(TestScanSourcesKonflux):
+    def test_overlay_honors_explicit_skip_rpms(self):
+        from artcommonlib.assembly import AssemblyTypes
+
+        self.runtime.assembly_type = AssemblyTypes.OVERLAY
+        rpm = MagicMock()
+        self.runtime.rpm_metas.return_value = [rpm]
+        for skip in (False, True):
+            with self.subTest(skip_rpms=skip):
+                self.runtime.rpm_metas.reset_mock()
+                scanner = ConfigScanSources(
+                    runtime=self.runtime,
+                    ci_kubeconfig=self.ci_kubeconfig,
+                    session=self.session,
+                    as_yaml=False,
+                    skip_rpms=skip,
+                )
+                self.assertEqual(scanner.all_rpm_metas, set() if skip else {rpm})
+                if skip:
+                    self.runtime.rpm_metas.assert_not_called()
+                else:
+                    self.runtime.rpm_metas.assert_called_once()
+
+    async def test_overlay_rpm_changes_require_a_configured_private_branch(self):
+        from artcommonlib.assembly import AssemblyTypes
+        from doozerlib.overlay import OverlayPlan
+
+        self.runtime.assembly_type = AssemblyTypes.OVERLAY
+        self.runtime.assembly = 'art27476'
+        self.runtime.releases_config = Model(
+            {'releases': {'art27476': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}}}
+        )
+        self.runtime.group_config = Model(
+            {
+                'public_upstreams': [
+                    {'public': 'https://github.com/openshift', 'private': 'https://github.com/openshift-priv'}
+                ]
+            }
+        )
+
+        def rpm(name, org):
+            meta = MagicMock()
+            meta.name = meta.distgit_key = name
+            meta.meta_type = 'rpm'
+            meta.qualified_key = 'rpms/' + name
+            meta.config = Model(
+                {
+                    'targets': ['el9'],
+                    'content': {
+                        'source': {'git': {'url': f'https://github.com/{org}/{name}', 'branch': {'target': 'main'}}}
+                    },
+                }
+            )
+            meta.determine_rhel_targets.return_value = [9]
+            return meta
+
+        public, private = rpm('c2s-install', 'openshift'), rpm('private-rpm', 'openshift-priv')
+        self.runtime.rpm_metas.return_value = [public, private]
+        branch = 'refs/heads/main--art27476'
+        for found in (False, True):
+            with self.subTest(overlay_branch_exists=found):
+                plan = self.runtime.overlay_plan = OverlayPlan(self.runtime)
+                scanner = ConfigScanSources(
+                    runtime=self.runtime, ci_kubeconfig=self.ci_kubeconfig, session=self.session, as_yaml=False
+                )
+                result = (0, 'a' * 40 + '\t' + branch, '') if found else (2, '', '')
+                with (
+                    self.assertLogs('doozerlib.overlay', level='INFO') as logs,
+                    patch('doozerlib.overlay.get_github_git_auth_env', return_value={}),
+                    patch('doozerlib.overlay.exectools.cmd_gather', return_value=result) as git,
+                ):
+                    await scanner.check_changing_rpms()
+                    self.assertIsNone(plan.source(public))
+                self.assertEqual(scanner.changing_rpm_names, {'private-rpm'} if found else set())
+                git.assert_called_once()
+                self.assertEqual(git.call_args.args[0][-2:], ['https://github.com/openshift-priv/private-rpm', branch])
+                self.assertEqual(len(logs.records), 1)
+                self.assertEqual(logs.records[0].levelname, 'INFO')
+                self.assertIn(
+                    'WARNING: skipping overlay branch discovery for https://github.com/openshift/c2s-install',
+                    logs.output[0],
+                )
+                self.assertIn(
+                    'embargo support is not enabled until the repository is forked to openshift-priv', logs.output[0]
+                )
+                self.assertIn('configured source URL points to that fork', logs.output[0])
+
+
 class TestMinimalCrashIsolation(TestScanSourcesKonflux):
     async def test_scan_image_records_issue_instead_of_raising(self):
         self.image_meta.config.konflux = Missing
@@ -2187,7 +2275,7 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
         self.runtime.overlay_plan.explicit_pin.return_value = None
         self.runtime.overlay_plan.owner.return_value = 'art27474'
 
-    async def test_overlay_scan_always_skips_rpm_sources_and_preparation(self):
+    async def test_overlay_explicit_skip_avoids_rpm_sources_and_preparation(self):
         self.overlay()
         self.runtime.rpm_metas.reset_mock()
         self.runtime.rpm_metas.side_effect = AssertionError('RPM metadata must not be scanned')
@@ -2198,7 +2286,7 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
             ci_kubeconfig=None,
             session=self.session,
             as_yaml=False,
-            skip_rpms=False,
+            skip_rpms=True,
         )
         with (
             patch.object(scanner, 'find_latest_rpms_builds', new_callable=AsyncMock) as rpm_builds,

@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+import yaml
+from pyartcd.jenkins import Jobs
 from pyartcd.pipelines import ocp4_scan_overlays as overlays
 from pyartcd.pipelines.ocp4_scan_konflux import run_scan
 
@@ -114,7 +116,7 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
             DATA_PATH,
             'pilot-branch',
             'openshift-enterprise-cli',
-            True,
+            False,
             '/ci/kubeconfig',
             skip_plashet_checks=skip_plashet_checks,
         )
@@ -132,7 +134,7 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
                     'data_path': DATA_PATH,
                     'data_gitref': SHA,
                     'image_list': 'openshift-enterprise-cli',
-                    'skip_rpms': True,
+                    'skip_rpms': False,
                     'rebuild_before': None,
                     'ci_kubeconfig': '/ci/kubeconfig',
                     'skip_plashet_checks': False,
@@ -146,7 +148,7 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
         for invocation in self.scan.await_args_list:
             self.assertTrue(invocation.kwargs['skip_plashet_checks'])
 
-    async def test_cli_passes_optional_skip_plashet_checks(self):
+    async def test_cli_honors_explicit_skip_options(self):
         import asyncio
 
         from click.testing import CliRunner
@@ -155,7 +157,7 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
             with self.subTest(skip=skip):
                 args = ['--version=4.14', '--ci-kubeconfig=/ci/kubeconfig']
                 if skip:
-                    args.append('--skip-plashet-checks')
+                    args.extend(['--skip-rpms', '--skip-plashet-checks'])
                 with patch.object(overlays, 'scan_overlays', new_callable=AsyncMock) as scan:
                     # The synchronous Click wrapper owns its event loop.
                     def invoke():
@@ -167,7 +169,43 @@ class TestOverlayScanDispatch(IsolatedAsyncioTestCase):
                     result = await asyncio.to_thread(invoke)
                 self.assertEqual(result.exit_code, 0, f'{result.output}: {result.exception!r}')
                 self.assertEqual(scan.await_args.args[2], DATA_PATH)
+                self.assertEqual(scan.await_args.args[5], skip)
                 self.assertEqual(scan.await_args.args[-1], skip)
+
+    async def test_overlay_scan_dispatches_changed_rpms_to_build_job(self):
+        self.discover.return_value = (['art27475'], SHA)
+        self.runtime.dry_run = False
+        report = yaml.safe_dump({'images': [], 'rpms': [{'name': 'private-rpm', 'changed': True}], 'data_gitref': SHA})
+
+        async def locked(**kwargs):
+            await kwargs['coro']
+
+        with (
+            patch.object(overlays, 'run_scan', run_scan),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.init_jenkins'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build') as build,
+            patch(
+                'pyartcd.pipelines.ocp4_scan_konflux.util.load_releases_config',
+                return_value={'releases': {'art27475': definition()}},
+            ),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_title'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_description', return_value=None),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.locks.get_run_lock_owner', return_value='owner'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.locks.run_with_lock', side_effect=locked),
+            patch(
+                'pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async', return_value=(0, report, '')
+            ) as command,
+        ):
+            await self.run_overlays()
+        self.assertNotIn('--skip-rpms', command.await_args.args[0])
+        build.assert_called_once()
+        self.assertEqual(build.call_args.kwargs['job'], Jobs.OCP4_KONFLUX)
+        params = build.call_args.kwargs['params']
+        self.assertEqual(params['RPM_BUILD_STRATEGY'], 'only')
+        self.assertEqual(params['RPM_LIST'], 'private-rpm')
+        self.assertEqual(params['ASSEMBLY'], 'art27475')
+        self.assertEqual(params['DOOZER_DATA_PATH'], DATA_PATH)
+        self.assertEqual(params['DOOZER_DATA_GITREF'], SHA)
 
     async def test_no_active_overlays_does_not_scan_stream(self):
         self.discover.return_value = ([], SHA)
