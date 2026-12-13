@@ -258,7 +258,8 @@ def test_successful_record_preflight_finishes_for_all_targets_before_building(tm
     build.assert_not_called()
 
 
-def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(tmp_path, sources):
+@pytest.mark.parametrize('force_rebuild', [False, True])
+def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(tmp_path, sources, force_rebuild):
     observed = []
 
     async def resolve(worker):
@@ -277,7 +278,7 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
     async def locked(**kwargs):
         return await kwargs['coro']
 
-    p = pipeline(tmp_path)
+    p = pipeline(tmp_path, force_rebuild=force_rebuild)
     p.runtime.dry_run = False
     with (
         patch.object(MergeLayeredFbcPipeline, '_resolve_groups', resolve),
@@ -299,6 +300,8 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
         from pathlib import Path
 
         selections = json.loads(Path(filename).read_text())
+        assert ('--force-rebuild' in args) == force_rebuild
+        assert '--skip-checks' not in args
         assert next(a for a in args if a.startswith('--group=')).split('@')[1] in sources.revisions.values()
         assert all(record['group_revision'] == sources.revisions[record['group']] for record in selections.values())
     assert json.loads(p.output_file.read_text()) == result
@@ -383,6 +386,10 @@ def test_cli_target_concurrency_defaults_to_eight_and_rejects_zero():
     command = cli.commands['lp-unified-fbc']
     with command.make_context('lp-unified-fbc', []) as context:
         assert context.params['max_concurrent_targets'] == 8
+        assert context.params['force_rebuild'] is False
+    with command.make_context('lp-unified-fbc', ['--force-rebuild']) as context:
+        assert context.params['force_rebuild'] is True
+        assert context.params['skip_checks'] is False
     with command.make_context('lp-unified-fbc', ['--max-concurrent-targets=2']) as context:
         assert context.params['max_concurrent_targets'] == 2
     with pytest.raises(BadParameter):

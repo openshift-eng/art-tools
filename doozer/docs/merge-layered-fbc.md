@@ -35,7 +35,8 @@ and locks. Up to eight targets build concurrently by default. Use
 `--max-concurrent-targets=N` to adjust the limit, or set it to `1` for serial
 execution to bound catalog-rendering memory. Production catalogs are streamed as
 JSON from a temporary file and only complete blobs for the selected packages are
-retained.
+retained. The Tekton job uses this code default without exposing a
+concurrency parameter; the CLI override remains available for local use.
 Assembly names and snapshot
 revisions are committed in each output's provenance; group configuration reads
 use those same source snapshots. If one build fails, other targets finish and
@@ -130,8 +131,8 @@ records retain the existing execution group, `stream` assembly, and all source b
 The output image defaults to `quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc`,
 matching existing FBC builds. The Konflux execution namespace remains product-specific.
 Existing operator-specific applications, components, and branches are left untouched;
-new builds use the product-wide resources. Catalog files are regenerated on each run,
-including removal of packages omitted from the new selection.
+new builds use the product-wide resources. When a new build is required, catalog
+files are regenerated, including removal of packages omitted from the new selection.
 Before staging or production release, update release configuration that references
 an operator-specific application to use the product-wide application instead.
 
@@ -141,11 +142,41 @@ stores `unified-provenance.json`, including a sorted `operators` list of package
 (replacing the singular `operator` field), input digests, source groups and their
 build-data revisions, channel ownership, and production baseline digest.
 
+Before rendering the production catalog, each target searches up to 100 recent
+successful unified build records and reads their committed provenance. A build
+is reused only when its complete FBC NVR/pullspec set, production-index digest,
+target architectures, source configuration, and assembly provenance match.
+Shipment image pins must also match when requested. Input ordering does not
+matter, but an added, missing, or changed FBC input rebuilds that target. Output
+images are inspected directly in the registry without metadata caches for every
+target architecture and must have the recorded digest and ART identity labels.
+Missing or unreadable provenance and unavailable
+outputs fall back to a new build. No DB schema changes are needed.
+
+Reuse relies on the successful DB record, matching committed provenance, and
+live output image verification. The original native Konflux PipelineRun and its
+execution annotations are not required. Older builds and builds whose
+PipelineRuns have been pruned remain eligible when these checks pass.
+
+The task log reports an OCP target plan of `Reuse <NVR>` or `Build (<reason>)`.
+Results include `reused`; fresh results also include `reuse_reason`. Reused
+outputs keep their original NVR, source commit, pullspec, and build URL and are
+passed through the existing shipment validation alongside new builds. Reuse is
+checked under ARTCD's existing product/target lock. Custom source-branch builds
+and explicit check/task/template overrides continue to build afresh.
+
+Set the job's `force-rebuild=true` or pass `--force-rebuild` to ARTCD or Doozer
+to rebuild every selected target without checking for reusable unified outputs.
+The default is false. This option preserves normal input validation, catalog
+generation, build checks, and shipment validation. With `--dry-run`, it previews
+fresh builds without launching them.
+
 For local inspection, use the global `artcd --dry-run` flag. It renders and
 validates the catalog and generates local source files without pushing sources,
 creating Konflux resources, or writing build records. Registry, build-data, and
-GitHub read access plus `opm` are still required. `pullspec`, `build_url`, and
-`provenance_url` are null until a real build succeeds.
+GitHub read access plus `opm` are still required. Dry runs use the same reuse
+decision and return existing artifact metadata when a match is found; planned
+new builds have null `pullspec`, `build_url`, and `provenance_url` fields.
 
 The Doozer entry point is `beta:fbc:merge-layered`, with `--major-minor` for the
 OCP target and the same repeatable `--fbc-build` inputs. Direct Doozer use still

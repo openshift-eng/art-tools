@@ -93,13 +93,16 @@ def test_target_failure_never_calls_generator(tmp_path):
 def test_successful_targets_only_generate_shipment_when_requested(tmp_path, dry_run, create_mr):
     runtime = Mock(working_dir=tmp_path, dry_run=dry_run)
     p = MergeLayeredFbcPipeline(runtime, assemblies=('8.2.3',), product='mta', create_mr=create_mr)
-    plans = [FbcTargetPlan('4.18', {'input': {'group': 'mta-8.2', 'assembly': '8.2.3'}})]
-    worker = Mock(target='4.18', assembly_inputs=plans[0].inputs)
-    worker.runtime.working_dir = tmp_path / 'target'
-    worker._resolve_groups = AsyncMock(return_value=['mta-8.2'])
-    worker._run_build = AsyncMock(return_value={'nvr': 'good'})
+    plans = [FbcTargetPlan(target, {'input': {'group': 'mta-8.2', 'assembly': '8.2.3'}}) for target in ('4.18', '4.19')]
+    workers = []
+    for plan, reused in zip(plans, (True, False)):
+        worker = Mock(target=plan.target, assembly_inputs=plan.inputs)
+        worker.runtime.working_dir = tmp_path / plan.target
+        worker._resolve_groups = AsyncMock(return_value=['mta-8.2'])
+        worker._run_build = AsyncMock(return_value={'nvr': 'unified-' + plan.target, 'reused': reused})
+        workers.append(worker)
     p._resolve_assemblies = AsyncMock(return_value=plans)
-    p._target_worker = Mock(return_value=worker)
+    p._target_worker = Mock(side_effect=workers)
     with patch(
         'pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock, return_value='newMR'
     ) as generate:
@@ -108,6 +111,8 @@ def test_successful_targets_only_generate_shipment_when_requested(tmp_path, dry_
         assert result['shipment_mr'] == 'newMR'
         assert generate.await_args.args[1] == plans
         assert generate.await_args.args[2][0]['status'] == 'Succeeded'
+        assert [outcome['reused'] for outcome in generate.await_args.args[2]] == [True, False]
+        assert [outcome['nvr'] for outcome in generate.await_args.args[2]] == ['unified-4.18', 'unified-4.19']
     else:
         generate.assert_not_awaited()
         assert 'shipment_mr' not in result
