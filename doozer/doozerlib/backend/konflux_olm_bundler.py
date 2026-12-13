@@ -38,6 +38,7 @@ from dockerfile_parse import DockerfileParser
 from doozerlib import constants, util
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
+from doozerlib.backend.konflux_taskruns import record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.image import ImageMetadata
@@ -1586,6 +1587,7 @@ class KonfluxOlmBundleBuilder:
 
                 ec_failed = False
                 ec_pipeline_url = ''
+                its_pipeline_runs = []
                 if not self.dry_run:
                     results = pipelinerun_dict.get('status', {}).get('results', [])
                     image_pullspec = next((r['value'] for r in results if r['name'] == 'IMAGE_URL'), None)
@@ -1624,6 +1626,7 @@ class KonfluxOlmBundleBuilder:
                             logger=logger,
                             on_check_update=report.check_callback('conforma'),
                         )
+                        its_pipeline_runs.extend(ec_result.pipeline_runs)
                         ec_pipeline_url = ec_result.ec_pipeline_url
                         if ec_result.ec_failed:
                             outcome = KonfluxBuildOutcome.ITS_ERROR
@@ -1639,7 +1642,7 @@ class KonfluxOlmBundleBuilder:
                             )
 
                     # Update the Konflux DB with the final outcome
-                    await self._update_konflux_db(
+                    build_record = await self._update_konflux_db(
                         metadata,
                         bundle_build_repo,
                         package_name,
@@ -1650,6 +1653,7 @@ class KonfluxOlmBundleBuilder:
                         operand_nvrs,
                         ec_pipeline_url=ec_pipeline_url,
                     )
+                    await record_its_taskruns(its_pipeline_runs, build_record, logger)
                 else:
                     logger.warning("Dry run: Would update Konflux DB for %s with outcome %s", pipelinerun_name, outcome)
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
@@ -1873,6 +1877,7 @@ class KonfluxOlmBundleBuilder:
             build_record = KonfluxBundleBuildRecord(**build_record_params)
             db.add_build(build_record)
             logger.info('Konflux build %s info stored successfully with status %s', build_record.nvr, outcome)
+            return build_record
 
         except Exception:
             logger.exception('Failed writing record to the konflux DB')
