@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 
-from doozerlib.backend.konflux_taskruns import collect_its_pipeline_run, record_its_taskruns
+from doozerlib.backend.konflux_taskruns import build_taskrun_records, collect_its_pipeline_run, record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo, PodInfo
 
 
@@ -73,6 +73,36 @@ class TestItsTaskruns(IsolatedAsyncioTestCase):
         self.bq = self.enterContext(patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient')).return_value
         self.bq.client.insert_rows_json.return_value = []
         self.mirror = self.enterContext(patch('doozerlib.backend.konflux_taskruns.firestore.mirror_records'))
+
+    def test_non_successful_pods_without_container_statuses_are_not_successful(self):
+        for phase in ('Pending', 'Running', 'Failed', 'Unknown', None):
+            for empty_arrays in (False, True):
+                with self.subTest(phase=phase, empty_arrays=empty_arrays):
+                    pod = make_pod()
+                    if phase is None:
+                        pod.pop('status')
+                    else:
+                        pod['status'] = {'phase': phase}
+                    if empty_arrays:
+                        pod.setdefault('status', {}).update(initContainerStatuses=[], containerStatuses=[])
+                    run = PipelineRunInfo({}, {'pod': PodInfo(pod)})
+                    self.assertFalse(build_taskrun_records(run)[0]['success'])
+
+    def test_success_requires_both_successful_phase_and_finished_zero_exit_containers(self):
+        for phase, exit_code, running, expected in (
+            ('Succeeded', 0, False, True),
+            ('Running', 0, False, False),
+            ('Failed', 0, False, False),
+            ('Succeeded', 1, False, False),
+            ('Succeeded', 0, True, False),
+        ):
+            with self.subTest(phase=phase, exit_code=exit_code, running=running):
+                pod = make_pod(exit_code=exit_code)
+                pod['status']['phase'] = phase
+                if running:
+                    pod['status']['containerStatuses'][0]['state'] = {'running': {}}
+                run = PipelineRunInfo({}, {'pod': PodInfo(pod)})
+                self.assertEqual(build_taskrun_records(run)[0]['success'], expected)
 
     async def capture(self, fallback=None):
         return await collect_its_pipeline_run(self.client, 'its-run', 'tenant', fallback)

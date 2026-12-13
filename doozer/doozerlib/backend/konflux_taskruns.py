@@ -66,7 +66,7 @@ def build_taskrun_records(
         pipeline_run_uid = pod_metadata['labels'][
             'tekton.dev/pipelineRunUID'
         ]  # e.g. "d288cbd8-de96-49d9-8294-b65246eff937"
-        pod_status = pod.get('status')
+        pod_status = pod.get('status') or {}
 
         pod_start_time = pod_info.start_time
 
@@ -124,7 +124,7 @@ def build_taskrun_records(
             else None,
             'pod_name': pod_name,
             'pipeline_run_uid': pipeline_run_uid,
-            'success': all_containers_finished and exit_code_sum == 0,
+            'success': pod_status.get('phase') == 'Succeeded' and all_containers_finished and exit_code_sum == 0,
         }
 
         # Add optional fields
