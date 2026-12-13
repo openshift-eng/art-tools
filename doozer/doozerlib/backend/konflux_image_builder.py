@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, cast
 
-from artcommonlib import bigquery, exectools, firestore
 from artcommonlib import constants as artlib_constants
+from artcommonlib import exectools
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.build_priority import BuildPriorityPolicy, resolve_image_build_priority
@@ -42,13 +42,13 @@ from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.golang_builder_shipment import GolangBuilderShipmentHandler
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
 from doozerlib.backend.konflux_post_build import KonfluxPostBuildCallback, KonfluxPostBuildError
+from doozerlib.backend.konflux_taskruns import build_taskrun_records, insert_taskrun_rows, record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.backend.rebaser import KonfluxRebaser
 from doozerlib.image import ImageMetadata
 from doozerlib.lockfile import DEFAULT_ARTIFACT_LOCKFILE_NAME, DEFAULT_RPM_LOCKFILE_NAME
 from doozerlib.record_logger import RecordLogger
 from doozerlib.source_resolver import SourceResolution
-from google.cloud.bigquery.retry import DEFAULT_RETRY
 from packageurl import PackageURL
 from tenacity import retry, stop_after_attempt, wait_fixed
 
@@ -56,7 +56,6 @@ from pyartcd import constants as pyartcd_constants
 
 LOGGER = logging.getLogger(__name__)
 BIGQUERY_WRITE_CONCURRENCY = 4
-TASKRUN_INSERT_TIMEOUT_SECONDS = 60
 
 
 def _normalize_version(version: str) -> str:
@@ -380,6 +379,7 @@ class KonfluxImageBuilder:
 
             for attempt in range(build_attempts):
                 logger.info("Build attempt %s/%s", attempt + 1, build_attempts)
+                its_pipeline_runs = []
                 custom_its_blocking_failed = False
                 post_build_failed = False
                 shipment_refused = False
@@ -492,6 +492,7 @@ class KonfluxImageBuilder:
                         on_check_update=report.check_callback('conforma'),
                     )
                     # Always save EC pipeline URL for tracking, regardless of pass/fail
+                    its_pipeline_runs.extend(ec_result.pipeline_runs)
                     ec_pipeline_url = ec_result.ec_pipeline_url
                     record["ec_pipeline_url"] = ec_pipeline_url
                     if ec_result.ec_failed:
@@ -540,6 +541,7 @@ class KonfluxImageBuilder:
                         on_check_update=report.check_callback('custom'),
                         namespace=self._config.namespace,
                     )
+                    its_pipeline_runs.extend(custom_its_result.pipeline_runs)
                     for pipeline_url in custom_its_result.pipeline_urls:
                         logger.info("Custom IntegrationTestScenario PipelineRun: %s", pipeline_url)
                     if custom_its_result.blocking_failed:
@@ -665,6 +667,7 @@ class KonfluxImageBuilder:
                     )
                     if build_record:
                         record["record_id"] = build_record.record_id
+                        await record_its_taskruns(its_pipeline_runs, build_record, logger)
 
                 await report.finish_checks()
                 if not outcome.is_success():
@@ -1531,131 +1534,8 @@ class KonfluxImageBuilder:
             caller_cancelled = True
             raise
 
-    @staticmethod
-    def _insert_taskrun_rows(rows: List[Dict]) -> None:
-        taskrun_db_client = bigquery.BigQueryClient()
-        taskrun_db_client.bind(artlib_constants.TASKRUN_TABLE_ID)
-        errors = taskrun_db_client.client.insert_rows_json(
-            taskrun_db_client.table_ref,
-            rows,
-            retry=DEFAULT_RETRY.with_timeout(TASKRUN_INSERT_TIMEOUT_SECONDS),
-            timeout=TASKRUN_INSERT_TIMEOUT_SECONDS,
-        )
-        if errors:
-            failed_indices = {error['index'] for error in errors}
-            LOGGER.warning('BigQuery rejected %s TaskRun rows; skipping their Firestore copies', len(failed_indices))
-            rows = [row for index, row in enumerate(rows) if index not in failed_indices]
-        firestore.mirror_records(artlib_constants.TASKRUN_TABLE_ID, rows)
-
-    @staticmethod
-    def build_taskrun_records(
-        pipelinerun_info: PipelineRunInfo, build_id: Optional[str] = None, record_id: Optional[str] = None
-    ) -> List[Dict]:
-        """
-        Build taskrun records from a PipelineRunInfo instance.
-
-        This extracts all relevant information about pods and their containers
-        to create records suitable for BigQuery or other analytics storage.
-
-        :param pipelinerun_info: The PipelineRunInfo containing pod information
-        :param build_id: Optional build ID to include in records
-        :param record_id: Optional record ID to include in records
-        :return: List of taskrun record dictionaries
-        """
-        rows = []
-        pods = pipelinerun_info.get_pods()
-
-        for pod_info in pods:
-            pod = pod_info.to_dict()
-            pod_metadata = pod.get('metadata', {})
-            max_finished_time = None
-            all_containers_finished = True
-            exit_code_sum = 0
-            creation_timestamp = pod_info.creation_timestamp
-            pod_name = pod_info.name
-            task_name = pod_metadata['labels']['tekton.dev/pipelineTask']  # e.g. "build-images"
-            task_run = pod_metadata['labels'][
-                'tekton.dev/taskRun'
-            ]  # e.g. "ose-4-19-pf-status-relay-operator-h5pj5-build-images-1"
-            task_run_uid = pod_metadata['labels'][
-                'tekton.dev/taskRunUID'
-            ]  # e.g. "58b6cdea-e72e-4c45-aac9-7010aa67fa28"
-            pipeline_run_name = pod_metadata['labels'][
-                'tekton.dev/pipelineRun'
-            ]  # e.g. "ose-4-19-pf-status-relay-operator-h5pj5"
-            pipeline_run_uid = pod_metadata['labels'][
-                'tekton.dev/pipelineRunUID'
-            ]  # e.g. "d288cbd8-de96-49d9-8294-b65246eff937"
-            pod_status = pod.get('status')
-
-            pod_start_time = pod_info.start_time
-
-            pod_scheduled_condition = pod_info.find_condition('PodScheduled')
-            pod_initialized_condition = pod_info.find_condition('Initialized')
-
-            containers_info = []
-
-            # Process all containers using ContainerInfo objects
-            for container in pod_info.get_all_containers():
-                state, state_reason = container.get_state()
-                exit_code = container.exit_code
-
-                # Update tracking variables
-                if container.is_terminated:
-                    if exit_code is not None:
-                        exit_code_sum += exit_code
-                    if container.finished_time:
-                        if max_finished_time is None or container.finished_time > max_finished_time:
-                            max_finished_time = container.finished_time
-                else:
-                    all_containers_finished = False
-
-                container_info = {
-                    'name': container.name,
-                    'is_init': container.is_init_container,
-                    'image': container.image,
-                    'started_time': container.started_time.isoformat() if container.started_time else None,
-                    'finished_time': container.finished_time.isoformat() if container.finished_time else None,
-                    'state': state,
-                    'exit_code': exit_code,
-                    'reason': state_reason,
-                    'log_output': container.get_log_content(),
-                }
-                containers_info.append(container_info)
-
-            taskrun_record = {
-                'creation_time': creation_timestamp.isoformat() if creation_timestamp else None,
-                'task': task_name,
-                'task_run': task_run,
-                'task_run_uid': task_run_uid,
-                'pipeline_run': pipeline_run_name,
-                'pod_phase': pod_status.get('phase', 'Unknown'),
-                'scheduled_time': pod_scheduled_condition.last_transition_time.isoformat()
-                if pod_scheduled_condition and pod_scheduled_condition.is_status_true()
-                else None,
-                'initialized_time': pod_initialized_condition.last_transition_time.isoformat()
-                if pod_initialized_condition and pod_initialized_condition.is_status_true()
-                else None,
-                'start_time': pod_start_time.isoformat() if pod_start_time else None,
-                'containers': containers_info,
-                'capture_time': datetime.now(tz=timezone.utc).isoformat(),
-                'max_finished_time': max_finished_time.isoformat()
-                if max_finished_time and all_containers_finished
-                else None,
-                'pod_name': pod_name,
-                'pipeline_run_uid': pipeline_run_uid,
-                'success': all_containers_finished and exit_code_sum == 0,
-            }
-
-            # Add optional fields
-            if build_id is not None:
-                taskrun_record['build_id'] = build_id
-            if record_id is not None:
-                taskrun_record['record_id'] = record_id
-
-            rows.append(taskrun_record)
-
-        return rows
+    _insert_taskrun_rows = staticmethod(insert_taskrun_rows)
+    build_taskrun_records = staticmethod(build_taskrun_records)
 
     @staticmethod
     async def extract_parent_image_nvrs(
