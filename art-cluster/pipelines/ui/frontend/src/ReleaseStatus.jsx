@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner } from '@patternfly/react-core';
+import { Button, Label, Spinner } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
 import TimeDisplay from './TimeDisplay';
 import { filterReleases, groupReleaseItems, releaseAttention, releaseColor, releaseStages } from './releaseStatusUtils';
@@ -117,9 +118,9 @@ function ReleaseDetails({ release, detail, error, loading, namespace }) {
     <div className="release-detail-layout"><div className="release-main">
       <div className="release-tabs" role="group" aria-label="Live release sections">{workspaceTabs.map((name) => <button key={name} type="button" className={tab === name ? 'active' : ''} aria-pressed={tab === name} onClick={() => setTab(name)}>{name}{name === 'Approvals' && <span>{evidence ? `${requiredRules.filter((rule) => rule.approved).length}/${requiredRules.length}` : '—'}</span>}</button>)}</div>
       <div className="release-tab-content live-workspace-content">
-        {error && <Alert variant="warning" isInline title={`Release details could not be refreshed: ${error}`} className="notice" />}
-        {detail && !evidence && <Alert variant="warning" isInline title="The MR revision changed. Refresh the release list to load its current evidence." className="notice" />}
-        {evidence?.issues.map((message) => <Alert key={message} variant="warning" isInline title={message} className="notice" />)}
+        {error && <Alert variant="warning" title={`Release details could not be refreshed: ${error}`} className="notice" />}
+        {detail && !evidence && <Alert variant="warning" title="The MR revision changed. Refresh the release list to load its current evidence." className="notice" />}
+        {evidence?.issues.map((message) => <Alert key={message} variant="warning" title={message} className="notice" />)}
         {tab === 'Overview' && <ReleaseOverview release={release} stages={stages} namespace={namespace} />}
         {tab === 'Shipments' && (files.length ? <ShipmentFiles files={files} /> : <p className="release-copy">No shipment files are linked to this preparation attempt.</p>)}
         {tab === 'Validations' && (evidence ? <ObservedJobs key="validation" detail={evidence} validations /> : <p className="release-copy">Validation evidence is not available yet.</p>)}
@@ -251,9 +252,9 @@ function ReleaseStatusView({ namespace, request }) {
   return <div className="releases-page live-releases-page">
     <div className="page-heading"><div><div className="eyebrow">RELEASE OBSERVABILITY</div><h1>ReleaseStatus <span className="beta-badge">Read only</span></h1><p>Follow release preparation and the shipment MR through existing GitLab CI.</p></div><div className="release-heading-actions"><ReleaseRefreshControl loading={listLoading} detailLoading={detailLoading} incomplete={incomplete} updated={updated} observedAt={data?.observedAt} hasData={Boolean(data)} onRefresh={() => { refreshRequested.current = true; setLoading(true); setRefresh((value) => value + 1); }} /></div></div>
     <div className="live-feed-summary"><span>{latestRecords.length} versions · {items.length} records</span><span>{latestRecords.filter((item) => releaseAttention(item).includes('failed')).length} failed latest records</span></div>
-    {error && <Alert variant="danger" isInline title={`${error}${data ? ' — showing the previous snapshot.' : ''}`} className="notice" />}
-    {data?.cache?.stale && !data.errors.length && <Alert variant="warning" isInline title="Some cached release data is stale." className="notice" />}
-    {data?.errors.map((message) => <Alert key={message} variant="warning" isInline title={message} className="notice" />)}
+    {error && <Alert variant="danger" title={`${error}${data ? ' — showing the previous snapshot.' : ''}`} className="notice" />}
+    {data?.cache?.stale && !data.errors.length && <Alert variant="warning" title="Some cached release data is stale." className="notice" />}
+    {data?.errors.map((message) => <Alert key={message} variant="warning" title={message} className="notice" />)}
     <div className="live-release-layout">
       <ReleaseSelector items={visible} selected={release?.id} onSelect={setSelected} search={search} onSearch={setSearch} status={status} onStatus={setStatus} days={days} onDays={(value) => { setLoading(true); setDays(value); setData(null); setSelected(null); }} loading={listLoading} />
       <div className="live-release-workspace">{release ? <ReleaseDetails key={release.id} release={release} detail={detail} error={detailError} loading={detailLoading} namespace={namespace} /> : <div className="empty">{data && !data.supportedNamespaces.length ? 'No release-from-fbc pipeline is available in the selected tenants.' : listLoading ? 'Loading release status…' : error ? 'Release information could not be loaded.' : 'No releases match the selected period and filters.'}</div>}</div>

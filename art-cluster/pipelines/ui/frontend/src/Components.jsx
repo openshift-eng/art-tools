@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { Alert } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import {
   buildAttempts, checkColumns, componentCounts, componentOutcome, componentResult,
   currentBuild, filterComponents, orderComponents, stageResult,
@@ -98,7 +98,7 @@ export default function Components({ run, Status }) {
     <div className="component-results-heading"><h2>Component results <span className="muted">{components.length}</span></h2>
       <div className="component-counts">{Object.entries(counts).map(([status, count]) => <span key={status}><Status value={status} /> {count}</span>)}</div>
     </div>
-    {reporting.partial && <Alert variant="warning" isInline title="Some build or check results were not recorded">{reporting.reason || 'See the available PipelineRuns for details.'}</Alert>}
+    {reporting.partial && <Alert variant="warning" title="Some build or check results were not recorded">{reporting.reason || 'See the available PipelineRuns for details.'}</Alert>}
     {!reporting.available ? <p className="muted">Component build results were not recorded for this run.</p> : !components.length ?
       <p className="muted">{reporting.reason || 'Waiting for component selection.'}</p> : <>
         {components.some((component) => !component.checksRecorded) && <p className="muted">Check results were not recorded for some component reports.</p>}

@@ -53,8 +53,6 @@
 .ka-track > span { background: var(--ka-running); }
 .ka-panel-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 12px 17px; font-size: 11px; color: var(--ui-muted); border-top: 1px solid var(--ui-line); }
 .ka-footnote { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; color: var(--ui-muted); font-size: 11px; margin-top: 14px; }
-.ka-warning, .ka-error { background: var(--ui-warning-bg); color: var(--ui-warning-text); border-left: 3px solid var(--ka-pending); padding: 11px 13px; margin-bottom: 16px; font-size: 12px; }
-.ka-error { border-left-color: var(--ui-red); }
 .ka-link-button { color: var(--ui-link); border: 0; padding: 0; background: none; font: inherit; }
 .ka-muted { color: var(--ui-muted); font-size: 11px; }
 .ka-details { margin-top: 18px; }

@@ -2,21 +2,21 @@ import React, { useState } from 'react';
 import { UserMenu as PreferencesUserMenu } from './UserPreferences';
 import { changeImpersonation } from './impersonation';
 import AccountDialog from './AccountDialog';
+import Alert from './CompactAlert';
 
 export function ImpersonationBanner({ session, request }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   if (!session?.canImpersonate || !session.impersonatingGroup) return null;
-  return <div className="impersonation-banner" role="status">
-    <span>Impersonating: <strong>{session.impersonatingGroup}</strong></span>
-    <button type="button" disabled={pending} onClick={async () => {
+  return <>
+    <Alert variant="warning" className="impersonation-banner" title={<>Impersonating: <strong>{session.impersonatingGroup}</strong></>} actionLinks={<button type="button" disabled={pending} onClick={async () => {
       setPending(true);
       setError('');
       try { await changeImpersonation(request, session, null); }
       catch (cause) { setError(cause.message); setPending(false); }
-    }}>{pending ? 'Stopping…' : 'Stop impersonating'}</button>
-    {error && <span role="alert">{error}</span>}
-  </div>;
+    }}>{pending ? 'Stopping…' : 'Stop impersonating'}</button>} />
+    {error && <Alert variant="danger" className="impersonation-error" title={error} />}
+  </>;
 }
 
 export default function UserMenu({ session, request, onPreferences, disabled = false }) {
@@ -48,7 +48,7 @@ export function ImpersonationDialog({ session, request, onClose }) {
           </select>
         </label>
         {!session.impersonationGroups.length && <p className="muted">No tenant groups available.</p>}
-        {error && <p className="account-dialog-error" role="alert">{error}</p>}
+        {error && <Alert variant="danger" title={error} />}
       </div>
       <div className="modal-footer"><button type="button" className="pf-v6-c-button pf-m-secondary" disabled={pending} onClick={onClose}>Cancel</button><button type="submit" className="pf-v6-c-button pf-m-primary" disabled={pending || !group || !session.impersonationGroups.length}>{pending ? 'Starting…' : 'Start impersonating'}</button></div>
     </form>
