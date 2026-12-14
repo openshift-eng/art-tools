@@ -27,7 +27,13 @@ function IncidentMessage({ message }) {
   const parts = [];
   let cursor = 0;
   for (const match of message.matchAll(/https?:\/\/[^\s<>"'`]+/g)) {
-    const url = match[0].replace(/[.,;:!?)}\]]+$/, '');
+    let url = match[0];
+    while (/[.,;:!?)}\]]$/.test(url)) {
+      const closing = url.at(-1);
+      const opening = { ')': '(', ']': '[', '}': '{' }[closing];
+      if (opening && url.split(opening).length >= url.split(closing).length) break;
+      url = url.slice(0, -1);
+    }
     let hostname;
     try { hostname = new URL(url).hostname; } catch { continue; }
     parts.push(message.slice(cursor, match.index));
