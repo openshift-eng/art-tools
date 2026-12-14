@@ -16,7 +16,7 @@ from pyartcd.pipelines.verify_advisory_transition import (
 from pyartcd.runtime import Runtime
 
 LOGGER = logging.getLogger(__name__)
-RELEASE_NAME_PATTERN = re.compile(r"Shipment for (\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?")
+RELEASE_NAME_PATTERN = re.compile(r"Shipment for (?:ocp )?(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?")
 
 
 async def scan_and_trigger(runtime: Runtime):
