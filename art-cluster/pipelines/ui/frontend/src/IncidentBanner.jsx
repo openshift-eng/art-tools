@@ -23,6 +23,21 @@ function previousBannerIndex(index, count) {
   return count > 0 ? (index - 1 + count) % count : 0;
 }
 
+function IncidentMessage({ message }) {
+  const parts = [];
+  let cursor = 0;
+  for (const match of message.matchAll(/https?:\/\/[^\s<>"'`]+/g)) {
+    const url = match[0].replace(/[.,;:!?)}\]]+$/, '');
+    let hostname;
+    try { hostname = new URL(url).hostname; } catch { continue; }
+    parts.push(message.slice(cursor, match.index));
+    parts.push(<a key={match.index} href={url} target="_blank" rel="noopener noreferrer">{hostname.endsWith('.slack.com') ? 'Slack thread' : hostname}</a>);
+    cursor = match.index + url.length;
+  }
+  parts.push(message.slice(cursor));
+  return parts;
+}
+
 export default function IncidentBanner({ incidents = [], error = '' }) {
   const candidates = activeBannerIncidents(incidents);
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -47,7 +62,7 @@ export default function IncidentBanner({ incidents = [], error = '' }) {
   }
 
   const severity = ['info', 'warning', 'danger'].includes(incident.severity) ? incident.severity : 'warning';
-  return <Alert variant={severity} className={`incident-announcement severity-${severity}`} role="region" aria-label="Active incident announcements" title={<span className="incident-announcement-message" aria-live="polite">{incident.message}</span>} actionLinks={(incident.links?.length > 0 || candidates.length > 1) && <>
+  return <Alert variant={severity} className={`incident-announcement severity-${severity}`} role="region" aria-label="Active incident announcements" title={<span className="incident-announcement-message" aria-live="polite"><IncidentMessage message={incident.message} /></span>} actionLinks={(incident.links?.length > 0 || candidates.length > 1) && <>
     {incident.links?.map((link) => <a key={`${incident.id}-${link.label}-${link.url}`} href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>)}
     {candidates.length > 1 && <div className="incident-announcement-controls">
       <button type="button" aria-label="Previous incident" title="Previous incident" onClick={() => setSelectedIndex((index) => previousBannerIndex(index, candidates.length))}>‹</button>
