@@ -13,6 +13,108 @@ pytestmark = subprocess_calls_legit(
 )
 
 
+def test_validator_checks_image_enabled_repo_target(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\nrepos:\n  rhel-8-baseos-rpms: {}\n'
+    )
+    image = tmp_path / 'images/test.yml'
+    image.write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\nfrom:\n  image: quay.io/example/base:latest\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert any(
+        'images/test.yml' in error and 'rhel-8-baseos-rpms' in error and 'RHEL 9' in error for error in errors
+    ), errors
+
+
+@pytest.mark.parametrize('repo,expect_error', [('rhel-8-baseos-rpms', False), ('rhel-9-baseos-rpms', True)])
+def test_group_extension_overrides_image_target(tmp_path, repo, expect_error):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text('name: quay-3.18\nbranch: rhaos-3.18-rhel-9\n')
+    (tmp_path / 'group.ext.yml').write_text('el_target: 8\n')
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        f'from:\n  image: quay.io/example/base:latest\nenabled_repos: [{repo}]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert any('enabled_repos:' in error for error in errors) == expect_error, errors
+
+
+def test_templated_repo_enablement_is_resolved(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\nvars: {REPO_ENABLED: false}\nrepos:\n'
+        '  rhel-8-baseos-rpms:\n    conf:\n      enabled: "{REPO_ENABLED}"\n'
+    )
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'from:\n  image: quay.io/example/base:latest\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert not any('enabled_repos:' in error for error in errors), errors
+
+
+def test_validator_uses_rpm_target_instead_of_group_branch(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text('name: openshift-4.9\nbranch: rhaos-4.9-rhel-8\n')
+    (tmp_path / 'rpms').mkdir()
+    (tmp_path / 'rpms/test.yml').write_text(
+        'name: test\ncontent: {}\nowners: [test@example.com]\n'
+        'targets: [rhaos-4.9-rhel-9-candidate]\nenabled_repos: [rhel-9-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('rpms/test.yml')], True, None, None, None)
+    assert errors == []
+
+
+@pytest.mark.parametrize('enabled', [0, 1])
+def test_validator_uses_included_repo_enablement(tmp_path, enabled):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\nrepos:\n'
+        f'  rhel-8-baseos-rpms:\n    conf:\n      enabled: {1 - enabled}\n'
+    )
+    (tmp_path / 'group.ext.yml').write_text('all_repos: !include repos/*.yml\n')
+    (tmp_path / 'repos').mkdir()
+    (tmp_path / 'repos/test.yml').write_text(f'- name: rhel-8-baseos-rpms\n  conf:\n    enabled: {enabled}\n')
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'from:\n  image: quay.io/example/base:latest\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert any('enabled_repos:' in error for error in errors) == bool(enabled), errors
+
+
+def test_invalid_included_repo_list_is_reported(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.ext.yml').write_text('all_repos: null\n')
+    report = tmp_path / 'report.json'
+    assert ci.main(['--repo', str(tmp_path), '--schema-only', '--report', str(report)]) == 1
+    assert any('all_repos must be a list' in error for error in json.loads(report.read_text())['errors'])
+
+
+def test_group_extension_change_rechecks_all_metadata(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.ext.yml').write_text('all_repos: []\n')
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'change repo configuration')
+    assert ci.select_files(tmp_path, 'HEAD^') == ci.all_files(tmp_path)
+
+
+def test_cli_writes_report_with_null_build_profiles(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\ndefault_rpm_build_profile: default\nbuild_profiles: null\n'
+    )
+    (tmp_path / 'rpms').mkdir()
+    (tmp_path / 'rpms/test.yml').write_text(
+        'name: test\ncontent: {}\nowners: [test@example.com]\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    report = tmp_path / 'report.json'
+    assert ci.main(['--repo', str(tmp_path), '--schema-only', '--report', str(report)]) == 1
+    assert json.loads(report.read_text())['errors']
+
+
 @pytest.mark.parametrize('host', ['registry.access.redhat.com', 'registry.access.redhat.io'])
 @pytest.mark.parametrize('port', ['', ':443'])
 @pytest.mark.parametrize('location', ['stream', 'parent', 'builder'])
@@ -671,3 +773,16 @@ def test_timestamp_ordering_rejected_for_ocp_without_previous_version(tmp_path, 
         args += ['--base-ref', 'HEAD']
     assert ci.main(args) == 1
     assert any('only supported for layered products' in error for error in json.loads(report.read_text())['errors'])
+
+
+def test_validator_skips_globally_disabled_rhel_repo(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'group.yml').write_text(
+        'name: quay-3.18\nbranch: rhaos-3.18-rhel-9\nrepos:\n  rhel-8-baseos-rpms:\n    conf:\n      enabled: 0\n'
+    )
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'from:\n  image: quay.io/example/base:latest\nenabled_repos: [rhel-8-baseos-rpms]\n'
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, None, None)
+    assert not any('enabled_repos:' in error for error in errors), errors
