@@ -262,7 +262,7 @@ function App() {
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
-        <TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} />
+        <div className="tenant-control"><TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} /></div>
         <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
         {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
