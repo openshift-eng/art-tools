@@ -963,7 +963,13 @@ class Runtime(GroupRuntime):
         """
         :return: Returns a JIRA client setup for the server in bug.yaml
         """
-        from artcommonlib.jira_config import DEFAULT_JIRA_EMAIL, JIRA_SERVER_URL, verify_jira_client
+        from artcommonlib.jira_config import (
+            DEFAULT_JIRA_EMAIL,
+            JIRA_SERVER_URL,
+            build_jira_client,
+            oauth_credentials_configured,
+            verify_jira_client,
+        )
 
         major, minor = self.get_major_minor_fields()
         if (major, minor) < (4, 6):
@@ -971,16 +977,19 @@ class Runtime(GroupRuntime):
         # JIRA server is hardcoded in artcommonlib.jira_config (not read from bug.yml)
         server = JIRA_SERVER_URL
 
-        token_auth = os.environ.get("JIRA_TOKEN")
-        if not token_auth:
-            raise ValueError(f"Jira activity requires login credentials for {server}. Set a JIRA_TOKEN env var")
-        # Get email for basic auth
-        jira_email = os.environ.get("JIRA_EMAIL", DEFAULT_JIRA_EMAIL)
-        if not jira_email:
-            raise ValueError(f"Jira activity requires login credentials for {server}. Set a JIRA_EMAIL env var")
+        if oauth_credentials_configured():
+            client = build_jira_client(server)
+        else:
+            token_auth = os.environ.get("JIRA_TOKEN")
+            if not token_auth:
+                raise ValueError(f"Jira activity requires login credentials for {server}. Set a JIRA_TOKEN env var")
 
-        jira_options = {'server': server}
-        client = JIRA(options=jira_options, basic_auth=(jira_email, token_auth))
+            jira_email = os.environ.get("JIRA_EMAIL", DEFAULT_JIRA_EMAIL)
+            if not jira_email:
+                raise ValueError(f"Jira activity requires login credentials for {server}. Set a JIRA_EMAIL env var")
+
+            client = build_jira_client(server, basic_auth=(jira_email, token_auth))
+
         verify_jira_client(client)
 
         return client

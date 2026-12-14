@@ -37,7 +37,7 @@ from artcommonlib.constants import (
 )
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
-from artcommonlib.jira_config import JIRA_EMAIL
+from artcommonlib.jira_config import JIRA_EMAIL, get_jira_browse_url, oauth_credentials_configured
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBundleBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.model import Model
@@ -362,7 +362,7 @@ class PrepareReleaseKonfluxPipeline:
         self.gitlab_token = gitlab_token
 
         jira_token = os.environ.get("JIRA_TOKEN")
-        if not self.runtime.dry_run and not jira_token:
+        if not self.runtime.dry_run and not oauth_credentials_configured() and not jira_token:
             raise ValueError("JIRA_TOKEN environment variable is not set")
         self.jira_token = jira_token
 
@@ -1847,7 +1847,7 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info("Creating a release JIRA...")
             jira_issue = self.create_release_jira(template_issue, jira_template_vars)
             if jira_issue and jira_issue.key:
-                self.logger.info("Release JIRA created: %s", jira_issue.permalink())
+                self.logger.info("Release JIRA created: %s", get_jira_browse_url(jira_issue.key))
                 self.updated_assembly_group_config.release_jira = jira_issue.key
                 await self.create_update_build_data_pr()
 
@@ -1915,7 +1915,7 @@ class PrepareReleaseKonfluxPipeline:
 
         self.logger.info("Creating release JIRA from template %s...", template_issue.key)
         new_issue = self.jira_client.clone_issue(template_issue, fields_transform=fields_transform)
-        self.logger.info("Created release JIRA: %s", new_issue.permalink())
+        self.logger.info("Created release JIRA: %s", get_jira_browse_url(new_issue.key))
 
         jira_issue_key = new_issue.key if new_issue else None
         if jira_issue_key:

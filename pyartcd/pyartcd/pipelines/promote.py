@@ -39,7 +39,7 @@ from artcommonlib.constants import (
 from artcommonlib.exceptions import VerificationError
 from artcommonlib.exectools import manifest_tool, manifest_tool_auth_file, to_thread
 from artcommonlib.gitlab import GitLabClient
-from artcommonlib.jira_config import JIRA_EMAIL, JIRA_SERVER_URL
+from artcommonlib.jira_config import JIRA_EMAIL, JIRA_SERVER_URL, get_jira_browse_url, oauth_credentials_configured
 from artcommonlib.model import Missing, Model
 from artcommonlib.oc_image_info import oc_image_info__cached_async
 from artcommonlib.registry_config import RegistryConfig
@@ -234,7 +234,9 @@ class PromotePipeline:
     def check_environment_variables(self):
         logger = self.runtime.logger
 
-        required_vars = [] if self.private_only else ["JIRA_TOKEN", "QUAY_PASSWORD"]
+        required_vars = [] if self.private_only else ["QUAY_PASSWORD"]
+        if not self.private_only and not oauth_credentials_configured():
+            required_vars.append("JIRA_TOKEN")
         if not self.private_only and not self.skip_signing:
             if not self.skip_mirror_binaries:
                 required_vars += ["AWS_SHARED_CREDENTIALS_FILE", "CLOUDFLARE_ENDPOINT"]
@@ -2880,7 +2882,7 @@ class PromotePipeline:
 
         parent_jira = self._jira_client.get_issue(release_jira)
         self._logger.info("Sending a notification to QE and multi-arch QE...")
-        jira_issue_link = parent_jira.permalink()
+        jira_issue_link = get_jira_browse_url(parent_jira.key)
         self._send_release_email(release_name, impetus_advisories, jira_issue_link)
         self._logger.info("Update QE's release tests repo...")
         self._update_qe_repo(release_name, release_jira, impetus_advisories)
