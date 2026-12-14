@@ -69,6 +69,24 @@ class ResultsPaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([run["metadata"]["uid"] for run in runs], ["uid-1"])
         self.assertEqual(len(self.requests), 2)
 
+    async def test_projected_records_keep_the_pagination_token(self):
+        self.pages = {None: {"records": [record(1)], "next_page_token": "second"}, "second": {"records": [record(2)]}}
+        runs = [
+            run
+            async for _record, run in self.gateway.list_records(
+                "art-test-tenant",
+                filter_text="data_type == PIPELINE_RUN",
+                fields=("metadata.name", "metadata.uid"),
+                page_size=5000,
+            )
+        ]
+        self.assertEqual(len(runs), 2)
+        self.assertTrue(all(request.url.params["page_size"] == "5000" for request in self.requests))
+        self.assertEqual(
+            self.requests[0].url.params["fields"],
+            "records.data.value.metadata.name,records.data.value.metadata.uid,next_page_token",
+        )
+
     async def test_malformed_record_does_not_hide_valid_later_history(self):
         self.pages = {
             None: {"records": [{"data": {"value": "bm90LWpzb24="}}], "next_page_token": "page-2"},

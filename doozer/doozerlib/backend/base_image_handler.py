@@ -61,13 +61,14 @@ class BaseImageSnapshotInput:
 
 @dataclass(frozen=True)
 class BaseImageReleaseResult:
-    """Outputs from :meth:`BaseImageHandler.snapshot_release` after the Release succeeds."""
+    """Outcome and tracking information from :meth:`BaseImageHandler.snapshot_release`."""
 
     release_name: str
     snapshot_name: str
     nvr: str
     release_pipeline: str
     released_pullspec: str
+    failure_reason: str = ""
 
 
 class BaseImageHandler:
@@ -203,11 +204,13 @@ class BaseImageHandler:
                 nvr=snapshot_input.nvr,
                 release_pipeline=snapshot_url,  # Use snapshot URL as fallback when release wasn't created
                 released_pullspec='',  # No pullspec on failure
+                failure_reason="Failed to create the Konflux release",
             )
 
         release_name, release_url = result
 
-        if not await self._wait_for_release_completion(release_name):
+        succeeded, failure_reason = await self._wait_for_release_result(release_name)
+        if not succeeded:
             self.logger.error(f"Release did not complete successfully (release={release_name})")
             # Return partial result with release_pipeline URL for failure tracking
             return BaseImageReleaseResult(
@@ -216,6 +219,7 @@ class BaseImageHandler:
                 nvr=snapshot_input.nvr,
                 release_pipeline=release_url,
                 released_pullspec='',  # No pullspec on failure
+                failure_reason=failure_reason,
             )
 
         released_pullspec = doozer_util.rh_art_images_base_pullspec(snapshot_input.nvr)
@@ -416,9 +420,14 @@ class BaseImageHandler:
 
     async def _wait_for_release_completion(self, release_name: str, timeout_minutes: int = 30) -> bool:
         """Wait for Konflux release ``Released/Succeeded`` condition."""
+        succeeded, _ = await self._wait_for_release_result(release_name, timeout_minutes)
+        return succeeded
+
+    async def _wait_for_release_result(self, release_name: str, timeout_minutes: int = 30) -> tuple[bool, str]:
+        """Wait for the Konflux release and return the failure reason when available."""
         try:
             if self.dry_run:
-                return True
+                return True, ""
 
             timeout_seconds = timeout_minutes * 60
             poll_interval = 30
@@ -437,16 +446,17 @@ class BaseImageHandler:
 
                             if cond_status == "True" and reason == "Succeeded":
                                 self.logger.info(f"Release {release_name} completed successfully")
-                                return True
+                                return True, ""
                             elif cond_status == "False" and reason == "Failed":
-                                message = condition.get("message", "No details")
+                                message = condition.get("message") or "Konflux release failed"
                                 self.logger.error(f"Release {release_name} failed: {message}")
                                 for cond in conditions:
                                     if cond.get("type") == "ManagedPipelineProcessed" and cond.get("status") == "False":
                                         pipeline_msg = cond.get("message", "")
                                         if pipeline_msg:
                                             self.logger.error(f"Pipeline failure: {pipeline_msg}")
-                                return False
+                                            message = pipeline_msg
+                                return False, message
                             elif cond_status == "False" and reason == "Progressing":
                                 if elapsed % 60 == 0:
                                     self.logger.info(
@@ -456,17 +466,17 @@ class BaseImageHandler:
 
                 except exceptions.NotFoundError:
                     self.logger.error(f"Release {release_name} not found")
-                    return False
+                    return False, "Konflux release was not found"
 
                 await asyncio.sleep(poll_interval)
                 elapsed += poll_interval
 
             self.logger.error(f"Release {release_name} timed out after {timeout_minutes} minutes")
-            return False
+            return False, f"Konflux release timed out after {timeout_minutes} minutes"
 
         except Exception as e:
             self.logger.error(f"Failed to monitor release {release_name}: {type(e).__name__}: {e}")
-            return False
+            return False, "Failed to monitor the Konflux release"
 
     async def _wait_for_snapshot_availability(self, snapshot_name: str, timeout_minutes: int = 1) -> bool:
         """Wait until Snapshot object is readable after create."""

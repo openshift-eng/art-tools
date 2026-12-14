@@ -7,12 +7,14 @@ import re
 import subprocess
 from pathlib import Path
 
-from artcommonlib.util import product_version_from_group_name
+from artcommonlib.image_version import get_image_build_ordering, resolve_build_version
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
+from schema import SchemaError
 from semver import Version
 
 from . import checks, pyxis, releases, schema
+from .schema.group_schema import _demerge
 
 ROOT_FILES = {'group.yml', 'streams.yml', 'releases.yml', 'erratatool.yml', 'bug.yml', 'bugzilla.yml'}
 
@@ -112,15 +114,12 @@ def version_fields(group: dict) -> tuple[object, object]:
 
 
 def effective_version(version: object, group_name: object) -> Version:
-    """Interpret auto as MAJOR.MINOR.0, as the product build pipeline does."""
+    """Interpret automatic versions as MAJOR.MINOR.0, as the LP build pipeline does."""
     value = version
     if version == 'auto':
         if not isinstance(group_name, str):
-            raise ValueError("Cannot resolve version 'auto': group name must be a string")
-        product_version = product_version_from_group_name(group_name)
-        if product_version is None:
-            raise ValueError("Cannot resolve version 'auto': group name must end in MAJOR.MINOR")
-        value = f'{product_version[0]}.{product_version[1]}.0'
+            raise ValueError(f"Cannot resolve version '{version}': group name must be a string")
+        value = resolve_build_version(group_name, version)
     if not isinstance(value, str):
         raise ValueError('group.yml.version must be a version string when comparing against an existing version')
     if re.fullmatch(r'[0-9]+\.[0-9]+', value):
@@ -145,14 +144,23 @@ def validate_version_change(root: Path, base: str) -> list[str]:
     )
     if not isinstance(previous, dict):
         raise ValueError('Target branch group.yml must contain a mapping for version comparison')
-    current = read_metadata(root, Path('group.yml'))
+    previous = _demerge(previous)
+    current = _demerge(read_metadata(root, Path('group.yml')))
+    current_fields = version_fields(current)
+    image_build_ordering = get_image_build_ordering(current_fields[1] or current.get('name'), current)
     if 'version' not in previous:
         return []
     previous_fields = version_fields(previous)
-    current_fields = version_fields(current)
     if previous_fields == current_fields:
         return []
-    if effective_version(*current_fields) < effective_version(*previous_fields):
+    current_version = effective_version(*current_fields)
+    previous_version = effective_version(*previous_fields)
+    if image_build_ordering == 'timestamp' and (current_version.major, current_version.minor) == (
+        previous_version.major,
+        previous_version.minor,
+    ):
+        return []  # Explicitly opted-in LP patch reset; cross-stream decreases still fail.
+    if current_version < previous_version:
         return [f'group.yml: version must not decrease ({previous_fields[0]} -> {current_fields[0]})']
     return []
 
@@ -281,6 +289,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     root = args.repo.resolve()
     selected = []
+    errors = []
     try:
         if not root.is_dir() or not (root / 'group.yml').is_file():
             raise ValueError('Expected a build-data release branch containing group.yml; main is not a release branch')
@@ -306,9 +315,9 @@ def main(argv=None) -> int:
         if base:
             errors.extend(validate_version_change(root, base))
     except subprocess.CalledProcessError:
-        errors = ['Could not compare the requested base revision; ensure the Prow checkout contains its history']
-    except (ValueError, OSError, YAMLError) as error:
-        errors = [str(error)]
+        errors.append('Could not compare the requested base revision; ensure the Prow checkout contains its history')
+    except (ValueError, OSError, YAMLError, SchemaError) as error:
+        errors.append(str(error))
     errors = list(dict.fromkeys(errors))
     for error in errors:
         print(f'ERROR: {error}')

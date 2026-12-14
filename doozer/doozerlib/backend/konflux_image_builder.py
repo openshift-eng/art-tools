@@ -10,12 +10,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, cast
 
-from artcommonlib import bigquery, exectools
 from artcommonlib import constants as artlib_constants
+from artcommonlib import exectools
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
-from artcommonlib.build_priority import BuildPriorityPolicy
+from artcommonlib.build_priority import BuildPriorityPolicy, resolve_image_build_priority
 from artcommonlib.build_visibility import is_release_embargoed
+from artcommonlib.image_version import (
+    compare_image_nvr,
+    get_image_build_ordering,
+    image_build_target,
+    validate_timestamp_nvr,
+)
 from artcommonlib.konflux.konflux_build_record import (
     ArtifactType,
     Engine,
@@ -26,7 +32,7 @@ from artcommonlib.model import Missing
 from artcommonlib.oc_image_info import oc_image_info__cached_async
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.release_util import SoftwareLifecyclePhase, isolate_el_version_in_release, split_el_suffix_in_release
-from artcommonlib.rpm_utils import compare_nvr, parse_nvr
+from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import fetch_slsa_attestation, get_konflux_data
 from artcommonlib.variants import BuildVariant
 from dockerfile_parse import DockerfileParser
@@ -35,14 +41,14 @@ from doozerlib.backend.base_image_handler import BaseImageHandler, BaseImageRele
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.golang_builder_shipment import GolangBuilderShipmentHandler
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
-from doozerlib.backend.konflux_post_build import KonfluxPostBuildCallback
+from doozerlib.backend.konflux_post_build import KonfluxPostBuildCallback, KonfluxPostBuildError
+from doozerlib.backend.konflux_taskruns import build_taskrun_records, insert_taskrun_rows, record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.backend.rebaser import KonfluxRebaser
 from doozerlib.image import ImageMetadata
 from doozerlib.lockfile import DEFAULT_ARTIFACT_LOCKFILE_NAME, DEFAULT_RPM_LOCKFILE_NAME
 from doozerlib.record_logger import RecordLogger
 from doozerlib.source_resolver import SourceResolution
-from google.cloud.bigquery.retry import DEFAULT_RETRY
 from packageurl import PackageURL
 from tenacity import retry, stop_after_attempt, wait_fixed
 
@@ -50,7 +56,6 @@ from pyartcd import constants as pyartcd_constants
 
 LOGGER = logging.getLogger(__name__)
 BIGQUERY_WRITE_CONCURRENCY = 4
-TASKRUN_INSERT_TIMEOUT_SECONDS = 60
 
 
 def _normalize_version(version: str) -> str:
@@ -206,7 +211,9 @@ class KonfluxImageBuilder:
                     }
                     for name in self._config.integration_test_scenarios
                 )
-            await report.configure_checks(checks)
+            release_candidate = metadata.should_trigger_base_image_release()
+            release_required = None if release_candidate else False
+            await report.configure_checks(checks, release_required=release_required)
             if dest_dir.exists():
                 # Load exiting build source repository
                 build_repo = await BuildRepo.from_local_dir(dest_dir, logger)
@@ -234,9 +241,26 @@ class KonfluxImageBuilder:
                 build_repo = BuildRepo(url=source.url, branch=dest_branch, local_dir=dest_dir, logger=logger)
                 await build_repo.ensure_source()
 
+            # Resolve release applicability before validating other required Dockerfile fields.
+            release_label = (
+                DockerfileParser(str(df_path)).labels.get('release')
+                if release_candidate and df_path.is_file()
+                else None
+            )
+            if release_label:
+                release_required = not is_release_embargoed(release_label, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
+
             # Parse Dockerfile
             uuid_tag, component_name, version, release = self._parse_dockerfile(metadata.distgit_key, df_path)
             nvr = f"{component_name}-{version}-{release}"
+            if release_candidate and release_required is None:
+                release_required = not is_release_embargoed(release, 'konflux')
+                if release_required:
+                    checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
+                await report.configure_checks(checks, release_required=release_required)
 
             # get_latest_build() is assembly-aware and, for assemblies with a basis event,
             # intentionally resolves to the stream build at the basis event. That behavior is
@@ -252,12 +276,26 @@ class KonfluxImageBuilder:
                     "To rebuild, please do another rebase to get a newer NVR"
                 )
 
-            # Sanity check to ensure we're not rebuilding an existing or older NVR
-            latest_build = await metadata.get_latest_build(
-                engine=Engine.KONFLUX.value,
-                outcome=KonfluxBuildOutcome.SUCCESS,
-                exclude_large_columns=True,
-            )
+            image_build_ordering = get_image_build_ordering(metadata.runtime.group, metadata.runtime.group_config)
+            if image_build_ordering == 'timestamp':
+                validate_timestamp_nvr(parse_nvr(nvr), metadata.runtime.group)
+                # Reuse the standard cache and windowed lookup. Assembly content
+                # pins do not restrict the LP stream ordering check.
+                latest_build = await metadata.runtime.konflux_db.get_latest_build(
+                    name=metadata.distgit_key,
+                    group=metadata.runtime.group,
+                    el_target=image_build_target(release),
+                    engine=Engine.KONFLUX,
+                    artifact_type=ArtifactType.IMAGE,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
+            else:
+                latest_build = await metadata.get_latest_build(
+                    engine=Engine.KONFLUX.value,
+                    outcome=KonfluxBuildOutcome.SUCCESS,
+                    exclude_large_columns=True,
+                )
             if latest_build:
                 # Parse both NVRs and normalize versions to 3 segments so that
                 # "v4.20" and "v4.20.0" compare as equal (microshift-bootc transition)
@@ -272,10 +310,17 @@ class KonfluxImageBuilder:
                 # openshift-golang-builder-container component.
                 # compare_nvr returns: 1 if target > latest, 0 if equal, -1 if target < latest
                 ignore_name = metadata.runtime.assembly == "test" or metadata.is_golang_builder()
-                if compare_nvr(target_nvr_dict, latest_nvr_dict, ignore_name=ignore_name) <= 0:
+                ordering = compare_image_nvr(
+                    target_nvr_dict,
+                    latest_nvr_dict,
+                    group=metadata.runtime.group,
+                    image_build_ordering=image_build_ordering,
+                    ignore_name=ignore_name,
+                )
+                if ordering <= 0:
                     ignore_incorrect_nvr = (
                         metadata.config.ignore_incorrect_nvr or metadata.runtime.group_config.ignore_incorrect_nvr
-                    )
+                    ) and image_build_ordering != 'timestamp'
                     if ignore_incorrect_nvr:
                         logger.warning(
                             "NVR validation skipped for %s: target NVR %s is not greater than "
@@ -304,9 +349,9 @@ class KonfluxImageBuilder:
                 if parent_member is not None and not parent_member.build_status
             ]
             if failed_parents:
-                raise IOError(
-                    f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
-                )
+                reason = f"Couldn't build {metadata.distgit_key} because the following parent images failed to build: {', '.join(failed_parents)}"
+                await report.set_status('Failed', reason=reason, blocked_by=failed_parents)
+                raise IOError(reason)
 
             # Start the build
             logger.info("Starting Konflux image build for %s...", metadata.distgit_key)
@@ -321,13 +366,20 @@ class KonfluxImageBuilder:
                     metadata=metadata, group=self._config.group_name, policy=self._config.build_priority_policy
                 )
                 logger.info(f"Auto-resolved build priority for {metadata.distgit_key}: {build_priority}")
+            elif (
+                metadata.kind == 'binary'
+                and int(self._config.build_priority) == artlib_constants.KONFLUX_RELEASE_BUILD_PRIORITY
+            ):
+                # Release aggregation builds a binary transport image through this shared builder.
+                build_priority = str(artlib_constants.KONFLUX_RELEASE_BUILD_PRIORITY)
+                logger.info(f"Using release binary build priority for {metadata.distgit_key}: {build_priority}")
             else:
-                # If it's a specific number (1-10), use it directly
-                build_priority = self._config.build_priority
+                build_priority = resolve_image_build_priority(self._config.build_priority, emergency_override=True)
                 logger.info(f"Using explicit build priority for {metadata.distgit_key}: {build_priority}")
 
             for attempt in range(build_attempts):
                 logger.info("Build attempt %s/%s", attempt + 1, build_attempts)
+                its_pipeline_runs = []
                 custom_its_blocking_failed = False
                 post_build_failed = False
                 shipment_refused = False
@@ -440,6 +492,7 @@ class KonfluxImageBuilder:
                         on_check_update=report.check_callback('conforma'),
                     )
                     # Always save EC pipeline URL for tracking, regardless of pass/fail
+                    its_pipeline_runs.extend(ec_result.pipeline_runs)
                     ec_pipeline_url = ec_result.ec_pipeline_url
                     record["ec_pipeline_url"] = ec_pipeline_url
                     if ec_result.ec_failed:
@@ -488,6 +541,7 @@ class KonfluxImageBuilder:
                         on_check_update=report.check_callback('custom'),
                         namespace=self._config.namespace,
                     )
+                    its_pipeline_runs.extend(custom_its_result.pipeline_runs)
                     for pipeline_url in custom_its_result.pipeline_urls:
                         logger.info("Custom IntegrationTestScenario PipelineRun: %s", pipeline_url)
                     if custom_its_result.blocking_failed:
@@ -519,15 +573,25 @@ class KonfluxImageBuilder:
                         and not is_release_embargoed(release, 'konflux')
                         and definitive_image_pullspec is not None
                     ):
+                        report_release = report.check_callback('release', blocking=True)
+                        await report_release('Release', 'Running')
                         release_result = await self._trigger_base_image_release(
                             metadata, nvr, definitive_image_pullspec, build_repo
                         )
                         # Success is indicated by having a released_pullspec (empty on failure)
                         release_succeeded = release_result and release_result.released_pullspec
                         if release_succeeded:
+                            await report_release('Release', 'Succeeded', url=release_result.release_pipeline)
                             logger.info("Base image release succeeded for %s, persisting build record", nvr)
                             record["release_pipeline"] = release_result.release_pipeline
                         else:
+                            await report_release(
+                                'Release',
+                                'Failed',
+                                url=release_result.release_pipeline if release_result else '',
+                                reason=(release_result.failure_reason if release_result else '')
+                                or 'Base image release did not complete',
+                            )
                             logger.error(
                                 "Base image release failed for %s, persisting build record as %s",
                                 nvr,
@@ -582,6 +646,8 @@ class KonfluxImageBuilder:
                     except Exception as e:
                         logger.exception('Post-build callback failed for %s', metadata.distgit_key)
                         record['post_build_error'] = str(e)
+                        if isinstance(e, KonfluxPostBuildError):
+                            record['post_build_pipeline'] = e.pipeline_url
                         outcome = KonfluxBuildOutcome.POST_BUILD_ERROR
                         metadata.build_status = False
                         post_build_failed = True
@@ -597,9 +663,11 @@ class KonfluxImageBuilder:
                         ec_pipeline_url=ec_pipeline_url,
                         release_pipeline=release_result.release_pipeline if release_result else '',
                         released_pullspec=release_result.released_pullspec if release_result else '',
+                        post_build_pipeline=record['post_build_pipeline'],
                     )
                     if build_record:
                         record["record_id"] = build_record.record_id
+                        await record_its_taskruns(its_pipeline_runs, build_record, logger)
 
                 await report.finish_checks()
                 if not outcome.is_success():
@@ -1126,8 +1194,9 @@ class KonfluxImageBuilder:
             package_nvrs = set()
 
             for x in sbom_contents["packages"]:
+                # Contextualized SBOMs may include intermediate images without external references.
                 purl_string = next(
-                    (ref["referenceLocator"] for ref in x["externalRefs"] if ref["referenceType"] == "purl"), ""
+                    (ref["referenceLocator"] for ref in x.get("externalRefs", []) if ref["referenceType"] == "purl"), ""
                 )
 
                 # https://github.com/package-url/packageurl-python does not support purl schemes other than "pkg"
@@ -1260,6 +1329,7 @@ class KonfluxImageBuilder:
         ec_pipeline_url='',
         release_pipeline='',
         released_pullspec='',
+        post_build_pipeline='',
     ) -> Optional[KonfluxBuildRecord]:
         logger = self._logger.getChild(f"[{metadata.distgit_key}]")
         if self._config.dry_run:
@@ -1336,6 +1406,7 @@ class KonfluxImageBuilder:
             'ec_pipeline_url': ec_pipeline_url,
             'release_pipeline': release_pipeline,
             'released_pullspec': released_pullspec,
+            'post_build_pipeline': post_build_pipeline,
         }
 
         # results:
@@ -1463,126 +1534,8 @@ class KonfluxImageBuilder:
             caller_cancelled = True
             raise
 
-    @staticmethod
-    def _insert_taskrun_rows(rows: List[Dict]) -> None:
-        taskrun_db_client = bigquery.BigQueryClient()
-        taskrun_db_client.bind(artlib_constants.TASKRUN_TABLE_ID)
-        taskrun_db_client.client.insert_rows_json(
-            taskrun_db_client.table_ref,
-            rows,
-            retry=DEFAULT_RETRY.with_timeout(TASKRUN_INSERT_TIMEOUT_SECONDS),
-            timeout=TASKRUN_INSERT_TIMEOUT_SECONDS,
-        )
-
-    @staticmethod
-    def build_taskrun_records(
-        pipelinerun_info: PipelineRunInfo, build_id: Optional[str] = None, record_id: Optional[str] = None
-    ) -> List[Dict]:
-        """
-        Build taskrun records from a PipelineRunInfo instance.
-
-        This extracts all relevant information about pods and their containers
-        to create records suitable for BigQuery or other analytics storage.
-
-        :param pipelinerun_info: The PipelineRunInfo containing pod information
-        :param build_id: Optional build ID to include in records
-        :param record_id: Optional record ID to include in records
-        :return: List of taskrun record dictionaries
-        """
-        rows = []
-        pods = pipelinerun_info.get_pods()
-
-        for pod_info in pods:
-            pod = pod_info.to_dict()
-            pod_metadata = pod.get('metadata', {})
-            max_finished_time = None
-            all_containers_finished = True
-            exit_code_sum = 0
-            creation_timestamp = pod_info.creation_timestamp
-            pod_name = pod_info.name
-            task_name = pod_metadata['labels']['tekton.dev/pipelineTask']  # e.g. "build-images"
-            task_run = pod_metadata['labels'][
-                'tekton.dev/taskRun'
-            ]  # e.g. "ose-4-19-pf-status-relay-operator-h5pj5-build-images-1"
-            task_run_uid = pod_metadata['labels'][
-                'tekton.dev/taskRunUID'
-            ]  # e.g. "58b6cdea-e72e-4c45-aac9-7010aa67fa28"
-            pipeline_run_name = pod_metadata['labels'][
-                'tekton.dev/pipelineRun'
-            ]  # e.g. "ose-4-19-pf-status-relay-operator-h5pj5"
-            pipeline_run_uid = pod_metadata['labels'][
-                'tekton.dev/pipelineRunUID'
-            ]  # e.g. "d288cbd8-de96-49d9-8294-b65246eff937"
-            pod_status = pod.get('status')
-
-            pod_start_time = pod_info.start_time
-
-            pod_scheduled_condition = pod_info.find_condition('PodScheduled')
-            pod_initialized_condition = pod_info.find_condition('Initialized')
-
-            containers_info = []
-
-            # Process all containers using ContainerInfo objects
-            for container in pod_info.get_all_containers():
-                state, state_reason = container.get_state()
-                exit_code = container.exit_code
-
-                # Update tracking variables
-                if container.is_terminated:
-                    if exit_code is not None:
-                        exit_code_sum += exit_code
-                    if container.finished_time:
-                        if max_finished_time is None or container.finished_time > max_finished_time:
-                            max_finished_time = container.finished_time
-                else:
-                    all_containers_finished = False
-
-                container_info = {
-                    'name': container.name,
-                    'is_init': container.is_init_container,
-                    'image': container.image,
-                    'started_time': container.started_time.isoformat() if container.started_time else None,
-                    'finished_time': container.finished_time.isoformat() if container.finished_time else None,
-                    'state': state,
-                    'exit_code': exit_code,
-                    'reason': state_reason,
-                    'log_output': container.get_log_content(),
-                }
-                containers_info.append(container_info)
-
-            taskrun_record = {
-                'creation_time': creation_timestamp.isoformat() if creation_timestamp else None,
-                'task': task_name,
-                'task_run': task_run,
-                'task_run_uid': task_run_uid,
-                'pipeline_run': pipeline_run_name,
-                'pod_phase': pod_status.get('phase', 'Unknown'),
-                'scheduled_time': pod_scheduled_condition.last_transition_time.isoformat()
-                if pod_scheduled_condition and pod_scheduled_condition.is_status_true()
-                else None,
-                'initialized_time': pod_initialized_condition.last_transition_time.isoformat()
-                if pod_initialized_condition and pod_initialized_condition.is_status_true()
-                else None,
-                'start_time': pod_start_time.isoformat() if pod_start_time else None,
-                'containers': containers_info,
-                'capture_time': datetime.now(tz=timezone.utc).isoformat(),
-                'max_finished_time': max_finished_time.isoformat()
-                if max_finished_time and all_containers_finished
-                else None,
-                'pod_name': pod_name,
-                'pipeline_run_uid': pipeline_run_uid,
-                'success': all_containers_finished and exit_code_sum == 0,
-            }
-
-            # Add optional fields
-            if build_id is not None:
-                taskrun_record['build_id'] = build_id
-            if record_id is not None:
-                taskrun_record['record_id'] = record_id
-
-            rows.append(taskrun_record)
-
-        return rows
+    _insert_taskrun_rows = staticmethod(insert_taskrun_rows)
+    build_taskrun_records = staticmethod(build_taskrun_records)
 
     @staticmethod
     async def extract_parent_image_nvrs(

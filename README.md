@@ -8,6 +8,7 @@ Collection of Release tools for managing OCP releases
 - [ocp-build-data-validator](./ocp-build-data-validator) - schema validator for [ocp-build-data](https://github.com/openshift/ocp-build-data)
 - [artcommon](./artcommon) - common package used by Doozer, Elliott, pyartcd
 - [Central image build priorities](./docs/build-priority.md) - optional incident priority policy
+- [OLM catalog and channel policies](./docs/olm-catalog-policies.md) - membership, defaults, upgrade graphs, and opt-in controls
 
 ## Setup
 

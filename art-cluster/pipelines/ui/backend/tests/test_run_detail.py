@@ -123,6 +123,29 @@ class RunDetailTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.json()['status'], 'Warning' if expected_warning else reason)
                     self.assertEqual(response.json()['message'], warning if expected_warning else '')
 
+    async def test_okd_warnings_in_live_and_archived_run_details(self):
+        warning = 'Rebase failures: cli\nBuild failures: installer\nConnectionError: unavailable'
+        self.run['metadata']['annotations']['art.openshift.io/okd-warning'] = warning
+        for pipeline in ('okd', 'okd-scan', 'build-layered-products', 'unrelated'):
+            self.run['spec']['pipelineRef']['name'] = pipeline
+            for native_status, reason in (
+                ('True', 'Succeeded'),
+                ('False', 'Failed'),
+                ('False', 'Cancelled'),
+                ('Unknown', 'Running'),
+            ):
+                self.run['status']['conditions'] = [{'type': 'Succeeded', 'status': native_status, 'reason': reason}]
+                for source in ('live', 'archive'):
+                    with (
+                        self.subTest(pipeline=pipeline, reason=reason, source=source),
+                        patch.object(api, 'find_run', new=AsyncMock(return_value=(self.run, source, None))),
+                    ):
+                        response = await self.client.get(f'/api/runs/{NAMESPACE}/rebuilt-run?uid=rebuilt-uid')
+                        self.assertEqual(response.status_code, 200)
+                        expected = pipeline in ('okd', 'okd-scan') and native_status == 'True'
+                        self.assertEqual(response.json()['status'], 'Warning' if expected else reason)
+                        self.assertEqual(response.json()['message'], warning if expected else '')
+
     async def test_success_without_valid_lp_warning_stays_successful(self):
         self.run['spec']['pipelineRef']['name'] = 'build-layered-products'
         self.run['status']['conditions'] = [{'type': 'Succeeded', 'status': 'True', 'reason': 'Succeeded'}]

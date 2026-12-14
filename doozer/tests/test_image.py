@@ -228,6 +228,17 @@ class TestImageMetadata(unittest.TestCase):
         with self.assertRaises(ValueError):
             metadata.get_payload_tag_info()
 
+    def test_okd_config_without_overrides_clears_repos_without_mutating_source(self):
+        metadata = self._create_image_metadata('openshift/test')
+        original = {'enabled_repos': ['rhel'], 'from': {'member': 'base'}}
+        metadata.config = Model(original)
+
+        config = metadata.get_okd_config()
+
+        self.assertEqual(config.enabled_repos, [])
+        self.assertEqual(config['from'].primitive(), {'member': 'base'})
+        self.assertEqual(metadata.config.primitive(), original)
+
     def test_cachi2_enabled_1(self):
         metadata = self._create_image_metadata('openshift/test_0')
         mock_config = MagicMock()

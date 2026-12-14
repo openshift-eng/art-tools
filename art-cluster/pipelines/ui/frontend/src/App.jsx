@@ -1,14 +1,27 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
+import { Button, Label, Spinner, Title } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
+import { RunListFreshness, useRunList } from './RunListCache';
+import { DocumentationText, PipelineDocumentation, BeforeStarting, AfterStarting, ParameterFields } from './PipelineDocumentation';
+import BuildHistory from './BuildHistory';
+import BuildHealthWorkspace from './BuildHealthWorkspace';
+import TimeDisplay, { useTimePreferences } from './TimeDisplay';
+import NavigationGroups from './NavDropdown';
+import { PreferencesDialog } from './UserPreferences';
+import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
 import Incidents from './Incidents';
 import IncidentBanner from './IncidentBanner';
+import TenantSelector from './TenantSelector';
+import UserMenu, { ImpersonationBanner } from './Impersonation.jsx';
+import { loadWorkspaceSession, watchImpersonation } from './impersonation';
 import { CronJobDetail, CronJobs } from './CronJobs';
-import { isPlainClick, navigateRow, hasReleaseStatus, openshiftResourceHref, parseHash, pipelineTabs, runTabs, viewHref } from './navigation';
+import { isPlainClick, navigateRow, hasReleaseStatus, openshiftResourceHref, parseHash, pipelineTabs, runTabs, viewHref, withTenantFilter } from './navigation';
 
+const CLUSTER_NAME = 'artc2023';
 const api = createApi();
 const { request } = api;
 
@@ -28,7 +41,7 @@ function DetailTabs({ view, tabs, labels, activeTab, onSelect, ariaLabel }) {
 }
 
 function formatDate(value) {
-  return value ? new Date(value).toLocaleString() : '—';
+  return <TimeDisplay value={value} />;
 }
 
 function formatDuration(started, completed, now) {
@@ -58,12 +71,12 @@ function RunDetailField({ label, children }) {
   return <div className="run-detail-field"><strong>{label}</strong><div>{children ?? '—'}</div></div>;
 }
 
-function MetadataValues({ values, chips = false }) {
-  const entries = Object.entries(values || {}).sort(([left], [right]) => left.localeCompare(right));
+function RunLabels({ labels }) {
+  const entries = Object.entries(labels || {}).sort(([left], [right]) => left.localeCompare(right));
   if (!entries.length) return <span className="muted">None</span>;
-  return <div className={chips ? 'metadata-chips' : 'metadata-rows'}>{entries.map(([key, value]) => chips
-    ? <span className="metadata-chip" key={key}><code>{key}</code><span>=</span><code>{String(value)}</code></span>
-    : <div className="metadata-row" key={key}><code>{key}</code><span>{String(value)}</span></div>)}</div>;
+  return <div className="metadata-chips">{entries.map(([key, value]) =>
+    <span className="metadata-chip" key={key}><code>{key}</code><span>=</span><code>{String(value)}</code></span>
+  )}</div>;
 }
 
 function RunDetails({ run, filterNamespace }) {
@@ -80,8 +93,7 @@ function RunDetails({ run, filterNamespace }) {
       <div className="run-detail-column">
         <RunDetailField label="Name">{run.name}</RunDetailField>
         <RunDetailField label="Namespace">{run.namespace}</RunDetailField>
-        <RunDetailField label="Labels"><MetadataValues values={run.labels} chips /></RunDetailField>
-        <RunDetailField label="Annotations"><MetadataValues values={run.annotations} /></RunDetailField>
+        <RunDetailField label="Labels"><RunLabels labels={run.labels} /></RunDetailField>
         <RunDetailField label="Parent PipelineRun">{parentHref ? <a href={parentHref}>{run.parentPipelineRun}</a> : null}</RunDetailField>
         <RunDetailField label="OpenShift Console"><a href={consoleHref} target="_blank" rel="noopener noreferrer">View in OpenShift Console</a></RunDetailField>
       </div>
@@ -136,8 +148,14 @@ function ThemeIcon({ theme }) {
 }
 
 function App() {
-  const [view, setView] = useState(parseHash);
-  const [namespaces, setNamespaces] = useState([]);
+  const [requestedView, setView] = useState(parseHash);
+  const [namespaces, setNamespaces] = useState(null);
+  const view = withTenantFilter(requestedView, namespaces);
+  const [initialized, setInitialized] = useState(() => !isDefaultLanding(window.location.hash));
+  const [startupAttempt, setStartupAttempt] = useState(0);
+  const [preferencesOpen, setPreferencesOpen] = useState(false);
+  const [defaultTenant, setDefaultTenant] = useState('');
+  const [preferenceNotice, setPreferenceNotice] = useState(null);
   const [releaseCapability, setReleaseCapability] = useState(null);
   const namespace = view.filterNamespace;
   const [session, setSession] = useState(null);
@@ -148,7 +166,21 @@ function App() {
   const activeIncidents = incidentFeed.incidents.filter((incident) => !['resolved', 'deleted'].includes(incident.status));
   const showReleaseStatus = releaseCapability?.namespace === namespace && releaseCapability.enabled;
   useEffect(() => {
+    if (!preferenceNotice?.autoDismiss) return undefined;
+    const timer = window.setTimeout(() => setPreferenceNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [preferenceNotice]);
+
+  useEffect(() => {
+    if (!initialized || view === requestedView) return;
+    window.history.replaceState(null, '', viewHref(view));
+    setView(view);
+  }, [view, requestedView, initialized]);
+
+  useEffect(() => {
+    if (!namespaces?.length) return;
     let active = true;
+    if (!initialized) return undefined;
     const controller = new AbortController();
     const check = async () => {
       if (document.hidden) return;
@@ -162,7 +194,7 @@ function App() {
     check();
     const timer = window.setInterval(check, 60000);
     return () => { active = false; controller.abort(); window.clearInterval(timer); };
-  }, [namespace]);
+  }, [namespace, namespaces, initialized]);
 
 
   useEffect(() => {
@@ -182,14 +214,41 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
+    let active = true;
+    let identity = null;
+    const stopWatching = watchImpersonation(request, () => identity);
+    setError('');
     const unsubscribe = api.subscribeAuthentication(setAuthenticationError);
-    const onHashChange = () => setView(parseHash());
+    const onHashChange = () => {
+      setView(parseHash());
+      if (!isDefaultLanding(window.location.hash)) setInitialized(true);
+    };
     window.addEventListener('hashchange', onHashChange);
-    Promise.all([request('/api/session'), request('/api/namespaces')])
-      .then(([identity, result]) => { setSession(identity); setNamespaces(result.namespaces); })
-      .catch((cause) => setError(cause.message));
-    return () => { unsubscribe(); window.removeEventListener('hashchange', onHashChange); };
-  }, []);
+    let availableNamespaces = null;
+    const initialize = () => {
+      if (!active || !identity || !availableNamespaces) return;
+      let preferred = '';
+      try { preferred = readDefaultTenant(window.localStorage, identity.user, CLUSTER_NAME); } catch { /* Storage may be unavailable. */ }
+      const resolved = initialTenantView(window.location.hash, preferred, availableNamespaces);
+      setDefaultTenant(availableNamespaces.includes(preferred) ? preferred : '');
+      if (resolved.unavailable) setPreferenceNotice({ message: 'Your saved default tenant is no longer accessible. Choose another in Preferences.' });
+      setView(resolved.view);
+      setInitialized(true);
+    };
+    loadWorkspaceSession(request, {
+      onSession: (next) => { if (active) { identity = next; setSession(next); initialize(); } },
+      onNamespaces: (next) => { if (active) { availableNamespaces = next; setNamespaces(next); initialize(); } },
+      onError: (cause) => { if (active) setError(cause.message); },
+    });
+    return () => { active = false; unsubscribe(); stopWatching(); window.removeEventListener('hashchange', onHashChange); };
+  }, [startupAttempt]);
+
+  const selectTenant = (tenant) => {
+    const current = parseHash();
+    const next = { ...(['build-history', 'build-health'].includes(current.kind) && namespace !== tenant ? { kind: current.kind, ...(current.kind === 'build-health' ? { healthView: current.healthView } : {}) } : current), filterNamespace: tenant };
+    window.history.replaceState(null, '', viewHref(next));
+    setView(next);
+  };
 
   return <div className="app-shell">
     <IncidentBanner incidents={incidentFeed.incidents} error={incidentFeed.error} />
@@ -198,36 +257,40 @@ function App() {
         <span className="brand-mark">ART</span><span>Pipelines</span><span className="beta-badge">Beta</span>
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
-        <a className={view.kind === 'pipelines' || view.kind === 'pipeline' ? 'nav active' : 'nav'} href={viewHref({ kind: 'pipelines', filterNamespace: namespace })}>Pipelines</a>
-        <a className={view.kind === 'runs' || view.kind === 'run' ? 'nav active' : 'nav'} href={viewHref({ kind: 'runs', filterNamespace: namespace })}>PipelineRuns</a>
-        <a className={view.kind === 'cronjobs' || view.kind === 'cronjob' ? 'nav active' : 'nav'} href={viewHref({ kind: 'cronjobs', filterNamespace: namespace })}>CronJobs</a>
-        <a className={view.kind === 'health' ? 'nav active' : 'nav'} href={viewHref({ kind: 'health', filterNamespace: namespace })}>PipelineHealth</a>
+        <NavigationGroups kind={view.kind === 'konflux-activity' ? 'build-health' : view.kind} namespace={namespace} />
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
-        <select className="namespace-select" value={namespace} onChange={(event) => {
-          const next = { ...parseHash(), filterNamespace: event.target.value };
-          window.history.replaceState(null, '', viewHref(next));
-          setView(next);
-        }} aria-label="Namespace">
-          <option value="">All accessible tenants</option>
-          {namespaces.map((item) => <option key={item} value={item}>{item}</option>)}
-        </select>
-        <span className="cluster-name">artc2023</span>
+        <TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} />
+        <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
-        <span className="user-name">{session?.user || 'OpenShift user'}</span>
+        {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
+        <UserMenu session={session} request={request} disabled={!session} onPreferences={() => setPreferencesOpen(true)} />
       </div>
     </header>
+    <ImpersonationBanner session={session} request={request} />
+    {preferencesOpen && <PreferencesDialog user={session.user} cluster={CLUSTER_NAME} namespaces={namespaces || []} loading={namespaces === null} defaultTenant={defaultTenant} onClose={() => setPreferencesOpen(false)} onSave={(tenant, { tenantChanged, partial = false }) => {
+      setDefaultTenant(tenant);
+      if (partial) return;
+      if (tenantChanged) selectTenant(tenant);
+      setPreferencesOpen(false);
+      setPreferenceNotice({ message: 'Preferences saved.', autoDismiss: true });
+    }} />}
     <main className="content">
       {authenticationError ? (
         <Alert variant="danger" title={authenticationError.message} className="notice" actionLinks={<Button variant="link" onClick={api.signIn}>Sign in again</Button>} />
       ) : <>
-        {error && <Alert variant="danger" title={error} className="notice" />}
+        {error && <Alert variant="danger" title={error} className="notice" actionLinks={!initialized || namespaces === null ? <Button variant="link" onClick={() => setStartupAttempt((attempt) => attempt + 1)}>Retry</Button> : undefined} />}
+        {preferenceNotice && <Alert variant="info" title={preferenceNotice.message} className="notice" /> }
+        {!initialized || (view.kind !== 'incidents' && namespaces === null) ? (!error && <div className="loading"><Spinner size="lg" /></div>)
+          : view.kind !== 'incidents' && namespaces.length === 0 ? <div className="empty">No accessible tenants.</div> : <>
         {view.kind === 'pipelines' && <Pipelines namespace={namespace} />}
         {view.kind === 'runs' && <Runs namespace={namespace} />}
         {view.kind === 'cronjobs' && <CronJobs namespace={namespace} request={request} formatDate={formatDate} />}
         {view.kind === 'cronjob' && <CronJobDetail view={view} request={request} formatDate={formatDate} Status={Status} />}
+        {['build-health', 'konflux-activity'].includes(view.kind) && <BuildHealthWorkspace namespace={namespace} namespaces={namespaces} request={request} view={view} onSelectTenant={selectTenant} isArtMember={session?.isArtMember === true && !session?.impersonatingGroup} />}
+        {view.kind === 'build-history' && <BuildHistory key={`${namespace}:${session?.isArtMember === true}`} namespace={namespace} view={view} request={request} isArtMember={session?.isArtMember === true} />}
         {view.kind === 'health' && <PipelineHealth namespace={namespace} request={request} />}
         {view.kind === 'release-status' && (showReleaseStatus ? <ReleaseStatus namespace={namespace} request={request} /> : <div className="empty">{releaseCapability?.namespace !== namespace ? 'Checking release pipeline availability…' : releaseCapability.error || 'ReleaseStatus is available for tenants with a release-from-fbc pipeline.'}</div>)}
         {view.kind === 'incidents' && <Incidents
@@ -240,6 +303,7 @@ function App() {
         />}
         {view.kind === 'pipeline' && <PipelineDetail view={view} csrfToken={session?.csrfToken} />}
         {view.kind === 'run' && <RunDetail view={view} csrfToken={session?.csrfToken} />}
+        </>}
       </>}
     </main>
   </div>;
@@ -247,13 +311,14 @@ function App() {
 
 function Pipelines({ namespace }) {
   const [items, setItems] = useState([]);
-  const [latestRuns, setLatestRuns] = useState({});
-  const [latestLoading, setLatestLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [latestError, setLatestError] = useState('');
+  const latestUrl = `/api/pipelines/latest-runs${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`;
+  const { data: latestData, loading: latestLoading, error: latestFailure } = useRunList(latestUrl, request, refreshKey);
+  const latestRuns = Object.fromEntries((latestData?.items || []).map((item) => [`${item.namespace}/${item.pipeline}`, item]));
+  const latestError = latestFailure || (latestData?.errors?.length ? `Some latest runs could not be loaded (${[...new Set(latestData.errors.map((item) => item.namespace))].join(', ')})` : '');
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -264,25 +329,11 @@ function Pipelines({ namespace }) {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [namespace, refreshKey]);
-  useEffect(() => {
-    let active = true;
-    setLatestRuns({});
-    setLatestLoading(true);
-    setLatestError('');
-    request(`/api/pipelines/latest-runs${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`)
-      .then((data) => {
-        if (!active) return;
-        setLatestRuns(Object.fromEntries(data.items.map((item) => [`${item.namespace}/${item.pipeline}`, item])));
-        if (data.errors?.length) setLatestError(`Some latest runs could not be loaded (${data.errors.map((item) => item.namespace).join(', ')})`);
-      })
-      .catch((cause) => { if (active) setLatestError(cause.message); })
-      .finally(() => { if (active) setLatestLoading(false); });
-    return () => { active = false; };
-  }, [namespace, refreshKey]);
   const filtered = items.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()));
   return <>
     <div className="page-heading"><div><div className="eyebrow">PIPELINE CATALOG</div><Title headingLevel="h1" size="2xl">Pipelines</Title><p>Start a pipeline with its current parameters.</p></div><span className="count">{filtered.length} pipelines</span></div>
-    <div className="toolbar"><input className="search-input" placeholder="Search pipeline names" value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search pipelines" /><Button variant="secondary" onClick={() => setRefreshKey((value) => value + 1)}>Refresh</Button></div>
+    <div className="toolbar"><input className="search-input" placeholder="Search pipeline names" value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search pipelines" />{!latestData?.cache && <Button variant="secondary" onClick={() => setRefreshKey((value) => value + 1)}>Refresh</Button>}</div>
+    {latestData?.cache && <RunListFreshness cache={latestData.cache} loading={latestLoading} onRefresh={() => setRefreshKey((value) => value + 1)} />}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {latestError && <Alert variant="warning" title={latestError} className="notice" />}
     {loading ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No pipelines match this search.</div> :
@@ -302,50 +353,47 @@ function Pipelines({ namespace }) {
 }
 
 function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = namespace }) {
-  const [items, setItems] = useState([]);
-  const [total, setTotal] = useState(0);
+  const { displayTimezone } = useTimePreferences();
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [since, setSince] = useState('');
   const [until, setUntil] = useState('');
   const [submitted, setSubmitted] = useState({ search: '', status: '', since: '', until: '' });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [warnings, setWarnings] = useState([]);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 30000);
     return () => window.clearInterval(interval);
   }, []);
-  useEffect(() => {
-    const params = new URLSearchParams({ page: String(page), page_size: '50' });
-    if (namespace) params.set('namespace', namespace);
-    if (pipeline) params.set('pipeline', pipeline);
-    if (submitted.search) params.set('q', submitted.search);
-    if (submitted.status) params.set('status', submitted.status);
-    if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00`).toISOString());
-    if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59`).toISOString());
-    setLoading(true);
-    request(`/api/runs?${params}`)
-      .then((data) => { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); })
-      .catch((cause) => setError(cause.message)).finally(() => setLoading(false));
-  }, [namespace, pipeline, page, submitted]);
+  const params = new URLSearchParams({ page: String(page), page_size: '50' });
+  if (namespace) params.set('namespace', namespace);
+  if (pipeline) params.set('pipeline', pipeline);
+  if (submitted.search) params.set('q', submitted.search);
+  if (submitted.status) params.set('status', submitted.status);
+  if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+  if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+  const { data, loading, error } = useRunList(`/api/runs?${params}`, request, refreshKey);
+  const items = data?.items || [];
+  const total = data?.total || 0;
+  const warnings = data?.errors || [];
   const searchRuns = (event) => {
-    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until });
+    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until, timezone: displayTimezone }); setRefreshKey((value) => value + 1);
   };
   return <>
     {embedded ? <div className="embedded-runs-heading"><h2>PipelineRuns</h2><span className="count">{total} runs</span></div> : <div className="page-heading"><div><div className="eyebrow">EXECUTION HISTORY</div><Title headingLevel="h1" size="2xl">PipelineRuns</Title><p>Find runs, inspect logs, or rebuild with new values.</p></div><span className="count">{total} runs</span></div>}
+    <RunListFreshness cache={data?.cache} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} />
     <form className="toolbar run-filters" onSubmit={searchRuns}>
       <input className="search-input" placeholder={pipeline ? 'Search run names' : 'Pipeline or run name'} value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search runs" />
       <select value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Status"><option value="">All statuses</option>{['Succeeded', 'Warning', 'Failed', 'Running', 'Cancelled', 'PipelineRunTimeout'].map((item) => <option key={item}>{item}</option>)}</select>
-      <input type="date" value={since} onChange={(event) => setSince(event.target.value)} aria-label="From date" />
-      <input type="date" value={until} onChange={(event) => setUntil(event.target.value)} aria-label="To date" />
+      <input type="date" value={since} onChange={(event) => setSince(event.target.value)} aria-label={`From date (${displayTimezone === 'UTC' ? 'UTC' : 'Local'})`} />
+      <input type="date" value={until} onChange={(event) => setUntil(event.target.value)} aria-label={`To date (${displayTimezone === 'UTC' ? 'UTC' : 'Local'})`} />
       <Button type="submit" variant="primary">Search</Button>
     </form>
+    {(submitted.since || submitted.until) && <p className="field-hint">Applied date filter: {submitted.timezone === 'UTC' ? 'UTC' : 'Local'}{submitted.timezone !== displayTimezone ? ' · Search again to apply the current time preference.' : ''}</p>}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${warnings.map((item) => item.namespace).join(', ')})`} className="notice" />}
-    {loading ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>
+    {!items.length && (loading || data?.cache?.warming) ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>
       {items.map((item) => {
         const href = viewHref({ kind: 'run', ...item, filterNamespace });
         const onNavigate = (event) => navigateRow(event, href);
@@ -355,6 +403,10 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
       })}</tbody></table></div>}
     <div className="pagination"><span>{total === 0 ? '0' : (page - 1) * 50 + 1}–{Math.min(page * 50, total)} of {total}</span><Button variant="secondary" isDisabled={page <= 1 || loading} onClick={() => setPage(page - 1)}>Previous</Button><Button variant="secondary" isDisabled={page * 50 >= total || loading} onClick={() => setPage(page + 1)}>Next</Button></div>
   </>;
+}
+
+function PipelineParameters({ parameters }) {
+  return <div className="definition-list">{parameters.map((param) => <div key={param.name}><strong>{param.name}</strong><span><DocumentationText text={param.description || 'No description'} /></span><small>{param.type || 'string'} · {Object.hasOwn(param, 'default') ? 'Has default' : 'Required'}</small></div>)}</div>;
 }
 
 function PipelineDetail({ view, csrfToken }) {
@@ -370,9 +422,9 @@ function PipelineDetail({ view, csrfToken }) {
     <Button component="a" variant="link" className="back" href={viewHref({ kind: 'pipelines', filterNamespace: view.filterNamespace })}>← Pipelines</Button>
     {error && <Alert variant="danger" title={error} className="notice" />}
     {!pipeline ? <div className="loading"><Spinner size="lg" /></div> : <>
-      <div className="page-heading detail-heading"><div><div className="eyebrow">{pipeline.namespace}</div><Title headingLevel="h1" size="2xl">{pipeline.name}</Title><p>{pipeline.description || 'Tekton Pipeline'}</p></div><Button variant="primary" onClick={() => setForm(true)}>Start pipeline</Button></div>
+      <div className="page-heading detail-heading"><div><div className="eyebrow">{pipeline.namespace}</div><Title headingLevel="h1" size="2xl">{pipeline.name}</Title><p className="pipeline-summary"><DocumentationText text={pipeline.documentation?.summary || pipeline.description || 'Tekton Pipeline'} /></p></div><Button variant="primary" onClick={() => setForm(true)}>Start pipeline</Button></div>
       <DetailTabs view={view} tabs={pipelineTabs} labels={{ details: 'Details', runs: 'PipelineRuns' }} activeTab={activeTab} onSelect={setActiveTab} ariaLabel="Pipeline views" />
-      {activeTab === 'details' ? <section className="panel"><h2>Parameters <span className="muted">{pipeline.parameters.length}</span></h2><div className="definition-list">{pipeline.parameters.map((param) => <div key={param.name}><strong>{param.name}</strong><span>{param.description || 'No description'}</span><small>{param.type || 'string'} · {Object.hasOwn(param, 'default') ? 'Has default' : 'Required'}</small></div>)}</div></section> : <Runs namespace={view.namespace} pipeline={view.name} filterNamespace={view.filterNamespace} embedded />}
+      {activeTab === 'details' ? <section className="panel"><PipelineDocumentation documentation={pipeline.documentation} />{pipeline.documentation ? <details className="pipeline-parameter-group"><summary>Parameters · {pipeline.parameters.length}</summary><PipelineParameters parameters={pipeline.parameters} /></details> : <><h2>Parameters <span className="muted">{pipeline.parameters.length}</span></h2><PipelineParameters parameters={pipeline.parameters} /></>}</section> : <Runs namespace={view.namespace} pipeline={view.name} filterNamespace={view.filterNamespace} embedded />}
       {form && <RunForm namespace={view.namespace} pipeline={view.name} csrfToken={csrfToken} onClose={() => setForm(false)} />}
     </>}
   </>;
@@ -559,7 +611,7 @@ function RunDetail({ view, csrfToken }) {
       {activeTab === 'events' && <section className="panel events-panel" role="tabpanel"><div className="section-heading"><h2>Events</h2></div><p className="muted">Updates every 10 seconds while the run is active.</p>{eventsError && <Alert variant="danger" title={eventsError} className="notice" />}{!events && !eventsError ? <div className="loading"><Spinner size="lg" /></div> : events?.items.length ? <div className="table-wrap"><table className="data-table events-table"><thead><tr><th>Last seen</th><th>Type</th><th>Resource</th><th>Reason</th><th>Message</th><th>Count</th></tr></thead><tbody>{events.items.map((event) => <tr key={event.uid}><td>{formatDate(event.lastSeen)}</td><td><Label color={event.type === 'Warning' ? 'red' : 'grey'}>{event.type}</Label></td><td><strong>{event.kind}</strong><small>{event.object}</small></td><td>{event.reason || '—'}</td><td className="event-message">{event.message || '—'}</td><td>{event.count}</td></tr>)}</tbody></table></div> : !eventsError && <p className="muted">No events are available for this run.</p>}</section>}
       {activeTab === 'components' && <Components run={run} Status={Status} />}
       {activeTab === 'parameters' && <section className="panel" role="tabpanel"><h2>Parameters <span className="muted">{run.parameters.length}</span></h2>{run.parameters.length ? <div className="value-list">{run.parameters.map((param) => <div key={param.name}><span>{param.name}</span><code>{typeof param.value === 'string' ? param.value : JSON.stringify(param.value)}</code></div>)}</div> : <p className="muted">This run did not specify parameters.</p>}</section>}
-      {activeTab === 'tasks' && <section className="panel" role="tabpanel">{run.message && <div className="run-message">{run.message}</div>}<h2>Task runs</h2>{run.tasks.length ? <div className="task-list">{run.tasks.map((task) => <div key={task.name}><strong>{task.pipelineTaskName || task.name}</strong><small>{task.name}</small></div>)}</div> : <p className="muted">No task runs recorded.</p>}</section>}
+      {activeTab === 'tasks' && <section className="panel" role="tabpanel">{run.message && <Alert variant="warning" className="run-message" title={run.message} />}<h2>Task runs</h2>{run.tasks.length ? <div className="task-list">{run.tasks.map((task) => <div key={task.name}><strong>{task.pipelineTaskName || task.name}</strong><small>{task.name}</small></div>)}</div> : <p className="muted">No task runs recorded.</p>}</section>}
       {form && <RunForm namespace={run.namespace} pipeline={run.pipeline} sourceRun={{ name: run.name, uid: run.uid }} csrfToken={csrfToken} onClose={() => setForm(false)} />}
     </>}
   </>;
@@ -604,10 +656,12 @@ function RunForm({ namespace, pipeline, sourceRun, csrfToken, onClose }) {
     {!form ? <div className="loading"><Spinner size="lg" /></div> : <form onSubmit={submit}>
       <div className="modal-body">
         {form.removedParameters.length > 0 && <Alert variant="warning" title={`These old parameters are no longer in the pipeline and will be omitted: ${form.removedParameters.join(', ')}`} className="notice" />}
-        {form.parameters.map((item) => <Field key={item.name} label={<>{item.name} <span className="origin">{item.source === 'run' ? 'Previous run' : item.source === 'default' ? 'Pipeline default' : 'Required'}</span></>} hint={item.description || (item.type !== 'string' ? `Enter a JSON ${item.type}` : '')}>
+        <BeforeStarting documentation={form.documentation} />
+        <ParameterFields parameters={form.parameters} documentation={form.documentation} showAll={Boolean(error)} renderField={(item) => <Field key={item.name} label={<>{item.name} <span className="origin">{item.source === 'run' ? 'Previous run' : item.source === 'default' ? 'Pipeline default' : 'Required'}</span></>} hint={<DocumentationText text={item.description || (item.type !== 'string' ? `Enter a JSON ${item.type}` : '')} />}>
           {item.enum?.length ? <select value={values[item.name] ?? ''} onChange={(event) => setValues({ ...values, [item.name]: event.target.value })} required={!item.enum.includes('')}>{!item.enum.includes('') && <option value="" disabled>Select a value</option>}{item.enum.map((option) => <option key={option} value={option}>{option}</option>)}</select> :
             <textarea rows={item.type === 'string' ? 2 : 5} value={values[item.name] ?? ''} onChange={(event) => setValues({ ...values, [item.name]: event.target.value })} required={item.source === 'required'} />}
-        </Field>)}
+        </Field>} />
+        <AfterStarting documentation={form.documentation} />
         {form.workspaceDefinitions.length > 0 && <Field label="Workspace bindings" hint="JSON array of Tekton workspace bindings; required workspace names must be present."><textarea rows={7} value={workspaces} onChange={(event) => setWorkspaces(event.target.value)} /></Field>}
         {error && <Alert variant="danger" title={error} className="notice" />}
       </div>

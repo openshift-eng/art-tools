@@ -24,7 +24,14 @@ class TestAssemblyInspector(IsolatedAsyncioTestCase):
         public_url = "https://example.com/public/component"
         pinned_commit = "a" * 40
         runtime = MagicMock(
-            releases_config=Model({"releases": {"custom": {"assembly": {"type": "custom", "visibility": "private"}}}}),
+            releases_config=Model(
+                {
+                    "releases": {
+                        "custom": {"assembly": {"type": "custom", "visibility": "private"}},
+                        "5.0.4": {"assembly": {"type": "standard"}},
+                    }
+                }
+            ),
             group_config=Model({"public_upstreams": [{"private": private_url, "public": public_url}]}),
         )
         image = MagicMock(distgit_key="component")
@@ -44,7 +51,13 @@ class TestAssemblyInspector(IsolatedAsyncioTestCase):
             ("custom", KonfluxBuildRecordInspector, public_url, pinned_commit, None),
             ("custom", KonfluxBuildRecordInspector, f"{private_url}-other", pinned_commit, "git source"),
             ("custom", KonfluxBuildRecordInspector, private_url, "b" * 40, "git commit"),
-            ("stream", KonfluxBuildRecordInspector, private_url, pinned_commit, "git source"),
+            ("stream", KonfluxBuildRecordInspector, private_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, private_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, "git@example.com:private/component.git", pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, public_url, pinned_commit, None),
+            ("5.0.4", KonfluxBuildRecordInspector, f"{private_url}-other", pinned_commit, "git source"),
+            ("5.0.4", KonfluxBuildRecordInspector, private_url, "b" * 40, "git commit"),
+            ("5.0.4", BrewBuildRecordInspector, private_url, pinned_commit, "git source"),
             ("custom", BrewBuildRecordInspector, private_url, pinned_commit, "git source"),
         ]
         for assembly, inspector_type, source_url, commit, expected_issue in cases:
@@ -701,3 +714,59 @@ class TestRepoAwareImageConsistency(IsolatedAsyncioTestCase):
         record.installed_rpms = ["malformed"]
         with self.assertRaises(ValueError):
             await self.inspector.check_group_image_consistency(build, finder)
+
+    def test_does_permit_all(self):
+        """does_permit_all matches only wildcard-component permits and never IMPERMISSIBLE."""
+        self.inspector._permits = Model(
+            {
+                "permits": [
+                    {"code": "OUTDATED_RPMS_IN_STREAM_BUILD", "component": "*"},
+                    {"code": "CONFLICTING_GROUP_RPM_INSTALLED", "component": "foo"},
+                ]
+            }
+        ).permits
+        self.assertTrue(self.inspector.does_permit_all(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD))
+        self.assertFalse(self.inspector.does_permit_all(AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED))
+        self.assertFalse(self.inspector.does_permit_all(AssemblyIssueCode.MISMATCHED_SIBLINGS))
+        self.assertFalse(self.inspector.does_permit_all(AssemblyIssueCode.IMPERMISSIBLE))
+
+        self.inspector._permits = Model({"permits": [{"code": "*", "component": "*"}]}).permits
+        self.assertTrue(self.inspector.does_permit_all(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD))
+        self.assertTrue(self.inspector.does_permit_all(AssemblyIssueCode.MISMATCHED_SIBLINGS))
+        self.assertFalse(self.inspector.does_permit_all(AssemblyIssueCode.IMPERMISSIBLE))
+
+        self.inspector._permits = Model({"permits": []}).permits
+        self.assertFalse(self.inspector.does_permit_all(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD))
+
+    async def test_check_rhcos_issues_skips_non_latest_rpms_when_wildcard_permitted(self):
+        """RHCOS skips find_non_latest_rpms when OUTDATED_RPMS_IN_STREAM_BUILD is permitted for '*'."""
+        self.runtime.group_config = Model({"vars": {"MAJOR": 5, "MINOR": 1, "RHCOS_EL_MAJOR": 9}})
+        self.runtime.get_group_config.return_value = Model({"dependencies": []})
+        self.runtime.assembly_type = AssemblyTypes.STREAM
+        self.inspector.assembly_rhcos_config = Model({})
+        self.inspector.get_group_rpm_build_dicts.return_value = {}
+
+        rhcos = MagicMock()
+        rhcos.build_id = "51.98.20261210-0"
+        rhcos.brew_arch = "x86_64"
+        rhcos.get_rhel_base_version.return_value = 9
+        rhcos.get_package_build_objects.return_value = {}
+        rhcos.find_non_latest_rpms = AsyncMock(
+            return_value=[("foo-0:1.0-1.el9.x86_64", "foo-0:1.1-1.el9.x86_64", "rhel-9-baseos")]
+        )
+
+        # Wildcard permit skips find_non_latest_rpms completely
+        self.inspector._permits = Model(
+            {"permits": [{"code": "OUTDATED_RPMS_IN_STREAM_BUILD", "component": "*"}]}
+        ).permits
+        issues = await self.inspector.check_rhcos_issues(rhcos)
+        self.assertEqual(issues, [])
+        rhcos.find_non_latest_rpms.assert_not_awaited()
+
+        # Without a wildcard permit (e.g. only component-specific or no permit), the check still runs
+        self.inspector._permits = Model(
+            {"permits": [{"code": "OUTDATED_RPMS_IN_STREAM_BUILD", "component": "other-component"}]}
+        ).permits
+        issues = await self.inspector.check_rhcos_issues(rhcos)
+        rhcos.find_non_latest_rpms.assert_awaited_once()
+        self.assertEqual([issue.code for issue in issues], [AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD])

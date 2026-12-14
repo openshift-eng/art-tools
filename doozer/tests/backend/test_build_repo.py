@@ -1,7 +1,10 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
+from artcommonlib import git_helper
 from doozerlib.backend.build_repo import BuildRepo
 
 
@@ -13,6 +16,26 @@ class TestBuildRepo(IsolatedAsyncioTestCase):
             local_dir="/path/to/repo",
             logger=None,
         )
+
+    @pytest.mark.subprocess_calls_legit(
+        reason="Exercise Git's effective fetch and multiple push URLs without a network"
+    )
+    async def test_private_checkout_rejects_wrong_fetch_or_push_remote(self):
+        with TemporaryDirectory() as directory:
+            private = "https://git.example.com/private.git"
+            public = "https://git.example.com/public.git"
+            repo = BuildRepo(private, None, directory, verify_remote=True)
+            await repo.init()
+            await repo.set_remote_url(public)
+            with self.assertRaisesRegex(ValueError, "Unexpected Git origin"):
+                await repo.ensure_source()
+
+            await repo.set_remote_url(private)
+            await repo.ensure_source()
+            await git_helper.run_git_async(["-C", directory, "remote", "set-url", "--push", "origin", private])
+            await git_helper.run_git_async(["-C", directory, "remote", "set-url", "--add", "--push", "origin", public])
+            with self.assertRaisesRegex(ValueError, "Unexpected Git origin"):
+                await repo.push()
 
     @patch("pathlib.Path.exists", return_value=False)
     async def test_exists(self, _):
@@ -137,9 +160,25 @@ class TestBuildRepo(IsolatedAsyncioTestCase):
     @patch("artcommonlib.git_helper.run_git_async", return_value=0)
     async def test_delete_all_files(self, run_git: AsyncMock):
         await self.repo.delete_all_files()
-        run_git.assert_awaited_once_with(
+        run_git.assert_any_await(
             ["-C", "/path/to/repo", "rm", "-rf", "--ignore-unmatch", "."], github_url=self.repo.url
         )
+        run_git.assert_any_await(["-C", "/path/to/repo", "clean", "-fdx"], github_url=self.repo.url)
+
+    @pytest.mark.subprocess_calls_legit(reason="Exercise generated checkout cleanup with Git in a test-owned directory")
+    async def test_cleanup_removes_manifests_left_by_bundle_reuse(self):
+        with TemporaryDirectory() as directory:
+            repo = BuildRepo("https://git.example.com/repo.git", None, directory)
+            await repo.init()
+            old = Path(directory, "old.yaml")
+            old.write_text("original\n")
+            await git_helper.run_git_async(["-C", directory, "add", "."], github_url=repo.url)
+            await repo.delete_all_files()
+            old.write_text("generated but reused\n")
+            Path(directory, ".ignored").write_text("also generated\n")
+            await repo.delete_all_files()
+            self.assertFalse(old.exists())
+            self.assertFalse(Path(directory, ".ignored").exists())
 
     @patch("doozerlib.backend.build_repo.BuildRepo._get_commit_hash")
     @patch("artcommonlib.git_helper.run_git_async", return_value=0)

@@ -3,7 +3,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
-from artcommonlib.build_priority import BUILD_PRIORITY_POLICY_URL, BuildPriorityPolicy, load_build_priority_policy
+from artcommonlib.build_priority import (
+    BUILD_PRIORITY_POLICY_URL,
+    BuildPriorityPolicy,
+    load_build_priority_policy,
+    resolve_image_build_priority,
+)
 from pydantic import ValidationError
 
 
@@ -121,3 +126,16 @@ class TestLoadBuildPriorityPolicy(IsolatedAsyncioTestCase):
         self.response.text.return_value = 'enabled: "false"'
         with pytest.raises(ValidationError):
             await load_build_priority_policy()
+
+
+@pytest.mark.parametrize(
+    'priority,expected', [(1, '3'), (2, '3'), (3, '3'), (4, '4'), (5, '5'), (6, '6'), (7, '6'), (10, '6')]
+)
+def test_normal_image_priorities_stay_between_release_and_background(priority, expected):
+    assert resolve_image_build_priority(priority) == expected
+    assert resolve_image_build_priority(str(priority)) == expected
+
+
+@pytest.mark.parametrize('priority,expected', [(1, '1'), (2, '3'), (6, '6'), (10, '6')])
+def test_only_explicit_emergency_override_can_use_priority_one(priority, expected):
+    assert resolve_image_build_priority(priority, emergency_override=True) == expected

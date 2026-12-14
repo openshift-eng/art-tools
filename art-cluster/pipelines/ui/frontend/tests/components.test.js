@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkColumns, componentCounts, filterComponents } from '../src/componentResults.js';
+import {
+  buildAttempts, checkColumns, componentCounts, componentOutcome, currentBuild,
+  filterComponents, orderComponents, stageResult,
+} from '../src/componentResults.js';
 import { parseHash, viewHref } from '../src/navigation.js';
 
 const components = [
@@ -66,8 +69,99 @@ test('check columns require at least one enabled check in the full component lis
   const items = [{ name: 'unchecked', checks: [] }, { name: 'checked', checks: [
     { kind: 'custom', status: 'Pending' }, { kind: 'conforma', status: 'Skipped' },
   ] }];
-  assert.deepEqual(checkColumns(items).map((column) => column.label), ['Conforma', 'Custom ITS']);
+  assert.deepEqual(checkColumns(items).map((column) => column.label), ['Conforma ITS']);
   assert.equal(filterComponents(items, 'unchecked', '').length, 1);
-  assert.equal(checkColumns(items).length, 2);
-  assert.deepEqual(checkColumns([{ checks: [{ kind: 'custom' }] }]).map((column) => column.kind), ['custom']);
+  assert.equal(checkColumns(items).length, 1);
+  assert.deepEqual(checkColumns([{ checks: [{ kind: 'custom' }] }]), []);
+});
+
+test('stage order uses the whole history and omits custom ITS', () => {
+  const items = [{ checks: [], pipelineRuns: [{ checks: [{ kind: 'release' }, { kind: 'conforma' }, { kind: 'custom' }] }] }];
+  assert.deepEqual(checkColumns(items).map((column) => column.kind), ['conforma', 'release']);
+});
+
+test('current work stays distinct from a previous successful build', () => {
+  const previous = { name: 'previous', status: 'Succeeded', attempt: 0 };
+  const component = { status: 'Failed', currentAttempt: null, currentAttemptRecorded: true, pipelineRuns: [previous] };
+  assert.equal(currentBuild(component), undefined);
+  assert.equal(stageResult(component, 'build').status, 'Not started');
+  assert.equal(componentOutcome(component), 'Preparation failed');
+  assert.equal(currentBuild({ ...component, currentAttempt: 0 }), previous);
+  for (const status of ['Reused', 'Skipped', 'DryRun']) {
+    assert.equal(currentBuild({ ...component, status, currentAttempt: 0 }), undefined);
+  }
+  assert.equal(currentBuild({ ...component, currentAttemptRecorded: false }), undefined);
+  assert.equal(currentBuild({ ...component, status: 'Succeeded', currentAttemptRecorded: false }), previous);
+});
+
+test('retry history remains ordered without changing the reported array', () => {
+  const component = { pipelineRuns: [{ attempt: 3 }, { attempt: 0 }, { attempt: 2 }] };
+  assert.deepEqual(buildAttempts(component).map((build) => build.attempt), [0, 2, 3]);
+  assert.deepEqual(component.pipelineRuns.map((build) => build.attempt), [3, 0, 2]);
+});
+
+test('release recovery uses current results and keeps earlier failure evidence', () => {
+  const failed = { kind: 'release', status: 'Failed', reason: 'Release failed' };
+  const passed = { ...failed, status: 'Succeeded', reason: '' };
+  const previous = { attempt: 1, status: 'Succeeded', checks: [failed], checksRecorded: true };
+  const latest = { attempt: 2, status: 'Succeeded', checks: [passed], checksRecorded: true };
+  const component = { name: 'base', status: 'Succeeded', resultStatus: 'Succeeded', checks: [passed], checksRecorded: true, pipelineRuns: [previous, latest] };
+  assert.equal(stageResult(component, 'release', latest).status, 'Succeeded');
+  assert.equal(stageResult(component, 'release', previous, true).status, 'Failed');
+  assert.equal(componentOutcome(component), 'Succeeded');
+  assert.deepEqual(filterComponents([component], '', 'Has failed attempts'), [component]);
+  assert.equal(stageResult({ ...component, checks: [] }, 'release', latest).status, 'Not recorded');
+});
+
+test('missing, disabled, waiting and skipped stages remain distinct', () => {
+  const component = { status: 'Running', releaseRequired: false, checksRecorded: true, checks: [], pipelineRuns: [] };
+  assert.equal(stageResult(component, 'conforma').status, 'Not enabled');
+  assert.equal(stageResult({ ...component, checksRecorded: false }, 'conforma').status, 'Not recorded');
+  assert.equal(stageResult(component, 'release').status, 'Not applicable');
+  assert.equal(stageResult({ ...component, checks: [{ kind: 'conforma', status: 'Pending' }] }, 'conforma').status, 'Waiting');
+  assert.equal(stageResult({ ...component, checks: [{ kind: 'conforma', status: 'Skipped' }] }, 'conforma').status, 'Not run');
+  assert.equal(stageResult({ ...component, status: 'Succeeded', checks: [{ kind: 'conforma', status: 'Running' }, { kind: 'release', status: 'Pending' }] }, 'release').status, 'Waiting');
+  assert.equal(stageResult({ ...component, status: 'Reused' }, 'conforma').status, 'Not rerun');
+  assert.equal(stageResult({ ...component, status: 'Reused', checks: [{ kind: 'conforma', status: 'Failed' }] }, 'conforma').status, 'Not rerun');
+  assert.equal(stageResult({ ...component, checks: [], checksRecorded: true }, 'conforma', { checks: [], checksRecorded: false }, true).status, 'Not recorded');
+  assert.equal(stageResult({ ...component, checksRecorded: true }, 'conforma', { checks: [] }, true).status, 'Not recorded');
+});
+
+test('dependency blockers link to a parent without pretending the child built', () => {
+  const parent = { name: 'base-rhel9', status: 'Succeeded', resultStatus: 'Failed', checks: [{ kind: 'release', status: 'Failed' }] };
+  const child = { name: 'alertmanager', status: 'Failed', blockedBy: ['base-rhel9'] };
+  assert.equal(componentOutcome(child), 'Blocked');
+  assert.equal(stageResult(child, 'build').status, 'Not run');
+  assert.equal(componentOutcome(parent), 'Failed at release');
+  assert.deepEqual(orderComponents([child, parent]), [parent, child]);
+});
+
+test('pending stages cannot outlive a known failed prerequisite', () => {
+  for (const status of ['Failed', 'Cancelled']) {
+    for (const kind of ['conforma', 'release']) {
+      const component = { status, checks: [{ kind, status: 'Pending' }] };
+      assert.equal(stageResult(component, kind).status, 'Not run');
+      assert.equal(stageResult({ status: 'Succeeded' }, kind, { status, checks: component.checks }, true).status, 'Not run');
+    }
+  }
+  assert.equal(stageResult({ status: 'Succeeded', checks: [{ kind: 'conforma', status: 'Failed' }, { kind: 'release', status: 'Pending' }] }, 'release').status, 'Not run');
+});
+
+test('later release configuration cannot change historical applicability', () => {
+  const earlier = { status: 'Succeeded', checks: [], checksRecorded: true, releaseRequired: false };
+  const component = { status: 'Succeeded', checksRecorded: true, releaseRequired: true,
+    checks: [{ kind: 'release', status: 'Succeeded' }], pipelineRuns: [earlier] };
+  assert.equal(stageResult(component, 'release', earlier, true).status, 'Not applicable');
+  assert.equal(stageResult(component, 'release', { ...earlier, releaseRequired: undefined }, true).status, 'Not recorded');
+  assert.equal(stageResult(component, 'release', { ...earlier, checksRecorded: false }, true).status, 'Not recorded');
+  assert.equal(stageResult({ ...component, releaseRequired: false, checks: [] }, 'release').status, 'Not applicable');
+});
+
+test('dependency chains place every present parent before its blocked children', () => {
+  const base = { name: 'z-base', type: 'image' };
+  const middle = { name: 'm-middle', blockedBy: ['z-base'] };
+  const child = { name: 'a-child', blockedBy: ['m-middle'] };
+  assert.deepEqual(orderComponents([child, middle, base]), [base, middle, child]);
+  assert.deepEqual(orderComponents([child, middle]), [middle, child]);
+  assert.deepEqual(orderComponents([{ ...base, blockedBy: ['m-middle'] }, middle]).map((component) => component.name).sort(), ['m-middle', 'z-base']);
 });

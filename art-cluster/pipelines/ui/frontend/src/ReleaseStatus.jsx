@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner } from '@patternfly/react-core';
+import { Button, Label, Spinner } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
+import TimeDisplay from './TimeDisplay';
 import { filterReleases, groupReleaseItems, releaseAttention, releaseColor, releaseStages } from './releaseStatusUtils';
 import './releaseWorkspace.css';
 import './releaseStatus.css';
 
-const formatDate = (value) => value ? new Date(value).toLocaleString() : 'Unknown';
+const formatDate = (value) => <TimeDisplay value={value} fallback="Unknown" />;
 const workspaceTabs = ['Overview', 'Shipments', 'Validations', 'Approvals', 'Activity'];
 
 export function ReleaseBadge({ status }) {
@@ -116,9 +118,9 @@ function ReleaseDetails({ release, detail, error, loading, namespace }) {
     <div className="release-detail-layout"><div className="release-main">
       <div className="release-tabs" role="group" aria-label="Live release sections">{workspaceTabs.map((name) => <button key={name} type="button" className={tab === name ? 'active' : ''} aria-pressed={tab === name} onClick={() => setTab(name)}>{name}{name === 'Approvals' && <span>{evidence ? `${requiredRules.filter((rule) => rule.approved).length}/${requiredRules.length}` : '—'}</span>}</button>)}</div>
       <div className="release-tab-content live-workspace-content">
-        {error && <Alert variant="warning" isInline title={`Release details could not be refreshed: ${error}`} className="notice" />}
-        {detail && !evidence && <Alert variant="warning" isInline title="The MR revision changed. Refresh the release list to load its current evidence." className="notice" />}
-        {evidence?.issues.map((message) => <Alert key={message} variant="warning" isInline title={message} className="notice" />)}
+        {error && <Alert variant="warning" title={`Release details could not be refreshed: ${error}`} className="notice" />}
+        {detail && !evidence && <Alert variant="warning" title="The MR revision changed. Refresh the release list to load its current evidence." className="notice" />}
+        {evidence?.issues.map((message) => <Alert key={message} variant="warning" title={message} className="notice" />)}
         {tab === 'Overview' && <ReleaseOverview release={release} stages={stages} namespace={namespace} />}
         {tab === 'Shipments' && (files.length ? <ShipmentFiles files={files} /> : <p className="release-copy">No shipment files are linked to this preparation attempt.</p>)}
         {tab === 'Validations' && (evidence ? <ObservedJobs key="validation" detail={evidence} validations /> : <p className="release-copy">Validation evidence is not available yet.</p>)}
@@ -155,7 +157,7 @@ export function ReleaseSelector({ items, selected, onSelect, search, onSearch, s
           <small>{index === 0 ? 'Latest record' : 'Previous record'}{!item.mr && ` · ${item.preparation.attempts[0]?.name || 'Unknown run'}`}</small>
           <span className={`live-choice-status ${releaseColor(attention)}`}><i aria-hidden="true" />{attention}</span>
           {!item.mr && <small>MR not linked</small>}
-          <time>{formatDate(item.updated)}</time>
+          <span>{formatDate(item.updated)}</span>
         </button>;
       });
       return <section key={group.id} className="live-selector-version"><h2 className="live-selector-group">{group.name}</h2>{rows[0]}{rows.length > 1 && <details className="live-selector-history" open={Boolean(search) || status !== 'all' || group.items.slice(1).some((item) => item.id === selected)}><summary>Previous attempts<span>{rows.length - 1}</span></summary>{rows.slice(1)}</details>}</section>;
@@ -167,7 +169,7 @@ export function ReleaseSelector({ items, selected, onSelect, search, onSearch, s
 export function ReleaseRefreshControl({ loading, detailLoading, incomplete, updated, observedAt, hasData, onRefresh }) {
   const busy = loading || detailLoading;
   const label = loading ? 'Refreshing releases…' : detailLoading ? 'Refreshing GitLab…' : incomplete ? 'Refresh incomplete · Retry' : updated ? 'Updated' : 'Refresh';
-  const note = busy ? hasData ? 'Showing last observed data' : 'Loading release data' : incomplete ? 'Some sources could not be refreshed' : observedAt ? `Last observed ${formatDate(observedAt)}` : 'No source snapshot';
+  const note = busy ? hasData ? 'Showing last observed data' : 'Loading release data' : incomplete ? 'Some sources could not be refreshed' : observedAt ? <>Last observed {formatDate(observedAt)}</> : 'No source snapshot';
   return <div className="live-refresh-control">
     <Button variant="secondary" className={`live-release-refresh${!busy && updated && !incomplete ? ' complete' : ''}${!busy && incomplete ? ' incomplete' : ''}`} isDisabled={busy} aria-busy={Boolean(busy)} onClick={onRefresh} icon={busy ? <Spinner size="sm" aria-hidden="true" /> : <span aria-hidden="true">{updated && !incomplete ? '✓' : '↻'}</span>}>{label}</Button>
     <small role="status">{note}</small>
@@ -180,6 +182,8 @@ function ReleaseStatusView({ namespace, request }) {
   const [loading, setLoading] = useState(true);
   const [days, setDays] = useState(7);
   const [refresh, setRefresh] = useState(0);
+  const refreshRequested = useRef(false);
+  const lastUpdated = useRef(null);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('all');
   const [selected, setSelected] = useState(null);
@@ -192,14 +196,22 @@ function ReleaseStatusView({ namespace, request }) {
     const controller = new AbortController();
     const load = async () => {
       if (!active || pending || document.hidden) return;
-      pending = true; setLoading(true);
+      pending = true;
+      let delay = 30000;
+      const params = new URLSearchParams({ days });
+      if (namespace) params.set('namespace', namespace);
+      if (refreshRequested.current) {
+        params.set('refresh', 'true');
+        refreshRequested.current = false;
+      }
       try {
-        const result = await request(`/api/releases?days=${days}${namespace ? `&namespace=${encodeURIComponent(namespace)}` : ''}`, { signal: controller.signal });
+        const result = await request(`/api/releases?${params}`, { signal: controller.signal });
+        if (result.cache?.refreshing || (result.cache?.warming && !result.cache?.stale)) delay = 1000;
         if (active) { setData(result); setError(''); }
       } catch (cause) { if (active) setError(cause.message); }
       finally {
         pending = false;
-        if (active) { setLoading(false); timer = window.setTimeout(load, 30000); }
+        if (active) { setLoading(false); timer = window.setTimeout(load, delay); }
       }
     };
     const visible = () => { if (!document.hidden) { window.clearTimeout(timer); load(); } };
@@ -210,7 +222,7 @@ function ReleaseStatusView({ namespace, request }) {
   const visible = filterReleases(items, search, status);
   const latestRecords = groupReleaseItems(items).map((group) => group.items[0]);
   const release = visible.find((item) => item.id === selected) || groupReleaseItems(visible)[0]?.items[0];
-  const detailKey = release?.mr ? JSON.stringify([release.id, release.mr.sha, data.observedAt]) : null;
+  const detailKey = release?.mr ? JSON.stringify([release.id, release.mr.sha, data.cache ? data.cache.gitlabGeneration : data.observedAt, refresh]) : null;
   useEffect(() => {
     if (!detailKey) return undefined;
     let active = true;
@@ -225,24 +237,29 @@ function ReleaseStatusView({ namespace, request }) {
   const detailError = detailState?.key === detailKey ? detailState?.error || '' : '';
   const detailLoading = Boolean(detailKey && (detailState?.key !== detailKey || detailState.loading));
   const currentDetail = detail && detail.mr.sha === release?.mr?.sha ? detail : null;
-  const incomplete = Boolean(error || data?.errors.length || detailError || currentDetail?.issues.length);
-  const busy = loading || detailLoading;
+  const incomplete = Boolean(error || data?.errors.length || data?.cache?.stale || detailError || currentDetail?.issues.length);
+  const listLoading = loading || Boolean(!error && data?.cache?.refreshing);
+  const busy = listLoading || detailLoading;
+  const snapshotVersion = data?.cache ? JSON.stringify(Object.entries(data.cache.generations).sort()) : data?.observedAt;
   useEffect(() => {
-    if (!data || busy || incomplete) { setUpdated(false); return undefined; }
+    if (!data?.observedAt || busy || incomplete) { setUpdated(false); return undefined; }
+    if (lastUpdated.current === snapshotVersion) { setUpdated(false); return undefined; }
+    lastUpdated.current = snapshotVersion;
     setUpdated(true);
     const timer = window.setTimeout(() => setUpdated(false), 2500);
     return () => window.clearTimeout(timer);
-  }, [busy, incomplete, data?.observedAt, detailKey]);
+  }, [busy, incomplete, snapshotVersion, data?.observedAt]);
   return <div className="releases-page live-releases-page">
-    <div className="page-heading"><div><div className="eyebrow">RELEASE OBSERVABILITY</div><h1>ReleaseStatus <span className="beta-badge">Read only</span></h1><p>Follow release preparation and the shipment MR through existing GitLab CI.</p></div><div className="release-heading-actions"><ReleaseRefreshControl loading={loading} detailLoading={detailLoading} incomplete={incomplete} updated={updated} observedAt={data?.observedAt} hasData={Boolean(data)} onRefresh={() => { setLoading(true); setRefresh((value) => value + 1); }} /></div></div>
+    <div className="page-heading"><div><div className="eyebrow">RELEASE OBSERVABILITY</div><h1>ReleaseStatus <span className="beta-badge">Read only</span></h1><p>Follow release preparation and the shipment MR through existing GitLab CI.</p></div><div className="release-heading-actions"><ReleaseRefreshControl loading={listLoading} detailLoading={detailLoading} incomplete={incomplete} updated={updated} observedAt={data?.observedAt} hasData={Boolean(data)} onRefresh={() => { refreshRequested.current = true; setLoading(true); setRefresh((value) => value + 1); }} /></div></div>
     <div className="live-feed-summary"><span>{latestRecords.length} versions · {items.length} records</span><span>{latestRecords.filter((item) => releaseAttention(item).includes('failed')).length} failed latest records</span></div>
-    {error && <Alert variant="danger" isInline title={`${error}${data ? ' — showing the previous snapshot.' : ''}`} className="notice" />}
-    {data?.errors.map((message) => <Alert key={message} variant="warning" isInline title={message} className="notice" />)}
+    {error && <Alert variant="danger" title={`${error}${data ? ' — showing the previous snapshot.' : ''}`} className="notice" />}
+    {data?.cache?.stale && !data.errors.length && <Alert variant="warning" title="Some cached release data is stale." className="notice" />}
+    {data?.errors.map((message) => <Alert key={message} variant="warning" title={message} className="notice" />)}
     <div className="live-release-layout">
-      <ReleaseSelector items={visible} selected={release?.id} onSelect={setSelected} search={search} onSearch={setSearch} status={status} onStatus={setStatus} days={days} onDays={(value) => { setLoading(true); setDays(value); setData(null); setSelected(null); }} loading={loading} />
-      <div className="live-release-workspace">{release ? <ReleaseDetails key={release.id} release={release} detail={detail} error={detailError} loading={detailLoading} namespace={namespace} /> : <div className="empty">{data && !data.supportedNamespaces.length ? 'No release-from-fbc pipeline is available in the selected tenants.' : !data && loading ? 'Select a release to inspect its progress.' : error ? 'Release information could not be loaded.' : 'No releases match the selected period and filters.'}</div>}</div>
+      <ReleaseSelector items={visible} selected={release?.id} onSelect={setSelected} search={search} onSearch={setSearch} status={status} onStatus={setStatus} days={days} onDays={(value) => { setLoading(true); setDays(value); setData(null); setSelected(null); }} loading={listLoading} />
+      <div className="live-release-workspace">{release ? <ReleaseDetails key={release.id} release={release} detail={detail} error={detailError} loading={detailLoading} namespace={namespace} /> : <div className="empty">{data && !data.supportedNamespaces.length ? 'No release-from-fbc pipeline is available in the selected tenants.' : listLoading ? 'Loading release status…' : error ? 'Release information could not be loaded.' : 'No releases match the selected period and filters.'}</div>}</div>
     </div>
-    <p className="release-footnote">Refreshes every 30 seconds while visible. GitLab responses may be cached for up to 20 seconds. Missing preparation links and unavailable evidence remain unknown; a merged MR is shown as merged, without inferring that every release step succeeded.</p>
+    <p className="release-footnote">{data?.cache ? 'Release snapshots refresh in the background about once a minute while this page is in use.' : 'Checks for updates every 30 seconds while visible.'} Missing preparation links and unavailable evidence remain unknown; a merged MR is shown as merged, without inferring that every release step succeeded.</p>
   </div>;
 }
 

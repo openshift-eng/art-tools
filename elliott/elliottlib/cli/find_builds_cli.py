@@ -10,6 +10,7 @@ import requests
 from artcommonlib import logutil
 from artcommonlib.arch_util import BREW_ARCHES
 from artcommonlib.assembly import assembly_excluded_components, assembly_metadata_config, assembly_rhcos_config
+from artcommonlib.build_visibility import BuildVisibility, bundle_matches_stream_visibility
 from artcommonlib.exectools import cmd_gather_async
 from artcommonlib.format_util import green_print, red_print, yellow_print
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord, KonfluxBundleBuildRecord
@@ -964,8 +965,16 @@ async def find_builds_konflux_all_types(runtime: Runtime, include_shipped: bool 
             operator_builds.append(record)
             olm_tasks.append(
                 anext(
-                    runtime.konflux_db.search_builds_by_fields(
-                        where={"operator_nvr": record.nvr, "outcome": "success"}, limit=1
+                    (
+                        bundle
+                        async for bundle in runtime.konflux_db.search_builds_by_fields(
+                            where={"operator_nvr": record.nvr, "outcome": "success"},
+                            limit=None if runtime.assembly == "stream" else 1,
+                        )
+                        if runtime.assembly != "stream"
+                        or bundle_matches_stream_visibility(
+                            bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, BuildVisibility.PUBLIC
+                        )
                     ),
                     None,
                 )

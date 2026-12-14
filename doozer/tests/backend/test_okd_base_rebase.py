@@ -7,6 +7,7 @@ from artcommonlib.model import Missing, Model
 from artcommonlib.variants import BuildVariant
 from doozerlib.backend.rebaser import KonfluxRebaser
 from doozerlib.cli.images_okd import OkdRebaseCli
+from doozerlib.image import ImageMetadata
 
 SCOPED_CACHE_PREFIX = "dnf --disablerepo='*' --enablerepo="
 SOURCE_DOCKERFILE = r"""FROM quay.io/centos/centos:stream10
@@ -75,6 +76,7 @@ class TestOkdBaseRebase(IsolatedAsyncioTestCase):
                 metadata.get_component_name.return_value = f'{metadata.distgit_key}-container'
                 metadata.get_lockfile_backend.return_value = None
                 metadata.config = Model(original_config)
+                metadata.get_okd_config.side_effect = lambda: ImageMetadata.get_okd_config(metadata)
                 if variant is BuildVariant.OKD:
                     cli = OkdRebaseCli(runtime, 'v5.1.0', '1', 'example.org/images', '', False)
                     metadata.config = cli.get_okd_image_config(metadata)

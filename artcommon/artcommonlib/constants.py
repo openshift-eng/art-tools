@@ -17,6 +17,8 @@ GIT_NO_PROMPTS = {
     "GIT_TERMINAL_PROMPT": "0",
 }
 
+CDN_PUSH_ADVISORY_TYPES = ("rpm", "rhcos")
+
 ACTIVE_OCP_VERSIONS = [
     "4.12",
     "4.13",
@@ -32,6 +34,7 @@ ACTIVE_OCP_VERSIONS = [
     "4.23",
     "5.0",
     "5.1",
+    "5.2",
 ]
 
 # Last standard (non-bridge) minor for each OCP major release, used when crossing
@@ -56,6 +59,8 @@ BUILDS_TABLE_ID = 'builds'
 BUNDLES_TABLE_ID = 'bundles'
 FBCS_TABLE_ID = 'fbcs'
 TASKRUN_TABLE_ID = 'taskruns'
+FIRESTORE_DATABASE_ID = 'art-builds-firestore'
+FIRESTORE_HOST = '6383da49-f36d-4f96-8ad3-3f6ace53a25a.nam5.firestore.goog'
 
 REDHAT_GITLAB_URL = "https://gitlab.cee.redhat.com"
 SHIPMENT_DATA_URL_TEMPLATE = "https://gitlab.cee.redhat.com/hybrid-platforms/art/ocp-shipment-data"
@@ -84,10 +89,12 @@ KONFLUX_IMAGE_TEST_REPO = "quay.io/redhat-user-workloads/ocp-art-tenant/art-imag
 SD_HANDOFF_REPO = "quay.io/redhat-user-workloads/ocp-art-tenant/sd-handoff"
 RHCOS_IMAGE_REPO = "quay.io/redhat-user-workloads/ocp-art-tenant/art-rhcos-images"
 KONFLUX_DEFAULT_FBC_REPO = "quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc"
+KONFLUX_PRIVATE_FBC_REPO = f"{KONFLUX_DEFAULT_FBC_REPO}-priv"
 
 KONFLUX_DEFAULT_BUILD_PRIORITY = 6
-KONFLUX_GOLANG_BUILD_PRIORITY = 2
+KONFLUX_GOLANG_BUILD_PRIORITY = 3
 KONFLUX_RELEASE_BUILD_PRIORITY = 2
+KONFLUX_BACKGROUND_BUILD_PRIORITY = 7
 
 # Golang builder image metadata key
 GOLANG_BUILDER_IMAGE_NAME = 'openshift-golang-builder'

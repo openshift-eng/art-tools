@@ -40,8 +40,20 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
         self.assertEqual(
             self.trigger.call_args_list,
             [
-                call(version="4.22", assembly="4.22.9", block_until_building=False),
-                call(version="4.22", assembly="4.22.10", block_until_building=False),
+                call(
+                    version="4.22",
+                    assembly="4.22.9",
+                    report_to_slack=True,
+                    report_to_mr=True,
+                    block_until_building=False,
+                ),
+                call(
+                    version="4.22",
+                    assembly="4.22.10",
+                    report_to_slack=True,
+                    report_to_mr=True,
+                    block_until_building=False,
+                ),
             ],
         )
 
@@ -101,7 +113,9 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
         self.trigger.assert_not_called()
         mr.labels.append("stage-release-success")
         await scan_and_trigger(self.runtime)
-        self.trigger.assert_called_once_with(version="4.22", assembly="4.22.9", block_until_building=False)
+        self.trigger.assert_called_once_with(
+            version="4.22", assembly="4.22.9", report_to_slack=True, report_to_mr=True, block_until_building=False
+        )
 
     async def test_release_becomes_eligible_after_prod_succeeds(self):
         mr = make_mr(labels=["stage-release-success", "verify-release-success"])
@@ -110,7 +124,9 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
         self.trigger.assert_not_called()
         mr.labels.append("prod-release-success")
         await scan_and_trigger(self.runtime)
-        self.trigger.assert_called_once_with(version="4.22", assembly="4.22.9", block_until_building=False)
+        self.trigger.assert_called_once_with(
+            version="4.22", assembly="4.22.9", report_to_slack=True, report_to_mr=True, block_until_building=False
+        )
 
     async def test_dry_run_never_queues(self):
         self.runtime.dry_run = True

@@ -1911,6 +1911,7 @@ class TestResolveKonfluxFbcStageReleasePlan(unittest.TestCase):
     def test_layered_product_versions_return_exact_names(self):
         expected_plans = {
             ("cert-manager", 1, 19): "cm-advisory-stage-auto-1-19",
+            ("cert-manager", 1, 20): "cm-advisory-stage-auto-1-20",
             ("external-secrets-operator", 1, 1): "eso-advisory-stage-auto-1-1",
             ("multicluster-engine", 2, 6): "mce-advisory-stage-auto-2-6",
             ("multicluster-engine", 2, 8): "mce-advisory-stage-auto-2-8",
@@ -1920,6 +1921,7 @@ class TestResolveKonfluxFbcStageReleasePlan(unittest.TestCase):
             ("multicluster-engine", 2, 17): "mce-advisory-stage-auto-2-17",
             ("multicluster-engine", 5, 0): "mce-advisory-stage-auto-5-0",
             ("multicluster-engine", 5, 1): "mce-advisory-stage-auto-5-1",
+            ("multicluster-engine", 5, 2): "mce-advisory-stage-auto-5-2",
             ("ocp", 4, 12): "ocp-art-advisory-stage-auto-4-12",
             ("ocp", 4, 13): "ocp-art-advisory-stage-auto-4-13",
             ("ocp", 4, 14): "ocp-art-advisory-stage-auto-4-14",
@@ -1939,6 +1941,7 @@ class TestResolveKonfluxFbcStageReleasePlan(unittest.TestCase):
             ("rhacm2", 2, 17): "acm-advisory-stage-auto-2-17",
             ("rhacm2", 5, 0): "acm-advisory-stage-auto-5-0",
             ("rhacm2", 5, 1): "acm-advisory-stage-auto-5-1",
+            ("rhacm2", 5, 2): "acm-advisory-stage-auto-5-2",
             ("openshift-opentelemetry-operator", 0, 158): "rhosdt-advisory-stage-auto-0-158",
             ("zero-trust-workload-identity-manager", 1, 0): "zt-advisory-stage-auto-1-0",
             ("zero-trust-workload-identity-manager", 1, 1): "zt-advisory-stage-auto-1-1",

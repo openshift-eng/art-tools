@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 import os
@@ -5,6 +6,7 @@ import tempfile
 from pathlib import Path
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import ANY, AsyncMock, MagicMock, Mock, patch
+from unittest.mock import call as mock_call
 
 from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.exceptions import VerificationError
@@ -13,6 +15,8 @@ from artcommonlib.model import Model
 from pyartcd.pipelines.advisory_drop import drop_advisory
 from pyartcd.pipelines.promote import PromotePipeline
 from ruamel.yaml import YAML
+
+from pyartcd import constants
 
 
 class TestPromotePipeline(IsolatedAsyncioTestCase):
@@ -159,10 +163,142 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             else:
                 os.environ[key] = value
 
+    async def test_promote_homogeneous_payloads_in_parallel(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        first_started = asyncio.Event()
+        second_finished = asyncio.Event()
+        completed = []
+        release_infos = {"x86_64": {"digest": "fake:amd64"}, "aarch64": {"digest": "fake:arm64"}}
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            if arch == "x86_64":
+                first_started.set()
+                await asyncio.wait_for(second_finished.wait(), timeout=1)
+            else:
+                await asyncio.wait_for(first_started.wait(), timeout=1)
+                second_finished.set()
+            completed.append(arch)
+            return release_infos[arch]
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        result = await pipeline._promote_homogeneous_payloads(
+            AssemblyTypes.STANDARD, "4.22.1", ["x86_64", "aarch64"], ["4.22.0"], [], {}, tag_stable=True
+        )
+
+        self.assertEqual(completed, ["aarch64", "x86_64"])
+        self.assertEqual(result, release_infos)
+        for arch in release_infos:
+            pipeline._promote_arch.assert_any_await(
+                AssemblyTypes.STANDARD, "4.22.1", arch, ["4.22.0"], [], {}, tag_stable=True
+            )
+
+    async def test_promote_homogeneous_payloads_cleans_up_siblings_on_failure(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        sibling_started = asyncio.Event()
+        sibling_cleaned_up = asyncio.Event()
+        failure = ValueError("Image stream is not found")
+        promotions = []
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            promotions.append(asyncio.current_task())
+            if arch == "x86_64":
+                await sibling_started.wait()
+                raise failure
+            sibling_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                sibling_cleaned_up.set()
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        with self.assertRaises(ValueError) as raised:
+            await asyncio.wait_for(
+                pipeline._promote_homogeneous_payloads(
+                    AssemblyTypes.STANDARD, "4.22.1", ["x86_64", "aarch64"], [], [], {}, tag_stable=True
+                ),
+                timeout=1,
+            )
+
+        self.assertIs(raised.exception, failure)
+        self.assertTrue(sibling_cleaned_up.is_set())
+        self.assertTrue(all(task.done() for task in promotions))
+        self.assertTrue(promotions[1].cancelled())
+
+    async def test_promote_homogeneous_payloads_cleans_up_on_cancellation(self):
+        pipeline = PromotePipeline(
+            MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
+            group="openshift-4.22",
+            assembly="4.22.1",
+            signing_env="prod",
+        )
+        started = {arch: asyncio.Event() for arch in ["x86_64", "aarch64"]}
+        cleaned_up = []
+
+        async def promote_arch(assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable):
+            started[arch].set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0)
+                cleaned_up.append(arch)
+
+        pipeline._promote_arch = AsyncMock(side_effect=promote_arch)
+        promotion = asyncio.create_task(
+            pipeline._promote_homogeneous_payloads(
+                AssemblyTypes.STANDARD, "4.22.1", list(started), [], [], {}, tag_stable=True
+            )
+        )
+        for event in started.values():
+            await asyncio.wait_for(event.wait(), timeout=1)
+        promotion.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(promotion, timeout=1)
+
+        self.assertCountEqual(cleaned_up, started)
+
+    @patch("pyartcd.pipelines.promote.GroupRuntime.create")
+    async def test_custom_build_data_refs_are_rejected_before_loading_build_data(self, group_runtime):
+        for dry_run in (False, True):
+            for ref in (
+                "auto-gen-assembly-openshift-4.22-4.22.1",
+                "refs/heads/custom",
+                "refs/heads/refs/heads/openshift-4.22",
+                "release-tag",
+                "a" * 40,
+            ):
+                for source in ("argument", "group"):
+                    with self.subTest(dry_run=dry_run, ref=ref, source=source):
+                        runtime = MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=dry_run)
+                        with self.assertRaisesRegex(ValueError, "Merge the assembly definition into 'openshift-4.22'"):
+                            await PromotePipeline.create(
+                                runtime,
+                                group=f"openshift-4.22@{ref}" if source == "group" else "openshift-4.22",
+                                assembly="4.22.1",
+                                signing_env="prod",
+                                data_gitref=ref if source == "argument" else None,
+                            )
+                        group_runtime.assert_not_awaited()
+                        runtime.new_slack_client.assert_not_called()
+
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
     @patch("pyartcd.pipelines.promote.exectools.cmd_gather_async", return_value=(0, "{}", ""))
     async def test_elliott_validation_uses_selected_build_data_ref(self, gather, execute):
-        for gitref, expected_group in [(None, "openshift-4.22"), ("private-ref", "openshift-4.22@private-ref")]:
+        for gitref, expected_group in [
+            (None, "openshift-4.22"),
+            ("openshift-4.22", "openshift-4.22@openshift-4.22"),
+            ("refs/heads/openshift-4.22", "openshift-4.22@openshift-4.22"),
+        ]:
             with self.subTest(gitref=gitref):
                 pipeline = PromotePipeline(
                     MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
@@ -337,7 +473,7 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             dry_run=False,
         )
         build_data = "https://example.com/private-build-data"
-        build_data_ref = "a" * 40
+        build_data_ref = "openshift-4.22"
         pipeline = await PromotePipeline.create(
             runtime,
             group="openshift-4.22",
@@ -865,7 +1001,7 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             runtime,
             group="openshift-4.10",
             assembly="4.10.99",
-            skip_mirror_binaries=True,
+            skip_mirror_binaries=False,
             signing_env="prod",
             skip_sigstore=True,
         )
@@ -887,8 +1023,35 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         pipeline.send_image_list_email = AsyncMock()
         pipeline.is_accepted = AsyncMock(return_value=False)
         pipeline.ocp_doomsday_backup = AsyncMock(return_value=None)
+        pipeline.extract_and_publish_clients = AsyncMock(return_value=[])
+        steps = Mock()
+        for name, step in (
+            ("wait_for_stable", pipeline.wait_for_stable),
+            ("create_cincinnati_prs", create_cincinnati_prs),
+            ("send_image_list_email", pipeline.send_image_list_email),
+            ("extract_and_publish_clients", pipeline.extract_and_publish_clients),
+            ("sign_artifacts", sign_artifacts),
+            ("start_rhcos_sync", start_rhcos_sync),
+        ):
+            steps.attach_mock(step, name)
         get_image_stream.return_value = {"status": {"tags": []}}
         await pipeline.run()
+        self.assertEqual(
+            [step[0] for step in steps.mock_calls],
+            ["wait_for_stable"] * 4
+            + ["create_cincinnati_prs", "send_image_list_email", "extract_and_publish_clients", "sign_artifacts"]
+            + ["start_rhcos_sync"] * 4,
+        )
+        create_cincinnati_prs.assert_awaited_once_with(AssemblyTypes.STANDARD, ANY)
+        release_data = create_cincinnati_prs.await_args.args[1]
+        self.assertEqual(release_data["name"], "4.10.99")
+        self.assertEqual(release_data["advisory"], 2)
+        self.assertEqual(release_data["live_url"], "https://access.redhat.com/errata/RHBA-2099:2222")
+        self.assertEqual(release_data["justifications"], [])
+        for arch in ["x86_64", "s390x", "ppc64le", "aarch64"]:
+            self.assertEqual(
+                release_data["content"][arch]["from_release"], "registry.ci.openshift.org/ocp/release:nightly"
+            )
         load_group_config.assert_awaited_once()
         load_releases_config.assert_awaited_once_with(
             group='openshift-4.10', data_path='https://example.com/ocp-build-data.git'
@@ -979,14 +1142,58 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         self.installer_trigger.assert_awaited_once()
         self.assertIn('4.10.99-x86_64', self.installer_trigger.await_args.args[0])
+
+        # A PR or its notification can fail without blocking the remaining promotion work.
+        steps.reset_mock()
+        self.installer_trigger.reset_mock()
+        send_promote_complete_email.reset_mock()
+        pipeline._slack_client.say_in_thread.reset_mock()
+        pr_error = RuntimeError("Cincinnati PR failed")
+        create_cincinnati_prs.side_effect = pr_error
+        with self.assertRaises(RuntimeError) as raised:
+            await pipeline.run()
+        self.assertIs(raised.exception, pr_error)
+        self.assertEqual(
+            [step[0] for step in steps.mock_calls],
+            ["wait_for_stable"] * 4
+            + ["create_cincinnati_prs", "send_image_list_email", "extract_and_publish_clients", "sign_artifacts"]
+            + ["start_rhcos_sync"] * 4,
+        )
+        send_promote_complete_email.assert_not_called()
+        self.installer_trigger.assert_not_awaited()
+        pipeline._slack_client.say_in_thread.assert_any_await("Promoting release 4.10.99 failed")
+        create_cincinnati_prs.side_effect = None
+
         # Neither acceptance failure nor a later promotion failure may submit an ISO build.
-        for step in ('wait_for_stable', 'ocp_doomsday_backup'):
+        for step in ("wait_for_stable", "extract_and_publish_clients", "ocp_doomsday_backup"):
             with self.subTest(failed_step=step):
                 self.installer_trigger.reset_mock()
+                create_cincinnati_prs.reset_mock()
                 with patch.object(pipeline, step, AsyncMock(side_effect=RuntimeError('promotion failed'))):
                     with self.assertRaises(RuntimeError):
                         await pipeline.run()
                 self.installer_trigger.assert_not_awaited()
+                if step == "wait_for_stable":
+                    create_cincinnati_prs.assert_not_awaited()
+                else:
+                    create_cincinnati_prs.assert_awaited_once()
+
+        # Already accepted payloads still open PRs, respecting skip and dry-run options.
+        pipeline.is_accepted.return_value = True
+        for skip_prs, dry_run in ((False, False), (True, False), (False, True)):
+            with self.subTest(skip_prs=skip_prs, dry_run=dry_run):
+                create_cincinnati_prs.reset_mock()
+                pipeline.wait_for_stable.reset_mock()
+                with (
+                    patch.object(pipeline, "skip_cincinnati_prs", skip_prs),
+                    patch.object(runtime, "dry_run", dry_run),
+                ):
+                    await pipeline.run()
+                pipeline.wait_for_stable.assert_not_awaited()
+                if skip_prs or dry_run:
+                    create_cincinnati_prs.assert_not_awaited()
+                else:
+                    create_cincinnati_prs.assert_awaited_once()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     @patch("pyartcd.pipelines.promote.PromotePipeline.tag_release", return_value=None)
@@ -2364,12 +2571,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             self.assertNotIn("RPM_ADVISORY", str(call))
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch(
-        "pyartcd.pipelines.promote.get_github_client_for_org", side_effect=AssertionError("Unexpected GitHub access")
-    )
     @patch("pyartcd.pipelines.promote.Github", side_effect=AssertionError("Unexpected GitHub access"))
     @patch.dict(os.environ, {"GITHUB_TOKEN": ""})
-    async def test_update_qe_repo_dry_run_skips_github(self, mock_github: Mock, mock_get_github_client: Mock, _):
+    async def test_update_qe_repo_dry_run_skips_github(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=True)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="stage")
 
@@ -2378,7 +2582,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         )
 
         mock_github.assert_not_called()
-        mock_get_github_client.assert_not_called()
         pipeline._logger.info.assert_called_once_with("[DRY RUN] Would update QE release tests repo for %s", "4.21.0")
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
@@ -2449,15 +2652,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         )
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch(
-        "pyartcd.pipelines.promote.get_github_client_for_org",
-        side_effect=AssertionError("Unexpected App authentication"),
-    )
     @patch("pyartcd.pipelines.promote.Github")
     @patch.dict(os.environ, {"GITHUB_TOKEN": "fake-token", "GITHUB_APP_ID": "12345"})
-    async def test_update_qe_repo_uses_pat_with_app_credentials(
-        self, mock_github: Mock, mock_get_github_client: Mock, _
-    ):
+    async def test_update_qe_repo_uses_pat_with_app_credentials(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=False)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="prod")
         upstream_repo = MagicMock()
@@ -2472,7 +2669,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         mock_github.assert_called_once()
         self.assertEqual(mock_github.call_args.kwargs["auth"].token, "fake-token")
-        mock_get_github_client.assert_not_called()
         self.assertEqual(mock_github.return_value.get_repo.call_count, 2)
         mock_github.return_value.get_repo.assert_any_call("openshift/release-tests")
         mock_github.return_value.get_repo.assert_any_call("openshift-bot/release-tests")
@@ -2485,10 +2681,9 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         upstream_repo.create_pull.return_value.merge.assert_called_once_with()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
-    @patch("pyartcd.pipelines.promote.get_github_client_for_org")
     @patch("pyartcd.pipelines.promote.Github")
     @patch.dict(os.environ, {"GITHUB_APP_ID": "12345"})
-    async def test_update_qe_repo_requires_pat(self, mock_github: Mock, mock_get_github_client: Mock, _):
+    async def test_update_qe_repo_requires_pat(self, mock_github: Mock, _):
         runtime = MagicMock(working_dir=Path("/tmp"), dry_run=False)
         pipeline = PromotePipeline(runtime, group="openshift-4.21", assembly="4.21.0", signing_env="prod")
 
@@ -2502,7 +2697,6 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
                     pipeline._update_qe_repo.__wrapped__(pipeline, "4.21.0", "ART-1234", {"rpm": 67890})
 
         mock_github.assert_not_called()
-        mock_get_github_client.assert_not_called()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
@@ -3195,10 +3389,18 @@ class TestCreateCincinnatiPrs(IsolatedAsyncioTestCase):
         repo = MagicMock()
         repo.get_branches.return_value = []
         repo.get_contents.return_value.decoded_content = b"name: candidate"
-        github_client = MagicMock()
-        github_client.get_repo.return_value = repo
-        with patch("pyartcd.pipelines.promote.get_github_client_for_org", return_value=github_client):
+        repo.get_branch.return_value.commit.sha = "fake-sha"
+        with (
+            patch("pyartcd.pipelines.promote.Github") as mock_github,
+            patch.dict(os.environ, {"GITHUB_APP_ID": "12345", "GITHUB_TOKEN": "fake-token"}),
+        ):
+            mock_github.return_value.get_repo.return_value = repo
             await pipeline.create_cincinnati_prs(assembly_type, release_info)
+
+        mock_github.assert_called_once()
+        self.assertEqual(mock_github.call_args.kwargs["auth"].token, "fake-token")
+        mock_github.return_value.get_repo.assert_called_once_with("openshift/cincinnati-graph-data")
+        repo.create_git_ref.assert_called_once_with(f"refs/heads/pr_candidate_{release_info['name']}", "fake-sha")
         return repo.create_pull.call_args.kwargs["body"]
 
     @staticmethod
@@ -3206,6 +3408,17 @@ class TestCreateCincinnatiPrs(IsolatedAsyncioTestCase):
         info = {"name": "4.14.76", "content": {"x86_64": {}}, "justifications": []}
         info.update(extra)
         return info
+
+    @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
+    @patch("pyartcd.pipelines.promote.Github")
+    @patch.dict(os.environ, {"GITHUB_APP_ID": "12345", "GITHUB_TOKEN": ""})
+    async def test_requires_pat_with_app_credentials(self, mock_github: Mock, _):
+        pipeline = self._make_pipeline()
+
+        with self.assertRaisesRegex(EnvironmentError, "GITHUB_TOKEN must be set"):
+            await pipeline.create_cincinnati_prs(AssemblyTypes.STANDARD, self._release_info())
+
+        mock_github.assert_not_called()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     async def test_errata_advisory(self, _):
@@ -3339,21 +3552,27 @@ class TestPromoteBinariesCdnTrigger(IsolatedAsyncioTestCase):
     def test_trigger_queues_job_without_blocking(self, start_binaries_cdn_release):
         pipeline = self._pipeline()
         pipeline._trigger_binaries_cdn_release("4.22.18", "ocp")
-        start_binaries_cdn_release.assert_called_once_with(
-            binary="openshift-install",
-            build_version="4.22",
-            assembly="4.22.18",
-            release_name="4.22.18",
-            client_type="ocp",
-            dry_run=True,
-            block_until_building=False,
+        self.assertEqual(
+            start_binaries_cdn_release.call_args_list,
+            [
+                mock_call(
+                    binary=binary,
+                    build_version="4.22",
+                    assembly="4.22.18",
+                    release_name="4.22.18",
+                    client_type="ocp",
+                    dry_run=True,
+                    block_until_building=False,
+                )
+                for binary in constants.CDN_BINARIES
+            ],
         )
 
     @patch("pyartcd.pipelines.promote.jenkins.start_binaries_cdn_release", side_effect=RuntimeError("jenkins down"))
     def test_trigger_failure_only_logs_error(self, _):
         pipeline = self._pipeline()
         pipeline._trigger_binaries_cdn_release("4.23.0-ec.1", "ocp-dev-preview")
-        pipeline._logger.error.assert_called_once()
+        self.assertEqual(pipeline._logger.error.call_count, len(constants.CDN_BINARIES))
 
     @patch("pyartcd.pipelines.promote.jenkins.start_binaries_cdn_release")
     def test_trigger_skips_unparsable_group(self, start_binaries_cdn_release):

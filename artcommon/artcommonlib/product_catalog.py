@@ -69,6 +69,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             (2, 17): "acm-advisory-stage-auto-2-17",
             (5, 0): "acm-advisory-stage-auto-5-0",
             (5, 1): "acm-advisory-stage-auto-5-1",
+            (5, 2): "acm-advisory-stage-auto-5-2",
         },
         cpe_product_name="acm",
     ),
@@ -84,7 +85,10 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             image_policy="rhtap-releng-tenant/registry-art-oap-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
-        fbc_stage_release_plans={(1, 19): "cm-advisory-stage-auto-1-19"},
+        fbc_stage_release_plans={
+            (1, 19): "cm-advisory-stage-auto-1-19",
+            (1, 20): "cm-advisory-stage-auto-1-20",
+        },
         cpe_product_name="cert_manager",
     ),
     ProductConfig(
@@ -119,8 +123,8 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
         fbc_stage_release_plans={
-            (1, 4): "kueue-advisory-stage-1-4",
-            (1, 5): "kueue-advisory-stage-1-5",
+            (1, 4): "kueue-advisory-stage-auto-1-4",
+            (1, 5): "kueue-advisory-stage-auto-1-5",
         },
         cpe_product_name="kueue_operator",
     ),
@@ -162,6 +166,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             (2, 17): "mce-advisory-stage-auto-2-17",
             (5, 0): "mce-advisory-stage-auto-5-0",
             (5, 1): "mce-advisory-stage-auto-5-1",
+            (5, 2): "mce-advisory-stage-auto-5-2",
         },
         cpe_product_name="multicluster_engine",
     ),
@@ -334,7 +339,10 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             image_policy="rhtap-releng-tenant/registry-art-rhosdt-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
-        fbc_stage_release_plans={(0, 158): "rhosdt-advisory-stage-auto-0-158"},
+        fbc_stage_release_plans={
+            (0, 158): "rhosdt-advisory-stage-auto-0-158",
+            (0, 163): "rhosdt-advisory-stage-auto-0-163",
+        },
         cpe_product_name="openshift_distributed_tracing",
     ),
     ProductConfig(

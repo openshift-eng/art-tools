@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { sortIncidentsNewestFirst } from './incidentUtils';
+import Alert from './CompactAlert';
 
 export const INCIDENT_BANNER_CYCLE_MS = 8000;
 
@@ -42,21 +43,16 @@ export default function IncidentBanner({ incidents = [], error = '' }) {
 
   if (!incident) {
     if (!error) return null;
-    return <div className="incident-announcement incident-announcement-unavailable" role="status">
-      <span className="incident-announcement-icon" aria-hidden="true">ⓘ</span>
-      <span>Incident information is temporarily unavailable.</span>
-    </div>;
+    return <Alert variant="info" className="incident-announcement incident-announcement-unavailable" title="Incident information is temporarily unavailable." />;
   }
 
   const severity = ['info', 'warning', 'danger'].includes(incident.severity) ? incident.severity : 'warning';
-  return <div className={`incident-announcement severity-${severity}`} role="region" aria-label="Active incident announcements">
-    <span className="incident-announcement-icon" aria-hidden="true">ⓘ</span>
-    <span className="incident-announcement-message" aria-live="polite">{incident.message}</span>
+  return <Alert variant={severity} className={`incident-announcement severity-${severity}`} role="region" aria-label="Active incident announcements" title={<span className="incident-announcement-message" aria-live="polite">{incident.message}</span>} actionLinks={(incident.links?.length > 0 || candidates.length > 1) && <>
     {incident.links?.map((link) => <a key={`${incident.id}-${link.label}-${link.url}`} href={link.url} target="_blank" rel="noopener noreferrer">{link.label}</a>)}
     {candidates.length > 1 && <div className="incident-announcement-controls">
       <button type="button" aria-label="Previous incident" title="Previous incident" onClick={() => setSelectedIndex((index) => previousBannerIndex(index, candidates.length))}>‹</button>
       <span aria-live="polite">{currentIndex + 1} of {candidates.length}</span>
       <button type="button" aria-label="Next incident" title="Next incident" onClick={() => setSelectedIndex((index) => nextBannerIndex(index, candidates.length))}>›</button>
     </div>}
-  </div>;
+  </>} />;
 }

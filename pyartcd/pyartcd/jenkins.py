@@ -634,10 +634,14 @@ def start_open_reconciliation_prs_layered(group: str, **kwargs) -> Optional[str]
     )
 
 
-def start_verify_stage_testing(version: str, assembly: str, **kwargs) -> Optional[str]:
+def start_verify_stage_testing(
+    version: str, assembly: str, report_to_slack: bool = False, report_to_mr: bool = False, **kwargs
+) -> Optional[str]:
     params = {
         'BUILD_VERSION': version,
         'ASSEMBLY': assembly,
+        'REPORT_TO_SLACK': report_to_slack,
+        'REPORT_TO_MR': report_to_mr,
     }
     return start_build(
         job=Jobs.VERIFY_STAGE_TESTING,
@@ -646,10 +650,14 @@ def start_verify_stage_testing(version: str, assembly: str, **kwargs) -> Optiona
     )
 
 
-def start_verify_release(version: str, assembly: str, **kwargs) -> Optional[str]:
+def start_verify_release(
+    version: str, assembly: str, report_to_slack: bool = False, report_to_mr: bool = False, **kwargs
+) -> Optional[str]:
     params = {
         'BUILD_VERSION': version,
         'ASSEMBLY': assembly,
+        'REPORT_TO_SLACK': report_to_slack,
+        'REPORT_TO_MR': report_to_mr,
     }
     return start_build(
         job=Jobs.VERIFY_RELEASE,
@@ -658,10 +666,14 @@ def start_verify_release(version: str, assembly: str, **kwargs) -> Optional[str]
     )
 
 
-def start_verify_advisory_transition(version: str, assembly: str, **kwargs) -> Optional[str]:
+def start_verify_advisory_transition(
+    version: str, assembly: str, report_to_slack: bool = False, report_to_mr: bool = False, **kwargs
+) -> Optional[str]:
     params = {
         'BUILD_VERSION': version,
         'ASSEMBLY': assembly,
+        'REPORT_TO_SLACK': report_to_slack,
+        'REPORT_TO_MR': report_to_mr,
     }
     return start_build(
         job=Jobs.VERIFY_ADVISORY_TRANSITION,
@@ -932,6 +944,7 @@ def start_build_plashets(
     dry_run=False,
     version=None,
     ignore_automation_freeze=False,
+    override_nvrs=None,
     **kwargs,
 ) -> Optional[str]:
     params = {
@@ -946,6 +959,8 @@ def start_build_plashets(
         'VERSION': version,
         'IGNORE_AUTOMATION_FREEZE': ignore_automation_freeze,
     }
+    if override_nvrs:
+        params['OVERRIDE_NVRS'] = ','.join(override_nvrs)
 
     return start_build(
         job=Jobs.BUILD_PLASHETS,
@@ -963,6 +978,8 @@ def start_build_fbc(
     group: Optional[str] = None,
     ocp_target_version: Optional[str] = None,
     propagate_params: Optional[dict] = None,
+    doozer_data_path: str | None = None,
+    doozer_data_gitref: str | None = None,
     **kwargs,
 ) -> Optional[str]:
     params = {
@@ -977,6 +994,10 @@ def start_build_fbc(
         params['OCP_TARGET_VERSION'] = ocp_target_version
     if force_build:
         params["FORCE_BUILD"] = force_build
+    if doozer_data_path:
+        params["DOOZER_DATA_PATH"] = doozer_data_path
+    if doozer_data_gitref:
+        params["DOOZER_DATA_GITREF"] = doozer_data_gitref
 
     # Automatically propagate parameters if provided
     # Note: params.update() will override existing parameter values if keys match
@@ -1122,11 +1143,26 @@ def update_description(description: str, append: bool = True):
     set_build_description(build, description)
 
 
-def start_verify_cdn_push(version: str, assembly: str, **kwargs) -> Optional[str]:
+def start_verify_cdn_push(
+    version: str,
+    assembly: str,
+    report_to_slack: bool = False,
+    report_to_mr: bool = False,
+    *,
+    build_data_repo_url: str | None = None,
+    **kwargs,
+) -> Optional[str]:
     params = {
         'BUILD_VERSION': version,
         'ASSEMBLY': assembly,
+        'REPORT_TO_SLACK': report_to_slack,
+        'REPORT_TO_MR': report_to_mr,
     }
+    if build_data_repo_url:
+        params['BUILD_DATA_REPO_URL'] = build_data_repo_url
+    upstream_build_url = get_build_url()
+    if upstream_build_url:
+        params['UPSTREAM_BUILD_URL'] = upstream_build_url
     return start_build(
         job=Jobs.VERIFY_CDN_PUSH,
         params=params,

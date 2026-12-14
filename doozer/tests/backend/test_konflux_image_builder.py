@@ -1,9 +1,10 @@
 import asyncio
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from threading import Event
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import RHCOS_IMAGE_REPO
@@ -21,7 +22,7 @@ from doozerlib.backend.konflux_image_builder import (
     KonfluxImageBuildError,
     _normalize_version,
 )
-from doozerlib.backend.konflux_post_build import RhcosNodeImagePostBuild
+from doozerlib.backend.konflux_post_build import KonfluxPostBuildError, RhcosNodeImagePostBuild
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.util import GolangBuilderComponentNameError, konflux_golang_builder_component_name
 from parameterized import parameterized
@@ -29,6 +30,14 @@ from parameterized import parameterized
 
 class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        firestore_patcher = patch('artcommonlib.firestore._get_client')
+        self.firestore_client = firestore_patcher.start().return_value
+        self.addCleanup(firestore_patcher.stop)
+
         self.temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp_dir.cleanup)
 
@@ -65,6 +74,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.runtime.konflux_db = MagicMock()
 
         metadata.runtime.konflux_db.get_latest_build = AsyncMock(return_value=None)
+        metadata.runtime.group_config.get.side_effect = lambda key, default=None: default
         metadata.runtime.group_config.software_lifecycle.phase = "release"
         metadata.config.konflux.get.return_value = False
         metadata.for_release = True
@@ -93,6 +103,73 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         report.finish_checks.assert_awaited_once()
         self.assertTrue(metadata.build_event.is_set())
+
+    @parameterized.expand([('base', True, False), ('embargoed_base', True, True), ('ordinary', False, False)])
+    async def test_declares_required_release_before_building(self, _name, base, embargoed):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = base
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+            patch.object(self.builder, '_parse_dockerfile', return_value=('uuid', 'image', '1.0', 'release')),
+            patch('doozerlib.backend.konflux_image_builder.is_release_embargoed', return_value=embargoed),
+            patch.object(
+                self.builder, '_get_successful_image_build_by_nvr', side_effect=ValueError('stop preparation')
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, 'stop preparation'):
+                await self.builder.build(metadata)
+        effective = report.configure_checks.await_args.args[0]
+        self.assertEqual(report.configure_checks.await_args_list[0].kwargs['release_required'], None if base else False)
+        self.assertEqual(any(check['kind'] == 'release' for check in effective), base and not embargoed)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], base and not embargoed)
+        report.observe.assert_not_awaited()
+
+    @parameterized.expand([('public', '1.p2', True), ('embargoed', '1.p3', False)])
+    async def test_release_applicability_survives_missing_uuid_tag(self, _name, release, required):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        (dest_dir / 'Dockerfile').write_text(f'FROM scratch\nLABEL release="{release}"\n')
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new=AsyncMock()),
+        ):
+            with self.assertRaisesRegex(ValueError, '__doozer_uuid_tag'):
+                await self.builder.build(metadata)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], required)
+        self.assertEqual(
+            any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]), required
+        )
+
+    async def test_source_failure_leaves_release_requirement_unknown(self):
+        metadata = self._metadata()
+        metadata.should_trigger_base_image_release.return_value = True
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        report = create_autospec(ComponentReport, instance=True)
+        reporter = MagicMock()
+        reporter.component.return_value = report
+        with (
+            patch('doozerlib.backend.konflux_image_builder.get_reporter', return_value=reporter),
+            patch(
+                'doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir',
+                new=AsyncMock(side_effect=IOError('source unavailable')),
+            ),
+        ):
+            with self.assertRaisesRegex(IOError, 'source unavailable'):
+                await self.builder.build(metadata)
+        self.assertIsNone(report.configure_checks.await_args.kwargs['release_required'])
+        self.assertFalse(any(check['kind'] == 'release' for check in report.configure_checks.await_args.args[0]))
 
     @patch.dict("os.environ", {"RHCOS_QUAY_AUTH_FILE": "/tmp/rhcos-auth.json"}, clear=False)
     def test_registry_auth_file_for_image_uses_rhcos_credentials_only_for_rhcos_repo(self):
@@ -254,12 +331,13 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
 
         metadata.is_golang_builder.assert_called_once_with()
 
-    async def _assert_build_validates_slsa(self, group_name, variant):
+    async def _assert_build_validates_slsa(self, group_name, variant, expected_priority="5", kind="image"):
         self.builder._config.group_name = group_name
         metadata = self._metadata()
+        metadata.kind = kind
         metadata.runtime.variant = variant
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
-        dest_dir.mkdir(parents=True)
+        dest_dir.mkdir(parents=True, exist_ok=True)
 
         build_repo = MagicMock()
         build_repo.local_dir = dest_dir
@@ -288,16 +366,19 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ec_result_mock = MagicMock()
         ec_result_mock.ec_pipeline_url = "https://example.com/ec-pipeline"
         ec_result_mock.ec_failed = False
+        ec_result_mock.pipeline_runs = [PipelineRunInfo({"metadata": {"name": "its-run"}}, {})]
+        final_record = MagicMock(record_id="final-record", build_id="image-build")
 
         with (
+            patch("doozerlib.backend.konflux_image_builder.record_its_taskruns", new_callable=AsyncMock) as store_its,
             patch(
                 "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
                 new=AsyncMock(return_value=build_repo),
             ),
             patch.object(self.builder, "_parse_dockerfile", return_value=("test-uuid", "test-component", "1.0", "1")),
             patch.object(self.builder, "_wait_for_parent_members", new=AsyncMock(return_value=[])),
-            patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)),
-            patch.object(self.builder, "update_konflux_db", new=AsyncMock(return_value=MagicMock(record_id="1"))),
+            patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)) as mock_start,
+            patch.object(self.builder, "update_konflux_db", new=AsyncMock(return_value=final_record)),
             patch.object(self.builder, "_validate_build_attestation_and_signature", new=AsyncMock()) as mock_validate,
             patch.object(
                 self.builder._konflux_client, "verify_enterprise_contract", new=AsyncMock(return_value=ec_result_mock)
@@ -309,7 +390,22 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ):
             await self.builder.build(metadata)
 
+        store_its.assert_awaited_once_with(
+            ec_result_mock.pipeline_runs, final_record, self.builder._logger.getChild(f"[{metadata.distgit_key}]")
+        )
         mock_validate.assert_awaited_once_with("quay.io/test/image@sha256:testdigest", "test-image")
+        self.assertEqual(mock_start.await_args.kwargs["build_priority"], expected_priority)
+
+    async def test_build_bounds_explicit_priority_except_emergencies(self):
+        for requested, expected in (("1", "1"), ("2", "3"), ("02", "3"), ("10", "6")):
+            with self.subTest(requested=requested):
+                self.builder._config.build_priority = requested
+                await self._assert_build_validates_slsa("openshift-4.20", BuildVariant.OCP, expected)
+
+    @parameterized.expand([("2",), ("02",)])
+    async def test_binary_release_priority_is_not_clamped_into_the_image_tier(self, priority):
+        self.builder._config.build_priority = priority
+        await self._assert_build_validates_slsa("oc-mirror-2.0", BuildVariant.OCP, expected_priority="2", kind="binary")
 
     async def test_build_uses_definitive_pullspec_for_attestation_validation(self):
         await self._assert_build_validates_slsa("openshift-4.17", BuildVariant.OCP)
@@ -475,7 +571,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch('doozerlib.backend.konflux_image_builder.DockerfileParser') as parser,
             patch.object(self.builder, 'extract_parent_image_nvrs', new=AsyncMock(return_value=[])) as parents,
             patch.object(self.builder, '_run_bigquery_write', new=AsyncMock()) as write,
-            patch('doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient') as taskrun_client,
+            patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient') as taskrun_client,
         ):
             for outcome in (KonfluxBuildOutcome.PENDING, KonfluxBuildOutcome.SUCCESS, KonfluxBuildOutcome.FAILURE):
                 with self.subTest(outcome=outcome):
@@ -520,8 +616,8 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch("doozerlib.backend.konflux_image_builder.DockerfileParser") as mock_dockerfile_parser,
             patch.object(self.builder, "extract_parent_image_nvrs", new=AsyncMock(return_value=[])),
             patch.object(self.builder, "build_taskrun_records", return_value=[{"name": "test-taskrun"}]),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
-            patch("doozerlib.backend.konflux_image_builder.DEFAULT_RETRY") as mock_retry,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.DEFAULT_RETRY") as mock_retry,
         ):
             mock_dockerfile_parser.return_value.labels = {
                 "io.openshift.build.source-location": "https://example.com/source.git",
@@ -603,7 +699,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -667,7 +763,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -730,7 +826,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 self.builder, "extract_parent_image_nvrs", new=AsyncMock(return_value=["a-1-1", "b-1-1", "c-1-1"])
             ) as mock_extract,
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_bigquery_client.return_value.client.insert_rows_json.return_value = None
             await self.builder.update_konflux_db(
@@ -785,7 +881,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -853,7 +949,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -925,7 +1021,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1000,7 +1096,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1071,7 +1167,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1140,7 +1236,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1273,7 +1369,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1344,7 +1440,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1367,12 +1463,14 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 ["x86_64"],
                 "5",
                 release_pipeline="https://release.example/pipeline",
+                post_build_pipeline="https://jenkins.example/post-build/5",
                 released_pullspec="registry.redhat.io/foo:bar",
             )
 
         mock_add_build = metadata.runtime.konflux_db.add_build
         mock_add_build.assert_called_once()
         persisted = mock_add_build.call_args[0][0]
+        self.assertEqual(persisted.post_build_pipeline, "https://jenkins.example/post-build/5")
         self.assertEqual(persisted.release_pipeline, "https://release.example/pipeline")
         self.assertEqual(persisted.released_pullspec, "registry.redhat.io/foo:bar")
 
@@ -1533,8 +1631,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failure_kw.get("release_pipeline", ""), "")
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
 
-    async def test_trigger_base_image_release_failure_preserves_pipeline_url(self):
-        """Test base image release failure preserves release_pipeline URL when available."""
+    @parameterized.expand(
+        [
+            ("failed_release", "failed-release", "releases/failed-release", "Managed release pipeline failed"),
+            ("snapshot_fallback", "", "snapshots/test-snapshot", "Failed to create the Konflux release"),
+        ]
+    )
+    async def test_trigger_base_image_release_failure_preserves_tracking_url(
+        self, _case, release_name, tracking_path, failure_reason
+    ):
+        """Keep the release or snapshot tracking URL in the build record and component report."""
         metadata = self._metadata()
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
@@ -1566,15 +1672,23 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         # Create a failed release result with release_pipeline but no released_pullspec
         from doozerlib.backend.base_image_handler import BaseImageReleaseResult
 
+        tracking_url = f"https://example.com/{tracking_path}"
         failed_result = BaseImageReleaseResult(
-            release_name="failed-release",
+            release_name=release_name,
             snapshot_name="test-snapshot",
             nvr="test-nvr",
-            release_pipeline="https://example.com/failed-release",
+            release_pipeline=tracking_url,
             released_pullspec="",  # Empty indicates failure
+            failure_reason=failure_reason,
         )
+        report = create_autospec(ComponentReport, instance=True)
+        report_release = AsyncMock()
+        report.check_callback.return_value = report_release
+        reporter = MagicMock()
+        reporter.component.return_value = report
 
         with (
+            patch("doozerlib.backend.konflux_image_builder.get_reporter", return_value=reporter),
             patch(
                 "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
                 new=AsyncMock(return_value=build_repo),
@@ -1611,8 +1725,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         failure_call_args = mock_update_db.await_args_list[1][0]
         self.assertEqual(failure_call_args[3], KonfluxBuildOutcome.RELEASE_ERROR)
         failure_kw = mock_update_db.await_args_list[1].kwargs
-        self.assertEqual(failure_kw.get("release_pipeline"), "https://example.com/failed-release")
+        self.assertEqual(failure_kw.get("release_pipeline"), tracking_url)
         self.assertEqual(failure_kw.get("released_pullspec", ""), "")
+        report.check_callback.assert_any_call('release', blocking=True)
+        self.assertEqual(
+            report_release.await_args_list,
+            [
+                call('Release', 'Running'),
+                call('Release', 'Failed', url=tracking_url, reason=failure_reason),
+            ],
+        )
 
     async def test_non_base_image_skips_release_trigger(self):
         """Test that non-base images skip the release trigger logic entirely."""
@@ -1690,6 +1812,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ]
     )
     async def test_post_build_callback_runs_last(self, _name, ec_enabled, its_enabled, release_enabled, failing_stage):
+        self.builder._record_logger = MagicMock()
         metadata = self._metadata()
         metadata.config.konflux.get.side_effect = lambda key, default=None: (
             'rhcos_node_image' if key == 'post_build' else default
@@ -1727,7 +1850,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         async def run_callback(*args):
             steps.append('callback')
             if failing_stage == 'callback':
-                raise RuntimeError('RHCOS pair test failed')
+                raise KonfluxPostBuildError('RHCOS pair test failed', 'https://jenkins.example/post-build/5')
             return 'https://example.com/post-build'
 
         async def update_db(*args, **kwargs):
@@ -1735,6 +1858,11 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             outcomes.append(outcome)
             if outcome is not KonfluxBuildOutcome.PENDING:
                 steps.append('record')
+                expected_pipeline = {
+                    'callback': 'https://jenkins.example/post-build/5',
+                    None: 'https://example.com/post-build',
+                }.get(failing_stage, '')
+                self.assertEqual(kwargs['post_build_pipeline'], expected_pipeline)
                 if release_enabled and 'release' in steps:
                     self.assertEqual(kwargs['release_pipeline'], release_result.release_pipeline)
                     self.assertEqual(kwargs['released_pullspec'], release_result.released_pullspec)
@@ -1817,6 +1945,10 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             None: KonfluxBuildOutcome.SUCCESS,
         }[failing_stage]
         self.assertEqual(outcomes, [KonfluxBuildOutcome.PENDING, expected_outcome])
+        if failing_stage == 'callback':
+            logged_record = self.builder._record_logger.add_record.call_args.kwargs
+            self.assertEqual(logged_record['outcome'], 'post_build_error')
+            self.assertEqual(logged_record['post_build_pipeline'], 'https://jenkins.example/post-build/5')
         self.assertEqual(start_build.await_count, 1)
         self.assertEqual(metadata.build_status, failing_stage is None)
         metadata.build_event.set.assert_called()
@@ -2308,6 +2440,120 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(ValueError):
                         await self.builder.build(metadata)
                 self.assertEqual(record_logger.add_record.call_args.args[0], expected)
+
+    @parameterized.expand(
+        [
+            ('migration', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True),
+            ('auto_stays_strict', 'logging-6.5', 'nvr', '6.5.0', '202612051611', False, False),
+            ('older_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False),
+            ('cannot_bypass', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', True, False),
+            ('equal_timestamp', 'logging-6.5', 'timestamp', '6.5.0', '202612041611', False, False),
+            ('nonzero_patch', 'logging-6.5', 'timestamp', '6.5.7', '202612051611', False, False),
+            ('ocp_excluded', 'openshift-6.5', 'timestamp', '6.5.0', '202612051611', False, False),
+            ('first_build', 'logging-6.5', 'timestamp', '6.5.0', '202612051611', False, True, False),
+            ('first_build_wrong_version', 'logging-6.5', 'timestamp', '6.5.6', '202612051611', False, False, False),
+            (
+                'minor_suffix_migration',
+                'logging-6.5',
+                'timestamp',
+                '6.5.0',
+                '202612051611',
+                False,
+                True,
+                True,
+                'el9_6',
+            ),
+            ('minor_suffix_stale', 'logging-6.5', 'timestamp', '6.5.0', '202612031611', False, False, True, 'el9_6'),
+        ]
+    )
+    async def test_fixed_lp_version_ordering(
+        self, _, group, policy, version, timestamp, ignore, accepted, has_previous=True, previous_suffix='el9'
+    ):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = group
+        metadata.runtime.group_config = Model(
+            {'version': 'auto', 'image_build_ordering': policy, 'ignore_incorrect_nvr': ignore}
+        )
+        metadata.config.ignore_incorrect_nvr = ignore
+        metadata.get_latest_build.return_value = (
+            MagicMock(nvr=f'test-component-6.5.6-202612041611.p2.{previous_suffix}') if has_previous else None
+        )
+        metadata.runtime.konflux_db.get_latest_build.return_value = metadata.get_latest_build.return_value
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', version, f'{timestamp}.p2.el9'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted) as parents,
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+            if not accepted:
+                parents.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ('pinned', '202612051611', False),
+            ('pinned', '202612071611', True),
+            ('time_basis', '202612051611', False),
+            ('time_basis', '202612071611', True),
+            ('outside_cache', '202610051611', False),
+            ('outside_cache', '202610071611', True),
+        ]
+    )
+    async def test_timestamp_ordering_reuses_standard_lookup(self, selection, timestamp, accepted):
+        from artcommonlib.model import Model
+
+        metadata = self._metadata()
+        metadata.runtime.group = 'logging-6.5'
+        metadata.runtime.assembly = '6.5.7'
+        metadata.runtime.assembly_basis_event = '2026-12-04T23:00:00Z' if selection == 'time_basis' else None
+        metadata.config['is'] = {'nvr': 'test-component-6.5.6-202612041611.p2.el9'}
+        metadata.runtime.group_config = Model({'version': 'auto', 'image_build_ordering': 'timestamp'})
+        metadata.get_latest_build.return_value = MagicMock(nvr='test-component-6.5.6-202612041611.p2.el9')
+        # Assembly content selection must not replace the standard LP stream
+        # lookup, which retains its cache and bounded history fallback.
+        baseline = '202610061611' if selection == 'outside_cache' else '202612061611'
+        metadata.runtime.konflux_db.get_latest_build.return_value = MagicMock(
+            nvr=f'test-component-6.5.5-{baseline}.p2.el9'
+        )
+        self.builder._config.base_dir.joinpath(metadata.qualified_key).mkdir(parents=True)
+
+        class OrderingAccepted(Exception):
+            pass
+
+        with (
+            patch('doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir', new_callable=AsyncMock),
+            patch.object(
+                self.builder,
+                '_parse_dockerfile',
+                return_value=('uuid', 'test-component', '6.5.0', f'{timestamp}.p2.el9_6'),
+            ),
+            patch.object(self.builder, '_get_successful_image_build_by_nvr', new=AsyncMock(return_value=None)),
+            patch.object(self.builder, '_wait_for_parent_members', side_effect=OrderingAccepted),
+        ):
+            with self.assertRaises(OrderingAccepted if accepted else ValueError):
+                await self.builder.build(metadata)
+        metadata.get_latest_build.assert_not_awaited()
+        metadata.runtime.konflux_db.get_latest_build.assert_awaited_once_with(
+            name=metadata.distgit_key,
+            group='logging-6.5',
+            el_target='el9',
+            engine=Engine.KONFLUX,
+            artifact_type=ArtifactType.IMAGE,
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            exclude_large_columns=True,
+        )
 
     async def test_build_skips_nvr_ordering_check_when_ignore_incorrect_nvr_set(self):
         """When ignore_incorrect_nvr is set in assembly config, a lower NVR should be accepted."""
@@ -2955,6 +3201,53 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(package_nvrs, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
         self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
 
+    async def test_packages_without_purls_ignored(self):
+        """Contextualized SBOM entries without PURLs do not prevent RPM extraction."""
+        for references in (
+            {},
+            {"externalRefs": []},
+            {
+                "externalRefs": [
+                    {
+                        "referenceCategory": "SECURITY",
+                        "referenceType": "cpe23Type",
+                        "referenceLocator": "cpe:2.3:a:example:builder:1:*:*:*:*:*:*:*",
+                    }
+                ]
+            },
+        ):
+            with self.subTest(references=references):
+                sbom = self._make_spdx_sbom(
+                    [
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/libacl@2.3.1-4.el9?arch=x86_64&upstream=acl-2.3.1-4.el9.src.rpm",
+                            name="libacl",
+                        ),
+                        {
+                            "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                            "name": "golang-builder-intermediate",
+                            "downloadLocation": "NOASSERTION",
+                            "filesAnalyzed": False,
+                            **references,
+                        },
+                        self._make_rpm_package(
+                            "pkg:rpm/redhat/bash@5.1.8-9.el9?arch=x86_64&repository_id=baseos",
+                            name="bash",
+                        ),
+                    ]
+                )
+
+                with patch("doozerlib.backend.konflux_image_builder.exectools.cmd_gather_async") as mock_cmd:
+                    import json
+
+                    mock_cmd.return_value = (0, json.dumps(sbom), "")
+                    package_nvrs, source_rpms = await KonfluxImageBuilder.get_installed_packages(
+                        "quay.io/test/image@sha256:abc", ["x86_64"]
+                    )
+
+                self.assertEqual(package_nvrs, {"libacl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+                self.assertEqual(source_rpms, {"acl-2.3.1-4.el9", "bash-5.1.8-9.el9"})
+
     async def test_gpg_pubkey_filtered_out(self):
         """gpg-pubkey pseudo-packages should be skipped."""
         sbom = self._make_spdx_sbom(
@@ -3011,6 +3304,10 @@ class TestGetInstalledPackages(unittest.IsolatedAsyncioTestCase):
         """An SBOM with no RPMs should raise ChildProcessError."""
         sbom = self._make_spdx_sbom(
             [
+                {
+                    "SPDXID": "SPDXRef-image-golang-builder-intermediate",
+                    "name": "golang-builder-intermediate",
+                },
                 self._make_rpm_package(
                     "pkg:npm/%40npmcli/agent@2.2.2",
                     name="@npmcli/agent",
@@ -3264,3 +3561,54 @@ class TestResolveSourcePackageNvrs(unittest.TestCase):
         self.assertIn("bash-5.1.8-9.el9", result)
         self.assertIn("kernel-4.18.0-372.el8", result)
         self.assertNotIn("kernel-core-4.18.0-372.el8", result)
+
+
+class TestTaskRunFirestore(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(os.environ, {'ART_FIRESTORE_ENABLED': 'true'})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        bq_patcher = patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient')
+        self.bq = bq_patcher.start().return_value.client.insert_rows_json
+        self.addCleanup(bq_patcher.stop)
+        client_patcher = patch('artcommonlib.firestore._get_client')
+        self.client = client_patcher.start().return_value
+        self.addCleanup(client_patcher.stop)
+        self.insert = self.client['art-builds-firestore']['taskruns'].insert_many
+        self.rows = [
+            {'record_id': 'parent', 'task_run_uid': name, 'capture_time': '2026-12-04T10:00:00Z'}
+            for name in ('task-1', 'task-2')
+        ]
+
+    def test_mirrors_only_after_bigquery_accepts_rows(self):
+        events = []
+        self.bq.side_effect = lambda *args, **kwargs: events.append('bigquery') or []
+        self.insert.side_effect = lambda *args, **kwargs: events.append('firestore')
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.assertEqual(events, ['bigquery', 'firestore'])
+        self.assertEqual(len(self.insert.call_args.args[0]), 2)
+
+    def test_bigquery_exception_prevents_firestore_write(self):
+        self.bq.side_effect = RuntimeError('BigQuery unavailable')
+        with self.assertRaises(RuntimeError):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_partial_bigquery_failure_only_mirrors_accepted_rows(self):
+        self.bq.return_value = [{'index': 1, 'errors': [{'reason': 'invalid'}]}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        docs = self.insert.call_args.args[0]
+        self.assertEqual([doc['task_run_uid'] for doc in docs], ['task-1'])
+
+    def test_no_firestore_write_when_bigquery_rejects_all_rows(self):
+        self.bq.return_value = [{'index': 0}, {'index': 1}]
+        KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.insert.assert_not_called()
+
+    def test_firestore_failure_does_not_fail_taskrun_insert(self):
+        self.bq.return_value = []
+        self.insert.side_effect = TimeoutError('Firestore unavailable')
+        with self.assertLogs('artcommonlib.firestore', level='WARNING'):
+            KonfluxImageBuilder._insert_taskrun_rows(self.rows)
+        self.bq.assert_called_once()

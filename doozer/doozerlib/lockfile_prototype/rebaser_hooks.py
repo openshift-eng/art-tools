@@ -8,6 +8,7 @@ and apply Dockerfile transforms that make hermetic builds work.
 import logging
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import yaml
 from dockerfile_parse import DockerfileParser
@@ -27,6 +28,9 @@ from doozerlib.lockfile_prototype.generator import RpmLockfilePrototypeGenerator
 from doozerlib.lockfile_prototype.models import RpmInventory
 from doozerlib.lockfile_prototype.resolver import RpmResolver
 
+if TYPE_CHECKING:
+    from doozerlib.image import ImageMetadata
+
 
 async def generate_lockfile(
     metadata,
@@ -35,7 +39,7 @@ async def generate_lockfile(
     base_dir: Path,
     working_dir: Path,
     downstream_parents: list[str] | None = None,
-    parent_members: list | None = None,
+    parent_members_by_stage: dict[int, "ImageMetadata"] | None = None,
     shared_dnf_cache: TemporaryDirectory | None = None,
     shared_digest_cache: dict[str, str] | None = None,
     logger: logging.Logger | None = None,
@@ -53,7 +57,7 @@ async def generate_lockfile(
         base_dir (Path): Base working directory for locating parent image sources.
         working_dir (Path): Base directory for temp files (avoids filling /tmp).
         downstream_parents (list[str] | None): Parent image pullspecs per stage.
-        parent_members (list | None): Parent ImageMetadata objects.
+        parent_members_by_stage: Loaded parent metadata indexed by Dockerfile stage.
         shared_dnf_cache (TemporaryDirectory | None): Shared cache dir across images.
         shared_digest_cache (dict[str, str] | None): Shared digest resolution cache
             across images. Avoids repeating expensive (and failing) network calls
@@ -81,20 +85,14 @@ async def generate_lockfile(
     fallback: dict[int, list[str]] = {}
     parent_dirs: dict[int, Path] = {}
     parent_inventories: dict[int, RpmInventory] = {}
-    if parent_members and downstream_parents:
-        for stage_num, pullspec in enumerate(downstream_parents):
-            for parent in parent_members or []:
-                if parent is None:
-                    continue
-                if parent.distgit_key in pullspec:
-                    if parent.lockfile_packages:
-                        fallback[stage_num] = parent.lockfile_packages
-                    parent_dir = base_dir / parent.qualified_key
-                    if parent_dir.is_dir():
-                        parent_dirs[stage_num] = parent_dir
-                        if parent.lockfile_inherited_rpms:
-                            parent_inventories[stage_num] = parent.lockfile_inherited_rpms
-                    break
+    for stage_num, parent in (parent_members_by_stage or {}).items():
+        if parent.lockfile_packages:
+            fallback[stage_num] = parent.lockfile_packages
+        parent_dir = base_dir / parent.qualified_key
+        if parent_dir.is_dir():
+            parent_dirs[stage_num] = parent_dir
+            if parent.lockfile_inherited_rpms:
+                parent_inventories[stage_num] = parent.lockfile_inherited_rpms
 
     await generator.generate_lockfile(
         metadata,

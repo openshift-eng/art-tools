@@ -14,6 +14,7 @@ from artcommonlib import exectools, gitdata
 from artcommonlib.assembly import AssemblyTypes, assembly_basis_event, assembly_type
 from artcommonlib.config import BuildDataLoader
 from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.github_auth import get_github_git_auth_env
 from artcommonlib.model import Missing, Model
 from artcommonlib.release_util import SoftwareLifecyclePhase
 from artcommonlib.runtime import GroupRuntime
@@ -518,11 +519,12 @@ class Runtime(GroupRuntime):
         if branch == self.branch:
             raise ValueError("Do not use this method to access files from the current branch")
 
-        # fetch branch first
-        cmd = f"git -C {self.data_dir} fetch origin {branch}:{branch}"
-        exectools.cmd_assert(cmd)
+        git = ["git", "-C", self.data_dir]
+        origin_url, _ = exectools.cmd_assert([*git, "remote", "get-url", "origin"], strip=True)
+        git_env = get_github_git_auth_env(url=origin_url)
+        exectools.cmd_assert([*git, "fetch", "origin", f"{branch}:{branch}"], set_env=git_env)
 
-        cmd = f"git -C {self.data_dir} show {branch}:{filename}"
+        cmd = [*git, "show", f"{branch}:{filename}"]
         rc, out, err = exectools.cmd_gather(cmd)
         if rc != 0:
             raise IOError(f"Failed to get {filename} from {branch} branch")

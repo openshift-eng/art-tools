@@ -35,7 +35,7 @@ class KonfluxWatcher:
 
     # Default Maximum time for a PipelineRun to complete before cancelling it.
     # Can be overridden in build metadata.
-    DEFAULT_OVERALL_TIMEOUT = datetime.timedelta(hours=5)
+    DEFAULT_OVERALL_TIMEOUT = datetime.timedelta(hours=10)
     # Maximum time for a pod to stay pending before cancelling the PipelineRun
     DEFAULT_POD_PENDING_TIMEOUT = datetime.timedelta(hours=2)
 

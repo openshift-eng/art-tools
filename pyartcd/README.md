@@ -1,5 +1,8 @@
 # Pyartcd
 
+Bundle membership, package defaults, and FBC update/repair controls are
+documented in [OLM catalog and channel policies](../docs/olm-catalog-policies.md).
+
 ## Direct layered-product release assemblies
 
 Layered-product `release-from-fbc` inputs must use
@@ -59,13 +62,41 @@ scan resolves `auto` before triggering bundle and FBC builds.
 CSV timestamping still uses the operator's `art.yaml` substitutions. With
 `version: auto`, `{FULL_VER}` expands to `MAJOR.MINOR.0-<build timestamp>`.
 
-`prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}` and
-`v{{ assembly }}-{{ incrementer }}` to layered-product image/advisory
-shipments regardless of the group version. This also applies to extras shipments
-from `release-from-fbc`. Elliott resolves the shipment assembly when constructing
-stage and production Releases, and Konflux expands the incrementer. These tags
-are combined with RPA tags, so a `3.18.3` assembly can publish `v3.18.3` and
-`v3.18.3-<incrementer>` even when the image version is `3.18.0`. Release validation
+For layered products, version generation and build ordering are separate:
+
+```yaml
+version: auto
+image_build_ordering: timestamp
+```
+
+`image_build_ordering` defaults to `nvr`, preserving ordinary version-then-release
+ordering. A new Y-stream is the straightforward point to adopt `auto`; existing
+streams can also use it when no higher patch baseline blocks them. Opt into
+`timestamp` to let `6.5.0-202612051611...` follow `6.5.6-202612041611...`.
+Timestamp ordering requires `version: auto` and is rejected for OpenShift and
+OKD groups. OCP ordering and ordinary external NVR comparisons are unchanged.
+
+Image freshness uses the greatest successful release timestamp across all history
+in the LP group and RHEL major target, independently of build start times,
+assembly pins, or time cutoffs. Historical versions may
+have two or three fields. RHEL minor suffixes such as `el9_6` share the `el9` target;
+different majors and `el`/`scos` variants remain distinct. Incoming images must use
+`MAJOR.MINOR.0`, including CLI overrides. Stale/invalid timestamps, ambiguous equal
+timestamps, and duplicate builds are rejected; exact shipment NVR reuse remains
+valid. Named releases can stay at `6.5.7` while ART image NVRs use `6.5.0`.
+Product teams must keep CSV upgrade versions and graphs configured correctly:
+existing `art.yaml` substitutions and bundle generation still apply. Stage-release
+operator tags continue to come from the actual bundle CSV's `spec.version`.
+
+`prepare-release-lp` and `release-from-fbc` add `v{{ assembly }}`,
+`v{{ assembly }}-{{ incrementer }}`, `{{ assembly }}`, and
+`{{ assembly }}-{{ incrementer }}` to layered-product image shipments regardless
+of the group version. Extras shipments from `release-from-fbc` use the two
+`v`-prefixed tags. Elliott resolves the shipment assembly when constructing stage
+and production Releases, and Konflux expands the incrementer. These tags are
+combined with RPA tags, so a `3.18.3` assembly can publish `v3.18.3`,
+`v3.18.3-<incrementer>`, `3.18.3`, and `3.18.3-<incrementer>` even when the
+image version is `3.18.0`. Release validation
 rejects `{{ labels.version }}` tags in shipment defaults and either environment's
 ReleasePlan or RPA when assembly-based tags are used. Non-OpenShift shipments can
 carry tags without release notes. FBC and OCP optional shipments do not receive
@@ -78,6 +109,31 @@ both SSH and HTTPS GitHub repository URLs. A local path combined with an explici
 is rejected because Doozer reads local working-tree contents without checking
 out that ref. For a local checkout, select the revision yourself and unset
 `DOOZER_DATA_GITREF`; alternatively, use a remote Git URL with the requested ref.
+
+## Private fixes in layered product stream catalogs
+
+Set `konflux.private_fixes_git_repo` in the LP group's `group.yml`
+to the HTTPS URL of a private GitHub repo accessible to the ART GitHub App.
+Also configure `OCP_TARGET_VERSIONS` in the same file; layered-product FBC
+builds require an explicit OpenShift target version.
+The bundle and FBC jobs verify that the repo is private before writing build
+source. Existing Jenkins and Tekton jobs carry exact selections as
+`OPERATOR_NVR=BUNDLE_NVR` in the operator NVR list.
+
+The standard catalog uses a bundle built from eligible `p2` images and is
+published to `art-fbc`. If the latest operator or an operand contains a
+private fix, a separate `p3` bundle is built. All bundles stay in
+`quay.io/redhat-user-workloads/ocp-art-tenant/art-images`; only private FBCs
+are published to `quay.io/redhat-user-workloads/ocp-art-tenant/art-fbc-priv`. For example,
+an operand-only fix uses the same `p2` operator in both bundles and selects
+the latest eligible public or private operand for each. FBC NVRs keep the
+same format.
+
+Before enabling the flow, grant the Konflux build identities push access to
+the private repository and the bundle and FBC jobs pull access to their
+inputs. Give approved teams temporary pull access to the catalog and every
+image its bundle needs. When the fix clears, use the standard build flow and
+revoke temporary access.
 
 ## Preparing inputs for unified layered-product catalogs
 
@@ -195,11 +251,13 @@ Brew assembly definitions can be generated with `gen-assembly`, but cannot use
 
 `artcd lp-unified-fbc --product=mta --assembly=8.2.3 --assembly=8.3.3
 --ocp-target-version=4.18 --create-mr` builds every selected target and creates
-one **draft**, FBC-only shipment MR after all builds and shipment validations
-succeed. MR generation is enabled by default; use `--no-create-mr` for build-only runs. Explicit
-`--fbc-build` inputs require `--no-create-mr` and remain build-only; shipment generation requires assemblies
-and normal rebase. `--dry-run` does not create an MR. This command never starts
-stage or production. Review the generated MR before marking it ready for stage.
+one FBC-only shipment MR after all builds and shipment validations succeed.
+It marks the MR ready, waits 30 seconds, and triggers the GitLab MR pipeline
+for staging, matching the OCP prepare-release flow. MR generation is enabled
+by default; use `--no-create-mr` for build-only runs. Explicit `--fbc-build`
+inputs require `--no-create-mr` and remain build-only; shipment generation
+requires assemblies and normal rebase. `--dry-run` does not create an MR or trigger shipment CI.
+Production remains a manual `prod-pipeline` action.
 
 The snapshot uses the successful build's actual application, target component,
 immutable image digest, source repository/commit, and NVR. Its source commit

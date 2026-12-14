@@ -38,7 +38,6 @@ from artcommonlib.constants import (
 )
 from artcommonlib.exceptions import VerificationError
 from artcommonlib.exectools import manifest_tool, manifest_tool_auth_file, to_thread
-from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
 from artcommonlib.jira_config import JIRA_EMAIL, JIRA_SERVER_URL
 from artcommonlib.model import Missing, Model
@@ -170,6 +169,9 @@ class PromotePipeline:
         data_path: Optional[str] = None,
         data_gitref: Optional[str] = None,
     ) -> None:
+        if data_gitref:
+            data_gitref = data_gitref.removeprefix("refs/heads/")
+        util.validate_release_build_data_ref(group, data_gitref)
         self.runtime = runtime
         self.group = group
         self.assembly = assembly
@@ -602,7 +604,59 @@ class PromotePipeline:
             if assembly_type not in [AssemblyTypes.PREVIEW, AssemblyTypes.CANDIDATE, AssemblyTypes.CUSTOM]:
                 self.handle_qe_notification(release_jira, release_name, impetus_advisories)
 
+            # Prepare release metadata for Cincinnati PRs and completion output.
+            data = {
+                "group": self.group,
+                "assembly": self.assembly,
+                "type": assembly_type.value,
+                "name": release_name,
+                "content": {},
+                "justifications": justifications,
+            }
+            if image_advisory > 0:
+                data["advisory"] = image_advisory
+            if errata_url:
+                data["live_url"] = errata_url
+            for arch, release_info in release_infos.items():
+                data["content"][arch] = {
+                    "pullspec": release_info["image"],
+                    "digest": release_info["digest"],
+                    "metadata": {
+                        k: release_info["metadata"][k]
+                        for k in release_info["metadata"].keys() & {'version', 'previous'}
+                    },
+                }
+                # if this payload is a manifest list, iterate through each manifest
+                manifests = release_info.get("manifests", [])
+                if manifests:
+                    manifests_ent = data["content"][arch]["manifests"] = {}
+                    for manifest in manifests:
+                        if manifest["platform"]["os"] != "linux":
+                            logger.warning(
+                                "Unsupported OS %s in manifest list %s",
+                                manifest["platform"]["os"],
+                                release_info["image"],
+                            )
+                            continue
+                        manifest_arch = brew_arch_for_go_arch(manifest["platform"]["architecture"])
+                        manifests_ent[manifest_arch] = {
+                            "digest": manifest["digest"],
+                        }
+
+                from_release = (
+                    release_info.get("references", {})
+                    .get("metadata", {})
+                    .get("annotations", {})
+                    .get("release.openshift.io/from-release")
+                )
+                if from_release:
+                    data["content"][arch]["from_release"] = from_release
+                rhcos_version = release_info.get("displayVersions", {}).get("machine-os", {}).get("Version", "")
+                if rhcos_version:
+                    data["content"][arch]["rhcos_version"] = rhcos_version
+
             if not tag_stable:
+                self._logger.info("Skipping PR creation for custom assembly")
                 self._logger.warning(
                     "Release %s will not appear on release controllers. Pullspecs: %s", release_name, pullspecs_repr
                 )
@@ -658,6 +712,17 @@ class PromotePipeline:
 
                 message = f"Release `{release_name}` has been accepted by the release controllers."
                 await self._slack_client.say_in_thread(message)
+
+                # Open the candidate channel PR as soon as all payloads are accepted.
+                cincinnati_error = None
+                if self.skip_cincinnati_prs or self.runtime.dry_run:
+                    self._logger.info("Skipping Cincinnati PRs creation since skip param is set")
+                else:
+                    try:
+                        await self.create_cincinnati_prs(assembly_type, data)
+                    except Exception as err:
+                        self._logger.exception("Failed to create Cincinnati PRs; continuing promotion")
+                        cincinnati_error = err
 
                 # Send image list
                 if not image_advisory:
@@ -716,66 +781,14 @@ class PromotePipeline:
                         short_name = pullspec.split(":")[-1]
                         jenkins.start_rhcos_sync(short_name, dry_run=self.runtime.dry_run, sign_only=True)
 
+                if cincinnati_error is not None:
+                    raise cincinnati_error
+
         except Exception as err:
             self._logger.exception(err)
             message = f"Promoting release {release_name} failed"
             await self._slack_client.say_in_thread(message)
             raise
-
-        # Print release infos to console
-        data = {
-            "group": self.group,
-            "assembly": self.assembly,
-            "type": assembly_type.value,
-            "name": release_name,
-            "content": {},
-            "justifications": justifications,
-        }
-        if image_advisory > 0:
-            data["advisory"] = image_advisory
-        if errata_url:
-            data["live_url"] = errata_url
-        for arch, release_info in release_infos.items():
-            data["content"][arch] = {
-                "pullspec": release_info["image"],
-                "digest": release_info["digest"],
-                "metadata": {
-                    k: release_info["metadata"][k] for k in release_info["metadata"].keys() & {'version', 'previous'}
-                },
-            }
-            # if this payload is a manifest list, iterate through each manifest
-            manifests = release_info.get("manifests", [])
-            if manifests:
-                manifests_ent = data["content"][arch]["manifests"] = {}
-                for manifest in manifests:
-                    if manifest["platform"]["os"] != "linux":
-                        logger.warning(
-                            "Unsupported OS %s in manifest list %s", manifest["platform"]["os"], release_info["image"]
-                        )
-                        continue
-                    manifest_arch = brew_arch_for_go_arch(manifest["platform"]["architecture"])
-                    manifests_ent[manifest_arch] = {
-                        "digest": manifest["digest"],
-                    }
-
-            from_release = (
-                release_info.get("references", {})
-                .get("metadata", {})
-                .get("annotations", {})
-                .get("release.openshift.io/from-release")
-            )
-            if from_release:
-                data["content"][arch]["from_release"] = from_release
-            rhcos_version = release_info.get("displayVersions", {}).get("machine-os", {}).get("Version", "")
-            if rhcos_version:
-                data["content"][arch]["rhcos_version"] = rhcos_version
-
-        if assembly_type == AssemblyTypes.CUSTOM:
-            self._logger.info("Skipping PR creation for custom assembly")
-        elif self.skip_cincinnati_prs or self.runtime.dry_run:
-            self._logger.info("Skipping Cincinnati PRs creation since skip param is set")
-        else:
-            await self.create_cincinnati_prs(assembly_type, data)
 
         try:
             # send promote complete email
@@ -2181,12 +2194,22 @@ class PromotePipeline:
         :param tag_stable: Whether to tag the promoted payload to "4-stable[-$arch]" release stream.
         :return: A dict. Keys are architecture name, values are release_info dicts.
         """
-        release_infos = []
-        for arch in arches:
-            result = await self._promote_arch(
-                assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable=tag_stable
+        tasks = [
+            asyncio.create_task(
+                self._promote_arch(
+                    assembly_type, release_name, arch, previous_list, next_list, metadata, tag_stable=tag_stable
+                )
             )
-            release_infos.append(result)
+            for arch in arches
+        ]
+        try:
+            release_infos = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         return dict(zip(arches, release_infos))
 
     async def _promote_arch(
@@ -2994,8 +3017,11 @@ class PromotePipeline:
         else:
             pr_messages = "Promoting a hotfix release (e.g. for a single customer). There is no advisory associated. \nPlease merge immediately."
 
-        # create a forked branch
-        github_client = get_github_client_for_org("openshift")
+        # Use the bot PAT for Cincinnati even when App credentials are configured for build-data.
+        github_token = os.environ.get("GITHUB_TOKEN")
+        if not github_token:
+            raise EnvironmentError("GITHUB_TOKEN must be set to create Cincinnati PRs using the openshift-bot PAT")
+        github_client = Github(auth=Auth.Token(github_token))
         upstream_repo = github_client.get_repo("openshift/cincinnati-graph-data")
         for branch in upstream_repo.get_branches():
             if branch.name == branchName:
@@ -3371,7 +3397,7 @@ class PromotePipeline:
 )
 @click.option("--assembly", metavar="ASSEMBLY_NAME", required=True, help="The name of an assembly. e.g. 4.9.1")
 @click.option("--data-path", envvar="PROMOTE_DATA_PATH", help="Build-data repository to use for the assembly.")
-@click.option("--data-gitref", envvar="PROMOTE_DATA_GITREF", help="Build-data Git branch, tag, or commit.")
+@click.option("--data-gitref", envvar="PROMOTE_DATA_GITREF", help="Build-data ref; only the group branch is supported.")
 @click.option(
     "--skip-blocker-bug-check",
     is_flag=True,

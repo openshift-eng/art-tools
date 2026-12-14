@@ -55,8 +55,9 @@ class MergeLayeredFbcPipeline:
         skip_rebase: bool = False,
         skip_tasks: tuple[str, ...] = (),
         output_file: str | None = None,
-        max_concurrent_targets: int = 1,
+        max_concurrent_targets: int = 8,
         create_mr: bool = False,
+        force_rebuild: bool = False,
     ):
         if max_concurrent_targets < 1:
             raise ValueError('max_concurrent_targets must be at least 1')
@@ -87,6 +88,7 @@ class MergeLayeredFbcPipeline:
         }
         self.skip_checks = skip_checks
         self.skip_rebase = skip_rebase or bool(fbc_branch)
+        self.force_rebuild = force_rebuild
         self.skip_tasks = skip_tasks
 
     async def _resolve_assemblies(self) -> list[FbcTargetPlan]:
@@ -187,6 +189,7 @@ class MergeLayeredFbcPipeline:
             product=self.product,
             data_path=self.data_path,
             fbc_builds=tuple(record['pullspec'] for record in plan.inputs.values()),
+            force_rebuild=self.force_rebuild,
         )
         worker.options = dict(self.options)
         worker.skip_checks = self.skip_checks
@@ -377,6 +380,8 @@ class MergeLayeredFbcPipeline:
             cmd.append('--skip-checks')
         if self.skip_rebase:
             cmd.append('--skip-rebase')
+        if self.force_rebuild:
+            cmd.append('--force-rebuild')
         for task in self.skip_tasks:
             cmd.extend(['--skip-task', task])
         self.runtime.logger.info('Building unified FBC for %s OCP %s', self.group, self.target)
@@ -409,9 +414,9 @@ class MergeLayeredFbcPipeline:
 @click.option(
     '--max-concurrent-targets',
     type=click.IntRange(min=1),
-    default=1,
+    default=8,
     show_default=True,
-    help='Maximum assembly targets built at once; serial execution bounds catalog memory.',
+    help='Maximum assembly targets built at once; set to 1 for serial execution.',
 )
 @click.option(
     '--product',
@@ -426,6 +431,7 @@ class MergeLayeredFbcPipeline:
 @click.option('--plr-template', help='Full URL of the Konflux FBC PipelineRun template.')
 @click.option('--skip-checks', is_flag=True)
 @click.option('--skip-rebase', is_flag=True, help='Build the existing unified FBC source branch without rebasing.')
+@click.option('--force-rebuild', is_flag=True, help='Build every selected target without reusing previous catalogs.')
 @click.option('--skip-task', 'skip_tasks', multiple=True)
 @click.option(
     '--create-mr/--no-create-mr',

@@ -2,6 +2,7 @@ import asyncio
 import io
 import os
 from pathlib import Path
+from typing import Dict, List
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -99,9 +100,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
-        flat_config = {"driver-toolkit": ["kernel"]}
+        flat_config = {"test-image": ["kernel"]}
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
@@ -125,14 +126,14 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "6.12.0", "100.el10", "x86_64", "rhel-coreos-10"),
         ]
-        payload_bri = {"driver-toolkit-rhel10": MagicMock()}
+        payload_bri = {"test-image-rhel10": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
         nested_config = {
-            "rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]},
+            "rhel-coreos-10": {"test-image-rhel10": ["kernel"]},
         }
         mismatch_issue = AssemblyIssue(
-            "RHCOS and 'driver-toolkit-rhel10' should use the same build of package 'kernel'",
-            "driver-toolkit-rhel10",
+            "RHCOS and 'test-image-rhel10' should use the same build of package 'kernel'",
+            "test-image-rhel10",
             AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT,
         )
 
@@ -161,10 +162,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rhcos_build.get_os_metadata_rpm_list.return_value = [
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit-rhel10": MagicMock()}
+        payload_bri = {"test-image-rhel10": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
         nested_config = {
-            "rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]},
+            "rhel-coreos-10": {"test-image-rhel10": ["kernel"]},
         }
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
@@ -185,13 +186,13 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
             payload_bri,
-            {"driver-toolkit": ["kernel"]},
+            {"test-image": ["kernel"]},
         )
 
         self.assertEqual([], issues)
@@ -205,8 +206,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rgp_cli.PayloadGenerator,
         "validate_pkg_consistency_req",
         return_value=AssemblyIssue(
-            "RHCOS and 'driver-toolkit' should use the same build of package 'kernel'",
-            "driver-toolkit",
+            "RHCOS and 'test-image' should use the same build of package 'kernel'",
+            "test-image",
             AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT,
         ),
     )
@@ -217,13 +218,13 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rhcos_build.get_os_metadata_rpm_list.return_value = [
             ("kernel", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhel-coreos"),
         ]
-        payload_bri = {"driver-toolkit": MagicMock()}
+        payload_bri = {"test-image": MagicMock()}
         pg = rgp_cli.PayloadGenerator(runtime=MagicMock())
 
         issues = pg.find_rhcos_payload_rpm_inconsistencies(
             rhcos_build,
             payload_bri,
-            {"driver-toolkit": ["kernel"]},
+            {"test-image": ["kernel"]},
         )
 
         self.assertEqual(1, len(issues))
@@ -259,6 +260,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 
         runtime = MagicMock()
+        runtime.assembly = "stream"
         runtime.assembly_type = AssemblyTypes.STREAM
         runtime.build_system = 'konflux'
         runtime.group_config.vars.MAJOR = 4
@@ -289,6 +291,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ("kernel", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhel-coreos"),
             ("kernel-core", 0, "5.14.0", "427.116.1.el9_4", "x86_64", "rhcos-coreos-extensions"),
+            ("kernel-rt-core", 0, "5.14.0", "427.50.1.el9_4", "x86_64", "rhcos-coreos-extensions"),
         ]
 
         assembly_inspector = MagicMock()
@@ -304,9 +307,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         matching_record = KonfluxBuildRecord(
             name="driver-toolkit",
             group="openshift-4.17",
+            assembly="stream",
             nvr="driver-toolkit-container-v4.17.0-999",
             outcome=KonfluxBuildOutcome.SUCCESS,
-            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"],
+            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4", "kernel-rt-devel-5.14.0-427.50.1.el9_4"],
             image_pullspec="quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:matching",
             embargoed=False,
             el_target="el9",
@@ -318,6 +322,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         async def mock_search(*args, **kwargs):
             captured_kwargs.update(kwargs)
+            yield KonfluxBuildRecord(installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"])
             yield matching_record
 
         mock_konflux_db.search_builds_by_fields = mock_search
@@ -336,7 +341,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         # The DTK issue should be resolved (no issues returned from re-check)
         self.assertEqual([], result)
         # The payload_bri should have been updated
-        self.assertNotEqual(payload_bri["driver-toolkit"], old_bri)
+        self.assertIs(payload_bri["driver-toolkit"].get_build_obj(), matching_record)
 
         # Verify the query included el_target but NOT embargoed (boolean
         # columns crash search_builds_by_fields's String-typed Column logic;
@@ -344,11 +349,14 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         where = captured_kwargs.get("where", {})
         self.assertNotIn("embargoed", where)
         self.assertEqual(where.get("el_target"), "el9")
+        self.assertEqual(where.get("assembly"), "stream")
 
-    async def test_try_resolve_dtk_mismatch_no_matching_build(self):
-        """When no matching DTK build is found in KonfluxDB, the original
-        mismatch issue should be preserved."""
+    async def test_try_resolve_dtk_mismatch_ignores_build_from_another_assembly(self):
+        """Preserve the mismatch when the only kernel match is in another assembly."""
+        from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
+
         runtime = MagicMock()
+        runtime.assembly = "stream"
         runtime.assembly_type = AssemblyTypes.STREAM
         runtime.build_system = 'konflux'
         runtime.group_config.vars.MAJOR = 4
@@ -380,16 +388,28 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         cross_payload_requirements = {"driver-toolkit": ["kernel"]}
 
-        # Mock KonfluxDb to return no results
+        other_assembly_record = KonfluxBuildRecord(
+            name="driver-toolkit",
+            group="openshift-4.17",
+            assembly="art20261210",
+            nvr="driver-toolkit-container-v4.17.0-999",
+            outcome=KonfluxBuildOutcome.SUCCESS,
+            installed_rpms=["kernel-devel-5.14.0-427.50.1.el9_4"],
+            el_target="el9",
+            embargoed=False,
+        )
         mock_konflux_db = MagicMock()
 
-        async def mock_search_empty(*args, **kwargs):
-            return
-            yield  # make it an async generator
+        async def mock_search(*, where, array_contains, limit):
+            if where.get("assembly", other_assembly_record.assembly) == other_assembly_record.assembly:
+                yield other_assembly_record
 
-        mock_konflux_db.search_builds_by_fields = mock_search_empty
+        mock_konflux_db.search_builds_by_fields = mock_search
 
-        with patch("artcommonlib.konflux.konflux_db.KonfluxDb", return_value=mock_konflux_db):
+        with (
+            patch("artcommonlib.konflux.konflux_db.KonfluxDb", return_value=mock_konflux_db),
+            patch.object(gpcli.payload_generator, "find_rhcos_payload_rpm_inconsistencies", return_value=[]),
+        ):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
@@ -397,11 +417,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 cross_payload_requirements,
             )
 
-        # The issue should remain since no matching build was found
-        self.assertEqual(1, len(result))
-        self.assertEqual("driver-toolkit", result[0].component)
-        # The payload_bri should not have been modified
-        self.assertEqual(payload_bri["driver-toolkit"], old_bri)
+        self.assertEqual(result, [dtk_issue])
+        self.assertIs(payload_bri["driver-toolkit"], old_bri)
 
     async def test_try_resolve_dtk_mismatch_non_dtk_issues_preserved(self):
         """Non-DTK consistency issues should be preserved regardless of DTK resolution."""
@@ -828,124 +845,127 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(1, len(result))
         self.assertEqual("some-image", result[0].component)
 
-    # --- aarch64 kernel-64k consistency exclusion tests ---
+    def test_dtk_compares_devel_to_boot_kernel_and_extensions(self):
+        rt_release = "427.170.1.el9_4"
+        standard_release = "427.168.1.el9_4"
+        for test_name, extension, dtk_rpms, expected_failure in (
+            (
+                "userspace",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                None,
+            ),
+            (
+                "standard kernel mismatch",
+                ("python3-perf", "427.169.1.el9_4"),
+                ["kernel-devel-5.14.0-427.167.1.el9_4", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                f"kernel-devel-5.14.0-{standard_release}",
+            ),
+            (
+                "RT extension kernel mismatch",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", "kernel-rt-devel-5.14.0-427.167.1.el9_4"],
+                f"kernel-rt-devel-5.14.0-{rt_release}",
+            ),
+            (
+                "missing RT development RPM",
+                ("python3-perf", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}"],
+                f"kernel-rt-devel-5.14.0-{rt_release}",
+            ),
+            (
+                "extension modules mismatch",
+                ("kernel-modules-extra", "427.169.1.el9_4"),
+                [f"kernel-devel-5.14.0-{standard_release}", f"kernel-rt-devel-5.14.0-{rt_release}"],
+                "kernel-devel-5.14.0-427.169.1.el9_4",
+            ),
+            (
+                "duplicate devel versions",
+                ("python3-perf", "427.169.1.el9_4"),
+                [
+                    f"kernel-devel-5.14.0-{standard_release}",
+                    "kernel-devel-5.14.0-427.167.1.el9_4",
+                    f"kernel-rt-devel-5.14.0-{rt_release}",
+                ],
+                f"kernel-devel-5.14.0-{standard_release}",
+            ),
+        ):
+            with self.subTest(test_name):
+                rhcos_build = MagicMock(brew_arch="x86_64")
+                rhcos_build.get_os_metadata_rpm_list.return_value = [
+                    ("kernel-core", 0, "5.14.0", standard_release, "x86_64", "rhel-coreos"),
+                    ("kernel-rt-core", 0, "5.14.0", rt_release, "x86_64", "rhcos-coreos-extensions"),
+                    (extension[0], 0, "5.14.0", extension[1], "x86_64", "rhcos-coreos-extensions"),
+                ]
+                bri = MagicMock(spec=KonfluxBuildRecordInspector)
+                bri.get_build_obj.return_value.installed_rpms = dtk_rpms
+                pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
 
-    def _make_bri_for_kernel_consistency(self, build_id=12345):
-        """Build a mock BuildRecordInspector for a driver-toolkit image that installs a single
-        kernel build (5.14.0-427.116.1.el9_4). On aarch64 the kernel SRPM produces both the base
-        kernel-* RPMs and the kernel-64k-* 64k-page variants, so get_rpms_in_pkg_build returns both.
-        """
+                issues = pg.find_rhcos_payload_rpm_inconsistencies(
+                    rhcos_build, {"driver-toolkit": bri}, {"driver-toolkit": ["kernel"]}
+                )
+
+                if expected_failure:
+                    self.assertEqual(1, len(issues))
+                    self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issues[0].code)
+                    self.assertIn(expected_failure, issues[0].msg)
+                else:
+                    self.assertEqual([], issues)
+
+    def test_dtk_only_checks_separate_legacy_rt_build_when_configured(self):
+        rpm_list = [
+            ("kernel-core", 0, "4.18.0", "372.32.1.el8_6", "x86_64", "rhel-coreos"),
+            ("kernel-rt-core", 0, "4.18.0", "372.32.1.rt7.189.el8_6", "x86_64", "rhcos-coreos-extensions"),
+        ]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
+        rhcos_build = MagicMock(brew_arch="x86_64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = rpm_list
+        bri = MagicMock(spec=KonfluxBuildRecordInspector)
+        bri.get_build_obj.return_value.installed_rpms = ["kernel-devel-4.18.0-372.32.1.el8_6"]
+
+        payload = {"driver-toolkit": bri}
+        self.assertEqual(
+            [], pg.find_rhcos_payload_rpm_inconsistencies(rhcos_build, payload, {"driver-toolkit": ["kernel"]})
+        )
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, payload, {"driver-toolkit": ["kernel", "kernel-rt"]}
+        )
+        self.assertEqual(1, len(issues))
+        self.assertIn("requires kernel-rt-devel-4.18.0-372.32.1.rt7.189.el8_6", issues[0].msg)
+
+    def test_dtk_uses_arch_specific_brew_rpm_inventory_and_skips_64k(self):
+        rhcos_build = MagicMock(brew_arch="aarch64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = [
+            ("kernel-core", 0, "5.14.0", "427.168.1.el9_4", "aarch64", "rhel-coreos"),
+            ("kernel-64k-core", 0, "5.14.0", "427.169.1.el9_4", "aarch64", "rhcos-coreos-extensions"),
+        ]
         bri = MagicMock(spec=BrewBuildRecordInspector)
-        bri.runtime = MagicMock()
-        bri.get_nvr.return_value = "driver-toolkit-container-v4.17.0-1234"
-
-        # Only the base 'kernel' RPM has name == pkg ('kernel'), so duplicate detection sees one build.
-        bri.get_all_installed_rpm_dicts.return_value = [
-            {"nvr": "kernel-5.14.0-427.116.1.el9_4.aarch64"},
-            {"nvr": "kernel-core-5.14.0-427.116.1.el9_4.aarch64"},
-            {"nvr": "kernel-64k-core-5.14.0-427.116.1.el9_4.aarch64"},
+        bri.get_image_inspector.return_value.get_installed_rpm_dicts.return_value = [
+            {"name": "kernel-devel", "version": "5.14.0", "release": "427.168.1.el9_4"},
         ]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="brew"))
 
-        build = {
-            "name": "kernel",
-            "version": "5.14.0",
-            "release": "427.116.1.el9_4",
-            "build_id": build_id,
-            "nvr": "kernel-5.14.0-427.116.1.el9_4",
-        }
-        bri.get_all_installed_package_build_dicts.return_value = {"kernel": build}
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, {"driver-toolkit": bri}, {"driver-toolkit": ["kernel"]}
+        )
 
-        # The kernel SRPM produces base kernel RPMs plus the aarch64 64k-page variants.
-        bri.get_rpms_in_pkg_build.return_value = [
-            {"name": "kernel"},
-            {"name": "kernel-core"},
-            {"name": "kernel-modules-core"},
-            {"name": "kernel-64k"},
-            {"name": "kernel-64k-core"},
-            {"name": "kernel-64k-modules-core"},
+        bri.get_image_inspector.assert_called_once_with("aarch64")
+        self.assertEqual([], issues)
+
+    def test_dtk_uses_the_configured_rhel_stream(self):
+        rhcos_build = MagicMock(brew_arch="x86_64")
+        rhcos_build.get_os_metadata_rpm_list.return_value = [
+            ("kernel-core", 0, "5.14.0", "427.168.1.el9_4", "x86_64", "rhel-coreos"),
+            ("kernel-core", 0, "6.12.0", "100.el10", "x86_64", "rhel-coreos-10"),
         ]
-        return bri
+        bri = MagicMock(spec=KonfluxBuildRecordInspector)
+        bri.get_build_obj.return_value.installed_rpms = ["kernel-devel-6.12.0-100.el10"]
+        pg = rgp_cli.PayloadGenerator(runtime=MagicMock(build_system="konflux"))
 
-    def test_validate_pkg_consistency_req_ignores_kernel_64k_mismatch(self):
-        """A kernel-64k-* mismatch in RHCOS must be IGNORED: RHCOS may ship the aarch64 64k-page
-        kernel variants from a different build than the base kernel, and a single DTK cannot satisfy
-        both, so comparing them would be a spurious consistency failure."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # Base kernel RPMs match the DTK build; only the 64k variant differs.
-        rhcos_rpm_vrs = {
-            "kernel": "5.14.0-427.116.1.el9_4",
-            "kernel-core": "5.14.0-427.116.1.el9_4",
-            "kernel-64k-core": "5.14.0-427.50.1.el9_4",  # mismatch, must be skipped
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
+        issues = pg.find_rhcos_payload_rpm_inconsistencies(
+            rhcos_build, {"driver-toolkit-rhel10": bri}, {"rhel-coreos-10": {"driver-toolkit-rhel10": ["kernel"]}}
         )
-        self.assertIsNone(issue)
-
-    def test_validate_pkg_consistency_req_reports_base_kernel_mismatch(self):
-        """A base kernel-core mismatch in RHCOS must still be reported as a consistency failure."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # The base kernel-core differs from the DTK build -> real inconsistency.
-        rhcos_rpm_vrs = {
-            "kernel-core": "5.14.0-427.50.1.el9_4",  # mismatch, must be reported
-            "kernel-64k-core": "5.14.0-427.50.1.el9_4",
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
-        )
-        self.assertIsNotNone(issue)
-        self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issue.code)
-        self.assertEqual("driver-toolkit", issue.component)
-        self.assertIn("kernel-core", issue.msg)
-
-    def test_validate_pkg_consistency_req_skip_keys_off_name_not_version(self):
-        """The 64k skip must key off the RPM NAME (the "-64k-" infix), not its version-release.
-        A base kernel RPM whose name lacks "-64k-" (e.g. kernel-core) must still be reported as a
-        mismatch even when its RHCOS version-release string happens to contain "64k"."""
-        runtime = MagicMock()
-        runtime.build_system = 'brew'
-        pg = rgp_cli.PayloadGenerator(runtime=runtime, package_rpm_finder=MagicMock())
-
-        bri = self._make_bri_for_kernel_consistency()
-
-        # kernel-core's name has no "-64k-", so it must NOT be skipped. Its RHCOS VR literally
-        # contains "-64k-" and differs from the DTK build's required_vr (5.14.0-427.116.1.el9_4):
-        # the "64k" in the VR must not trigger a skip.
-        rhcos_rpm_vrs = {
-            "kernel-core": "5.14.0-64k.1",  # name lacks -64k-, VR differs -> must be reported
-        }
-
-        issue = pg.validate_pkg_consistency_req(
-            payload_tag="driver-toolkit",
-            pkg="kernel",
-            bri=bri,
-            rhcos_rpm_vrs=rhcos_rpm_vrs,
-            rhcos_build_id="rhcos-build-id",
-        )
-        self.assertIsNotNone(issue)
-        self.assertEqual(AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT, issue.code)
-        self.assertEqual("driver-toolkit", issue.component)
-        self.assertIn("kernel-core", issue.msg)
+        self.assertEqual([], issues)
 
     # test parameter validation
     def test_parameter_validation(self):
@@ -1218,13 +1238,27 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             "x86_64": [("foo-0:1.2.0-1.el9.x86_64", "foo-0:1.2.1-1.el9.x86_64", "repo_name")],
             "s390x": [],
         }
-        ai = flexmock(Mock(AssemblyInspector), get_group_release_images=dict(spam=bbii))
+        ai = flexmock(Mock(AssemblyInspector), get_group_release_images=dict(spam=bbii), does_permit_all=False)
         await gpcli.detect_non_latest_rpms(ai)
         self.assertEqual(gpcli.assembly_issues[0].code, AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD)
 
         gpcli.assembly_issues = []
         bbii.find_non_latest_rpms.return_value = {"x86_64": [], "s390x": []}
         await gpcli.detect_non_latest_rpms(ai)
+        self.assertEqual(gpcli.assembly_issues, [])
+
+    async def test_detect_non_latest_rpms_skips_when_wildcard_permitted(self):
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        inspector = AsyncMock(spec=KonfluxBuildRecordInspector)
+        ai = MagicMock(spec=AssemblyInspector)
+        ai.does_permit_all.return_value = True
+        ai.get_group_release_images.return_value = {'spam': inspector}
+
+        await gpcli.detect_non_latest_rpms(ai)
+
+        ai.does_permit_all.assert_called_once_with(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD)
+        ai.get_group_release_images.assert_not_called()
+        inspector.find_non_latest_rpms.assert_not_awaited()
         self.assertEqual(gpcli.assembly_issues, [])
 
     async def test_detect_non_latest_rpms_checks_konflux_images_concurrently(self):
@@ -1253,6 +1287,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             images[f'image-{index}'] = inspector
 
         ai = MagicMock(spec=AssemblyInspector)
+        ai.does_permit_all.return_value = False
         ai.get_group_release_images.return_value = {'missing': None, **images}
         await asyncio.wait_for(gpcli.detect_non_latest_rpms(ai), timeout=2)
 
@@ -1394,7 +1429,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         gpcli.payload_generator.find_payload_entries.assert_called_once_with(
             inspector, "x86_64", private_repo, registry_config=gpcli.runtime.registry_config
         )
-        mirror_path = gpcli.output_path / "src_dest.x86_64-private-0.txt"
+        mirror_path = gpcli.output_path / "src_dest.private-0.txt"
         open_mirror_file.assert_called_once_with(mirror_path, mode="w+", encoding="utf-8")
         mirror_file.write.assert_awaited_once_with(f"{source}={embargoed_entry.dest_pullspec}\n")
         mirror_commands = [
@@ -1580,6 +1615,42 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         permitted, report = gpcli.summarize_issue_permits(ai)
         self.assertTrue(permitted)
 
+    def test_standard_private_source_still_requires_embargo_permit_and_ack(self) -> None:
+        """
+        Recognizing a configured private source does not authorize embargoed content.
+        """
+        issue = AssemblyIssue("Private source build", "component", AssemblyIssueCode.EMBARGOED_CONTENT)
+        for permit, ack in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(permit=permit, ack=ack):
+                runtime = MagicMock(
+                    assembly="5.0.4",
+                    assembly_type=AssemblyTypes.STANDARD,
+                    group_config=Model({}),
+                    releases_config=Model(
+                        {
+                            "releases": {
+                                "5.0.4": {
+                                    "assembly": {
+                                        "type": "standard",
+                                        "permits": [{"code": "EMBARGOED_CONTENT", "component": "component"}]
+                                        if permit
+                                        else [],
+                                    }
+                                }
+                            }
+                        }
+                    ),
+                )
+                inspector = AssemblyInspector(runtime)
+                gpcli = rgp_cli.GenPayloadCli(runtime=runtime, embargo_permit_ack=ack)
+                gpcli.assembly_issues = [issue]
+                if permit and not ack:
+                    with self.assertRaisesRegex(IOError, "--embargo-permit-ack"):
+                        gpcli.summarize_issue_permits(inspector)
+                else:
+                    permitted, _ = gpcli.summarize_issue_permits(inspector)
+                    self.assertEqual(permitted, permit and ack)
+
     def test_assess_assembly_viability(self):
         gpcli = rgp_cli.GenPayloadCli(
             apply=True, apply_multi_arch=True, runtime=MagicMock(assembly_type=AssemblyTypes.STREAM)
@@ -1600,7 +1671,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertFalse(gpcli.apply)
 
     async def test_sync_payloads(self):
-        runtime = MagicMock(group_config=Model(dict(multi_arch=dict(enabled=True))))
+        runtime = MagicMock(build_system="brew", group_config=Model(dict(multi_arch=dict(enabled=True))))
         gpcli = rgp_cli.GenPayloadCli(runtime, apply_multi_arch=True)
         payload_entry_test = rgp_cli.PayloadEntry(
             issues=[],
@@ -1609,15 +1680,119 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         )
         gpcli.payload_entries_for_arch = {"x86_64": {"x86_entries": payload_entry_test}}
 
-        gpcli.mirror_payload_content = AsyncMock()
+        gpcli.mirror_payload_content = AsyncMock(return_value={"eggs_pullspec": "eggs_src"})
         gpcli.generate_specific_payload_imagestreams = AsyncMock()
         gpcli.sync_heterogeneous_payloads = AsyncMock()
 
-        with patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock):
+        with patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock:
             await gpcli.sync_payloads()
         self.assertEqual(gpcli.mirror_payload_content.await_count, 1)
         self.assertEqual(gpcli.generate_specific_payload_imagestreams.await_count, 1)
         gpcli.sync_heterogeneous_payloads.assert_awaited_once()
+        sleep_mock.assert_awaited_once_with(120)
+
+    async def test_sync_payloads_logs_in_once_and_skips_sleep_when_not_applying(self):
+        runtime = MagicMock(
+            build_system="konflux",
+            registry_config="/tmp/auth.json",
+            group_config=Model(dict(multi_arch=dict(enabled=False))),
+        )
+        entry = rgp_cli.PayloadEntry(issues=[], dest_pullspec="quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1")
+
+        # When applying: login runs once across all arches and both repos
+        gpcli_apply = rgp_cli.GenPayloadCli(
+            runtime,
+            organization="openshift-release-dev",
+            repository="ocp-v5.0-art-dev",
+            private_repository="ocp-v5.0-art-dev-priv",
+            apply=True,
+        )
+        gpcli_apply.payload_entries_for_arch = {"x86_64": {"a": entry}, "aarch64": {"a": entry}}
+        gpcli_apply.private_payload_entries_for_arch = {"x86_64": {"a": entry}, "aarch64": {"a": entry}}
+        gpcli_apply.mirror_payload_content = AsyncMock(return_value={})
+        gpcli_apply.generate_specific_payload_imagestreams = AsyncMock()
+
+        with (
+            patch("artcommonlib.exectools.cmd_assert_async", new_callable=AsyncMock) as login_mock,
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
+        ):
+            await gpcli_apply.sync_payloads()
+        login_mock.assert_awaited_once()
+        self.assertEqual(login_mock.await_args.args[0][:3], ["oc", "registry", "login"])
+        self.assertEqual(gpcli_apply.mirror_payload_content.await_count, 2)
+        sleep_mock.assert_awaited_once_with(120)
+
+        # When not applying (dry-run / unviable): skip login and skip 120s sleep
+        gpcli_dry = rgp_cli.GenPayloadCli(
+            runtime,
+            organization="openshift-release-dev",
+            repository="ocp-v5.0-art-dev",
+            private_repository="ocp-v5.0-art-dev-priv",
+            apply=False,
+            apply_multi_arch=False,
+        )
+        gpcli_dry.payload_entries_for_arch = {"x86_64": {"a": entry}}
+        gpcli_dry.mirror_payload_content = AsyncMock(return_value={})
+        gpcli_dry.generate_specific_payload_imagestreams = AsyncMock()
+
+        with (
+            patch("artcommonlib.exectools.cmd_assert_async", new_callable=AsyncMock) as login_mock,
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock) as sleep_mock,
+        ):
+            await gpcli_dry.sync_payloads()
+        login_mock.assert_not_awaited()
+        sleep_mock.assert_not_awaited()
+
+    async def test_sync_payloads_orders_public_before_private(self):
+        runtime = MagicMock(
+            build_system="konflux",
+            registry_config="/tmp/auth.json",
+            group_config=Model(dict(multi_arch=dict(enabled=False))),
+        )
+        gpcli = rgp_cli.GenPayloadCli(
+            runtime,
+            organization="openshift-release-dev",
+            repository="ocp-v5.0-art-dev",
+            private_repository="ocp-v5.0-art-dev-priv",
+            apply=True,
+        )
+        pub_entry = rgp_cli.PayloadEntry(issues=[], dest_pullspec="quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1")
+        priv_entry = rgp_cli.PayloadEntry(
+            issues=[], dest_pullspec="quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1"
+        )
+        gpcli.payload_entries_for_arch = {"x86_64": {"a": pub_entry}, "aarch64": {"a": pub_entry}}
+        gpcli.private_payload_entries_for_arch = {"x86_64": {"a": priv_entry}, "aarch64": {"a": priv_entry}}
+
+        call_order = []
+
+        async def fake_mirror(entries_for_arch, dest_repo, private=False, reuse_from_repo=None):
+            call_order.append((private, dest_repo, reuse_from_repo))
+            if not private:
+                return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"}
+            return {"quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv:t1": "src1"}
+
+        gpcli.mirror_payload_content = AsyncMock(side_effect=fake_mirror)
+        gpcli.generate_specific_payload_imagestreams = AsyncMock()
+
+        with (
+            patch("artcommonlib.exectools.cmd_assert_async", new_callable=AsyncMock),
+            patch("doozerlib.cli.release_gen_payload.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await gpcli.sync_payloads()
+
+        self.assertEqual(len(call_order), 2)
+        self.assertEqual(call_order[0], (False, "quay.io/openshift-release-dev/ocp-v5.0-art-dev", None))
+        self.assertEqual(
+            call_order[1],
+            (
+                True,
+                "quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv",
+                (
+                    "quay.io/openshift-release-dev/ocp-v5.0-art-dev",
+                    {"quay.io/openshift-release-dev/ocp-v5.0-art-dev:t1": "src1"},
+                ),
+            ),
+        )
 
     @patch("aiofiles.open")
     @patch("artcommonlib.exectools.cmd_assert_async")
@@ -1646,7 +1821,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         open_mock.return_value.__aenter__.return_value.write = AsyncMock(side_effect=lambda s: buffer.write(s))
         exec_mock.return_value = None  # do not actually run the command
 
-        await gpcli.mirror_payload_content("s390x", payload_entries, "quay.io/openshift-release-dev/ocp-v4.0-art-dev")
+        await gpcli.mirror_payload_content({"s390x": payload_entries}, "quay.io/openshift-release-dev/ocp-v4.0-art-dev")
 
         lines = sorted(buffer.getvalue().splitlines())
         self.assertEqual(
@@ -1657,6 +1832,131 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 "spam_src=spam_pullspec",
             ],
         )  # rhcos notably absent from mirroring
+
+    @patch("aiofiles.open")
+    @patch("artcommonlib.exectools.cmd_assert_async")
+    async def test_mirror_payload_content_deduplicates_across_arches_and_stages_manifest_lists(
+        self, exec_mock, open_mock
+    ):
+        """Manifest lists shared across arches are mirrored once in Phase 1 before single-arch tags in Phase 2."""
+        gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=MagicMock(build_system='konflux'))
+        dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        ml_dest = f"{dest_repo}:sha256-{'a' * 64}"
+        x86_dest = f"{dest_repo}:sha256-{'b' * 64}"
+        arm_dest = f"{dest_repo}:sha256-{'c' * 64}"
+        bri = Mock(get_build_pullspec=lambda: f"quay.io/redhat-user-workloads/art@sha256:{'a' * 64}")
+
+        entries_for_arch = {
+            "x86_64": {
+                "comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=x86_dest,
+                    dest_manifest_list_pullspec=ml_dest,
+                    image_inspector=Mock(get_pullspec=lambda: f"quay.io/redhat-user-workloads/art@sha256:{'b' * 64}"),
+                    build_record_inspector=bri,
+                )
+            },
+            "aarch64": {
+                "comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=arm_dest,
+                    dest_manifest_list_pullspec=ml_dest,
+                    image_inspector=Mock(get_pullspec=lambda: f"quay.io/redhat-user-workloads/art@sha256:{'c' * 64}"),
+                    build_record_inspector=bri,
+                )
+            },
+        }
+
+        written_files: Dict[str, List[str]] = {}
+
+        def fake_open(path, *args, **kwargs):
+            key = str(path)
+            written_files[key] = []
+            cm = MagicMock()
+            cm.__aenter__ = AsyncMock(
+                return_value=MagicMock(
+                    write=AsyncMock(side_effect=lambda line: written_files[key].append(line.strip()))
+                )
+            )
+            cm.__aexit__ = AsyncMock(return_value=False)
+            return cm
+
+        open_mock.side_effect = fake_open
+        cmd_files: List[str] = []
+
+        async def fake_exec(cmd):
+            for arg in cmd:
+                if arg.startswith("--filename="):
+                    cmd_files.append(arg.split("=", 1)[1])
+
+        exec_mock.side_effect = fake_exec
+
+        await gpcli.mirror_payload_content(entries_for_arch, dest_repo, private=False)
+
+        self.assertEqual(cmd_files, ["/tmp/src_dest.public-0.txt", "/tmp/src_dest.public-1.txt"])
+        self.assertEqual(
+            written_files["/tmp/src_dest.public-0.txt"],
+            [f"quay.io/redhat-user-workloads/art@sha256:{'a' * 64}={ml_dest}"],
+        )
+        self.assertEqual(
+            sorted(written_files["/tmp/src_dest.public-1.txt"]),
+            sorted(
+                [
+                    f"quay.io/redhat-user-workloads/art@sha256:{'b' * 64}={x86_dest}",
+                    f"quay.io/redhat-user-workloads/art@sha256:{'c' * 64}={arm_dest}",
+                ]
+            ),
+        )
+
+    @patch("aiofiles.open")
+    @patch("artcommonlib.exectools.cmd_assert_async")
+    async def test_mirror_payload_content_reuses_public_repo_for_same_org_mount(self, exec_mock, open_mock):
+        """Non-embargoed private images mount from the public repo in the same org; embargoed ones keep original source."""
+        gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=MagicMock(build_system='konflux'))
+        pub_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
+        priv_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev-priv"
+        pub_hex = "1" * 64
+        emb_hex = "2" * 64
+        pub_src = f"quay.io/redhat-user-workloads/art@sha256:{pub_hex}"
+        emb_src = f"quay.io/redhat-user-workloads/art@sha256:{emb_hex}"
+
+        priv_entries = {
+            "x86_64": {
+                "public_comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f"{priv_repo}:sha256-{pub_hex}",
+                    image_inspector=Mock(get_pullspec=lambda: pub_src),
+                ),
+                "embargoed_comp": rgp_cli.PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f"{priv_repo}:sha256-{emb_hex}",
+                    image_inspector=Mock(get_pullspec=lambda: emb_src),
+                ),
+            }
+        }
+
+        buffer = io.StringIO()
+        open_mock.return_value.__aenter__.return_value.write = AsyncMock(side_effect=lambda s: buffer.write(s))
+        exec_mock.return_value = None
+
+        public_dest_to_src = {f"{pub_repo}:sha256-{pub_hex}": pub_src}
+        await gpcli.mirror_payload_content(
+            priv_entries,
+            priv_repo,
+            private=True,
+            reuse_from_repo=(pub_repo, public_dest_to_src),
+        )
+
+        lines = sorted(buffer.getvalue().splitlines())
+        self.assertEqual(
+            lines,
+            sorted(
+                [
+                    f"{pub_repo}@sha256:{pub_hex}={priv_repo}:sha256-{pub_hex}",
+                    f"{emb_src}={priv_repo}:sha256-{emb_hex}",
+                ]
+            ),
+        )
 
     @patch("aiofiles.open")
     @patch("artcommonlib.exectools.cmd_assert_async")
@@ -1686,7 +1986,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         open_mock.return_value.__aenter__.return_value.write = AsyncMock(side_effect=lambda s: buffer.write(s))
         exec_mock.return_value = None  # do not actually run the command
 
-        await gpcli.mirror_payload_content("s390x", payload_entries, "quay.io/openshift-release-dev/ocp-v4.0-art-dev")
+        await gpcli.mirror_payload_content({"s390x": payload_entries}, "quay.io/openshift-release-dev/ocp-v4.0-art-dev")
 
         lines = sorted(buffer.getvalue().splitlines())
         self.assertEqual(
@@ -1722,7 +2022,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         exec_mock.return_value = None
 
         dest_repo = "quay.io/openshift-release-dev/ocp-v5.0-art-dev"
-        await gpcli.mirror_payload_content("x86_64", payload_entries, dest_repo)
+        await gpcli.mirror_payload_content({"x86_64": payload_entries}, dest_repo)
 
         # The mirror file should use the pseudo-tag format for the mirror destination (GC prevention)
         mirror_lines = sorted(buffer.getvalue().splitlines())

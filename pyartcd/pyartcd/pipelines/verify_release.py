@@ -14,6 +14,7 @@ from artcommonlib.registry_config import RegistryConfig
 from pyartcd import constants
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.runtime import Runtime
+from pyartcd.verify_common import notify_verify_result, report_verify_job_link
 
 LOGGER = logging.getLogger(__name__)
 
@@ -98,7 +99,7 @@ class VerifyReleasePipeline:
         self.working_dir = self.runtime.working_dir / "verify_release"
         self.working_dir.mkdir(parents=True, exist_ok=True)
 
-        self._elliott_env: dict[str, str] = {}
+        self._elliott_env: dict[str, str] = os.environ.copy()
         self._registry_auth_file: str | None = None
 
     @property
@@ -115,6 +116,18 @@ class VerifyReleasePipeline:
         return command
 
     async def run(self) -> VerifyReleaseResult:
+        try:
+            return await self._run()
+        except Exception:
+            # Record early/setup errors too, without masking the original error.
+            if "shipment-label" not in self.skip_steps and not self.runtime.dry_run:
+                try:
+                    await self._mark_release_outcome(passed=False)
+                except Exception:
+                    LOGGER.exception("Unable to mark failed release verification for %s", self.assembly)
+            raise
+
+    async def _run(self) -> VerifyReleaseResult:
         # Unset XDG_RUNTIME_DIR to ensure we don't use default auth.json
         # All registry auth must come from explicit Jenkins credentials or oc login to temp files
         if 'XDG_RUNTIME_DIR' in os.environ:
@@ -159,9 +172,14 @@ class VerifyReleasePipeline:
                     message = "skipped by user"
                     click.echo("[verify-release: shipment-label] SKIP (skipped by user)", err=True)
                     result.steps.append(StepResult("shipment-label", StepStatus.SKIP, message))
-                elif result.passed:
-                    label_result = await self._mark_release_verified()
+                else:
+                    checks_passed = result.passed
+                    label_result = await self._mark_release_outcome(passed=checks_passed)
                     result.steps.append(label_result)
+                    if checks_passed and label_result.status == StepStatus.FAIL:
+                        failure_label = await self._mark_release_outcome(passed=False)
+                        failure_label.name = "shipment-failure-label"
+                        result.steps.append(failure_label)
                 return result
             finally:
                 # RegistryConfig removes the merged file after this block.
@@ -169,8 +187,8 @@ class VerifyReleasePipeline:
                 self._elliott_env = elliott_env
                 self._registry_auth_file = original_registry_auth_file
 
-    async def _mark_release_verified(self) -> StepResult:
-        cmd = self._elliott_base + ["verify-release", "--mark"]
+    async def _mark_release_outcome(self, *, passed: bool) -> StepResult:
+        cmd = self._elliott_base + ["verify-release", "--mark" if passed else "--mark-failed"]
         if self.runtime.dry_run:
             cmd.append("--dry-run")
         return await self._run_elliott_cmd("shipment-label", cmd)
@@ -316,7 +334,7 @@ class VerifyReleasePipeline:
             "shipment-label",
         ]
     ),
-    help="Steps to skip.",
+    help="Steps to skip. Skipping shipment-label suppresses both success and failure labels.",
 )
 @click.option(
     "-o",
@@ -326,6 +344,10 @@ class VerifyReleasePipeline:
     show_default=True,
     help="Output format.",
 )
+@click.option(
+    "--report-to-slack", is_flag=True, default=False, help="Post the final result to the release Slack channel."
+)
+@click.option("--report-to-mr", is_flag=True, default=False, help="Post this run link to the shipment MR at startup.")
 @pass_runtime
 @click_coroutine
 async def verify_release_cli(
@@ -334,14 +356,25 @@ async def verify_release_cli(
     assembly: str,
     skip_steps: tuple[str, ...],
     output: str,
+    report_to_slack: bool,
+    report_to_mr: bool,
 ):
-    pipeline = VerifyReleasePipeline(
-        runtime=runtime,
-        version=version,
-        assembly=assembly,
-        skip_steps=list(skip_steps),
-    )
-    result = await pipeline.run()
+    if report_to_mr:
+        await report_verify_job_link(runtime, version, assembly, job_name="verify-release")
+    try:
+        pipeline = VerifyReleasePipeline(
+            runtime=runtime,
+            version=version,
+            assembly=assembly,
+            skip_steps=list(skip_steps),
+        )
+        result = await pipeline.run()
+    except Exception:
+        if report_to_slack:
+            await notify_verify_result(runtime, version, assembly, passed=False, job_name="verify-release")
+        raise
+    if report_to_slack:
+        await notify_verify_result(runtime, version, assembly, passed=result.passed, job_name="verify-release")
     click.echo(render_result(result, output, version, assembly))
     if not result.passed:
         raise SystemExit(1)

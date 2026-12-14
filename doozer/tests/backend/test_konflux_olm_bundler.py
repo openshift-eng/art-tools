@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from datetime import datetime, timezone
@@ -7,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
 from artcommonlib.assembly import AssemblyTypes
+from artcommonlib.build_visibility import BuildVisibility
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBundleBuildRecord
 from artcommonlib.konflux.konflux_db import Engine
 from artcommonlib.model import Model
@@ -24,6 +26,47 @@ from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 
 
 class TestKonfluxOlmBundleRebaser(IsolatedAsyncioTestCase):
+    async def test_concurrent_rebases_keep_independent_operand_selections(self):
+        self.rebaser.stream_visibility = BuildVisibility.PUBLIC
+        first = MagicMock(nvr="agent-1.0-1.p2", assembly="stream")
+        second = MagicMock(nvr="agent-1.0-2.p2", assembly="stream")
+        meta = MagicMock(distgit_key="agent", get_latest_konflux_build=AsyncMock(side_effect=[first, second]))
+        selected, other_selected = asyncio.Event(), asyncio.Event()
+
+        async def begin_rebase():
+            with self.assertRaises(IOError):
+                await self.rebaser.rebase(MagicMock(**{"has_source.return_value": False}), MagicMock(), "1")
+
+        async def first_rebase():
+            await begin_rebase()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), first)
+            selected.set()
+            await other_selected.wait()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), first)
+
+        async def second_rebase():
+            await selected.wait()
+            await begin_rebase()
+            self.assertIs(await self.rebaser._get_stream_operand_build(meta), second)
+            other_selected.set()
+
+        await asyncio.wait_for(asyncio.gather(first_rebase(), second_rebase()), timeout=2)
+
+    async def test_stream_operand_selection_is_stable_until_the_next_rebase(self):
+        self.rebaser.stream_visibility = BuildVisibility.PUBLIC
+        first = MagicMock(nvr="agent-1.0-1.p2", assembly="stream")
+        second = MagicMock(nvr="agent-1.0-2.p2", assembly="stream")
+        meta = MagicMock(distgit_key="agent", get_latest_konflux_build=AsyncMock(side_effect=[first, second]))
+        a, b = await asyncio.gather(
+            self.rebaser._get_stream_operand_build(meta), self.rebaser._get_stream_operand_build(meta)
+        )
+        self.assertIs(a, first)
+        self.assertIs(b, first)
+        meta.get_latest_konflux_build.assert_awaited_once()
+        with self.assertRaises(IOError):
+            await self.rebaser.rebase(MagicMock(**{"has_source.return_value": False}), MagicMock(), "1")
+        self.assertIs(await self.rebaser._get_stream_operand_build(meta), second)
+
     def setUp(self):
         self.base_dir = Path("/path/to/base/dir")
         self.group = "test-group"
@@ -1223,6 +1266,41 @@ spec:
         self.assertNotIn("konveyor", new_pullspec)
         self.assertEqual(nvr, "oadp-velero-container-1.5.8-202507160000.p0.g1234567.assembly.stream.el9")
 
+    @patch("doozerlib.util.oc_image_info_for_arch_async")
+    async def test_private_stream_operand_uses_build_registry_digest(self, image_info):
+        operator_meta = MagicMock(distgit_key="demo-operator")
+        operator_meta.runtime.group = "demo-1.0"
+        operand_meta = MagicMock(distgit_key="demo-agent", image_name_short="demo-agent")
+        operand_meta.config = {}
+        operand_meta.get_latest_konflux_build = AsyncMock(
+            return_value=MagicMock(
+                assembly="stream",
+                nvr="demo-agent-1.0.0-7.p3",
+                image_pullspec="quay.io/example/build-images@sha256:private",
+            )
+        )
+        operator_meta.runtime.name_in_bundle_map = {"demo-agent": "demo-agent"}
+        operator_meta.runtime.image_map = {"demo-agent": operand_meta}
+        image_info.return_value = {
+            "config": {
+                "config": {"Labels": {"com.redhat.component": "demo-agent", "version": "1.0.0", "release": "7.p3"}}
+            },
+            "listDigest": "sha256:private",
+        }
+        self.rebaser.assembly = "stream"
+        self.rebaser.stream_visibility = BuildVisibility.PRIVATE
+        self.rebaser._group_config.operator_image_ref_mode = "manifest-list"
+        self.rebaser._group_config.vars = {"MAJOR": 4}
+        self.rebaser._group_config.get.return_value = "demo"
+        references = [{"name": "demo-agent", "from": {"name": "quay.io/example/demo-agent:latest"}}]
+
+        resolved = await self.rebaser._resolve_operands_from_db(operator_meta, references, {}, {})
+
+        self.assertEqual(
+            resolved["demo-agent"][1:], ("quay.io/example/build-images@sha256:private", "demo-agent-1.0.0-7.p3")
+        )
+        self.assertNotIn("embargoed", operand_meta.get_latest_konflux_build.await_args.kwargs)
+
     @patch("doozerlib.backend.konflux_olm_bundler.is_nvr_embargoed")
     @patch("doozerlib.util.oc_image_info_for_arch_async")
     async def test_resolve_operands_from_db_embargo_substitution(self, mock_oc_image_info, mock_is_embargoed):
@@ -1841,7 +1919,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 self.konflux_client.wait_for_pipelinerun.return_value = plr
                 self.konflux_client.verify_enterprise_contract.reset_mock()
                 self.konflux_client.verify_enterprise_contract.return_value = MagicMock(
-                    ec_failed=False, ec_pipeline_url="ec-url"
+                    ec_failed=False, ec_pipeline_url="ec-url", pipeline_runs=[plr]
                 )
                 bundle_file = MagicMock()
                 bundle_file.__aenter__.return_value.read = AsyncMock(
@@ -1864,7 +1942,10 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                     patch("doozerlib.backend.konflux_olm_bundler.aiofiles.open", return_value=bundle_file),
                     patch("doozerlib.backend.konflux_olm_bundler.get_reporter") as reporter,
                     patch.object(self.builder, "_start_build", new=AsyncMock(return_value=(plr, "url"))),
-                    patch.object(self.builder, "_update_konflux_db", new=AsyncMock()),
+                    patch.object(self.builder, "_update_konflux_db", new=AsyncMock()) as update_db,
+                    patch(
+                        "doozerlib.backend.konflux_olm_bundler.record_its_taskruns", new_callable=AsyncMock
+                    ) as store_its,
                     patch.object(
                         KonfluxBuildOutcome, "extract_from_pipelinerun_succeeded_condition", return_value=outcome
                     ),
@@ -1879,6 +1960,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 verify = self.konflux_client.verify_enterprise_contract
                 if group.startswith("openshift-") and not skip and outcome is KonfluxBuildOutcome.SUCCESS:
                     verify.assert_awaited_once()
+                    self.assertEqual(store_its.await_args.args[:2], ([plr], update_db.return_value))
                     self.assertEqual(
                         verify.call_args.kwargs["ec_policy"],
                         "rhtap-releng-tenant/registry-art-logging-stage"
@@ -1887,6 +1969,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                     )
                 else:
                     verify.assert_not_awaited()
+                    self.assertEqual(store_its.await_args.args[0], [])
 
     def setUp(self):
         self.base_dir = Path("/path/to/base/dir")
@@ -1932,6 +2015,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
         bundle_build_repo.commit_hash = "test-commit-hash"
         bundle_build_repo.branch = None
         bundle_build_repo.https_url = "https://example.com/repo.git"
+        self.konflux_client.get_component.return_value = None
         additional_tags = ["tag1", "tag2"]
 
         mock_dockerfile = MagicMock()
@@ -1982,10 +2066,99 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 hermetic=True,
                 fetch_tags=False,
                 artifact_type="operatorbundle",
-                build_priority="4",
+                build_priority="7",
             ),
         )
         self.assertEqual(url, "https://example.com/pipelinerun")
+
+    async def test_start_build_release_and_emergency_priorities(self):
+        self.konflux_client.get_component.return_value = None
+        self.konflux_client.resource_url = MagicMock(return_value='https://example.com/pipelinerun')
+        self.konflux_client.start_pipeline_run_for_image_build.return_value = MagicMock()
+        for priority in ('2', '1'):
+            with self.subTest(priority=priority):
+                self.builder.build_priority = priority
+                repo = MagicMock(commit_hash='commit', branch='release', https_url='https://example.com/repo.git')
+                metadata = MagicMock()
+                metadata.runtime.group = 'openshift-4.20'
+                await self.builder._start_build(metadata, repo, 'quay.io/example/bundle:test', self.konflux_namespace)
+                params = self.konflux_client.start_pipeline_run_for_image_build.await_args.kwargs['build_params']
+                self.assertEqual(params.build_priority, priority)
+
+    async def test_start_build_reuses_component_for_revision_only_changes(self):
+        metadata = MagicMock()
+        metadata.distgit_key = "test-distgit-key"
+        metadata.runtime.group = "test-group"
+        metadata.get_konflux_bundle_component_name.return_value = "test-bundle"
+        repo = MagicMock()
+        repo.https_url = "https://example.com/repo.git"
+        existing = MagicMock()
+        self.konflux_client.get_component.return_value = existing
+        self.konflux_client.start_pipeline_run_for_image_build.return_value = MagicMock()
+        self.konflux_client.resource_url = MagicMock(return_value="https://example.com/pipelinerun")
+
+        for old_branch, new_branch, mismatch in (
+            ("stream", "1.5.6", {}),
+            ("1.5.6", "stream", {}),
+            ("stream", "1.5.6", {"application": "different-app"}),
+            ("stream", "1.5.6", {"componentName": "different-component"}),
+            ("stream", "1.5.6", {"containerImage": "different-repo"}),
+            ("stream", "1.5.6", {"source": {"git": {"url": "https://example.com/different.git"}}}),
+        ):
+            with self.subTest(old_branch=old_branch, new_branch=new_branch, mismatch=mismatch):
+                self.konflux_client.reset_mock()
+                repo.branch = new_branch
+                repo.commit_hash = f"commit-for-{new_branch}"
+                existing.to_dict.return_value = {
+                    "spec": {
+                        "application": "test-group",
+                        "componentName": "test-bundle",
+                        "containerImage": self.image_repo,
+                        "source": {"git": {"url": repo.https_url, "revision": old_branch}},
+                        **mismatch,
+                    }
+                }
+
+                await self.builder._start_build(
+                    metadata, repo, f"{self.image_repo}:bundle", self.konflux_namespace, self.skip_checks
+                )
+
+                if mismatch:
+                    self.konflux_client.ensure_component.assert_awaited_once_with(
+                        name="test-bundle",
+                        application="test-group",
+                        component_name="test-bundle",
+                        image_repo=self.image_repo,
+                        source_url=repo.https_url,
+                        revision=new_branch,
+                    )
+                else:
+                    self.konflux_client.ensure_component.assert_not_awaited()
+                submission = self.konflux_client.start_pipeline_run_for_image_build.await_args.kwargs
+                self.assertEqual(submission["commit_sha"], repo.commit_hash)
+                self.assertEqual(submission["target_branch"], new_branch)
+
+    async def test_private_bundle_in_art_images_keeps_separate_konflux_resources(self):
+        metadata = MagicMock(distgit_key="test-operator")
+        metadata.runtime.group = "test-group"
+        metadata.get_konflux_bundle_component_name.return_value = "test-group-test-bundle"
+        repo = MagicMock(commit_hash="commit", branch=None, https_url="https://github.com/example/private")
+        output = "quay.io/redhat-user-workloads/ocp-art-tenant/art-images:bundle-1.0.1.p3-1"
+        self.builder.private_source_repo = repo.https_url
+        self.konflux_client.get_component.return_value = None
+        self.konflux_client.resource_url = MagicMock(return_value="https://example.com/pipelinerun")
+
+        await self.builder._start_build(metadata, repo, output, self.konflux_namespace)
+
+        self.konflux_client.ensure_application.assert_awaited_once_with(
+            name="private-test-group", display_name="private-test-group"
+        )
+        component = self.konflux_client.ensure_component.await_args.kwargs
+        self.assertEqual(component["name"], "private-test-group-test-bundle")
+        self.assertEqual(component["image_repo"], output.split(":")[0])
+        self.assertEqual(
+            self.konflux_client.start_pipeline_run_for_image_build.await_args.kwargs["output_image"], output
+        )
 
     async def test_start_build_no_commit_hash(self):
         metadata = MagicMock()
@@ -2052,6 +2225,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
             }
         )
 
+        self.builder.build_priority = '2'
         await self.builder._update_konflux_db(
             metadata,
             build_repo,
@@ -2078,7 +2252,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
         self.assertEqual(build_record.engine, Engine.KONFLUX)
         self.assertEqual(build_record.outcome, KonfluxBuildOutcome.SUCCESS)
         self.assertEqual(build_record.build_variant, BuildVariant.OADP)
-        self.assertEqual(build_record.build_priority, 4)
+        self.assertEqual(build_record.build_priority, 2)
         self.assertEqual(build_record.art_job_url, 'n/a')
         self.assertEqual(build_record.build_id, "test-pipelinerun")
         self.assertEqual(build_record.build_pipeline_url, "https://example.com/pipelinerun")

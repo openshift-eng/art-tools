@@ -23,13 +23,12 @@ Example usage:
 """
 
 import logging
-import os
 
 import click
 import yaml
 from artcommonlib import exectools
 
-from pyartcd import constants, jenkins, locks, util
+from pyartcd import constants, jenkins, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
 from pyartcd.pipelines.okd import OKD_ARCHES
@@ -42,7 +41,13 @@ class OkdScanPipeline:
     """
 
     def __init__(
-        self, runtime: Runtime, version: str, data_path: str, assembly: str, data_gitref: str, image_list: str
+        self,
+        runtime: Runtime,
+        version: str,
+        data_path: str,
+        assembly: str,
+        data_gitref: str,
+        image_list: str,
     ):
         """
         Initialize the OKD scan pipeline.
@@ -115,14 +120,15 @@ class OkdScanPipeline:
 
     def _check_params(self):
         """
-        Validate pipeline parameters.
-        Non-stream assemblies and custom data paths are only allowed in dry-run mode.
+        Validate parameters for the Jenkins handoff, which uses default build data
+        and the stream assembly. Tekton forwards the scan configuration to builds.
         """
-        if not self.runtime.dry_run:
-            if self.assembly != 'stream':
-                raise ValueError('non-stream assemblies are only allowed in dry-run mode')
-            if self.data_path != constants.OCP_BUILD_DATA_URL or self.data_gitref:
-                raise ValueError('Custom data paths can only be used in dry-run mode')
+        if self.runtime.dry_run or tekton.is_tekton_context():
+            return
+        if self.assembly != 'stream':
+            raise ValueError('non-stream assemblies are only allowed in dry-run mode')
+        if self.data_path != constants.OCP_BUILD_DATA_URL or self.data_gitref:
+            raise ValueError('Custom data paths can only be used in dry-run mode')
 
     async def _scan_sources(self):
         """
@@ -139,14 +145,15 @@ class OkdScanPipeline:
                 '--yaml',
             ]
         )
-
         if self.runtime.dry_run:
             cmd.append('--dry-run')
 
         _, out, _ = await exectools.cmd_gather_async(cmd, stderr=None)
         self.logger.info('scan-sources output for OKD openshift-%s:\n%s', self.version, out)
 
-        self.report = yaml.safe_load(out)
+        self.report = yaml.safe_load(out) or {}
+        if not isinstance(self.report, dict):
+            raise ValueError('scan-sources output did not contain a YAML mapping')
 
     def _handle_source_changes(self):
         """
@@ -160,9 +167,10 @@ class OkdScanPipeline:
             self.logger.info('No OKD image changes detected')
             return
 
-        # Update Jenkins title and description
-        jenkins.update_title(' [OKD SOURCE CHANGES]')
-        jenkins.update_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        util.update_run_title(' [OKD SOURCE CHANGES]', annotation_key='art.openshift.io/scan-status')
+        summary = util.update_run_description(f'Changed {len(changed_okd_images)} OKD images<br/>')
+        if summary is not None:
+            tekton.annotate_current_pipelinerun({'art.openshift.io/scan-summary': summary})
 
         if self.runtime.dry_run:
             self.logger.info(
@@ -172,11 +180,25 @@ class OkdScanPipeline:
 
         # Trigger okd build
         self.logger.info('Triggering a %s okd build with %d images', self.version, len(changed_okd_images))
-        jenkins.start_okd(
-            build_version=self.version,
-            assembly='stream',
-            image_list=changed_okd_images,
-        )
+        if tekton.is_tekton_context():
+            tekton.start_pipeline_run(
+                'okd',
+                params={
+                    'version': self.version,
+                    'assembly': self.assembly,
+                    'data-path': self.data_path,
+                    'data-gitref': self.data_gitref,
+                    'image-build-strategy': 'only',
+                    'image-list': ','.join(changed_okd_images),
+                },
+                pipeline_timeout='24h0m0s',
+            )
+        else:
+            jenkins.start_okd(
+                build_version=self.version,
+                assembly='stream',
+                image_list=changed_okd_images,
+            )
 
 
 @cli.command('okd-scan')
@@ -194,15 +216,13 @@ class OkdScanPipeline:
 )
 @pass_runtime
 @click_coroutine
+@tekton.with_pipeline_warnings("art.openshift.io/okd-warning")
 async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str, data_gitref: str, image_list: str):
     """
     Scan OKD image sources for changes and trigger builds when needed.
     """
-    # KUBECONFIG env var must be defined in order to scan sources
-    if not os.getenv('KUBECONFIG'):
-        raise RuntimeError('Environment variable KUBECONFIG must be defined')
-
-    jenkins.init_jenkins()
+    if not tekton.is_tekton_context():
+        jenkins.init_jenkins()
 
     pipeline = OkdScanPipeline(
         runtime=runtime,
@@ -219,7 +239,7 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
     else:
         lock = Lock.SCAN_OKD
         lock_name = lock.value.format(version=version)
-        lock_identifier = jenkins.get_build_path_or_random()
+        lock_identifier = locks.get_run_lock_owner()
 
         # Scheduled builds are already being skipped if the lock is already acquired.
         # For manual builds, we need to check if the build and scan locks are already acquired,
@@ -245,4 +265,4 @@ async def okd_scan(runtime: Runtime, version: str, assembly: str, data_path: str
         )
 
     if pipeline.skipped:
-        jenkins.update_title(' [SKIPPED][LOCKED]')
+        util.update_run_title(' [SKIPPED][LOCKED]', annotation_key='art.openshift.io/scan-status')

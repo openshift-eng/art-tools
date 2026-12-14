@@ -5,9 +5,17 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 from elliottlib.cli.konflux_release_cli import CreateReleaseCli
 from elliottlib.shipment_model import ReleaseNotes, ShipmentConfig, Snapshot, SnapshotSpec
+from parameterized import parameterized
 from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.lp_shipment import ShipmentMRActiveStageError
 from pyartcd.pipelines.prepare_release_lp import PrepareReleaseLPPipeline
+
+_IMAGE_SHIPMENT_TAGS = [
+    'v{{ assembly }}',
+    'v{{ assembly }}-{{ incrementer }}',
+    '{{ assembly }}',
+    '{{ assembly }}-{{ incrementer }}',
+]
 
 
 class TestPrepareReleaseLPPipeline(unittest.TestCase):
@@ -28,6 +36,18 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
         )
         kwargs.update(overrides)
         return PrepareReleaseLPPipeline(**kwargs)
+
+    @patch('pyartcd.pipelines.prepare_release_lp.load_group_config', new_callable=AsyncMock)
+    def test_timestamp_ordering_loads_effective_version_policy(self, load_config):
+        load_config.return_value = {
+            'product': 'openshift-logging',
+            'version': 'auto',
+            'image_build_ordering': 'timestamp',
+        }
+        pipeline = self._make_pipeline(group='logging-6.5', assembly='6.5.7')
+        self.assertEqual(asyncio.run(pipeline._load_product_from_group_config()), 'openshift-logging')
+        self.assertTrue(pipeline._auto_build_version)
+        self.assertEqual(pipeline._image_build_ordering, 'timestamp')
 
     @patch("pyartcd.pipelines.prepare_release_lp.resolve_shipment_release_plans")
     def test_shipment_resolves_registered_release_plans(self, mock_resolve):
@@ -58,7 +78,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                 dumped = config.model_dump(exclude_unset=True, exclude_none=True)
                 self.assertEqual(
                     dumped['shipment']['data']['mapping']['defaults']['tags'],
-                    ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                    _IMAGE_SHIPMENT_TAGS,
                 )
                 shipment = ShipmentConfig.model_validate(dumped).shipment
                 self.assertEqual(shipment.data.releaseNotes, release_notes)
@@ -66,7 +86,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                     release = CreateReleaseCli.get_release_config(shipment, env, 'release', 'snapshot')
                     self.assertEqual(
                         release.data['mapping']['defaults']['tags'],
-                        ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+                        ['v3.18.3', 'v3.18.3-{{ incrementer }}', '3.18.3', '3.18.3-{{ incrementer }}'],
                     )
                     if release_notes is None:
                         self.assertNotIn('releaseNotes', release.data)
@@ -83,7 +103,7 @@ class TestPrepareReleaseLPPipeline(unittest.TestCase):
                     config = pipeline._create_shipment_config('image', snapshot, release_notes)
                     self.assertEqual(
                         config.shipment.data.mapping.defaults.tags,
-                        ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                        _IMAGE_SHIPMENT_TAGS,
                     )
                     self.assertEqual(config.shipment.data.releaseNotes, release_notes)
 
@@ -578,6 +598,7 @@ class TestPrepareReleaseLPBundleScoping(unittest.TestCase):
         mock_cmd.assert_called_once()
         cmd = mock_cmd.call_args[0][0]
         self.assertIn("--force", cmd)
+        self.assertIn("--build-priority=2", cmd)
         self.assertIn("loki-rhel9-operator-container-6.0.15-1.assembly.stream.el9", cmd)
         self.assertIn("loki-rhel9-operator-metadata-container-6.0.15-2", bundle_nvrs)
         # The old stale bundle should not be in the result
@@ -790,9 +811,10 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
                     with self.subTest(title=title, dry_run=dry_run, changed=changed):
                         self._assert_reuses_existing_shipment_mr(title, dry_run, changed)
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch('pyartcd.pipelines.prepare_release_lp.validate_fbc_refresh_provenance', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.prepare_release_lp.validate_shipment_mr_for_operation', new_callable=AsyncMock)
-    def test_refresh_reused_mr_checks_assembly_operator_before_fbc_build(self, mock_validate, mock_guard):
+    def test_refresh_reused_mr_checks_assembly_operator_before_fbc_build(self, policy, mock_validate, mock_guard):
         """A stale assembly operator cannot start FBC builds against an advanced MR."""
         import tempfile
 
@@ -802,6 +824,7 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
         operator_nvr = "acm-operator-container-2.17.3-202610110001.p2.el9"
         with tempfile.TemporaryDirectory() as tmp_dir:
             pipeline = self._make_pipeline(tmp_dir, create_mr=True, refresh_fbcs=True)
+            pipeline._image_build_ordering = policy
             pipeline._configured_shipment_mr_url = "https://gitlab.example/project/-/merge_requests/42"
             pipeline._check_env_vars = MagicMock()
             pipeline._setup_working_dir = MagicMock()
@@ -818,7 +841,13 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
                 asyncio.run(pipeline.run())
 
             mock_guard.assert_awaited_once_with(
-                pipeline.shipment_data_repo, mr, "rhacm2", "acm-2.17", "2.17.3", [operator_nvr]
+                pipeline.shipment_data_repo,
+                mr,
+                "rhacm2",
+                "acm-2.17",
+                "2.17.3",
+                [operator_nvr],
+                image_build_ordering=policy,
             )
             pipeline._trigger_fbc_build.assert_not_awaited()
 
@@ -1105,6 +1134,7 @@ class TestPrepareReleaseLPRun(unittest.TestCase):
             ["quay.io/test/fbc@sha256:a18", "quay.io/test/fbc@sha256:a19"],
             "logging",
             assembly="6.4.1",
+            ignore_patch_version=False,
         )
 
 

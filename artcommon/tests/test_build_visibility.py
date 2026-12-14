@@ -1,10 +1,14 @@
+import re
 from unittest import TestCase
 
 from artcommonlib.build_visibility import (
+    KONFLUX_PUBLIC_IMAGE_PATTERNS,
     BuildVisibility,
+    bundle_matches_stream_visibility,
     find_all_pflags_in_release,
     get_all_visibility_suffixes,
     get_build_system,
+    get_konflux_nvr_visibility,
     get_visibility_suffix,
     is_nvr_embargoed,
     is_release_embargoed,
@@ -13,6 +17,45 @@ from artcommonlib.build_visibility import (
 
 
 class TestBuildVisibility(TestCase):
+    def test_stream_bundle_visibility_includes_operand_provenance(self):
+        operator = "demo-operator-1.0-1.p2"
+        public_operand = "demo-agent-1.0-1.p2"
+        private_operand = "demo-agent-1.0-2.p3"
+        for bundle, operands, visibility, expected in (
+            ("demo-bundle-1.0.1.p2-1", [public_operand, "external"], BuildVisibility.PUBLIC, True),
+            ("demo-bundle-1.0.1.p3-1", [private_operand], BuildVisibility.PRIVATE, True),
+            ("demo-bundle-1.0.1.p3-1", [private_operand], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p2-1", [private_operand], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p3-1", [public_operand], BuildVisibility.PRIVATE, False),
+            ("demo-bundle-1.0.1.p2-1", ["demo-agent-1.0-1"], BuildVisibility.PUBLIC, False),
+            ("demo-bundle-1.0.1.p2.p3-1", [private_operand], BuildVisibility.PRIVATE, False),
+        ):
+            with self.subTest(bundle=bundle, operands=operands, visibility=visibility):
+                self.assertEqual(bundle_matches_stream_visibility(bundle, operator, operands, visibility), expected)
+
+    def test_public_image_patterns_filter_candidates_before_selecting_latest(self):
+        candidates = (
+            {"version": "1.2", "release": "6.p3"},
+            {"version": "1.2", "release": "5.p2.p3"},
+            {"version": "1.2.p1", "release": "4.p2"},
+            {"version": "1.2", "release": "3.p2.p2"},
+            {"version": "1.2", "release": "2.p20"},
+            {"version": "1.2", "release": "1.p2.gabc123.assembly.stream.el9"},
+        )
+        latest = next(
+            candidate
+            for candidate in candidates
+            if all(re.search(pattern, candidate[field]) for field, pattern in KONFLUX_PUBLIC_IMAGE_PATTERNS.items())
+        )
+        self.assertEqual(latest, candidates[-1])
+
+    def test_stream_visibility_is_explicit_in_bundle_versions_and_image_releases(self):
+        self.assertIs(get_konflux_nvr_visibility("demo-bundle-1.0.7.p3-1"), BuildVisibility.PRIVATE)
+        self.assertIs(get_konflux_nvr_visibility("demo-image-1.0-7.p2"), BuildVisibility.PUBLIC)
+        for nvr in ("demo-1.0-1", "demo-1.0.p2-1.p3", "demo-1.0-1.p2.p3", "demo-1.0-1.p?"):
+            with self.subTest(nvr=nvr), self.assertRaises(ValueError):
+                get_konflux_nvr_visibility(nvr)
+
     def test_get_build_system(self):
         self.assertEqual(get_build_system('p0'), 'brew')
         self.assertEqual(get_build_system('p1'), 'brew')

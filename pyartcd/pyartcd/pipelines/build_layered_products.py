@@ -8,8 +8,9 @@ from typing import List, Optional
 import click
 import yaml
 from artcommonlib import exectools
-from artcommonlib.build_priority import load_build_priority_policy
-from artcommonlib.build_visibility import is_nvr_embargoed
+from artcommonlib.build_priority import load_build_priority_policy, resolve_image_build_priority
+from artcommonlib.build_visibility import get_konflux_nvr_visibility, is_nvr_embargoed
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.product_catalog import get_kubeconfig_env_vars
 from artcommonlib.util import (
@@ -32,6 +33,7 @@ from pyartcd.util import (
     default_release_suffix,
     increment_fail_counter,
     load_group_config,
+    private_fixes_git_repo,
     reset_fail_counter,
     resolve_build_version,
     update_build_fail_counters,
@@ -82,6 +84,7 @@ class BuildLayeredProductsPipeline:
         # Operator NVRs that were dropped from the bundle build trigger because they are embargoed.
         # The caller uses this to mark the Jenkins job UNSTABLE instead of a plain SUCCESS.
         self.embargoed_operators_skipped: List[str] = []
+        self.private_fixes_enabled = False
 
         if self.image_build_strategy == BuildStrategy.ALL and self.image_list:
             raise ValueError("image_list must be empty when image_build_strategy is 'all'")
@@ -118,6 +121,26 @@ class BuildLayeredProductsPipeline:
 
         try:
             records = record_log.get('image_build_konflux', [])
+            if not self.runtime.dry_run and tekton.is_tekton_context():
+                has_operator = any(record.get('has_olm_bundle') == '1' for record in records)
+                # Only a complete, explicit image selection can prove an operand-only build.
+                requested = {name.strip() for name in self.image_list.split(',') if name.strip()}
+                only_operands = (
+                    self.image_build_strategy == BuildStrategy.ONLY
+                    and requested
+                    and requested <= {record.get('name') for record in records}
+                    and all(
+                        record.get('has_olm_bundle') == '0'
+                        and record.get('status') == '0'
+                        and record.get('nvrs') not in (None, '', 'n/a')
+                        for record in records
+                    )
+                )
+                if has_operator or only_operands:
+                    tekton.annotate_current_pipelinerun(
+                        {"art.openshift.io/has-olm-operators": "true" if has_operator else "false"}
+                    )
+
             operator_nvrs = []
             for record in records:
                 if record['has_olm_bundle'] == '1' and record['status'] == '0' and record.get('nvrs', None):
@@ -126,9 +149,13 @@ class BuildLayeredProductsPipeline:
             # Embargoed operators should not have a public bundle built for them. Drop them from
             # the trigger; the previous public bundle remains the latest until a public rebuild
             # happens. The caller marks the Jenkins job UNSTABLE when this list is non-empty.
-            non_embargoed_nvrs = []
+            eligible_nvrs = []
             for nvr in operator_nvrs:
                 try:
+                    if self.private_fixes_enabled:
+                        get_konflux_nvr_visibility(nvr)
+                        eligible_nvrs.append(nvr)
+                        continue
                     embargoed = is_nvr_embargoed(nvr)
                 except ValueError:
                     # is_nvr_embargoed() raises when the NVR's embargo status is ambiguous
@@ -148,8 +175,8 @@ class BuildLayeredProductsPipeline:
                     )
                     self.embargoed_operators_skipped.append(nvr)
                 else:
-                    non_embargoed_nvrs.append(nvr)
-            operator_nvrs = non_embargoed_nvrs
+                    eligible_nvrs.append(nvr)
+            operator_nvrs = eligible_nvrs
 
             if operator_nvrs:
                 if tekton.is_tekton_context():
@@ -204,6 +231,7 @@ class BuildLayeredProductsPipeline:
             doozer_data_gitref=self.data_gitref,
         )
 
+        self.private_fixes_enabled = bool(private_fixes_git_repo(self.group, self.assembly, group_config))
         product = group_config.get('product') or 'ocp'
         if product == 'openshift_agent_installer':
             if not self.payload:
@@ -222,6 +250,10 @@ class BuildLayeredProductsPipeline:
                 raise ValueError(f"No version found in group config for {self.group}")
 
         self.version = resolve_build_version(self.group, self.version)
+        if get_image_build_ordering(self.group, group_config) == 'timestamp':
+            expected_version = resolve_build_version(self.group, 'auto')
+            if self.version != expected_version:
+                raise ValueError(f'timestamp ordering requires image version {expected_version}; got {self.version}')
         self._logger.info(f"Using build version {self.version}")
         if product == 'openshift_agent_installer':
             await self._configure_installer_payload(group_config)
@@ -469,7 +501,7 @@ class BuildLayeredProductsPipeline:
             self._logger.info(f"Building all images for assembly {self.assembly}")
 
         policy = await load_build_priority_policy()
-        build_priority = policy.priority_for(product, self.group) or '3'
+        build_priority = resolve_image_build_priority(policy.priority_for(product, self.group) or '3')
         build_cmd = self._doozer_base_command(build_variant)
         if strategy == BuildStrategy.ONLY:
             build_cmd.append(f"--images={image_list}")

@@ -3,6 +3,7 @@ import concurrent
 import inspect
 import logging
 import pprint
+import re
 import threading
 import types
 import typing
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from artcommonlib import bigquery
+from artcommonlib import bigquery, firestore
 from artcommonlib.konflux import konflux_build_record
 from artcommonlib.konflux.konflux_build_record import ArtifactType, Engine, KonfluxBuildOutcome, KonfluxRecord
 from artcommonlib.util import extract_group_from_nvr
@@ -690,6 +691,8 @@ class KonfluxDb:
             if origin is typing.Union:
                 # Get the non-None type from Optional[X]
                 args = typing.get_args(field_type)
+                if type(None) in args:
+                    mode = 'NULLABLE'
                 field_type = next((arg for arg in args if arg is not type(None)), field_type)
             elif origin is types.UnionType and type(None) in typing.get_args(field_type):
                 # PEP 604 optional annotations need nullable BigQuery fields.
@@ -745,8 +748,10 @@ class KonfluxDb:
         build.schema_level = SCHEMA_LEVEL
 
         # Execute query
-        items = {k: f"{value_or_null(v)}" for k, v in build.to_dict().items()}
+        record = build.to_dict()
+        items = {k: f"{value_or_null(v)}" for k, v in record.items()}
         self.bq_client.insert(items)
+        firestore.mirror_records(self.record_cls.TABLE_ID, [record])
 
     async def add_builds(self, builds: typing.List[konflux_build_record.KonfluxBuildRecord]):
         """
@@ -983,7 +988,7 @@ class KonfluxDb:
         :param engine: 'brew' | 'konflux'
         :param completed_before: cut off timestamp for builds completion time
         :param embargoed: filter by embargoed status
-        :param extra_patterns: e.g. {'release': 'b45ea65'} for LIKE queries
+        :param extra_patterns: e.g. {'release': 'b45ea65'} for regex matching
         :param strict: If True, raise IOError if build not found
         :param use_cache: If True, check appropriate cache first (small_columns or all_columns based on exclude_large_columns).
                          Default True.
@@ -1077,9 +1082,11 @@ class KonfluxDb:
                             if build_value != expected_bool:
                                 self.logger.debug(f"Cached build doesn't match extra_pattern {col_name}={col_value}")
                                 break
+                        elif col_name == 'art_job_url':
+                            if build_value != col_value:
+                                break
                         else:
-                            # String columns use substring matching
-                            if build_value is None or col_value not in str(build_value):
+                            if build_value is None or not re.search(col_value, str(build_value)):
                                 self.logger.debug(f"Cached build doesn't match extra_pattern {col_name}={col_value}")
                                 break
                     else:

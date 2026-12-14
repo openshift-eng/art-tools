@@ -1,5 +1,6 @@
 """Generate fresh complete unified shipment MRs; never reuse MRs or build artifacts."""
 
+import asyncio
 import os
 import re
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
 from artcommonlib.github_auth import build_git_auth_env
 from artcommonlib.gitlab import GitLabClient
 from artcommonlib.product_catalog import get_product_config
+from artcommonlib.util import convert_remote_git_to_https
 from elliottlib.cli.konflux_release_cli import validate_snapshot_against_rpa
 from elliottlib.shipment_model import ShipmentConfig
 from elliottlib.unified_shipment import catalog_target, shipment_files, validate_unified_release
@@ -104,7 +106,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         outcomes: Successful immutable build results in matching plan order.
 
     Returns:
-        URL of the newly created draft MR. Nothing is auto-released.
+        URL of the newly created shipment MR. Readiness and CI failures are logged as warnings.
 
     Raises:
         ValueError: If any target metadata, provenance or release mapping is invalid.
@@ -199,8 +201,12 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')
         branch = branch_prefix(pipeline.product) + stamp
         await repo.create_branch(branch)
+        provenance_links = []
         for target, config in configs:
             application = config.shipment.metadata.application
+            catalog_source = config.shipment.snapshot.spec.components[0].source.git
+            provenance_url = f'{convert_remote_git_to_https(catalog_source.url)}/blob/{catalog_source.revision}/unified-provenance.json'
+            provenance_links.append(f'- OCP {target}: [`unified-provenance.json`]({provenance_url})')
             path = repo._directory / 'shipment' / pipeline.product / 'unified' / application / 'prod'
             name = f'{pipeline.product}.fbc.ocp{target}.{stamp}.yaml'
             destination = (path / name).resolve()
@@ -210,7 +216,18 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
             shipment_data = config.model_dump(exclude_unset=True, exclude_none=True)
             destination.write_text(safe_dump(shipment_data, sort_keys=False))
         await repo.commit_push(f'Add unified FBC shipment for {pipeline.product}')
-        links = sorted({a.imageShipmentMR for _, c in configs for a in c.shipment.unified.assemblies})
+        contributors = sorted(
+            {
+                (a.group, a.assembly, a.revision, a.imageShipmentMR)
+                for _, config in configs
+                for a in config.shipment.unified.assemblies
+            }
+        )
+        links = [
+            f'- {group} / {assembly}: [build-data commit `{revision[:7]}`]({build_data.html_url}/commit/{revision})'
+            f' · [image shipment !{mr_url.rsplit("/", 1)[-1]}]({mr_url})'
+            for group, assembly, revision, mr_url in contributors
+        ]
         mr = await create_shipment_mr_with_retry(
             source,
             {
@@ -218,8 +235,11 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
                 'target_branch': 'main',
                 'target_project_id': project.id,
                 'title': f'Draft: Unified FBC shipment for {pipeline.product} ({", ".join(t for t, _ in configs)})',
-                'description': 'Assembly-based unified FBC catalogs. Contributing image shipments:\n\n'
-                + '\n'.join(links),
+                'description': 'Assembly-based unified FBC catalogs.\n\n'
+                '### Contributing assemblies and image shipments\n\n'
+                + '\n'.join(links)
+                + '\n\n### Catalog provenance\n\n'
+                + '\n'.join(provenance_links),
                 'labels': [UNIFIED_LABEL],
                 'remove_source_branch': True,
             },
@@ -234,4 +254,26 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
     )
     if not url:
         raise RuntimeError('Unified shipment MR creation did not complete')
+    runtime.logger.info('Unified shipment MR: %s', url)
+    try:
+        mr = await client.set_mr_ready(url)
+    except Exception as exc:
+        runtime.logger.warning(
+            'Failed to mark shipment MR %s as ready: %s. Check the MR and mark it ready manually before starting CI.',
+            url,
+            exc,
+        )
+        return url
+    if mr:
+        runtime.logger.info('Shipment MR marked as ready: %s', url)
+        runtime.logger.info('Waiting 30 seconds for MR update...')
+        await asyncio.sleep(30)
+        try:
+            pipeline_url = await client.trigger_ci_pipeline(mr)
+            if pipeline_url:
+                runtime.logger.info('CI pipeline triggered: %s', pipeline_url)
+            else:
+                runtime.logger.warning('Failed to trigger CI pipeline for shipment MR: %s', url)
+        except Exception as exc:
+            runtime.logger.warning('Failed to trigger CI pipeline for shipment MR %s: %s', url, exc)
     return url

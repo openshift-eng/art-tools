@@ -16,6 +16,7 @@ from elliottlib.shipment_model import (
     SnapshotComponent,
     SnapshotSpec,
 )
+from parameterized import parameterized
 from pyartcd.fbc_build import FbcBuildResult
 from pyartcd.lp_shipment import FbcRefreshRecord, ShipmentMRActiveStageError, ShipmentMRValidationError
 from pyartcd.pipelines.release_from_fbc import (
@@ -26,6 +27,16 @@ from pyartcd.pipelines.release_from_fbc import (
 )
 
 from pyartcd import constants
+
+_SHIPMENT_TAGS_BY_KIND = {
+    'image': [
+        'v{{ assembly }}',
+        'v{{ assembly }}-{{ incrementer }}',
+        '{{ assembly }}',
+        '{{ assembly }}-{{ incrementer }}',
+    ],
+    'extras': ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+}
 
 
 def _make_snapshot(app="oadp-1-4"):
@@ -194,6 +205,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                 self.assertEqual(pipeline._fbc_related_nvrs_by_pullspec, {pipeline.fbc_pullspecs[0]: result})
         mock_load.assert_awaited_once()
 
+    @parameterized.expand([(False, '2'), (True, '2')])
     @patch.dict(
         os.environ,
         {'DOOZER_DATA_PATH': 'https://github.com/test/custom-build-data', 'DOOZER_DATA_GITREF': 'custom-policy'},
@@ -201,7 +213,9 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
     )
     @patch("pyartcd.pipelines.release_from_fbc.build_fbc_catalogs", new_callable=AsyncMock)
     @patch.object(ReleaseFromFbcPipeline, "_load_component_doozer_keys", new_callable=AsyncMock)
-    def test_refresh_fbc_pullspecs_uses_exact_operator_nvrs(self, mock_component_keys, mock_build_fbc_catalogs):
+    def test_refresh_fbc_pullspecs_uses_exact_operator_nvrs(
+        self, test_mode, priority, mock_component_keys, mock_build_fbc_catalogs
+    ):
         """Refresh should rebuild each target from the operator NVR embedded in its source FBC."""
         source_pullspecs = ["quay.io/test/fbc:4.19", "quay.io/test/fbc:4.20"]
         source_nvrs = [
@@ -209,7 +223,9 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             "oadp-operator-fbc-1.4.5-202610110002.ocp4.20",
         ]
         operator_nvr = "oadp-operator-container-1.4.5-1"
-        pipeline = self._make_pipeline(fbc_pullspecs=source_pullspecs, refresh_fbcs=True)
+        pipeline = self._make_pipeline(
+            fbc_pullspecs=source_pullspecs, refresh_fbcs=True, create_mr=True, test_mode=test_mode
+        )
         pipeline._fbc_operator_by_pullspec = {pullspec: "oadp-operator" for pullspec in source_pullspecs}
         pipeline._fbc_related_nvrs_by_pullspec = {
             pullspec: [operator_nvr, "velero-container-1.14.0-1"] for pullspec in source_pullspecs
@@ -237,17 +253,20 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertEqual(kwargs['data_path'], 'https://github.com/test/custom-build-data')
         self.assertEqual(kwargs['data_gitref'], 'custom-policy')
         self.assertEqual(kwargs["assembly"], "1.4.5")
+        self.assertEqual(kwargs["build_priority"], priority)
         self.assertEqual(kwargs["operator_nvrs_by_target"], {"4.19": [operator_nvr], "4.20": [operator_nvr]})
         self.assertTrue(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch("pyartcd.pipelines.release_from_fbc.validate_fbc_refresh_provenance", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.release_from_fbc.build_fbc_catalogs", new_callable=AsyncMock)
     @patch.object(ReleaseFromFbcPipeline, "_load_component_doozer_keys", new_callable=AsyncMock)
-    def test_refresh_reused_mr_checks_operator_before_build(self, mock_keys, mock_build, mock_guard):
+    def test_refresh_reused_mr_checks_operator_before_build(self, policy, mock_keys, mock_build, mock_guard):
         """Reject a stale supplied catalog before starting any replacement FBC build."""
         operator_nvr = "oadp-operator-container-1.4.5-202610110001.p2.el9"
         pipeline = self._make_pipeline(fbc_pullspecs=["quay.io/test/fbc:old"], refresh_fbcs=True)
+        pipeline._image_build_ordering = policy
         pipeline.product = "oadp"
         pipeline._fbc_operator_by_pullspec = {"quay.io/test/fbc:old": "oadp-operator"}
         pipeline._fbc_related_nvrs_by_pullspec = {"quay.io/test/fbc:old": [operator_nvr]}
@@ -259,7 +278,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             asyncio.run(pipeline._refresh_fbc_pullspecs(["oadp-operator-fbc-1.4.5-1.ocp4.20"], mr))
 
         mock_guard.assert_awaited_once_with(
-            pipeline.shipment_data_repo, mr, "oadp", "oadp-1.4", "1.4.5", [operator_nvr]
+            pipeline.shipment_data_repo, mr, "oadp", "oadp-1.4", "1.4.5", [operator_nvr], image_build_ordering=policy
         )
         mock_build.assert_not_awaited()
 
@@ -388,7 +407,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         self.assertIsNone(config.shipment.data.releaseNotes)
         self.assertEqual(
             config.shipment.data.mapping.defaults.tags,
-            ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+            _SHIPMENT_TAGS_BY_KIND['image'],
         )
 
     @patch('pyartcd.pipelines.release_from_fbc.load_group_config', new_callable=AsyncMock)
@@ -403,14 +422,18 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
             doozer_data_gitref=os.getenv('DOOZER_DATA_GITREF') or '',
         )
         snapshot = _make_snapshot(app='quay-3-18')
-        for kind in ('image', 'extras'):
+        release_tags_by_kind = {
+            'image': ['v3.18.3', 'v3.18.3-{{ incrementer }}', '3.18.3', '3.18.3-{{ incrementer }}'],
+            'extras': ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+        }
+        for kind, expected_tags in _SHIPMENT_TAGS_BY_KIND.items():
             for release_notes in (None, ReleaseNotes(type='RHSA')):
                 with self.subTest(kind=kind, release_notes=release_notes):
                     config = pipeline.create_shipment_config(kind, snapshot, release_notes)
                     dumped = config.model_dump(exclude_unset=True, exclude_none=True)
                     self.assertEqual(
                         dumped['shipment']['data']['mapping']['defaults']['tags'],
-                        ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                        expected_tags,
                     )
                     shipment = ShipmentConfig.model_validate(dumped).shipment
                     self.assertEqual(shipment.data.releaseNotes, release_notes)
@@ -418,7 +441,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                         release = CreateReleaseCli.get_release_config(shipment, env, 'release', 'snapshot')
                         self.assertEqual(
                             release.data['mapping']['defaults']['tags'],
-                            ['v3.18.3', 'v3.18.3-{{ incrementer }}'],
+                            release_tags_by_kind[kind],
                         )
                         if release_notes is None:
                             self.assertNotIn('releaseNotes', release.data)
@@ -490,7 +513,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
         pipeline = self._make_pipeline(group='quay-3.18', assembly='3.18.3')
         snapshot = _make_snapshot(app='quay-3-18')
         for version in ('3.18.3', None):
-            for kind in ('image', 'extras'):
+            for kind, expected_tags in _SHIPMENT_TAGS_BY_KIND.items():
                 with self.subTest(version=version, kind=kind):
                     load_config.return_value = {'product': 'quay', 'version': version}
                     pipeline.product = asyncio.run(pipeline._load_product_from_group_config())
@@ -498,7 +521,7 @@ class TestReleaseFromFbcPipeline(unittest.TestCase):
                         config = pipeline.create_shipment_config(kind, snapshot, release_notes)
                         self.assertEqual(
                             config.shipment.data.mapping.defaults.tags,
-                            ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'],
+                            expected_tags,
                         )
                         self.assertEqual(config.shipment.data.releaseNotes, release_notes)
 
@@ -2410,11 +2433,12 @@ class TestOcpOptionalMode(unittest.TestCase):
         pipeline.validate_fbc_related_images.assert_not_awaited()
         pipeline.create_snapshot.assert_not_awaited()
 
+    @parameterized.expand([('nvr',), ('timestamp',)])
     @patch('pyartcd.pipelines.release_from_fbc.load_group_config', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.release_from_fbc._validate_fbc_related_images', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.release_from_fbc.validate_layered_product_fbc_nvrs')
-    def test_auto_version_releases_using_recorded_bundles(self, validate_nvrs, validate_related, load_config):
-        load_config.return_value = {'product': 'rhacm2', 'version': 'auto'}
+    def test_auto_version_releases_using_recorded_bundles(self, policy, validate_nvrs, validate_related, load_config):
+        load_config.return_value = {'product': 'rhacm2', 'version': 'auto', 'image_build_ordering': policy}
         validate_related.return_value = []
         pullspecs = ['quay.io/test/fbc@sha256:' + digit * 64 for digit in ('a', 'b')]
         refreshed = ['quay.io/test/fbc@sha256:' + digit * 64 for digit in ('c', 'd')]

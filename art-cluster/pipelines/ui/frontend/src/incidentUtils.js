@@ -1,13 +1,10 @@
+export function incidentActivityTime({ updated, deletedAt, resolvedAt, started }) {
+  return [updated, deletedAt, resolvedAt, started].find((value) => Number.isFinite(Date.parse(value)));
+}
+
 export function sortIncidentsNewestFirst(incidents = []) {
-  return [...incidents].sort((left, right) => {
-    const timestamp = (incident) => {
-      const updated = Date.parse(incident.updated || '');
-      if (!Number.isNaN(updated)) return updated;
-      const started = Date.parse(incident.started || '');
-      return Number.isNaN(started) ? 0 : started;
-    };
-    return timestamp(right) - timestamp(left);
-  });
+  const timestamp = (incident) => Date.parse(incidentActivityTime(incident)) || 0;
+  return [...incidents].sort((left, right) => timestamp(right) - timestamp(left));
 }
 
 export function linkifyText(value) {
@@ -18,7 +15,10 @@ export function linkifyText(value) {
 
   for (const match of text.matchAll(urlPattern)) {
     const rawUrl = match[0];
-    const url = rawUrl.replace(/[.,!?;:)\]}]+$/, '');
+    // Scan once from the end; a trailing regex can rescan long punctuation runs.
+    let end = rawUrl.length;
+    while (end > 0 && '.,!?;:)]}'.includes(rawUrl[end - 1])) end -= 1;
+    const url = rawUrl.slice(0, end);
     if (!url) continue;
     nodes.push(text.slice(cursor, match.index));
     nodes.push({ url, suffix: rawUrl.slice(url.length) });

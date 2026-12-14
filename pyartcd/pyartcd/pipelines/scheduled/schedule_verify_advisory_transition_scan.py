@@ -56,7 +56,13 @@ async def scan_and_trigger(runtime: Runtime):
             LOGGER.info("[DRY-RUN] MR !%s would queue verify-advisory-transition for %s/%s", mr.iid, version, assembly)
             continue
         try:
-            jenkins.start_verify_advisory_transition(version=version, assembly=assembly, block_until_building=False)
+            jenkins.start_verify_advisory_transition(
+                version=version,
+                assembly=assembly,
+                report_to_slack=True,
+                report_to_mr=True,
+                block_until_building=False,
+            )
         except Exception:
             LOGGER.exception("MR !%s failed to trigger verify-advisory-transition for %s", mr.iid, assembly)
 

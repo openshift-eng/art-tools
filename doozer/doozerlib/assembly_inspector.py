@@ -8,7 +8,6 @@ from artcommonlib.assembly import (
     AssemblyIssue,
     AssemblyIssueCode,
     AssemblyTypes,
-    assembly_is_private,
     assembly_permits,
     assembly_rhcos_config,
     assembly_type,
@@ -110,6 +109,17 @@ class AssemblyInspector:
             if permit.code == '*' or issue.code.name == permit.code:
                 if permit.component == '*' or issue.component == permit.component:
                     return True
+        return False
+
+    def does_permit_all(self, code: AssemblyIssueCode) -> bool:
+        """
+        Return True if the given AssemblyIssueCode is permitted for all components ('*').
+        """
+        if code == AssemblyIssueCode.IMPERMISSIBLE:
+            return False
+        for permit in self._permits:
+            if permit.code in ('*', code.name) and permit.component == '*':
+                return True
         return False
 
     def _check_installed_packages_for_rpm_delivery(
@@ -317,17 +327,25 @@ class AssemblyInspector:
                     )
 
         if self.runtime.assembly_type is AssemblyTypes.STREAM:
-            # For stream alone, we want to verify that the very latest RPMs are installed.
-            for installed_nvr, newest_nvr, repo in await rhcos_build.find_non_latest_rpms():
-                issues.append(
-                    AssemblyIssue(
-                        f"Found outdated RPM ({installed_nvr}) "
-                        f"installed in {rhcos_build.build_id} ({rhcos_build.brew_arch})"
-                        f" when {newest_nvr} is available in repo {repo}",
-                        component="rhcos",
-                        code=AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
-                    )
+            if self.does_permit_all(AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD):
+                self.runtime.logger.info(
+                    "Skipping non-latest RPMs check for RHCOS %s (%s) because %s is permitted for all components",
+                    rhcos_build.build_id,
+                    rhcos_build.brew_arch,
+                    AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD.name,
                 )
+            else:
+                # For stream alone, we want to verify that the very latest RPMs are installed.
+                for installed_nvr, newest_nvr, repo in await rhcos_build.find_non_latest_rpms():
+                    issues.append(
+                        AssemblyIssue(
+                            f"Found outdated RPM ({installed_nvr}) "
+                            f"installed in {rhcos_build.build_id} ({rhcos_build.brew_arch})"
+                            f" when {newest_nvr} is available in repo {repo}",
+                            component="rhcos",
+                            code=AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
+                        )
+                    )
 
         return issues
 
@@ -661,9 +679,9 @@ class AssemblyInspector:
                 content_git_url, self.runtime.group_config.public_upstreams
             )
             expected_git_urls = {public_git_url}
-            if isinstance(build_record_inspector, KonfluxBuildRecordInspector) and assembly_is_private(
-                self.runtime.releases_config, self.runtime.assembly
-            ):
+            if isinstance(build_record_inspector, KonfluxBuildRecordInspector):
+                # Source identity accepts the configured repository and its public alias.
+                # Embargoed content is checked separately during payload assessment.
                 expected_git_urls.add(artutil.convert_remote_git_to_https(content_git_url))
             build_git_url = artutil.convert_remote_git_to_https(build_record_inspector.get_source_git_url())
             if build_git_url not in expected_git_urls:

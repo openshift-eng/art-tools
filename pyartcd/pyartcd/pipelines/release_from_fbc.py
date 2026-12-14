@@ -16,11 +16,15 @@ import click
 import yaml as stdlib_yaml
 from artcommonlib import exectools
 from artcommonlib.assembly import assembly_image_pins
-from artcommonlib.build_visibility import is_nvr_embargoed
-from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.build_visibility import is_nvr_embargoed, is_private_fix_pullspec
+from artcommonlib.constants import (
+    KONFLUX_RELEASE_BUILD_PRIORITY,
+    SHIPMENT_DATA_URL_TEMPLATE,
+)
 from artcommonlib.gitdata import SafeFormatter
 from artcommonlib.github_auth import build_git_auth_env, get_github_client_for_org
 from artcommonlib.gitlab import GitLabClient
+from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.model import Model
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import convert_remote_git_to_https, new_roundtrip_yaml_handler
@@ -210,6 +214,7 @@ class ReleaseFromFbcPipeline:
         self.dry_run = self.runtime.dry_run
         self.ocp_optional = ocp_optional
         self._auto_build_version = False
+        self._image_build_ordering = 'nvr'
         self._ignore_patch_version = False
         self._component_doozer_keys: Optional[dict[str, str]] = None
         self._group_components: Optional[set[str]] = None
@@ -648,6 +653,7 @@ class ReleaseFromFbcPipeline:
             doozer_data_path=data_path,
             doozer_data_gitref=data_gitref,
         )
+        self._image_build_ordering = get_image_build_ordering(self.group, group_config)
         self._auto_build_version = not self.ocp_optional and group_config.get('version') == 'auto'
         if group_config.get('product'):
             return group_config['product']
@@ -1089,9 +1095,10 @@ class ReleaseFromFbcPipeline:
         if kind != 'fbc':
             mapping = None
             if not self.ocp_optional:
-                mapping = Mapping(
-                    defaults=MappingDefaults(tags=['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}'])
-                )
+                tags = ['v{{ assembly }}', 'v{{ assembly }}-{{ incrementer }}']
+                if kind == 'image':
+                    tags.extend(['{{ assembly }}', '{{ assembly }}-{{ incrementer }}'])
+                mapping = Mapping(defaults=MappingDefaults(tags=tags))
             if release_notes or mapping:
                 data = Data(releaseNotes=release_notes, mapping=mapping)
 
@@ -1499,6 +1506,7 @@ class ReleaseFromFbcPipeline:
                 self.group,
                 self.assembly,
                 [nvr for nvrs in operator_nvrs_by_target.values() for nvr in nvrs],
+                image_build_ordering=self._image_build_ordering,
             )
 
         results = await build_fbc_catalogs(
@@ -1512,6 +1520,8 @@ class ReleaseFromFbcPipeline:
             data_gitref=data_gitref or None,
             force=True,
             reset_to_prod=True,
+            # Test mode changes shipment handling; this remains release preparation.
+            build_priority=str(KONFLUX_RELEASE_BUILD_PRIORITY),
         )
         if self.dry_run:
             return list(self.fbc_pullspecs)
@@ -1570,6 +1580,8 @@ class ReleaseFromFbcPipeline:
         In OCP optional mode (--ocp-optional), produces extras + fbc
         shipments for OCP optional operators that were excluded from the main release.
         """
+        if any(is_private_fix_pullspec(pullspec) for pullspec in self.fbc_pullspecs):
+            raise ValueError("Private fixes FBCs cannot be used in a release")
         self.logger.info(f"Starting FBC-based release workflow for {self.assembly}")
         if self.ocp_optional:
             self.logger.info("OCP optional-operator mode enabled (extras/fbc)")
@@ -1665,7 +1677,7 @@ class ReleaseFromFbcPipeline:
                 fbc_nvrs.append(nvr)
 
             if self._auto_build_version:
-                self.logger.info("Using recorded FBC bundles for %s because version is auto", self.assembly)
+                self.logger.info("Using recorded FBC bundles for %s because version is automatic", self.assembly)
             elif not self.ocp_optional:
                 self._ignore_patch_version = await self._load_ignore_patch_version_from_group_config()
                 # This group.yml flag permits patch-version differences while still checking major and minor.

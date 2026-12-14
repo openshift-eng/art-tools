@@ -711,6 +711,32 @@ class TestBuildMicroShiftBootcPipeline(IsolatedAsyncioTestCase):
 
     @patch("pyartcd.pipelines.build_microshift_bootc.jenkins.start_build_plashets")
     @patch("pyartcd.pipelines.build_microshift_bootc.get_microshift_builds", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.build_microshift_bootc.requests.get")
+    async def test_build_plashet_checks_public_url(self, mock_get, mock_get_builds, mock_start_plashets):
+        """
+        Check the published plashet and skip a rebuild when its RPM matches.
+        """
+        pipeline = self._make_pipeline(group="openshift-4.21", assembly="4.21.44")
+        pipeline.group_config = {"all_repos": []}
+        mock_plashet = Mock(disabled=False, type="plashet")
+        mock_plashet.name = "rhel-9-server-microshift-rpms"
+        mock_plashet.plashet.slug = "microshift-el9"
+        mock_get.return_value.content = (
+            b"assemble:\n  packages:\n    - package_name: microshift\n      nvr: microshift-4.21.0-1.el9\n"
+        )
+        mock_get_builds.return_value = ["microshift-4.21.0-1.el9"]
+
+        with patch("pyartcd.pipelines.build_microshift_bootc.RepoList") as mock_repo_list:
+            mock_repo_list.model_validate.return_value.root = [mock_plashet]
+            await pipeline._build_plashet_for_bootc()
+
+        mock_get.assert_called_once_with(
+            "https://ocp-artifacts.engineering.redhat.com/pub/RHOCP/plashets/4.21/4.21.44/microshift-el9/latest/plashet.yml"
+        )
+        mock_start_plashets.assert_not_called()
+
+    @patch("pyartcd.pipelines.build_microshift_bootc.jenkins.start_build_plashets")
+    @patch("pyartcd.pipelines.build_microshift_bootc.get_microshift_builds", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.build_microshift_bootc.default_release_suffix", return_value="202601290005.p0")
     async def test_build_plashet_raises_on_failure(self, mock_release_suffix, mock_get_builds, mock_start_plashets):
         """

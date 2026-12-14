@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Dict, Iterable, List, Optional, OrderedDict, Union, cast
+from urllib.parse import urlparse
 
 import aiohttp
 import artcommonlib
@@ -29,7 +30,10 @@ from artcommonlib.constants import (
     normalize_freeze_automation,
 )
 from artcommonlib.exectools import limit_concurrency
+from artcommonlib.git_helper import gather_git_async, validate_git_branch, validate_git_remote_url
+from artcommonlib.gitdata import SCHEMES
 from artcommonlib.github_auth import get_github_client_for_org
+from artcommonlib.image_version import resolve_build_version as resolve_build_version
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome
 from artcommonlib.model import Missing, Model
 from artcommonlib.release_util import (
@@ -39,10 +43,11 @@ from artcommonlib.release_util import (
 from artcommonlib.release_util import (
     isolate_el_version_in_release as _artcommon_isolate_el_version_in_release,
 )
-from artcommonlib.util import merge_objects, new_roundtrip_yaml_handler, product_version_from_group_name, split_git_url
+from artcommonlib.util import ensure_github_https_url, merge_objects, new_roundtrip_yaml_handler, split_git_url
 from doozerlib import util as doozerutil
 from doozerlib.constants import ART_BUILD_HISTORY_URL
 from errata_tool import ErrataConnector
+from redis.exceptions import RedisError as RedisClientError
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from pyartcd import constants, jenkins, record, tekton
@@ -124,16 +129,63 @@ def is_greenwave_all_pass_on_advisory(advisory_id: int) -> bool:
     return True
 
 
-def resolve_build_version(group: str, version: str) -> str:
-    """Resolve ``auto`` to the group's MAJOR.MINOR.0; preserve explicit versions."""
-    if version != 'auto':
-        return version
+def split_build_data_repo_url(repo_url: str) -> tuple[str, str]:
+    """Split a build-data URL and its optional @ref suffix."""
+    url, separator, gitref = repo_url.partition("@")
+    gitref = gitref.removeprefix("refs/heads/")
+    if separator and not gitref:
+        raise ValueError("Build-data URL is missing a ref after '@'")
+    return url.rstrip("/"), gitref
 
-    group_version = product_version_from_group_name(group)
-    if group_version is None:
-        raise ValueError(f"Cannot resolve version 'auto' for group {group}: expected a group ending in MAJOR.MINOR")
-    major, minor = group_version
-    return f'{major}.{minor}.0'
+
+def validate_release_build_data_ref(group: str, gitref: str | None = None) -> None:
+    """Validate an already normalized ref against the release group branch."""
+    # Prepare release and promote must run after the assembly PRs have merged,
+    # rather than against the assembly PR branches. Only build syncs may run
+    # against assembly PRs.
+    group_branch = group.partition("@")[0]
+    if "@" in group or (gitref and gitref != group_branch):
+        raise ValueError(
+            f"Release preparation and promotion must use the build-data group branch {group_branch!r}; "
+            "custom branches, tags, and commits are not supported. "
+            f"Merge the assembly definition into {group_branch!r} and remove the ref override before retrying."
+        )
+
+
+async def validate_build_data_branch(data_path: str, branch: str) -> None:
+    """Require an unambiguous branch for live reads from remote build data."""
+    validate_git_branch(branch)
+    validate_git_remote_url(data_path)
+    remote_url = ensure_github_https_url(data_path)
+    data_url = urlparse(remote_url)
+    if not (data_url.scheme in SCHEMES or (not data_url.scheme and ':' in data_url.path)):
+        return
+
+    branch_ref = f"refs/heads/{branch}"
+    tag_ref = f"refs/tags/{branch}"
+    _, refs, _ = await gather_git_async(
+        ["ls-remote", "--refs", "--", remote_url, branch_ref, tag_ref], github_url=remote_url
+    )
+    remote_refs = {line.partition("\t")[2] for line in refs.splitlines()}
+    if branch_ref not in remote_refs:
+        raise ValueError(
+            f"Build-data repository {remote_url} is missing branch {branch_ref}. Select an existing branch."
+        )
+    if tag_ref in remote_refs:
+        raise ValueError(
+            f"Build-data repository {remote_url} has both {branch_ref} and {tag_ref}. "
+            "Select a branch without a same-named tag."
+        )
+
+
+def private_fixes_git_repo(group: str, assembly: str, group_config: dict) -> str | None:
+    """Return the configured private source for layered product stream builds."""
+    if assembly != "stream" or group.startswith(("openshift-", "okd-")):
+        return None
+    repo = (group_config.get("konflux") or {}).get("private_fixes_git_repo")
+    if repo is not None and (not isinstance(repo, str) or not repo.strip()):
+        raise ValueError("konflux.private_fixes_git_repo must be a private GitHub repository URL")
+    return repo
 
 
 async def load_group_config(
@@ -1055,6 +1107,23 @@ async def reset_fail_counter(branch: str) -> None:
     await redis.delete_keys_by_pattern(f"{branch}:*")
 
 
+def _surface_counter_results(results: list, group: str, action: str) -> None:
+    """
+    Inspect gathered counter results: log Redis errors and re-raise any non-Redis error.
+
+    Redis errors (artcommonlib or redis-py) are best-effort telemetry and are logged as a
+    WARNING (by type, never raw text) so the build continues. Non-Redis exceptions stay fatal.
+    """
+    redis_error = None
+    for result in results:
+        if isinstance(result, (redis.RedisError, RedisClientError)):
+            redis_error = redis_error or result
+        elif isinstance(result, BaseException):
+            raise result
+    if redis_error is not None:
+        logger.warning("Redis error (%s) while %s for group %s", type(redis_error).__name__, action, group)
+
+
 async def update_rebase_fail_counters(
     context: RebaseCounterContext,
 ) -> None:
@@ -1100,10 +1169,15 @@ async def update_rebase_fail_counters(
     skipped_set = set(context.skipped_due_to_parent or [])
     successful_images = [image for image in successful_images if image not in failed_set and image not in skipped_set]
 
-    await asyncio.gather(
-        *[context.reset_counter(f"count:rebase-failure:konflux:{context.group}:{image}") for image in successful_images]
+    # Attempt both phases (increments even if a reset fails), then surface errors.
+    reset_results = await asyncio.gather(
+        *[
+            context.reset_counter(f"count:rebase-failure:konflux:{context.group}:{image}")
+            for image in successful_images
+        ],
+        return_exceptions=True,
     )
-    await asyncio.gather(
+    increment_results = await asyncio.gather(
         *[
             context.increment_counter(
                 f"count:rebase-failure:konflux:{context.group}:{image}",
@@ -1111,7 +1185,11 @@ async def update_rebase_fail_counters(
                 jenkins_url=context.jenkins_url,
             )
             for image in context.failed_images
-        ]
+        ],
+        return_exceptions=True,
+    )
+    _surface_counter_results(
+        list(reset_results) + list(increment_results), context.group, "updating rebase fail counters"
     )
 
 
@@ -1166,8 +1244,8 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
     """
     Categorize failed images by their Konflux outcome.
 
-    ITS and release outcomes use their dedicated categories. Unknown and build
-    outcomes fall back to the build-failure category.
+    Canceled PLRs, ITS, release, and post-build outcomes use their dedicated categories.
+    Unknown and build outcomes fall back to the build-failure category.
 
     Arg(s):
         failed_images (list[str]): Names of images with failed build records.
@@ -1178,6 +1256,8 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
     build_failures = []
     its_failures = []
     release_failures = []
+    post_build_failures = []
+    cancelled_builds = []
 
     for image in failed_images:
         outcome = failed_entries.get(image, {}).get("outcome", "")
@@ -1185,6 +1265,10 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
             its_failures.append(image)
         elif outcome == str(KonfluxBuildOutcome.RELEASE_ERROR):
             release_failures.append(image)
+        elif outcome == str(KonfluxBuildOutcome.POST_BUILD_ERROR):
+            post_build_failures.append(image)
+        elif outcome == str(KonfluxBuildOutcome.CANCELLED):
+            cancelled_builds.append(image)
         else:
             build_failures.append(image)
 
@@ -1192,6 +1276,8 @@ def categorize_failed_images(failed_images: list[str], failed_entries: dict[str,
         build=build_failures,
         its=its_failures,
         release=release_failures,
+        post_build=post_build_failures,
+        cancelled=cancelled_builds,
     )
 
 
@@ -1214,6 +1300,8 @@ async def increment_failed_image_counters(
         ("build-failure", context.failure_categories.build, "build_pipeline_url"),
         ("ec-failure", context.failure_categories.its, "ec_pipeline_url"),
         ("release-failure", context.failure_categories.release, "release_pipeline"),
+        ("post-build-failure", context.failure_categories.post_build, "post_build_pipeline"),
+        ("plr-cancellation", context.failure_categories.cancelled, "build_pipeline_url"),
     )
     increment_tasks = [
         context.increment_counter(
@@ -1233,8 +1321,10 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
     """
     Update Redis build-failure counters after a Konflux build run.
 
-    Successfully built images reset all build, ITS, and release counters.
-    Direct failures increment their categorized counter, while parent-dependent
+    Successfully built images reset all build, ITS, release, post-build, and PLR cancellation counters.
+    A non-canceled failure clears the PLR cancellation counter before incrementing its failure counter.
+    A canceled PLR increments only its cancellation counter and leaves prior failures intact.
+    Direct unsuccessful builds update their categorized counter, while parent-dependent
     failures are logged and excluded. Infrastructure failures are excluded only
     when no image had an attempted build.
 
@@ -1244,41 +1334,60 @@ async def update_build_fail_counters(context: BuildFailCounterContext) -> None:
     if context.assembly != "stream":
         return
 
-    counter_types = ("build-failure",) if context.build_only else ("build-failure", "ec-failure", "release-failure")
-    await asyncio.gather(
+    counter_types = (
+        ("build-failure", "plr-cancellation")
+        if context.build_only
+        else ("build-failure", "ec-failure", "release-failure", "post-build-failure", "plr-cancellation")
+    )
+    counter_failed_images = get_failed_images_for_counter_updates(context.failed_images, context.failed_entries)
+    failure_categories = categorize_failed_images(counter_failed_images, context.failed_entries)
+    cancelled_images = set(failure_categories.cancelled)
+    if context.build_only:
+        failure_categories = FailedImageCategories(
+            build=[image for image in counter_failed_images if image not in cancelled_images],
+            its=[],
+            release=[],
+            cancelled=failure_categories.cancelled,
+        )
+
+    # Successful builds clear all counters; a genuine failure clears only prior cancellations.
+    cancellation_resets = [image for image in counter_failed_images if image not in cancelled_images]
+    # Attempt the reset phase, but keep going so a reset Redis failure does not skip increments.
+    reset_results = await asyncio.gather(
         *[
             context.reset_counter(f"count:{counter_type}:konflux:{context.group}:{image}")
             for image in context.built_images
             for counter_type in counter_types
-        ]
+        ],
+        *[
+            context.reset_counter(f"count:plr-cancellation:konflux:{context.group}:{image}")
+            for image in cancellation_resets
+        ],
+        return_exceptions=True,
     )
 
-    counter_failed_images = get_failed_images_for_counter_updates(context.failed_images, context.failed_entries)
     for image in context.failed_images:
         if "parent images failed to build" in context.failed_entries.get(image, {}).get("message", ""):
             logger.info(f"Excluding {image} from counter updates (parent build failure, not a real build issue)")
 
+    increment_results: list = []
     if context.failed_images and not counter_failed_images:
         logger.warning(get_no_attempted_builds_warning(context.group, len(context.failed_images), context.jenkins_url))
-        return
-
-    if context.build_only:
-        failure_categories = FailedImageCategories(
-            build=counter_failed_images,
-            its=[],
-            release=[],
-        )
     else:
-        failure_categories = categorize_failed_images(counter_failed_images, context.failed_entries)
-    await increment_failed_image_counters(
-        context=FailedImageCounterContext(
-            group=context.group,
-            build_variant=context.build_variant,
-            jenkins_url=context.jenkins_url,
-            failure_categories=failure_categories,
-            failed_entries=context.failed_entries,
-            increment_counter=context.increment_counter,
+        increment_results = await increment_failed_image_counters(
+            context=FailedImageCounterContext(
+                group=context.group,
+                build_variant=context.build_variant,
+                jenkins_url=context.jenkins_url,
+                failure_categories=failure_categories,
+                failed_entries=context.failed_entries,
+                increment_counter=context.increment_counter,
+                return_exceptions=True,
+            )
         )
+
+    _surface_counter_results(
+        list(reset_results) + list(increment_results), context.group, "updating build fail counters"
     )
 
 

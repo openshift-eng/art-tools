@@ -224,6 +224,44 @@ class TestKonfluxBuildVisibility(IsolatedAsyncioTestCase):
             embargoed=embargoed,
         )
 
+    async def test_stream_discovery_skips_private_bundles_in_shared_repository(self):
+        runtime = self.make_runtime()
+        runtime.assembly = "stream"
+        operator = self.operator_build(-1)
+        meta = runtime.image_map["test-operator"]
+        meta.get_latest_build = AsyncMock(return_value=operator)
+        public = KonfluxBundleBuildRecord(
+            nvr="test-operator-bundle-1.0.1.p2-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=["test-agent-1.0-1.p2"],
+            image_pullspec="quay.io/example/art-images@sha256:public",
+        )
+        private = KonfluxBundleBuildRecord(
+            nvr="test-operator-bundle-1.0.1.p3-1",
+            operator_nvr=operator.nvr,
+            operand_nvrs=["test-agent-1.0-2.p3"],
+            image_pullspec="quay.io/example/art-images@sha256:private",
+        )
+        named = KonfluxBundleBuildRecord(
+            nvr="test-operator-bundle-1.0.1.p2-2",
+            operator_nvr=operator.nvr,
+            operand_nvrs=private.operand_nvrs,
+            assembly="1.0.1",
+        )
+        for public_exists in (True, False):
+            with self.subTest(public_exists=public_exists):
+
+                async def bundles(**kwargs):
+                    self.assertIsNone(kwargs["limit"])
+                    for bundle in [private, named, *([public] if public_exists else [])]:
+                        yield bundle
+
+                with patch.object(runtime.konflux_db, 'search_builds_by_fields', side_effect=bundles):
+                    builds = await find_builds_konflux_all_types(runtime, include_shipped=True)
+
+                self.assertEqual(builds['olm_builds'], [public.nvr] if public_exists else [])
+                self.assertEqual(builds['olm_builds_not_found'], [] if public_exists else [operator.nvr])
+
     async def test_selects_latest_public_operator_before_assembly_cutoff(self):
         runtime = self.make_runtime()
         public = self.operator_build(-2)
@@ -300,18 +338,15 @@ class TestFindBuildsKonfluxAllTypes(IsolatedAsyncioTestCase):
 
         # Mock OLM bundle search
         build_3 = MagicMock(nvr="image2-bundle-2.0.0-1.el9")
-        runtime.konflux_db.should_receive("search_builds_by_fields").and_return(iter([build_3]))
+
+        async def bundles():
+            yield build_3
+
+        runtime.konflux_db.should_receive("search_builds_by_fields").and_return(bundles())
 
         runtime.should_receive("image_metas").and_return([image_meta_1, image_meta_2])
 
-        async def fake_anext(it, default):
-            try:
-                return next(it)
-            except StopIteration:
-                return default
-
-        with mock.patch("elliottlib.cli.find_builds_cli.anext", side_effect=fake_anext):
-            builds_map = await find_builds_konflux_all_types(runtime, include_shipped=True)
+        builds_map = await find_builds_konflux_all_types(runtime, include_shipped=True)
 
         # Assertions
         self.assertEqual(len(builds_map['payload']), 1)

@@ -52,6 +52,71 @@ class TestResolveScheduleVersions(IsolatedAsyncioTestCase):
 
 
 class TestRunFor(IsolatedAsyncioTestCase):
+    @patch.dict('os.environ', {'K8S_JOB_NAME': 'okd-scan-123', 'POD_NAMESPACE': 'art-openshift-tenant'})
+    @patch('pyartcd.pipelines.scheduled.schedule_okd_scan.tekton.start_pipeline_run')
+    @patch('pyartcd.pipelines.scheduled.schedule_okd_scan.jenkins.start_okd_scan_konflux')
+    @patch(
+        'pyartcd.pipelines.scheduled.schedule_okd_scan._is_version_okd_enabled',
+        new_callable=AsyncMock,
+        return_value=True,
+    )
+    @patch(
+        'pyartcd.pipelines.scheduled.schedule_okd_scan.util.is_build_permitted',
+        new_callable=AsyncMock,
+        return_value=True,
+    )
+    async def test_tekton_scheduler_starts_deterministic_run(
+        self,
+        _permitted,
+        _enabled,
+        start_jenkins,
+        start_tekton,
+    ):
+        runtime = MagicMock()
+        runtime.dry_run = False
+        lock_manager = MagicMock()
+        lock_manager.is_locked = AsyncMock(return_value=False)
+
+        await run_for('4.21', runtime, lock_manager, tekton_namespace='art-openshift-tenant')
+
+        start_jenkins.assert_not_called()
+        start_tekton.assert_called_once_with(
+            'okd-scan',
+            {'version': '4.21'},
+            namespace='art-openshift-tenant',
+            run_name='okd-scan-123-4-21',
+            scheduler_job='art-openshift-tenant/okd-scan-123',
+        )
+
+    @patch('pyartcd.pipelines.scheduled.schedule_okd_scan.tekton.start_pipeline_run')
+    @patch('pyartcd.pipelines.scheduled.schedule_okd_scan.jenkins.start_okd_scan_konflux')
+    @patch(
+        'pyartcd.pipelines.scheduled.schedule_okd_scan._is_version_okd_enabled',
+        new_callable=AsyncMock,
+        return_value=True,
+    )
+    @patch(
+        'pyartcd.pipelines.scheduled.schedule_okd_scan.util.is_build_permitted',
+        new_callable=AsyncMock,
+        return_value=True,
+    )
+    async def test_tekton_dry_run_creates_no_run(
+        self,
+        _permitted,
+        _enabled,
+        start_jenkins,
+        start_tekton,
+    ):
+        runtime = MagicMock()
+        runtime.dry_run = True
+        lock_manager = MagicMock()
+        lock_manager.is_locked = AsyncMock(return_value=False)
+
+        await run_for('4.21', runtime, lock_manager, tekton_namespace='art-openshift-tenant')
+
+        start_jenkins.assert_not_called()
+        start_tekton.assert_not_called()
+
     @patch('pyartcd.pipelines.scheduled.schedule_okd_scan.jenkins.start_okd_scan_konflux')
     @patch(
         'pyartcd.pipelines.scheduled.schedule_okd_scan._is_version_okd_enabled',

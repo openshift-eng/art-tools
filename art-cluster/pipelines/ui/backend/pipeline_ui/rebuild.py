@@ -3,6 +3,8 @@
 import re
 from copy import deepcopy
 
+from .documentation import pipeline_documentation
+
 REBUILT_FROM_ANNOTATION = "art.openshift.io/rebuilt-from"
 REBUILT_FROM_NAME_ANNOTATION = "art.openshift.io/rebuilt-from-name"
 
@@ -42,6 +44,7 @@ def parameter_form(pipeline: dict, source_run: dict | None = None) -> dict:
         "pipeline": pipeline["metadata"]["name"],
         "resourceVersion": pipeline["metadata"]["resourceVersion"],
         "parameters": parameters,
+        "documentation": pipeline_documentation(pipeline),
         "removedParameters": sorted(set(source_values) - names),
         "workspaces": deepcopy((source_run or {}).get("spec", {}).get("workspaces", [])),
         "workspaceDefinitions": deepcopy(pipeline.get("spec", {}).get("workspaces", [])),

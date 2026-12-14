@@ -1,9 +1,38 @@
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call, patch
 
 from artcommonlib.assembly import AssemblyTypes
 from elliottlib.runtime import Runtime
 from flexmock import flexmock
+
+
+class TestGetFileFromBranch(unittest.TestCase):
+    @patch("elliottlib.runtime.exectools.cmd_gather")
+    @patch("elliottlib.runtime.exectools.cmd_assert")
+    @patch("elliottlib.runtime.get_github_git_auth_env")
+    def test_fetch_uses_auth_for_checkout_origin(self, auth_env, cmd_assert, cmd_gather):
+        runtime = Runtime()
+        runtime.branch = "5.0.4-assembly"
+        runtime.data_dir = "/tmp/build data"
+        origin_url = "https://github.com/openshift-priv/ocp-build-data.git"
+        git_env = {"GIT_ASKPASS": "/tmp/askpass"}
+        auth_env.return_value = git_env
+        cmd_assert.side_effect = [(origin_url, ""), ("", "")]
+        cmd_gather.return_value = (0, "template content", "")
+
+        content = runtime.get_file_from_branch("main", "config/advisory_templates.yml")
+
+        git = ["git", "-C", runtime.data_dir]
+        auth_env.assert_called_once_with(url=origin_url)
+        self.assertEqual(
+            cmd_assert.call_args_list,
+            [
+                call([*git, "remote", "get-url", "origin"], strip=True),
+                call([*git, "fetch", "origin", "main:main"], set_env=git_env),
+            ],
+        )
+        cmd_gather.assert_called_once_with([*git, "show", "main:config/advisory_templates.yml"])
+        self.assertEqual(content, "template content")
 
 
 class TestGetMajorMinorPatch(unittest.TestCase):

@@ -39,6 +39,9 @@ from doozerlib.runtime import Runtime
 @click.option('--plr-template', default=constants.KONFLUX_DEFAULT_FBC_BUILD_PLR_TEMPLATE_URL)
 @click.option('--skip-checks', is_flag=True, help='Skip post-build checks.')
 @click.option('--skip-rebase', is_flag=True, help='Build the existing unified FBC source branch without rebasing.')
+@click.option(
+    '--force-rebuild', is_flag=True, help='Build a fresh unified catalog without checking for reusable builds.'
+)
 @click.option('--skip-task', 'skip_tasks', multiple=True)
 @click.option('--dry-run', is_flag=True, help='Render and validate locally without remote writes.')
 @click.option('--output-file', type=click.Path(dir_okay=False), help='Write the JSON build result to this file.')
@@ -58,6 +61,7 @@ async def fbc_merge_layered(
     plr_template: str,
     skip_checks: bool,
     skip_rebase: bool,
+    force_rebuild: bool,
     skip_tasks: tuple[str, ...],
     dry_run: bool,
     output_file: str | None,
@@ -77,6 +81,7 @@ async def fbc_merge_layered(
         target_version=major_minor,
         registry_auth=registry_auth,
         fbc_branch=fbc_branch,
+        force_rebuild=force_rebuild,
         fbc_git_repo=fbc_repo,
         fbc_git_username=os.environ.get('FBC_GIT_USERNAME'),
         fbc_git_password=os.environ.get('FBC_GIT_PASSWORD'),
@@ -93,9 +98,9 @@ async def fbc_merge_layered(
     if not skip_rebase:
         if assembly_inputs_file:
             inputs = json.loads(Path(assembly_inputs_file).read_text())
-            await merger.prepare(builds, assembly_inputs=inputs)
+            await merger.prepare(builds, assembly_inputs=inputs, image_repo=image_repo)
         else:
-            await merger.prepare(builds)
+            await merger.prepare(builds, image_repo=image_repo)
     result = await merger.merge(image_repo, skip_rebase=skip_rebase)
     output = json.dumps(result, indent=2) + '\n'
     if output_file:

@@ -171,18 +171,18 @@ def revision_shipment_files(project, mr, revision):
     """Read revision-specific MR membership, including files removed from today's diff.
 
     GitLab computes the merge base against the MR base so unrelated earlier
-    target-branch files are excluded. Compare results must be complete.
+    target-branch files are excluded. Compare results must list every file,
+    but collapsed or oversized diff bodies are unnecessary: read raw contents
+    at the exact revision instead.
     """
     comparison = project.repository_compare(mr.diff_refs['base_sha'], revision, straight=False)
     if comparison.get('compare_timeout') or comparison.get('overflow'):
         raise RuntimeError(f'Cannot inspect complete historical shipment membership for {mr.web_url}')
     for change in comparison['diffs']:
-        if change.get('too_large') or change.get('collapsed'):
-            raise RuntimeError(f'Historical shipment diff is incomplete for {mr.web_url}')
         path = change['new_path']
         if change.get('deleted_file') or not path.startswith('shipment/') or not path.endswith(('.yaml', '.yml')):
             continue
-        yield path, safe_load(project.files.get(file_path=path, ref=revision).decode())['shipment']
+        yield path, safe_load(project.files.raw(file_path=path, ref=revision))['shipment']
 
 
 def production_pipelines(project, mr):

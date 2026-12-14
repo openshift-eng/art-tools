@@ -9,9 +9,17 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
+from artcommonlib import exectools
 from artcommonlib.build_priority import load_build_priority_policy
+from artcommonlib.build_visibility import (
+    KONFLUX_PUBLIC_IMAGE_PATTERNS,
+    BuildVisibility,
+    bundle_matches_stream_visibility,
+    get_konflux_nvr_visibility,
+)
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE
+from artcommonlib.github_auth import require_private_github_repository
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
     KonfluxBuildRecord,
@@ -45,7 +53,12 @@ from doozerlib.backend.konflux_client import (
 )
 from doozerlib.backend.konflux_fbc import get_referenced_images, load_csv_from_bundle
 from doozerlib.backend.konflux_image_builder import KonfluxImageBuilder, KonfluxImageBuilderConfig
-from doozerlib.backend.konflux_olm_bundler import KonfluxOlmBundleBuilder, KonfluxOlmBundleRebaser
+from doozerlib.backend.konflux_olm_bundler import (
+    BUNDLE_BUILD_PRIORITY,
+    KonfluxOlmBundleBuilder,
+    KonfluxOlmBundleRebaser,
+    NoPrivateFixes,
+)
 from doozerlib.backend.konflux_post_build import build_post_build_callbacks
 from doozerlib.backend.rebaser import KonfluxRebaser
 from doozerlib.cli import (
@@ -366,6 +379,10 @@ class KonfluxBuildCli:
         else:
             runtime.initialize(mode='images', clone_distgits=False)
             metas = _filter_okd_excluded_metas(runtime, runtime.ordered_image_metas())
+            if runtime.variant == BuildVariant.OKD:
+                # Rebase merges image OKD overrides separately; build loads fresh metadata.
+                for meta in metas:
+                    meta.config = meta.get_okd_config()
 
         runtime.konflux_db.bind(KonfluxBuildRecord)
         assert runtime.source_resolver is not None, "source_resolver is not initialized. Doozer bug?"
@@ -724,7 +741,7 @@ class KonfluxBuildCli:
     metavar='PRIORITY',
     default='auto',
     required=True,
-    help='Kueue build priority. Use "auto" for the central policy when enabled, then image/group config; or specify a number 1-10 (where 1 is highest priority).',
+    help='Kueue image priority. Use "auto" for the central policy when enabled, then image/group config. Priorities are bounded to 3-6; explicitly specify 1 for an emergency.',
 )
 @click.option(
     '--network-mode',
@@ -810,8 +827,19 @@ class KonfluxBundleCli:
         plr_template: str,
         output: str,
         skip_tasks: tuple[str, ...] = (),
+        stream_visibility: BuildVisibility | None = None,
+        private_source_repo: str | None = None,
+        public_operator_fallback: bool = False,
+        build_priority: str = BUNDLE_BUILD_PRIORITY,
     ):
         self.runtime = runtime
+        self.stream_visibility = stream_visibility
+        self.private_source_repo = private_source_repo
+        self.public_operator_fallback = public_operator_fallback
+        validate_build_priority(build_priority)
+        if build_priority == "auto":
+            raise ValueError("Bundle build priority must be numeric")
+        self.build_priority = build_priority
         self.operator_nvrs = list(operator_nvrs)
         self.force = force
         self.dry_run = dry_run
@@ -886,7 +914,17 @@ class KonfluxBundleCli:
             "operator_nvr": operator_build.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
-        bundle_build = await anext(self._db_for_bundles.search_builds_by_fields(where=where, limit=1), None)
+        bundle_build = await anext(
+            (
+                build
+                async for build in self._db_for_bundles.search_builds_by_fields(where=where)
+                if self.runtime.assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                )
+            ),
+            None,
+        )
         if not bundle_build:
             if strict:
                 raise IOError(f"Bundle build not found for {operator_build.name}. Please build the bundle first.")
@@ -913,7 +951,16 @@ class KonfluxBundleCli:
         image_meta: ImageMetadata,
         operator_build: KonfluxBuildRecord,
         git_auth_secret: Optional[str] = None,
-    ) -> str:
+    ) -> str | None:
+        if self.stream_visibility is not None:
+            return await self._build_stream_bundle(
+                rebaser,
+                builder,
+                image_meta,
+                git_auth_secret,
+                operator_build=operator_build if self.operator_nvrs else None,
+            )
+
         logger = LOGGER.getChild(f"[{image_meta.distgit_key}]")
         report = get_reporter().component('bundle', image_meta.distgit_key, dry_run=self.dry_run)
         async with report.preparing():
@@ -951,6 +998,78 @@ class KonfluxBundleCli:
             logger.info("Bundle build complete")
             return nvr
 
+    async def _build_stream_bundle(
+        self, rebaser, builder, image_meta, git_auth_secret, operator_build=None
+    ) -> str | None:
+        private = self.stream_visibility is BuildVisibility.PRIVATE
+        if operator_build is not None and operator_build.assembly != "stream":
+            raise DoozerFatalError(f"Requested operator {operator_build.nvr} is not a stream build")
+        query = {"assembly": "stream", "honor_is": False, "exclude_large_columns": True}
+        if not private:
+            query["embargoed"] = False
+            query["extra_patterns"] = KONFLUX_PUBLIC_IMAGE_PATTERNS
+        operator = operator_build
+        if (
+            operator is not None
+            and not private
+            and self.public_operator_fallback
+            and get_konflux_nvr_visibility(operator.nvr) is BuildVisibility.PRIVATE
+        ):
+            operator = None
+        if operator is None:
+            operator = await image_meta.get_latest_konflux_build(**query)
+        if not operator or operator.assembly != "stream":
+            raise DoozerFatalError(f"No eligible stream operator build for {image_meta.distgit_key}")
+        operator_visibility = get_konflux_nvr_visibility(operator.nvr)
+        if not private and operator_visibility is not BuildVisibility.PUBLIC:
+            raise DoozerFatalError(f"No eligible public operator build for {image_meta.distgit_key}")
+
+        release = self.release if self.force else None
+        if not release:
+            release = await self._next_bundle_release(image_meta, operator)
+        reused = False
+
+        async def find_existing(operands: set[str]) -> str | None:
+            nonlocal reused
+            where = {
+                "name": image_meta.get_olm_bundle_short_name(),
+                "group": self.runtime.group,
+                "assembly": "stream",
+                "operator_nvr": operator.nvr,
+                "outcome": str(KonfluxBuildOutcome.SUCCESS),
+            }
+            async for bundle in self._db_for_bundles.search_builds_by_fields(where=where):
+                if (
+                    set(bundle.operand_nvrs) == operands
+                    and bool(bundle.image_pullspec)
+                    and bundle_matches_stream_visibility(
+                        bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, self.stream_visibility
+                    )
+                ):
+                    reused = True
+                    return bundle.nvr
+            return None
+
+        try:
+            nvr = await rebaser.rebase(
+                image_meta, operator, release, find_existing=None if self.force else find_existing
+            )
+        except NoPrivateFixes:
+            return None
+        if not reused:
+            if await self._get_bundle_build_by_nvr(nvr):
+                raise DoozerFatalError(f"Successful bundle {nvr} already exists")
+            await builder.build(image_meta, git_auth_secret=git_auth_secret)
+        if self.runtime.record_logger:
+            self.runtime.record_logger.add_record(
+                "build_stream_bundle",
+                operator_nvr=operator.nvr,
+                bundle_nvr=nvr,
+                planned="true" if self.dry_run and not reused else "false",
+                reused=str(reused).lower(),
+            )
+        return nvr
+
     async def _next_bundle_release(self, image_meta: ImageMetadata, operator_build: KonfluxBuildRecord) -> str:
         """Allocate after all successful releases of this operator, across assemblies."""
         where = {
@@ -959,6 +1078,12 @@ class KonfluxBundleCli:
             "operator_nvr": operator_build.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
+        if self.stream_visibility is not None:
+            version = f"{operator_build.version}.{operator_build.release}"
+            if self.stream_visibility is BuildVisibility.PRIVATE:
+                version = re.sub(r"\.p2(?=\.|$)", ".p3", version)
+            del where["operator_nvr"]
+            where["version"] = version
         releases = [int(build.release) async for build in self._db_for_bundles.search_builds_by_fields(where=where)]
         return str(max(releases, default=0) + 1)
 
@@ -976,13 +1101,30 @@ class KonfluxBundleCli:
         konflux_db = runtime.konflux_db
         konflux_db.bind(KonfluxBuildRecord)
 
+        if self.stream_visibility is not None and (
+            assembly != "stream" or runtime.group.startswith(("openshift-", "okd-"))
+        ):
+            raise ValueError("Stream visibility is only supported for layered product stream bundles")
+        git_auth_options = {}
+        if self.stream_visibility is BuildVisibility.PRIVATE:
+            if not self.private_source_repo:
+                raise ValueError("The private bundle flow requires a private source Git repository")
+            org = await exectools.to_thread(require_private_github_repository, self.private_source_repo)
+            git_auth_options["org"] = org
+        elif self.private_source_repo:
+            raise ValueError("A private source repository requires private stream visibility")
+
         dgk_records = await self.get_operator_builds()
 
         assert runtime.source_resolver is not None, "source_resolver is not initialized. Doozer bug?"
         assert runtime.group_config is not None, "group_config is not initialized. Doozer bug?"
 
+        base_dir = Path(runtime.working_dir, constants.WORKING_SUBDIR_KONFLUX_BUILD_SOURCES)
+        if self.private_source_repo:
+            base_dir = base_dir.with_name(f"{base_dir.name}-private-fixes")
+
         rebaser = KonfluxOlmBundleRebaser(
-            base_dir=Path(runtime.working_dir, constants.WORKING_SUBDIR_KONFLUX_BUILD_SOURCES),
+            base_dir=base_dir,
             group=runtime.group,
             assembly=assembly,
             group_config=runtime.group_config,
@@ -992,10 +1134,12 @@ class KonfluxBundleCli:
             image_repo=self.image_repo,
             dry_run=self.dry_run,
             record_logger=runtime.record_logger,
+            stream_visibility=self.stream_visibility,
+            private_source_repo=self.private_source_repo,
         )
 
         builder = KonfluxOlmBundleBuilder(
-            base_dir=Path(runtime.working_dir, constants.WORKING_SUBDIR_KONFLUX_BUILD_SOURCES),
+            base_dir=base_dir,
             group=runtime.group,
             assembly=assembly,
             source_resolver=runtime.source_resolver,
@@ -1010,13 +1154,18 @@ class KonfluxBundleCli:
             dry_run=self.dry_run,
             assembly_type=runtime.assembly_type,
             record_logger=runtime.record_logger,
+            private_source_repo=self.private_source_repo,
+            build_priority=self.build_priority,
         )
 
         # Mint a per-invocation GitHub App token for git-clone auth
         git_auth_secret = await builder._konflux_client.ensure_git_auth_secret(
             namespace=self.konflux_namespace,
+            **git_auth_options,
         )
-        refresh_task = asyncio.create_task(builder._konflux_client.token_refresh_loop(namespace=self.konflux_namespace))
+        refresh_task = asyncio.create_task(
+            builder._konflux_client.token_refresh_loop(namespace=self.konflux_namespace, **git_auth_options)
+        )
 
         tasks = []
         for dgk, record in dgk_records.items():
@@ -1046,7 +1195,7 @@ class KonfluxBundleCli:
                         }
                     )
                     LOGGER.error(f"Failed to rebase/build OLM bundle for {dgk}: {result}; {stack_trace}")
-                else:
+                elif result is not None:
                     successful_nvrs.append(result)
         finally:
             refresh_task.cancel()
@@ -1117,7 +1266,23 @@ class KonfluxBundleCli:
     multiple=True,
     help='Remove a named Tekton task from the PipelineRun. Repeatable (e.g. --skip-task clair-scan --skip-task sast-snyk-check).',
 )
+@click.option(
+    '--build-priority',
+    type=click.Choice([str(priority) for priority in range(1, 11)]),
+    default=BUNDLE_BUILD_PRIORITY,
+    show_default=True,
+    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
+)
 @click.option("--release", metavar='RELEASE', help="Release string to populate in bundle's Dockerfiles.")
+@click.option(
+    "--stream-visibility", type=click.Choice(["public", "private"]), help="Select layered product stream bundle inputs."
+)
+@click.option("--private-source-repo", help="Private Git repository for generated private fixes bundle source.")
+@click.option(
+    "--public-operator-fallback",
+    is_flag=True,
+    help="Allow the public stream flow to select a public operator when given a private operator NVR.",
+)
 @click.option(
     '--plr-template',
     required=False,
@@ -1147,6 +1312,10 @@ async def images_konflux_bundle(
     release: Optional[str],
     plr_template: str,
     output: str,
+    stream_visibility: str | None,
+    private_source_repo: str | None,
+    public_operator_fallback: bool = False,
+    build_priority: str = BUNDLE_BUILD_PRIORITY,
 ):
     cli = KonfluxBundleCli(
         runtime=runtime,
@@ -1162,6 +1331,10 @@ async def images_konflux_bundle(
         release=release,
         plr_template=plr_template,
         output=output,
+        stream_visibility=BuildVisibility[stream_visibility.upper()] if stream_visibility else None,
+        private_source_repo=private_source_repo,
+        public_operator_fallback=public_operator_fallback,
+        build_priority=build_priority,
     )
     await cli.run()
 
@@ -1184,9 +1357,11 @@ class BundleStageReleaseRelatedImagesCli:
         konflux_context: Optional[str],
         konflux_namespace: str,
         dry_run: bool,
+        bundle_nvrs: tuple[str, ...] = (),
     ):
         self.runtime = runtime
         self.operator_nvrs = operator_nvrs
+        self.exact_bundle_nvrs = dict(zip(operator_nvrs, bundle_nvrs, strict=True)) if bundle_nvrs else {}
         self.stage_release_plan = stage_release_plan
         self.konflux_kubeconfig = konflux_kubeconfig
         self.konflux_context = konflux_context
@@ -1347,9 +1522,25 @@ class BundleStageReleaseRelatedImagesCli:
             "operator_nvr": record.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
-        bundle_build = await anext(self._db_for_bundles.search_builds_by_fields(where=where, limit=1), None)
+        if bundle_nvr := self.exact_bundle_nvrs.get(record.nvr):
+            where.update(nvr=bundle_nvr, assembly=assembly)
+        bundle_build = await anext(
+            (
+                build
+                async for build in self._db_for_bundles.search_builds_by_fields(where=where)
+                if assembly != "stream"
+                or bundle_matches_stream_visibility(
+                    build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                )
+            ),
+            None,
+        )
         if not bundle_build:
-            raise DoozerFatalError(f"Bundle build not found for operator {operator_name} ({record.nvr})")
+            raise DoozerFatalError(f"No standard bundle build found for operator {operator_name} ({record.nvr})")
+        if bundle_nvr and assembly == "stream":
+            for nvr in (bundle_build.nvr, record.nvr, *bundle_build.operand_nvrs):
+                if nvr != "external" and get_konflux_nvr_visibility(nvr) is not BuildVisibility.PUBLIC:
+                    raise DoozerFatalError(f"Standard stage release cannot use private build {nvr}")
 
         release_data = None
         # An override plan may intentionally exclude the operator from its mapping.
@@ -1363,15 +1554,17 @@ class BundleStageReleaseRelatedImagesCli:
                 ) from exc
 
             # OCI tags use underscores in place of SemVer's build metadata separator.
-            tag = f"v{version}".replace("+", "_")
+            version_tag = str(version).replace("+", "_")
+            tag = f"v{version_tag}"
             if len(tag) > 128:
                 raise DoozerFatalError(
                     f"CSV version tag {tag!r} from bundle {bundle_build.nvr} for operator {record.nvr} "
                     "exceeds the 128-character tag limit"
                 )
+            # Apply both CSV version tags to the operator, operands, and bundle in this snapshot.
             release_data = {
                 "mapping": {
-                    "components": [{"name": record.get_konflux_component_name(), "componentTags": [tag]}],
+                    "defaults": {"tags": [tag, version_tag]},
                 },
             }
 
@@ -1567,6 +1760,9 @@ class BundleStageReleaseRelatedImagesCli:
     '--dry-run', default=False, is_flag=True, help='Do not create Snapshots/Releases, only print what would be done.'
 )
 @click.argument('operator_nvrs', nargs=-1, required=True)
+@click.option(
+    '--bundle-nvr', 'bundle_nvrs', multiple=True, help='Exact bundle NVR for each operator, in the same order.'
+)
 @pass_runtime
 @click_coroutine
 async def bundle_stage_release_related_images(
@@ -1577,6 +1773,7 @@ async def bundle_stage_release_related_images(
     stage_release_plan: Optional[str],
     dry_run: bool,
     operator_nvrs: Tuple[str, ...],
+    bundle_nvrs: tuple[str, ...] = (),
 ):
     """Stage-release operator and operand images to the advisory before FBC builds.
 
@@ -1600,5 +1797,6 @@ async def bundle_stage_release_related_images(
         konflux_context=konflux_context,
         konflux_namespace=konflux_namespace,
         dry_run=dry_run,
+        bundle_nvrs=bundle_nvrs,
     )
     await stage_cli.run()

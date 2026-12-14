@@ -85,6 +85,7 @@ def _make_metadata(distgit_key="test-image", for_release=True, is_base_image=Fal
     metadata.runtime.assembly = "stream"
     metadata.runtime.variant = variant if variant is not None else BuildVariant.OCP
     metadata.runtime.group_config.software_lifecycle.phase = "release"
+    metadata.runtime.group_config.get.side_effect = lambda key, default=None: default
     metadata.runtime.konflux_db = MagicMock()
     metadata.runtime.konflux_db.get_latest_build = AsyncMock(return_value=None)
     return metadata

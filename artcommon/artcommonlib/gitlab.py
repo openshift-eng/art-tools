@@ -17,7 +17,7 @@ class GitLabClient:
     Provides high-level operations for managing merge requests and CI pipelines.
     """
 
-    def __init__(self, gitlab_url: str, gitlab_token: str, dry_run: bool = False):
+    def __init__(self, gitlab_url: str, gitlab_token: str, dry_run: bool = False, *, timeout: float | None = None):
         """
         Initialize GitLabClient.
 
@@ -25,6 +25,7 @@ class GitLabClient:
             gitlab_url (str): GitLab server URL (e.g., "https://gitlab.cee.redhat.com")
             gitlab_token (str): GitLab personal access token
             dry_run (bool): If True, operations will be logged but not executed
+            timeout (float | None): Per-request timeout in seconds, including authentication.
         Raises:
             ValueError: If gitlab_token is empty or None
             gitlab.exceptions.GitlabAuthenticationError: If authentication fails
@@ -35,7 +36,7 @@ class GitLabClient:
             raise ValueError("GitLab token is required but was not provided")
 
         try:
-            self._client = gitlab.Gitlab(gitlab_url, private_token=gitlab_token)
+            self._client = gitlab.Gitlab(gitlab_url, private_token=gitlab_token, timeout=timeout)
             self._client.auth()
             logger.info(f"Successfully authenticated to GitLab at {gitlab_url}")
         except gitlab.exceptions.GitlabAuthenticationError as e:
@@ -46,7 +47,9 @@ class GitLabClient:
             raise
 
     @classmethod
-    def from_url(cls, url: str, gitlab_token: str | None = None, dry_run: bool = False) -> "GitLabClient":
+    def from_url(
+        cls, url: str, gitlab_token: str | None = None, dry_run: bool = False, *, timeout: float | None = None
+    ) -> "GitLabClient":
         """
         Create a GitLabClient from a full GitLab URL, extracting the server base URL automatically.
 
@@ -54,6 +57,7 @@ class GitLabClient:
             url (str): Any GitLab URL (project, MR, etc.)
             gitlab_token (str | None): GitLab token. If None, reads from GITLAB_TOKEN env var.
             dry_run (bool): If True, operations will be logged but not executed
+            timeout (float | None): Per-request timeout in seconds, including authentication.
         Return Value(s):
             GitLabClient: Authenticated client instance
         """
@@ -61,7 +65,7 @@ class GitLabClient:
         gitlab_url = f"{parsed.scheme}://{parsed.netloc}"
         if gitlab_token is None:
             gitlab_token = os.getenv("GITLAB_TOKEN", "")
-        return cls(gitlab_url, gitlab_token, dry_run=dry_run)
+        return cls(gitlab_url, gitlab_token, dry_run=dry_run, timeout=timeout)
 
     def get_project(self, project_path: str):
         """

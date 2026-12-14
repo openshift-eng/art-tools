@@ -16,7 +16,7 @@ import click
 import yaml as stdlib_yaml
 from artcommonlib import exectools
 from artcommonlib.build_visibility import is_nvr_embargoed
-from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY, SHIPMENT_DATA_URL_TEMPLATE
 from artcommonlib.github_auth import build_git_auth_env
 from artcommonlib.gitlab import GitLabClient
 from artcommonlib.model import ListModel
@@ -113,6 +113,7 @@ class BinaryReleaseKonfluxPipeline:
         shipment_kind: Optional[str] = None,
         aggregate: bool = False,
         build_only: bool = False,
+        binary: Optional[str] = None,
     ) -> None:
         self.logger = logging.getLogger(__name__)
         self.runtime = runtime
@@ -121,18 +122,17 @@ class BinaryReleaseKonfluxPipeline:
         self.assembly = assembly
         self.nvrs = nvrs
         self.create_mr = create_mr
+        self.binary = binary
         self.dry_run = self.runtime.dry_run
         self.target_release_date = target_release_date
         self.release_plan_key = release_plan_key
         self.shipment_kind = shipment_kind
         self.aggregate = aggregate
         self.build_only = build_only
-        if build_only and not aggregate:
-            raise ValueError("--build-only requires --aggregate")
         if aggregate and (not self.aggregation_profile or len(nvrs) != 1):
             raise ValueError(f"--aggregate requires group {', '.join(AGGREGATION_PROFILES)} and exactly one source NVR")
-        if aggregate and not build_only and (shipment_kind is not None or release_plan_key is not None):
-            raise ValueError("--aggregate cannot use --shipment-kind or --release-plan-key without --build-only")
+        if aggregate and not build_only and (shipment_kind not in (None, "binaries") or release_plan_key is not None):
+            raise ValueError("--aggregate cannot use --shipment-kind other than binaries or --release-plan-key")
         if shipment_kind is not None and shipment_kind not in SUPPORTED_SHIPMENT_KINDS:
             raise ValueError(
                 f"Unsupported --shipment-kind {shipment_kind!r}; supported: {', '.join(SUPPORTED_SHIPMENT_KINDS)}"
@@ -488,7 +488,10 @@ class BinaryReleaseKonfluxPipeline:
         self.logger.info("Creating shipment MR...")
 
         timestamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')
-        source_branch = f"binary-release-{self.assembly}-{timestamp}"
+        if self.binary:
+            source_branch = f"binary-release-{self.binary}-{self.assembly}-{timestamp}"
+        else:
+            source_branch = f"binary-release-{self.assembly}-{timestamp}"
         target_branch = "main"
 
         await self.shipment_data_repo.create_branch(source_branch)
@@ -501,10 +504,14 @@ class BinaryReleaseKonfluxPipeline:
         source_project = self._get_gitlab_project(self.shipment_data_repo_push_url)
         target_project = self._get_gitlab_project(self.shipment_data_repo_pull_url)
 
+        binary_suffix = f" ({self.binary})" if self.binary else ""
         if self.target_release_date:
-            mr_title = f"Draft: Shipment for {self.product} {self.assembly} (ship date: {self.target_release_date})"
+            mr_title = (
+                f"Draft: Shipment for {self.product} {self.assembly}{binary_suffix} "
+                f"(ship date: {self.target_release_date})"
+            )
         else:
-            mr_title = f"Draft: Shipment for {self.product} {self.assembly}"
+            mr_title = f"Draft: Shipment for {self.product} {self.assembly}{binary_suffix}"
         mr_description = f"Created by job: {self.job_url}\n\n" if self.job_url else ""
         mr_description += f"Shipment file created for {self.assembly} using binary-release-konflux command"
         if self.stage_release_skipped:
@@ -617,9 +624,14 @@ class BinaryReleaseKonfluxPipeline:
     ) -> str:
         """
         Write the shipment file to disk under the standard shipment path convention:
-        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}.{timestamp}.yaml
+        shipment/{product}/{group}/{application}/{env}/{assembly}.{advisory_kind}[.{binary}].{timestamp}.yaml
+        The binary is part of the name when set, because promote queues one job per CDN binary at once
+        and their shipment files share the same directory.
         """
-        filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
+        if self.binary:
+            filename = f"{self.assembly}.{advisory_kind}.{self.binary}.{timestamp}.yaml"
+        else:
+            filename = f"{self.assembly}.{advisory_kind}.{timestamp}.yaml"
 
         product = shipment_config.shipment.metadata.product
         group = shipment_config.shipment.metadata.group
@@ -825,6 +837,7 @@ class BinaryReleaseKonfluxPipeline:
             self.verify_aggregate_parents(dockerfile.read_text(), parents)
             build = base + [
                 "beta:binaries:konflux:build",
+                f"--build-priority={KONFLUX_RELEASE_BUILD_PRIORITY}",
                 f"--image-repo={image_repo}",
                 f"--konflux-namespace={resolve_konflux_namespace_by_product(self.product)}",
             ]
@@ -887,7 +900,7 @@ class BinaryReleaseKonfluxPipeline:
             if self.build_only:
                 self.logger.info("--build-only: not creating a shipment for %s", aggregate_nvr)
                 return
-            self.nvrs = self.nvrs + [aggregate_nvr]
+            self.nvrs = [aggregate_nvr] if self.shipment_kind == "binaries" else self.nvrs + [aggregate_nvr]
 
         snapshots_by_kind = {}
         for base_kind, kind_nvrs in self._group_nvrs_by_shipment_kind().items():
@@ -911,6 +924,10 @@ class BinaryReleaseKonfluxPipeline:
 
         if self.aggregation_profile and not self.aggregate and len(snapshots_by_kind) > 1:
             await self.verify_reused_aggregate(snapshots_by_kind["image"][1], snapshots_by_kind["binaries"][1])
+
+        if self.build_only:
+            self.logger.info("--build-only: verified selected builds; not creating a shipment")
+            return
 
         if self.create_mr:
             await self.setup_shipment_repo()
@@ -988,7 +1005,11 @@ class BinaryReleaseKonfluxPipeline:
     'Required for single-kind oc-mirror releases and openshift-* groups, e.g. image, binaries or binaries-dev-preview.',
 )
 @click.option('--aggregate', is_flag=True, help='Aggregate the four architectures of one oc-mirror-2.0 source NVR.')
-@click.option('--build-only', is_flag=True, help='With --aggregate, build and verify without creating a shipment.')
+@click.option(
+    '--build-only',
+    is_flag=True,
+    help='Verify selected builds without creating a shipment. With --aggregate, build and verify the binaries image.',
+)
 @pass_runtime
 @click_coroutine
 async def binary_release_konflux(
@@ -1024,8 +1045,10 @@ async def binary_release_konflux(
     and binaries shipment files in one MR. To reuse a successful build, pass both
     the source and aggregate NVRs without --aggregate.
     An image-only or binaries-only oc-mirror release requires --shipment-kind image or binaries.
-    Add --build-only to use an already-published source image and stop after
-    building and verifying the aggregate.
+    Use --aggregate --shipment-kind binaries to build the binaries from a source NVR
+    and prepare only the binaries shipment.
+    Add --build-only to skip shipment creation. With --aggregate, use an already-published
+    source image and stop after building and verifying the aggregate.
     """
     nvrs_list = [nvr.strip() for nvr in nvrs.split(',') if nvr.strip()]
     if not nvrs_list:

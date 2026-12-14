@@ -9,7 +9,7 @@ from itertools import chain
 from multiprocessing import cpu_count
 from multiprocessing.dummy import Pool as ThreadPool
 from sys import getsizeof, stderr
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, cast
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 import click
 import yaml
@@ -748,6 +748,12 @@ async def get_nvrs_from_release(pullspec_or_imagestream, rhcos_images, logger=No
         registry_config (str): Optional path to a Docker config.json for registry auth.
     """
 
+    tags = await get_release_image_references(pullspec_or_imagestream, logger=logger, registry_config=registry_config)
+    return await get_nvrs_from_image_references(tags, rhcos_images, logger=logger, registry_config=registry_config)
+
+
+async def get_release_image_references(pullspec_or_imagestream, *, logger=None, registry_config=None):
+    """Read the image references from a release pullspec or ImageStream."""
     # a pullspec looks like this: quay.io/openshift-release-dev/ocp-release:4.17.14-x86_64
     # an imagestream looks like this: 4.17-art-assembly-4.17.14
     if '@' in pullspec_or_imagestream or ':' in pullspec_or_imagestream:
@@ -771,17 +777,34 @@ async def get_nvrs_from_release(pullspec_or_imagestream, rhcos_images, logger=No
         rc, stdout, stderr = await exectools.cmd_gather_async(f'oc -o json -n {name_space} get is/{image_stream}')
         tags = json.loads(stdout)['spec']['tags']
 
-    return await get_nvrs_from_image_references(tags, rhcos_images, logger=logger, registry_config=registry_config)
+    return tags
+
+
+class PayloadImage(NamedTuple):
+    tag: str
+    component: str
+    version: str
+    release: str
 
 
 async def get_nvrs_from_image_references(tags, rhcos_images, *, logger=None, registry_config=None):
     """Read build NVRs from the component images in a release or ImageStream."""
+    images = await get_payload_images_from_references(
+        tags, rhcos_images, logger=logger, registry_config=registry_config
+    )
+    return {image.component: (image.version, image.release) for image in images}
+
+
+async def get_payload_images_from_references(
+    tags, rhcos_images, *, logger=None, registry_config=None
+) -> list[PayloadImage]:
+    """Read build NVRs and their payload tags from image references."""
 
     def log(msg):
         if logger:
             logger.info(msg)
 
-    all_payload_nvrs = {}
+    images = []
     log("Looping over payload images...")
     log(f"{len(tags)} images to check")
 
@@ -810,11 +833,8 @@ async def get_nvrs_from_image_references(tags, rhcos_images, *, logger=None, reg
         if not labels or any(i not in labels for i in ['version', 'release', 'com.redhat.component']):
             msg = f"For image {image_name} expected labels don't exist"
             raise ValueError(msg)
-        component = labels['com.redhat.component']
-        v = labels['version']
-        r = labels['release']
-        all_payload_nvrs[component] = (v, r)
-    return all_payload_nvrs
+        images.append(PayloadImage(image_name, labels['com.redhat.component'], labels['version'], labels['release']))
+    return images
 
 
 def get_common_advisory_template(runtime):

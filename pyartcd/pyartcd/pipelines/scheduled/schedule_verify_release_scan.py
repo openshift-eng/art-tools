@@ -15,6 +15,7 @@ LOGGER = logging.getLogger(__name__)
 STAGE_RELEASE_SUCCESS_LABEL = "stage-release-success"
 STAGE_TESTING_SUCCESS_LABEL = "stage-testing-success"
 VERIFY_RELEASE_SUCCESS_LABEL = "verify-release-success"
+VERIFY_RELEASE_FAIL_LABEL = "verify-release-fail"
 RELEASE_NAME_PATTERN = re.compile(r"Shipment for (\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?")
 
 
@@ -31,8 +32,9 @@ async def scan_and_trigger(runtime: Runtime):
 
     for mr in merge_requests:
         labels = set(mr.labels or [])
-        if VERIFY_RELEASE_SUCCESS_LABEL in labels:
-            LOGGER.info("MR !%s (%s) — verify-release already passed, skipping", mr.iid, mr.title)
+        outcomes = labels & {VERIFY_RELEASE_SUCCESS_LABEL, VERIFY_RELEASE_FAIL_LABEL}
+        if outcomes:
+            LOGGER.info("MR !%s (%s) — has %s, skipping", mr.iid, mr.title, sorted(outcomes))
             continue
 
         if STAGE_TESTING_SUCCESS_LABEL not in labels:
@@ -55,7 +57,13 @@ async def scan_and_trigger(runtime: Runtime):
         LOGGER.info("MR !%s — queueing verify-release for %s/%s", mr.iid, version, assembly)
         try:
             # The scheduled scan does not wait for the verification job to start.
-            jenkins.start_verify_release(version=version, assembly=assembly, block_until_building=False)
+            jenkins.start_verify_release(
+                version=version,
+                assembly=assembly,
+                report_to_slack=True,
+                report_to_mr=True,
+                block_until_building=False,
+            )
         except Exception:
             LOGGER.exception("MR !%s — failed to trigger verify-release for %s", mr.iid, assembly)
 
@@ -68,7 +76,8 @@ async def schedule_verify_release_scan(runtime: Runtime):
 
     Only MRs with stage-release-success and stage-testing-success are eligible.
     Successful verify-release builds add ``verify-release-success`` to the MR.
-    Failed builds remain eligible for a later scan.
+    Failed attempts add verify-release-fail. Both outcome labels stop automatic
+    scheduling. Retry manually or remove fail to re-enroll the MR.
 
     Requires GITLAB_TOKEN to be set in the environment.
 

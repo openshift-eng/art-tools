@@ -19,6 +19,17 @@ Priority = Annotated[int, Field(strict=True, ge=2, le=10)]
 ProductVersion = Annotated[str, StringConstraints(pattern=r'^\d+\.\d+$')]
 
 
+def resolve_image_build_priority(priority: str | int, *, emergency_override: bool = False) -> str:
+    """Keep images between release and background builds; allow an explicit emergency override."""
+    value = int(priority)
+    if emergency_override and value == 1:
+        return '1'
+    resolved = max(3, min(6, value))
+    if resolved != value:
+        LOGGER.warning('Image build priority %s adjusted to %s to stay within the image tier (3-6)', value, resolved)
+    return str(resolved)
+
+
 def _version_tuple(version: str) -> tuple[int, int]:
     major, minor = version.split('.')
     return int(major), int(minor)

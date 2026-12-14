@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import re
 import stat
@@ -6,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2034,6 +2036,72 @@ class TestPrivateFixDetection(IsolatedAsyncioTestCase):
         self.assertTrue(child_private_fix)
 
 
+class TestRebaserArtYamlOverrides(IsolatedAsyncioTestCase):
+    async def test_update_csv_with_art_yaml_overrides(self):
+        with TemporaryDirectory() as directory:
+            dest_dir = Path(directory)
+            manifests = dest_dir / 'manifests'
+            bundle = manifests / 'stable'
+            bundle.mkdir(parents=True)
+            csv_file = bundle / 'operator.202611250125.clusterserviceversion.yaml'
+            (bundle / 'image-references').write_text(
+                'spec:\n  tags:\n    - name: operator\n      from:\n        name: registry.example/operator:latest\n'
+            )
+            (manifests / 'art.yaml').write_text(
+                '''
+updates:
+  - file: "stable/operator.{DATE_TIME}.clusterserviceversion.yaml"
+    update_list:
+      - search: "version: {MAJOR}.{MINOR}.0"
+        replace: "version: {FULL_VER}"
+      - search: "name: operator.v{MAJOR}.{MINOR}.0"
+        replace: "name: operator.v{MAJOR}.{MINOR}.0"
+      - search: "BUILD_VERSION"
+        replace: {FULL_VER}
+'''
+            )
+            runtime = SimpleNamespace(group_config=Model({'vars': {'MAJOR': 4, 'MINOR': 23}}))
+            rebaser = KonfluxRebaser.__new__(KonfluxRebaser)
+            rebaser._runtime = runtime
+            rebaser._logger = logging.getLogger(__name__)
+
+            search_overrides = [
+                {'name': 'MAJOR', 'value': 5, 'search_only': True},
+                {'name': 'MINOR', 'value': 0, 'search_only': True},
+            ]
+            general_overrides = [{'name': 'MAJOR', 'value': 5}, {'name': 'MINOR', 'value': 0, 'search_only': False}]
+            cases = [
+                (True, 'v4.23.0', '5.0.0', search_overrides, '4.23.0'),
+                (True, 'v4.23.0', '5.0.0', general_overrides, '5.0.0'),
+                (False, 'v4.23.0', '4.23.0', search_overrides, '4.23.0'),
+                (None, 'v4.23.0', '4.23.0', general_overrides, '4.23.0'),
+                (None, 'v5.0.0', '5.0.0', None, '5.0.0'),
+                (True, 'v5.0.0', '5.0.0', [{'name': 'FULL_VER', 'value': 'unexpected-override'}], '5.0.0'),
+            ]
+            for enabled, version, source_version, overrides, expected_name_version in cases:
+                with self.subTest(enabled=enabled, version=version, overrides=overrides):
+                    runtime.group_config['name'] = f'openshift-{version.removeprefix("v").rsplit(".", 1)[0]}'
+                    if enabled is None:
+                        runtime.group_config.pop('art_yaml_overrides_enabled', None)
+                    else:
+                        runtime.group_config['art_yaml_overrides_enabled'] = enabled
+                    csv_file.write_text(
+                        f'metadata:\n  name: operator.v{source_version}\nspec:\n'
+                        f'  version: {source_version}\n  description: "BUILD_VERSION"\n'
+                    )
+                    csv_config = {'manifests-dir': 'manifests', 'bundle-dir': 'stable'}
+                    if overrides is not None:
+                        csv_config['art_yaml_overrides'] = overrides
+                    metadata = SimpleNamespace(distgit_key='operator', config=Model({'update-csv': csv_config}))
+                    await rebaser._update_csv(metadata, dest_dir, version, '202611250125.p2.assembly.stream.el9')
+                    expected_version = f'{version.removeprefix("v")}-202611250125'
+                    self.assertEqual(
+                        csv_file.read_text(),
+                        f'metadata:\n  name: operator.v{expected_name_version}\nspec:\n'
+                        f'  version: {expected_version}\n  description: "{expected_version}"\n',
+                    )
+
+
 class TestRebaserExternalImageAuth(IsolatedAsyncioTestCase):
     def setUp(self):
         self.directory = TemporaryDirectory()
@@ -2423,10 +2491,73 @@ class TestFromPlatformPreservation(IsolatedAsyncioTestCase):
         metadata.distgit_key = "some-operator"
         metadata.config = {"from": {"builder": [{"stream": "golang"}], "stream": "rhel9"}}
 
-        parents, _ = await rebaser._resolve_parents(metadata, dfp)
+        parents, _, _ = await rebaser._resolve_parents(metadata, dfp)
 
         self.assertEqual(parents, ["registry.example.com/golang:1.25", "registry.example.com/rhel9"])
         rebaser._pin_parent_to_platform.assert_not_awaited()
+
+    async def test_resolve_parents_maps_members_without_matching_pullspec_names(self):
+        dfp = self._dfp(
+            "FROM old-node AS os\n"
+            "FROM os AS reused\n"
+            "FROM old-stream AS tools\n"
+            "FROM old-image AS external\n"
+            "FROM old-node AS final\n"
+        )
+        runtime = MagicMock()
+        rebaser = KonfluxRebaser(runtime, self.base_dir, MagicMock(), "unsigned")
+        pullspec = (
+            "registry.redhat.io/openshift/art-images-base:"
+            "rhcos-node-image-container-v5.1.0-202612031149.p2.g879cae9.assembly.stream.el10"
+        )
+        member = MagicMock(distgit_key="rhcos-node-image-rhel10")
+        metadata = MagicMock()
+        metadata.config = {
+            "from": {
+                "builder": [
+                    {"member": "rhcos-node-image-rhel10"},
+                    {"stream": "rhel10"},
+                    {"image": "registry.example.com/external:latest"},
+                ],
+                "member": "rhcos-node-image-rhel10",
+            }
+        }
+        metadata.get_parent_members.return_value = {member.distgit_key: member}
+        rebaser._resolve_member_parent = AsyncMock(return_value=(pullspec, False))
+        rebaser._resolve_stream_parent = AsyncMock(return_value="registry.example.com/rhel10:latest")
+
+        parents, private_fix, members = await rebaser._resolve_parents(metadata, dfp)
+
+        self.assertEqual(
+            parents,
+            [pullspec, "os", "registry.example.com/rhel10:latest", "registry.example.com/external:latest", pullspec],
+        )
+        self.assertFalse(private_fix)
+        self.assertEqual(members, {0: member, 4: member})
+
+        metadata.get_parent_members.return_value = {member.distgit_key: None}
+        _, _, members = await rebaser._resolve_parents(metadata, dfp)
+        self.assertEqual(members, {})
+
+    async def test_lockfile_parent_mapping_preserves_stage_numbers_for_okd(self):
+        runtime = MagicMock()
+        runtime.get_major_minor_fields.return_value = (5, 1)
+        rebaser = KonfluxRebaser(runtime, self.base_dir, MagicMock(), "unsigned", variant=BuildVariant.OKD)
+        stream_parent = MagicMock()
+        stream_parent.config.content.source.okd_alignment.resolve_as.stream = "scos"
+        member_parent = MagicMock()
+        member_parent.config.content.source.okd_alignment.resolve_as.stream = None
+        metadata = MagicMock()
+
+        with patch("doozerlib.lockfile_prototype.rebaser_hooks.generate_lockfile", new_callable=AsyncMock) as generate:
+            await rebaser._write_rpms_lock_file_prototype(
+                metadata,
+                self.base_dir,
+                ["registry.example.com/scos", "earlier-stage", "registry.example.com/member"],
+                {0: stream_parent, 2: member_parent},
+            )
+
+        self.assertEqual(generate.await_args.kwargs["parent_members_by_stage"], {2: member_parent})
 
     async def test_resolve_parents_opt_in_rejects_variable_platform(self):
         dfp = self._dfp("FROM --platform=$BUILDPLATFORM golang AS builder\nFROM base\n")
@@ -2500,7 +2631,7 @@ class TestFromPlatformPreservation(IsolatedAsyncioTestCase):
             "konflux": {"allow_cross_platform_images": True},
         }
 
-        parents, private_fix = await rebaser._resolve_parents(metadata, dfp)
+        parents, private_fix, _ = await rebaser._resolve_parents(metadata, dfp)
 
         self.assertFalse(private_fix)
         self.assertEqual(

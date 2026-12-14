@@ -498,7 +498,7 @@ def test_production_freeze_detects_removed_file_missing_from_current_mr_diff(shi
     project.repository_compare.side_effect = lambda base, ref, straight: {
         'diffs': [{'new_path': 'shipment/A.yaml'}] + ([{'new_path': 'shipment/B.yaml'}] if ref == 'old' else [])
     }
-    project.files.get.return_value.decode.return_value = json.dumps(shipment).encode()
+    project.files.raw.return_value = json.dumps(shipment).encode()
     with patch('elliottlib.unified_shipment.production_pipelines', return_value=[(SimpleNamespace(sha='old'), None)]):
         with pytest.raises(RuntimeError, match='content changed after production'):
             validate_production_freeze(
@@ -509,3 +509,64 @@ def test_production_freeze_detects_removed_file_missing_from_current_mr_diff(shi
             )
     assert project.repository_compare.call_count == 2
     mr.changes.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    'flags', [{}, {'collapsed': True}, {'too_large': True}, {'collapsed': True, 'too_large': True}]
+)
+def test_revision_shipment_files_reads_raw_contents_at_requested_commit(shipment, flags):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from elliottlib.unified_shipment import revision_shipment_files
+
+    project = Mock()
+    mr = SimpleNamespace(diff_refs={'base_sha': 'base'}, web_url='MR1')
+    path, revision = 'shipment/image.yaml', 'a' * 40
+    project.repository_compare.return_value = {
+        'diffs': [
+            {'new_path': 'README.md', 'collapsed': True},
+            {'new_path': 'shipment/deleted.yaml', 'deleted_file': True, 'too_large': True},
+            {'new_path': 'shipment/notes.txt', 'collapsed': True},
+            {'new_path': path, 'diff': '', **flags},
+        ]
+    }
+    project.files.raw.return_value = json.dumps(shipment).encode()
+
+    assert list(revision_shipment_files(project, mr, revision)) == [(path, shipment['shipment'])]
+    project.repository_compare.assert_called_once_with('base', revision, straight=False)
+    project.files.raw.assert_called_once_with(file_path=path, ref=revision)
+    project.files.get.assert_not_called()
+
+
+@pytest.mark.parametrize('flag', ['compare_timeout', 'overflow'])
+def test_revision_shipment_files_rejects_incomplete_membership(flag):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from elliottlib.unified_shipment import revision_shipment_files
+
+    project = Mock()
+    mr = SimpleNamespace(diff_refs={'base_sha': 'base'}, web_url='MR1')
+    project.repository_compare.return_value = {flag: True, 'diffs': [{'new_path': 'shipment/image.yaml'}]}
+
+    with pytest.raises(RuntimeError, match='Cannot inspect complete historical shipment membership'):
+        list(revision_shipment_files(project, mr, 'production-sha'))
+    project.files.raw.assert_not_called()
+
+
+def test_revision_shipment_files_fails_when_raw_file_cannot_be_read():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from elliottlib.unified_shipment import revision_shipment_files
+    from gitlab.exceptions import GitlabGetError
+
+    project = Mock()
+    mr = SimpleNamespace(diff_refs={'base_sha': 'base'}, web_url='MR1')
+    project.repository_compare.return_value = {'diffs': [{'new_path': 'shipment/image.yaml', 'collapsed': True}]}
+    project.files.raw.side_effect = GitlabGetError('File Not Found', 404)
+
+    with pytest.raises(GitlabGetError):
+        list(revision_shipment_files(project, mr, 'production-sha'))

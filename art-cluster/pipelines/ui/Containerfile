@@ -9,8 +9,8 @@ RUN npm run build
 FROM registry.access.redhat.com/ubi9/python-312:latest
 USER 0
 WORKDIR /app
-COPY backend/requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+COPY backend/requirements.lock /app/requirements.lock
+RUN pip install --no-cache-dir --require-hashes -r /app/requirements.lock
 COPY backend/pipeline_ui/ /app/pipeline_ui/
 COPY --from=frontend /opt/app-root/src/dist/ /app/static/
 RUN chgrp -R 0 /app && chmod -R g=u /app
