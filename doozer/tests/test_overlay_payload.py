@@ -1,66 +1,58 @@
 import copy
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from doozerlib.overlay_payload import overlay_history, release_controller_config
 
 
-def template():
-    return {
-        'name': 'private-nightly',
-        'as': 'Stable',
-        'referenceMode': 'Source',
-        'pullSecretName': 'private-pull-secret',
-        'expires': '72h',
-        'maxUnreadyReleases': 1,
-        'minCreationIntervalSeconds': 21600,
-        'overrideCLIImage': 'private-cli',
-        'publish': {'public': {}},
-        'verify': {'install': {'prowJob': {'name': 'private-install'}}},
-    }
+@pytest.mark.parametrize(('version', 'basis'), [('4.12', 'stream'), ('4.14', '4.14.78')])
+def test_overlay_stream_configuration_has_no_tests_or_publication(version, basis):
+    config = release_controller_config(version, 'art27474', basis)
+    assert config['name'] == f'{version}.0-0.nightly-art27474-multi-priv'
+    assert config['mirrorPrefix'] == f'{version}-art-assembly-art27474-multi-priv'
+    assert config['as'] == 'Stable'
+    assert config['referenceMode'] == 'source'
+    assert config['pullSecretName'] == 'source'
+    assert config['verify'] == {}
+    assert 'publish' not in config
+    assert 'alternateImageRepository' not in config
+    assert 'overrideCLIImage' not in config
 
 
-def test_private_template_is_copied_and_publication_is_removed():
-    original = template()
-    result = release_controller_config(original, '4.12', 'art27474', 'stream')
-    assert 'publish' not in result and 'publish' in original
-    assert result['name'] == '4.12.0-0.nightly-art27474-multi-priv'
-    assert result['mirrorPrefix'] == '4.12-art-assembly-art27474-multi-priv'
-    for field in (
-        'as',
-        'referenceMode',
-        'pullSecretName',
-        'expires',
-        'maxUnreadyReleases',
-        'minCreationIntervalSeconds',
-        'overrideCLIImage',
+def test_overlay_rc_config_does_not_read_other_imagestreams_or_test_overrides():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from artcommonlib.model import Model
+    from doozerlib.cli.release_gen_payload import GenPayloadCli
+
+    cli = object.__new__(GenPayloadCli)
+    cli.runtime = SimpleNamespace(
+        get_minor_version=lambda: '4.14',
+        assembly='art27474',
+        overlay_plan=SimpleNamespace(basis='stream'),
+        releases_config=Model(
+            {
+                'releases': {
+                    'art27474': {
+                        'assembly': {
+                            'type': 'overlay',
+                            'basis': {'assembly': 'stream'},
+                            'overlay': {'release_controller': {'verify': {'install': {'prowJob': {'name': 'job'}}}}},
+                        }
+                    }
+                }
+            }
+        ),
+    )
+    with (
+        patch('doozerlib.cli.release_gen_payload.oc.selector', side_effect=AssertionError('Unexpected cluster read')),
+        patch('doozerlib.cli.release_gen_payload.oc.project', side_effect=AssertionError('Unexpected cluster access')),
     ):
-        assert result[field] == original[field]
-
-
-def test_verification_overrides_are_applied_last_and_public_jobs_are_rejected():
-    overrides = {'release_controller': {'verify': {'install': {'optional': True}}}}
-    assert release_controller_config(template(), '4.12', 'art27474', 'stream', overrides)['verify']['install'][
-        'optional'
-    ]
-    overrides['release_controller']['verify']['install']['prowJob'] = {'name': 'public-install'}
-    with pytest.raises(ValueError, match='private template'):
-        release_controller_config(template(), '4.12', 'art27474', 'stream', overrides)
-
-
-def test_verify_merge_removal_and_unknown_fields():
-    overrides = {'release_controller': {'verify': {'install-': {}}}}
-    assert release_controller_config(template(), '4.12', 'art27474', 'stream', overrides)['verify'] == {}
-    overrides = {'release_controller': {'verify': {'install': {'typo': True}}}}
-    with pytest.raises(ValueError, match='unsupported'):
-        release_controller_config(template(), '4.12', 'art27474', 'stream', overrides)
-
-
-def test_permanent_release_repository_cannot_be_pruned():
-    value = template()
-    value['alternateImageRepository'] = 'quay.io/openshift-release-dev/ocp-release-priv'
-    with pytest.raises(ValueError, match='permanent'):
-        release_controller_config(value, '4.12', 'art27474', 'stream')
+        config = cli.overlay_rc_config()
+    assert config['name'] == '4.14.0-0.nightly-art27474-multi-priv'
+    assert config['verify'] == {}
 
 
 def test_history_cadence_and_accepted_retention():
@@ -83,8 +75,6 @@ def test_history_cadence_and_accepted_retention():
 
 
 def test_overlay_component_markers_follow_real_issues_without_the_five_message_cap():
-    import json
-
     from artcommonlib.assembly import AssemblyIssue, AssemblyIssueCode
     from doozerlib.cli.release_gen_payload import PayloadGenerator
 
@@ -95,7 +85,7 @@ def test_overlay_component_markers_follow_real_issues_without_the_five_message_c
     assert messages[0] == 'real consistency failure' and len(messages) == 9
 
 
-def test_imagestream_tag_and_top_level_markers_are_updated_atomically(tmp_path):
+def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_are_atomic(tmp_path):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
@@ -112,16 +102,17 @@ def test_imagestream_tag_and_top_level_markers_are_updated_atomically(tmp_path):
             'spec': {'tags': []},
         }
     )
-    cli.ensure_imagestream_apiobj = lambda _: obj
+    cli.runtime = SimpleNamespace(
+        get_minor_version=lambda: '4.12', assembly='art27474', overlay_plan=SimpleNamespace(basis='stream')
+    )
     cli.is_imagestream_locked = lambda _: False
-    cli.overlay_rc_config = lambda: {'name': 'private-overlay'}
     cli.payload_generator = SimpleNamespace(
         build_imagestream_annotations=lambda _: {'release.openshift.io/inconsistency': '["component"]'}
     )
     cli.assembly_issues = []
     cli.output_path = tmp_path
     cli.moist_run = False
-    cli.apply = True
+    cli.apply = False
     cli.apply_multi_arch = True
     cli.logger = Mock()
 
@@ -129,7 +120,12 @@ def test_imagestream_tag_and_top_level_markers_are_updated_atomically(tmp_path):
         assert stream is obj and not dry_run
         callback(obj)
 
-    with patch('doozerlib.cli.release_gen_payload.modify_and_replace_api_object', side_effect=update):
+    with (
+        patch('doozerlib.cli.release_gen_payload.modify_and_replace_api_object', side_effect=update),
+        patch('doozerlib.cli.release_gen_payload.oc.selector') as selector,
+        patch('doozerlib.cli.release_gen_payload.oc.create') as create,
+    ):
+        selector.return_value.object.side_effect = [None, obj]
         asyncio.run(
             cli.apply_overlay_imagestream_update(
                 'private@sha256:abc', 'overlay', '4.12.0-0.nightly-art27474-multi-priv-2026-01-01-000000'
@@ -139,6 +135,15 @@ def test_imagestream_tag_and_top_level_markers_are_updated_atomically(tmp_path):
     top = result['metadata']['annotations']
     tag = result['spec']['tags'][-1]['annotations']
     assert top['release.openshift.io/inconsistency'] == tag['release.openshift.io/inconsistency']
+    config = json.loads(top['release.openshift.io/config'])
+    assert config['verify'] == {}
+    assert config['name'] == '4.12.0-0.nightly-art27474-multi-priv'
+    assert tag['release.openshift.io/config'] == top['release.openshift.io/config']
+    create.assert_called_once_with(
+        {'apiVersion': 'image.openshift.io/v1', 'kind': 'ImageStream', 'metadata': {'name': 'overlay'}}
+    )
+    assert selector.call_count == 2
+    selector.assert_called_with('imagestream/overlay')
 
 
 def test_private_payload_sync_cannot_emit_public_components_or_single_arch_streams():
@@ -184,14 +189,6 @@ def test_private_payload_sync_cannot_emit_public_components_or_single_arch_strea
     cli.mirror_payload_content.assert_awaited_once()
     assert cli.mirror_payload_content.call_args.kwargs['private'] is True
     cli.sync_heterogeneous_payloads.assert_awaited_once()
-
-
-def test_iteration_upgrade_source_is_preserved_with_basis_override():
-    value = template()
-    value['verify']['install'].update(upgrade=True, upgradeFrom='Previous')
-    override = {'upgrade_from': {'release': {'version': '4.12', 'channel': 'stable', 'architecture': 'multi'}}}
-    result = release_controller_config(value, '4.12', 'art27474', 'stream', override)
-    assert result['verify']['install']['upgradeFrom'] == 'Previous'
 
 
 def test_overlay_fbc_cannot_fall_back_to_public_source_or_output():

@@ -137,21 +137,6 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
             'spec': {'tags': []},
         }
     )
-    rc_template = oc.APIObject(
-        dict_to_model={
-            'metadata': {
-                'annotations': {
-                    'release.openshift.io/config': json.dumps(
-                        {
-                            'name': 'private-nightly',
-                            'publish': {'public': {}},
-                            'verify': {'install': {'prowJob': {'name': 'private-install'}}},
-                        }
-                    )
-                }
-            }
-        }
-    )
     cli.ensure_imagestream_apiobj = Mock(return_value=stream)
     cli.generate_specific_payload_imagestreams = AsyncMock()
     entries_by_arch = {}
@@ -183,7 +168,8 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
 
     def selector(ref):
         requested.append(ref)
-        return Mock(object=Mock(return_value=rc_template if ref == f'is/{version}-art-latest-multi-priv' else None))
+        assert ref == f'is/{name}', 'Only the overlay ImageStream may be read'
+        return Mock(object=Mock(return_value=None))
 
     async def update(obj, callback, path, dry_run):
         assert obj is stream and not dry_run
@@ -212,7 +198,7 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
     cli.generate_specific_payload_imagestreams.assert_not_awaited()
     assert cli.payload_entries_for_arch == {}
     assert set(cli.private_payload_entries_for_arch) == set(arches)
-    assert f'is/{version}-art-latest-multi-priv' in requested
+    assert requested == [f'is/{name}']
     assert replace.call_count == 1
     release_commands = [
         call.args[0] for call in command.await_args_list if call.args[0][:4] == ['oc', 'adm', 'release', 'new']
@@ -236,6 +222,8 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
     result = stream.as_dict()
     config = json.loads(result['metadata']['annotations']['release.openshift.io/config'])
     assert config['name'] == f'{version}.0-0.nightly-art27474-multi-priv' and 'publish' not in config
+    assert config['verify'] == {}
+    assert config['as'] == 'Stable'
     tag = result['spec']['tags'][0]
     assert tag['name'].startswith(f'{version}.0-0.nightly-art27474-multi-priv-')
     assert tag['from']['name'] == 'quay.io/openshift-release-dev/ocp-release-priv@sha256:final'

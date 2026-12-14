@@ -26,7 +26,6 @@ from artcommonlib.assembly import (
     AssemblyTypes,
     assembly_basis,
     assembly_basis_event,
-    assembly_config_struct,
     assembly_is_private,
 )
 from artcommonlib.constants import (
@@ -2677,18 +2676,8 @@ class GenPayloadCli:
     def overlay_rc_config(self):
         from doozerlib.overlay_payload import release_controller_config
 
-        version = self.runtime.get_minor_version()
-        template_name = default_imagestream_base_name_generic(version, self.runtime.build_system) + '-multi-priv'
-        with oc.project('ocp-multi-priv'):
-            template = oc.selector('is/' + template_name).object().as_dict()
-        raw = template.get('metadata', {}).get('annotations', {}).get('release.openshift.io/config')
-        if not raw:
-            raise DoozerFatalError('The private multi nightly template has no release-controller configuration')
-        overrides = assembly_config_struct(
-            self.runtime.releases_config, self.runtime.assembly, 'overlay', {}
-        ).primitive()
         return release_controller_config(
-            json.loads(raw), version, self.runtime.assembly, self.runtime.overlay_plan.basis, overrides
+            self.runtime.get_minor_version(), self.runtime.assembly, self.runtime.overlay_plan.basis
         )
 
     async def apply_overlay_imagestream_update(self, pullspec, name, tag_name, config_only=False):

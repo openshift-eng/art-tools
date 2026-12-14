@@ -80,7 +80,6 @@ Provide these values through private runner configuration:
 | Setting | Purpose |
 | --- | --- |
 | `JIRA_TOKEN` and existing Jira identity configuration | Read the tracker Security Level on every applicable invocation. |
-| `ART_OVERLAY_PRIVATE_PROW_JOBS` | Additional approved private job names beyond those in the private nightly template. |
 
 Jobs pass the assembly name and existing build-data repository/revision parameters.
 Each job resolves that assembly from `releases.yml`; there is no separate overlay
@@ -190,14 +189,16 @@ tag: 4.12.0-0.nightly-art27475-multi-priv-<UTC timestamp>
 
 Overlay payloads are multi-only, even if normal group multi payloads are disabled.
 They do not create single-architecture RC streams or copy public publishing actions.
-The corresponding private multi nightly ImageStream and usable private verification
-jobs must exist before the pilot can sync. The code fails if its RC template is missing.
+Sync creates the overlay ImageStream directly and generates its minimal private
+release-controller configuration locally. It uses `as: Stable`, source reference
+mode, the namespace's existing `source` pull secret, and overlay-specific names.
+It does not read or copy settings, annotations, or verification jobs from another
+nightly ImageStream. No private nightly template is required.
 
-Each sync refreshes the private nightly RC configuration, then applies inherited
-overlay verification overrides. Additional private jobs require an approved entry
-in the runner allow-list. Copied private-template jobs remain trusted. Existing
-`Previous` iteration selectors remain intact. Extra blocking upgrade-test policy
-and exact named-base selectors remain deferred with Test Platform.
+Verification is deferred: generated configuration always has `verify: {}` and no
+publishing actions. Assembly test overrides and upgrade-test selection are not
+applied yet. Creating a stream or seeing a payload Accepted does not demonstrate
+that any verification tests ran.
 
 Payload emission has a six-hour minimum interval. History retains the latest five
 tags plus at least two Accepted payloads. TRT locks are honored. Informational
@@ -211,7 +212,7 @@ Local tests mock GitHub, Jira, build records, registries, and ImageStreams. They
 exercise missing builds, private selection, source/dependency membership, security
 failures, and atomic private sync without running builds or pipelines.
 
-The pilot still requires deployment verification of Jira authentication, private
-RC template/job compatibility, and runner environment wiring. The 4.12 draft
+The pilot still requires deployment verification of Jira authentication,
+standalone private RC configuration, and runner environment wiring. The 4.12 draft
 remains disabled; the 4.14 draft enables overlays for testing. Both retain the
 disabled public-source control.
