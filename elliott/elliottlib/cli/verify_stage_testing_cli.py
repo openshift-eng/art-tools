@@ -25,7 +25,7 @@ from elliottlib.verify_common import (
 LOGGER = logging.getLogger(__name__)
 
 PROW_JOB_URL = "https://prow.ci.openshift.org/prowjob?prowjob={job_id}"
-GANGWAY_URL = "https://gangway-ci.apps.ci.l2s4.p1.openshiftapps.com/v1/executions/"
+GANGWAY_URL = "https://gangway-ci.apps.master.ci.devcluster.openshift.com/v1/executions/"
 JOB_NAME_TEMPLATE = "periodic-ci-openshift-openshift-tests-private-release-{version}-stage-testing-e2e-aws-ipi"
 PAYLOAD_TEMPLATE = "quay.io/openshift-release-dev/ocp-release:{assembly}-x86_64"
 
