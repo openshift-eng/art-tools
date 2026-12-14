@@ -109,6 +109,9 @@ async def konflux_client(namespace: str):
     filename = filenames.get(namespace)
     if filename is None:
         raise UpstreamError(503, "No Konflux tenant mapping is configured")
+    # Keep filenames to a single DNS label, even if a tenant mapping is misconfigured.
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", filename):
+        raise UpstreamError(503, "Invalid Konflux credential filename")
     directory = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG_DIR", "")
     path = Path(directory) / filename if directory else None
     if path is None or not path.is_file():
