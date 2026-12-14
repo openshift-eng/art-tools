@@ -479,6 +479,35 @@ class TestGuardBareUpdates(unittest.TestCase):
         )
         self.assertEqual(guard_bare_updates(content, {0: {"x86_64"}}), content)
 
+    @subprocess_calls_legit(reason="Execute repeated guard rewrites with sibling updates using local RPM command stubs")
+    def test_existing_guards_do_not_hide_new_sibling_updates(self):
+        guarded = _guard_bare_updates_in_shell("yum update -y", {"x86_64"})
+        bodies = (
+            f"{guarded} && yum update -y",
+            f"{guarded}; yum update -y",
+            f"({guarded} && yum update -y)",
+            f"{guarded[:-1]} && yum update -y)",
+        )
+        for body in bodies:
+            transformed = _guard_bare_updates_in_shell(body, {"x86_64"})
+            self.assertEqual(transformed.count("rpm --eval"), 2, transformed)
+            self.assertEqual(_guard_bare_updates_in_shell(transformed, {"x86_64"}), transformed)
+            for arch in ("x86_64", "ppc64le"):
+                for update_status in (0, 23):
+                    with self.subTest(body=body, arch=arch, update_status=update_status):
+                        shell = (
+                            f"rpm() {{ echo {arch}; }}; "
+                            f"yum() {{ echo updated; return {update_status}; }}; " + transformed + " && echo cleaned"
+                        )
+                        with TemporaryDirectory() as tmp:
+                            result = subprocess.run(["/bin/sh", "-ec", shell], cwd=tmp, text=True, capture_output=True)
+                        skipped = arch == "x86_64"
+                        self.assertEqual(result.returncode, 0 if skipped else update_status, result.stderr)
+                        self.assertEqual(
+                            result.stdout.count("updated"), 0 if skipped else (2 if update_status == 0 else 1)
+                        )
+                        self.assertEqual("cleaned" in result.stdout, skipped or update_status == 0)
+
     def test_guards_only_the_resolved_stage_and_is_idempotent(self):
         content = (
             "FROM builder AS build\nRUN yum update -y\n"

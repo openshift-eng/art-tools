@@ -260,7 +260,9 @@ def _guard_bare_updates_in_shell(shell_body: str, arches: set[str]) -> str:
     commands = []
 
     def collect(node):
-        if shell_body[node.pos[0] : node.pos[1]].startswith(guard_prefix):
+        # Skip only the generated if, not a list or subshell that also
+        # contains unguarded sibling commands. Include its opening '('.
+        if node.kind == "if" and shell_body[max(0, node.pos[0] - 1) : node.pos[1]].startswith(guard_prefix):
             return
         if node.kind == "command":
             commands.append(node)
