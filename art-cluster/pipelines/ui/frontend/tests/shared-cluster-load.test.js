@@ -68,7 +68,7 @@ test('build types and IBM capacity stay separate inside collapsed dropdowns', ()
   assert.match(markup, /88 \/ 120/);
   assert.match(markup, /<details class="scl-disclosure">/);
   assert.match(markup, /<details class="scl-workers">/);
-  assert.doesNotMatch(markup, /<details[^>]*open|scl-denominator|% of shared build capacity|<progress|Targets not reported/);
+  assert.doesNotMatch(markup, /<details[^>]*open|scl-denominator|% of shared build capacity|<progress|Targets not reported|No IBM worker allocations|IBM worker usage is unavailable/);
 });
 
 test('missing targets and partial worker coverage stay visible without inventing usage', () => {
@@ -78,7 +78,19 @@ test('missing targets and partial worker coverage stay visible without inventing
   assert.match(markup, /Targets not reported: 112 running · 241 pending/);
   assert.match(markup, /Partial worker coverage/);
   assert.match(markup, /IBM worker usage is unavailable/);
-  assert.doesNotMatch(markup, /0 \/ 104/);
+  assert.doesNotMatch(markup, /0 \/ 104|No IBM worker allocations/);
+});
+
+test('successful reads without IBM pools report no observed work and retain partial coverage warnings', () => {
+  for (const complete of [true, false]) {
+    const current = { ...data, workerUsage: { ...data.workerUsage, assigned: 0, localAssigned: 0, waiting: 0, coverage: { configured: 14, available: complete ? 14 : 13, complete }, byPlatform: [] } };
+    assert.equal(validateSharedLoad(current), current);
+    const markup = renderToStaticMarkup(createElement(components.SharedClusterSummary, { data: current }));
+    assert.match(markup, /No IBM worker allocations or waiting tasks observed\./);
+    assert.match(markup, /Configured IBM capacity is unavailable/);
+    assert.doesNotMatch(markup, /IBM worker usage is unavailable|aria-label="IBM worker allocations"/);
+    if (!complete) assert.match(markup, /Partial worker coverage · 13 \/ 14 tenants/);
+  }
 });
 
 test('architecture breakdown validation rejects inconsistent totals and invalid values', () => {
