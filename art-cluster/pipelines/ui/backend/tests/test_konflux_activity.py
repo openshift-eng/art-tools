@@ -857,6 +857,59 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CredentialsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unmapped_names_cannot_reach_the_filesystem_or_fallback(self):
+        for namespace in (
+            "../config",
+            "/etc/passwd",
+            "art-acm-tenant/../../config",
+            "..\\config",
+            "%2e%2e%2fconfig",
+            "art-acm-tenant%2f..%2fconfig",
+            "art-acm-tenant\x00",
+            "unknown-tenant",
+            "art-openshift-tenant",
+            "",
+        ):
+            with (
+                self.subTest(namespace=namespace),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "/credentials",
+                        "KONFLUX_ACTIVITY_KUBECONFIG": "/fallback/config",
+                    },
+                ),
+                patch.object(activity, "Path") as path,
+                patch.object(activity.httpx, "AsyncClient") as client,
+            ):
+                with self.assertRaises(UpstreamError) as error:
+                    async with activity.konflux_client(namespace):
+                        self.fail("An unmapped namespace was accepted")
+                self.assertEqual(error.exception.status, 503)
+                path.assert_not_called()
+                client.assert_not_called()
+
+    async def test_mapped_tenants_load_their_directory_credentials(self):
+        config = yaml.safe_dump(
+            {
+                "current-context": "monitor",
+                "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                "clusters": [{"name": "konflux", "cluster": {"server": activity.API_URL}}],
+                "users": [{"name": "reader", "user": {"token": "test-secret"}}],
+            }
+        )
+        with TemporaryDirectory() as directory:
+            for namespace, _name in activity.TENANTS.values():
+                with self.subTest(namespace=namespace):
+                    (Path(directory) / namespace).write_text(config)
+                    with (
+                        patch.dict("os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG_DIR": directory}),
+                        patch.object(activity.httpx, "AsyncClient") as client,
+                    ):
+                        async with activity.konflux_client(namespace):
+                            pass
+                        self.assertEqual(client.call_args.kwargs["headers"]["Authorization"], "Bearer test-secret")
+
     async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config"

@@ -103,9 +103,14 @@ def active_build(run, now):
 
 
 @asynccontextmanager
-async def konflux_client(namespace):
+async def konflux_client(namespace: str):
+    # Select a trusted filename rather than using request data as a path component.
+    filenames = {tenant: tenant for tenant, _name in TENANTS.values()}
+    filename = filenames.get(namespace)
+    if filename is None:
+        raise UpstreamError(503, "No Konflux tenant mapping is configured")
     directory = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG_DIR", "")
-    path = Path(directory) / namespace if directory else None
+    path = Path(directory) / filename if directory else None
     if path is None or not path.is_file():
         configured = os.getenv("KONFLUX_ACTIVITY_KUBECONFIG", "")
         path = Path(configured) if configured else None
