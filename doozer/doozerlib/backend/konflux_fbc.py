@@ -2443,9 +2443,9 @@ class KonfluxFbcBuilder:
                     ) as destination_config,
                 ):
                     cmd.extend(['--from-registry-config', source_config, '--to-registry-config', destination_config])
-                    await exectools.cmd_assert_async(cmd)
+                    await exectools.cmd_assert_async(cmd, log_stdout=True)
             else:
-                await exectools.cmd_assert_async(cmd)
+                await exectools.cmd_assert_async(cmd, log_stdout=True)
 
             # Tekton Chains also publishes legacy cosign signature/attestation tags,
             # which are not OCI referrers. Copy these before exposing consumer tags.
@@ -2475,9 +2475,9 @@ class KonfluxFbcBuilder:
                         encoding='utf-8',
                     )
                     env['DOCKER_CONFIG'] = docker_config
-                    await exectools.cmd_assert_async(cmd, env=env)
+                    await exectools.cmd_assert_async(cmd, env=env, log_stdout=True)
             else:
-                await exectools.cmd_assert_async(cmd, env=env)
+                await exectools.cmd_assert_async(cmd, env=env, log_stdout=True)
 
         await artlib_util.sync_to_quay(source_pullspec, self.image_repo, tags=list(dict.fromkeys(tags)))
 
