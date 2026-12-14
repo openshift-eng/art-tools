@@ -137,8 +137,9 @@ button { cursor: pointer; }
 .loading { display: flex; align-items: center; justify-content: center; min-height: 220px; }
 .empty { padding: 70px 20px; text-align: center; color: var(--ui-muted); background: var(--ui-surface); border: 1px dashed var(--ui-line); border-radius: 7px; }
 .notice { margin: 10px 0 16px; }
-.incident-announcement.compact-alert { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 6px 10px; margin: 0; border-top: 0; border-right: 0; border-radius: 0; padding: 10px var(--ui-gutter) 10px calc(var(--ui-gutter) - 3px); font-size: 14px; }
-.incident-announcement .compact-alert-actions { padding: 0; }
+.incident-announcement.compact-alert { display: grid; grid-template-columns: 18px minmax(0, 1fr) 18px; align-items: center; gap: 6px 10px; margin: 0; border-top: 0; border-right: 0; border-radius: 0; padding: 10px var(--ui-gutter) 10px calc(var(--ui-gutter) - 3px); font-size: 14px; }
+.incident-announcement .compact-alert-content { grid-column: 2; grid-row: 1; text-align: center; }
+.incident-announcement .compact-alert-actions { grid-column: 2; grid-row: 2; justify-content: center; padding: 0; }
 .incident-announcement .compact-alert-title { font-weight: 400; }
 .incident-announcement-message { overflow-wrap: anywhere; }
 .incident-announcement-controls { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -435,8 +436,7 @@ button { cursor: pointer; }
   .topbar-right { gap: 8px; }
   .user-menu-name { display: none; }
   .content { padding-top: 20px; padding-bottom: 32px; }
-  .incident-announcement.compact-alert { grid-template-columns: 18px minmax(0, 1fr); font-size: 13px; }
-  .incident-announcement .compact-alert-actions { grid-column: 2; justify-content: flex-start; }
+  .incident-announcement.compact-alert { font-size: 13px; }
 }
 @media (max-width: 520px) {
   .topbar { grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 8px; align-items: center; }
