@@ -27,7 +27,7 @@ from doozerlib.lockfile_prototype.models import (
     RepoEntry,
     RpmsInConfig,
 )
-from doozerlib.lockfile_prototype.rebaser_hooks import generate_lockfile
+from doozerlib.lockfile_prototype.rebaser_hooks import apply_dockerfile_transforms, generate_lockfile
 from doozerlib.lockfile_prototype.resolver import RpmResolver
 
 
@@ -1897,6 +1897,87 @@ class TestBareUpdateUpgradeResolution(unittest.TestCase):
         meta.is_lockfile_generation_enabled.return_value = True
         meta.is_cross_arch_enabled.return_value = False
         return meta
+
+    def _generate_update_results(self, results, inventories=None, dockerfile=None):
+        arches = ["x86_64", "aarch64", "ppc64le", "s390x"]
+        container = MagicMock(spec=ContainerImageHelper)
+        container.resolve_to_digest = AsyncMock(side_effect=lambda image: image + "@sha256:abc123")
+        inventories = inventories or {arch: ["gnupg2", "glibc"] for arch in arches}
+        container.get_installed_packages = AsyncMock(side_effect=lambda image, arch: inventories[arch])
+        container.read_file_from_image = AsyncMock(return_value="")
+        resolver = MagicMock(spec=RpmResolver)
+        resolver.resolve = AsyncMock(side_effect=results)
+        metadata = self._make_mock_image_meta()
+        metadata.get_arches.return_value = arches
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text(dockerfile or "FROM base\nRUN yum update -y && yum clean all\n")
+            generator = RpmLockfilePrototypeGenerator(
+                repos=self._make_mock_repos(), working_dir=dest, container_helper=container, resolver=resolver
+            )
+            parents = ["quay.io/test/base:latest"] * len(results)
+            with patch(
+                "doozerlib.lockfile_prototype.rebaser_hooks.RpmLockfilePrototypeGenerator", return_value=generator
+            ):
+                cache = asyncio.run(generate_lockfile(metadata, dest, generator.repos, dest, dest, parents))
+            cache.cleanup()
+            apply_dockerfile_transforms(dest, strip_updates=False, no_update_arches=metadata.lockfile_no_update_arches)
+            lockfile = yaml.safe_load((dest / "rpms.lock.yaml").read_text())
+            transformed = (dest / "Dockerfile").read_text()
+        return generator, lockfile, transformed
+
+    def test_mixed_architecture_updates_record_only_confirmed_empty_transactions(self):
+        results = LockfileData(
+            arches=[
+                ArchResult(arch="x86_64"),
+                ArchResult(arch="aarch64"),
+                ArchResult(
+                    arch="ppc64le",
+                    packages=[PackageEntry(url="https://example.com/ppc.rpm", repoid="baseos", name="gnupg2")],
+                ),
+                ArchResult(
+                    arch="s390x",
+                    packages=[PackageEntry(url="https://example.com/s390.rpm", repoid="baseos", name="gnupg2")],
+                ),
+            ]
+        )
+        generator, lockfile, transformed = self._generate_update_results([results])
+        self.assertEqual(generator.no_update_arches, {0: {"x86_64", "aarch64"}})
+        self.assertIn("aarch64|x86_64) :", transformed)
+        self.assertIn("*) yum update -y", transformed)
+        self.assertEqual({entry["arch"] for entry in lockfile["arches"]}, {"ppc64le", "s390x"})
+
+    def test_missing_inventory_is_not_treated_as_no_updates(self):
+        results = LockfileData(arches=[ArchResult(arch="x86_64"), ArchResult(arch="aarch64")])
+        inventories = {"x86_64": [], "aarch64": ["glibc"], "ppc64le": [], "s390x": []}
+        generator, _, _ = self._generate_update_results([results], inventories=inventories)
+        self.assertEqual(generator.no_update_arches, {0: {"aarch64"}})
+
+    def test_missing_solver_architecture_is_not_treated_as_no_updates(self):
+        generator, _, _ = self._generate_update_results([LockfileData(arches=[ArchResult(arch="ppc64le")])])
+        self.assertEqual(generator.no_update_arches, {0: {"ppc64le"}})
+
+    def test_empty_transactions_are_recorded_per_stage(self):
+        results = [LockfileData(arches=[ArchResult(arch="x86_64")]), LockfileData(arches=[ArchResult(arch="aarch64")])]
+        generator, _, _ = self._generate_update_results(
+            results,
+            dockerfile="FROM builder AS build\nRUN yum update -y\nFROM base\nRUN dnf upgrade -y\n",
+        )
+        self.assertEqual(generator.no_update_arches, {0: {"x86_64"}, 1: {"aarch64"}})
+
+    def test_source_packages_do_not_count_as_an_empty_transaction(self):
+        result = LockfileData(
+            arches=[
+                ArchResult(arch="x86_64", source=[PackageEntry(url="https://example.com/pkg.src.rpm", repoid="baseos")])
+            ]
+        )
+        generator, _, transformed = self._generate_update_results([result])
+        self.assertEqual(generator.no_update_arches, {0: set()})
+        self.assertNotIn("case ", transformed)
+
+    def test_solver_failure_does_not_become_no_updates(self):
+        with self.assertRaisesRegex(RuntimeError, "repository unavailable"):
+            self._generate_update_results([RuntimeError("repository unavailable")])
 
     def test_bare_update_passes_upgrade_packages(self):
         """

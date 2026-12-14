@@ -146,6 +146,7 @@ class ImageMetadata(Metadata):
         """ True if this image has been successfully rebased. """
         self.lockfile_packages: list[str] = []
         """ Resolved RPM package names from lockfile, used by child images for conflict detection. """
+        self.lockfile_no_update_arches: dict[int, set[str]] = {}
         self.lockfile_inherited_rpms: RpmInventory = {}
         self.build_event = Event()
         """ Event that is set when this image is being built. """

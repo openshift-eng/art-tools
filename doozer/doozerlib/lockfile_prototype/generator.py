@@ -332,6 +332,7 @@ class RpmLockfilePrototypeGenerator:
         self.inherited_rpms: RpmInventory = {}
         self.logger = logger or logutil.get_logger(__name__)
         self.upgrades_dropped = False
+        self.no_update_arches: dict[int, set[str]] = {}
         self._rpmdb_package_cache: dict[tuple[str, str], set[str] | None] = {}
         self._container = container_helper or ContainerImageHelper(logger=self.logger, digest_cache=digest_cache)
         self._resolver = resolver or RpmResolver(working_dir=working_dir, logger=self.logger)
@@ -369,6 +370,7 @@ class RpmLockfilePrototypeGenerator:
                 versions preserved by parents rebased in the same run.
         """
         self.inherited_rpms = {}
+        self.no_update_arches = {}
         self.parent_inherited_rpms = parent_inherited_rpms or {}
         if downstream_parents is not None:
             self.downstream_parents = downstream_parents
@@ -747,6 +749,21 @@ class RpmLockfilePrototypeGenerator:
                         )
 
             if result:
+                if stage_num in stages_with_bare_updates and image_pullspec and not self.upgrades_dropped:
+                    # An absent lockfile architecture alone is not proof of a no-op:
+                    # package discovery may have failed. Require scoped upgrade
+                    # targets from that architecture and an explicit empty result.
+                    discovered_arches = {
+                        package.arches.get("only")
+                        for package in upgrade_pkgs or []
+                        if isinstance(package, ArchSpecificPackage)
+                    }
+                    empty_arches = {
+                        entry.arch
+                        for entry in result.arches
+                        if not entry.packages and not entry.source and not entry.module_metadata
+                    }
+                    self.no_update_arches[stage_num] = empty_arches & discovered_arches & set(arches)
                 stage_lockfiles.append(result)
 
         self.inherited_rpms = preserved_stages.get(final_stage_num, {})

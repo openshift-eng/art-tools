@@ -221,6 +221,74 @@ def _installroot_gpg_key_guard(root: str) -> str:
     )
 
 
+def guard_bare_updates(df_content: str, no_update_arches: dict[int, set[str]]) -> str:
+    """Skip bare updates only for confirmed empty transactions in each stage."""
+    lines = df_content.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    parser = DockerfileParser(fileobj=StringIO(df_content))
+    stage = -1
+    replacements = []
+    for entry in parser.structure:
+        if entry["instruction"] == "FROM":
+            stage += 1
+        arches = no_update_arches.get(stage, set())
+        if entry["instruction"] != "RUN" or not arches:
+            continue
+        start, end = offsets[entry["startline"]], offsets[entry["endline"] + 1]
+        instruction = df_content[start:end]
+        match = _RUN_INSTRUCTION_RE.fullmatch(instruction)
+        if match is None:
+            continue
+        body = match.group("body")
+        command_start, shell_body = _strip_run_options(body)
+        if _is_exec_form_run(shell_body):
+            continue
+        transformed = _guard_bare_updates_in_shell(shell_body, arches)
+        replacements.append((start, end, match.group("prefix") + body[:command_start] + transformed))
+    for start, end, replacement in reversed(replacements):
+        df_content = df_content[:start] + replacement + df_content[end:]
+    return df_content
+
+
+def _guard_bare_updates_in_shell(shell_body: str, arches: set[str]) -> str:
+    """Guard executable update commands without changing other shell text."""
+    try:
+        nodes = bashlex.parse(shell_body, strictmode=False)
+    except (bashlex.errors.ParsingError, NotImplementedError):
+        return shell_body
+
+    guard_prefix = "(case \"$(rpm --eval '%{_arch}')\" in "
+    commands = []
+
+    def collect(node):
+        if shell_body[node.pos[0] : node.pos[1]].startswith(guard_prefix):
+            return
+        if node.kind == "command":
+            commands.append(node)
+        for attribute in ("parts", "list"):
+            for child in getattr(node, attribute, []) or []:
+                collect(child)
+
+    for node in nodes:
+        collect(node)
+    for command in reversed(commands):
+        parts = getattr(command, "parts", [])
+        if not parts or any(part.kind != "word" or getattr(part, "parts", []) for part in parts):
+            continue
+        if _PACKAGE_MANAGER_RE.fullmatch(parts[0].word) is None:
+            continue
+        arguments = [part.word for part in parts[1:] if part.word != "-y"]
+        if arguments not in (["update"], ["upgrade"]):
+            continue
+        start, end = command.pos
+        original = shell_body[start:end]
+        guard = guard_prefix + "|".join(sorted(arches)) + f") : ;; *) {original} ;; esac)"
+        shell_body = shell_body[:start] + guard + shell_body[end:]
+    return shell_body
+
+
 def strip_bare_updates(df_content: str) -> str:
     """
     Remove bare dnf/yum update commands from a Dockerfile.

@@ -16,6 +16,7 @@ from dockerfile_parse import DockerfileParser
 from doozerlib.lockfile_prototype.constants import DEFAULT_RPM_LOCKFILE_NAME
 from doozerlib.lockfile_prototype.dockerfile_transforms import (
     add_installroot_gpg_key_import,
+    guard_bare_updates,
     strip_bare_updates,
     strip_bare_updates_from_scripts,
     transform_reinstall_commands,
@@ -114,6 +115,7 @@ async def generate_lockfile(
                     pkg_names.add(name)
         metadata.lockfile_packages = sorted(pkg_names)
 
+    metadata.lockfile_no_update_arches = generator.no_update_arches
     metadata.lockfile_upgrades_dropped = generator.upgrades_dropped
     metadata.lockfile_inherited_rpms = generator.inherited_rpms
 
@@ -124,6 +126,7 @@ def apply_dockerfile_transforms(
     dest_dir: Path,
     strip_updates: bool = True,
     logger: logging.Logger | None = None,
+    no_update_arches: dict[int, set[str]] | None = None,
 ) -> None:
     """
     Transform Dockerfile commands for hermetic builds.
@@ -141,6 +144,8 @@ def apply_dockerfile_transforms(
             (resolved with --image mode) so dnf update runs at build
             time using the pre-fetched RPMs.
         logger (logging.Logger | None): Logger instance.
+        no_update_arches: Architectures with confirmed empty RPM transactions,
+            indexed by Dockerfile stage. Only bare updates are skipped.
     """
     _logger = logger or logging.getLogger(__name__)
 
@@ -150,6 +155,8 @@ def apply_dockerfile_transforms(
     if strip_updates:
         df_content = strip_bare_updates(df_content)
         strip_bare_updates_from_scripts(dest_dir, logger=_logger)
+    elif no_update_arches:
+        df_content = guard_bare_updates(df_content, no_update_arches)
     df_content = add_installroot_gpg_key_import(df_content)
     df_content = transform_reinstall_commands(df_content)
     df_path.write_text(df_content)

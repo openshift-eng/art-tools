@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -5,10 +6,13 @@ from tempfile import TemporaryDirectory
 from doozerlib.lockfile_prototype.dockerfile_transforms import (
     add_installroot_gpg_key_import,
     fix_rpm_verify_commands,
+    guard_bare_updates,
     strip_bare_updates,
     strip_bare_updates_from_scripts,
     transform_reinstall_commands,
 )
+
+from conftest import subprocess_calls_legit
 
 
 class TestAddInstallrootGpgKeyImport(unittest.TestCase):
@@ -382,3 +386,62 @@ class TestFixRpmVerifyCommands(unittest.TestCase):
         self.assertIn("FROM ubi9\n", result)
         self.assertIn("COPY --from=builder /usr/bin/app /usr/bin/\n", result)
         self.assertIn("RUN microdnf install -y systemd\n", result)
+
+
+class TestGuardBareUpdates(unittest.TestCase):
+    @subprocess_calls_legit(
+        reason="Execute generated shell guards with fake RPM commands; no network or package operations"
+    )
+    def test_mixed_architectures_preserve_updates_cleanup_and_failure_status(self):
+        for manager in ("yum", "dnf", "microdnf"):
+            for arch in ("x86_64", "aarch64", "ppc64le", "s390x", "unknown"):
+                for update_status in (0, 23):
+                    with self.subTest(manager=manager, arch=arch, update_status=update_status):
+                        content = f"FROM base\nRUN {manager} update -y && echo cleaned\n"
+                        transformed = guard_bare_updates(content, {0: {"x86_64", "aarch64"}})
+                        body = transformed.split("RUN ", 1)[1]
+                        shell = (
+                            f"rpm() {{ echo {arch}; }}; "
+                            f"{manager}() {{ echo updated; return {update_status}; }}; " + body
+                        )
+                        with TemporaryDirectory() as tmpdir:
+                            result = subprocess.run(
+                                ["/bin/sh", "-ec", shell], cwd=tmpdir, text=True, capture_output=True
+                            )
+                        skipped = arch in {"x86_64", "aarch64"}
+                        self.assertEqual(result.returncode, 0 if skipped else update_status)
+                        self.assertEqual("updated" in result.stdout, not skipped)
+                        self.assertEqual("cleaned" in result.stdout, skipped or update_status == 0)
+
+    def test_preserves_named_updates_installs_quotes_and_exec_form(self):
+        content = (
+            "FROM base\n"
+            "RUN yum update -y openssl && dnf install -y curl\n"
+            'RUN echo "yum update -y"\n'
+            'RUN ["yum", "update", "-y"]\n'
+        )
+        self.assertEqual(guard_bare_updates(content, {0: {"x86_64"}}), content)
+
+    def test_guards_only_the_resolved_stage_and_is_idempotent(self):
+        content = (
+            "FROM builder AS build\nRUN yum update -y\n"
+            "FROM base\nRUN --mount=type=cache,target=/tmp dnf -y upgrade && echo done\n"
+        )
+        once = guard_bare_updates(content, {1: {"aarch64"}})
+        self.assertIn("RUN yum update -y\n", once)
+        self.assertIn("RUN --mount=type=cache,target=/tmp (case ", once)
+        self.assertEqual(guard_bare_updates(once, {1: {"aarch64"}}), once)
+
+    @subprocess_calls_legit(reason="Validate multiline generated shell using local shell functions only")
+    def test_preserves_multiline_command_chains(self):
+        content = "FROM base\nRUN echo before && \\\n    yum update -y \\\n    && yum clean all\n"
+        transformed = guard_bare_updates(content, {0: {"x86_64"}})
+        self.assertIn("echo before &&", transformed)
+        self.assertIn("*) yum update -y", transformed)
+        self.assertIn("&& yum clean all", transformed)
+        body = transformed.split("RUN ", 1)[1]
+        shell = "rpm() { echo x86_64; }; yum() { echo unexpected; }; " + body
+        with TemporaryDirectory() as tmpdir:
+            result = subprocess.run(["/bin/sh", "-ec", shell], cwd=tmpdir, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["before", "unexpected"])

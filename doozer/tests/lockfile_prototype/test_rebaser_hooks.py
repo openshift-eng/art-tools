@@ -6,6 +6,17 @@ from doozerlib.lockfile_prototype.rebaser_hooks import apply_dockerfile_transfor
 
 
 class TestApplyDockerfileTransforms(unittest.TestCase):
+    def test_guards_confirmed_no_updates_without_modifying_build_scripts(self):
+        with TemporaryDirectory() as tmpdir:
+            dest = Path(tmpdir)
+            (dest / "Dockerfile").write_text("FROM base\nRUN yum update -y && yum clean all\n")
+            script = dest / "install.sh"
+            script.write_text("yum update -y\n")
+            apply_dockerfile_transforms(dest, strip_updates=False, no_update_arches={0: {"aarch64"}})
+            self.assertIn("aarch64) :", (dest / "Dockerfile").read_text())
+            self.assertIn("*) yum update -y", (dest / "Dockerfile").read_text())
+            self.assertEqual(script.read_text(), "yum update -y\n")
+
     def test_makes_dynamic_package_reinstall_nonfatal(self):
         """
         A dynamic package script may reinstall packages that are not installed

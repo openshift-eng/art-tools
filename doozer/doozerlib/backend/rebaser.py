@@ -1222,6 +1222,7 @@ class KonfluxRebaser:
                     dest_dir,
                     strip_updates=not downstream_parents or not lockfile_has_packages or upgrades_dropped,
                     logger=self._logger,
+                    no_update_arches=metadata.lockfile_no_update_arches,
                 )
 
             await self._update_csv(metadata, dest_dir, version, release)
