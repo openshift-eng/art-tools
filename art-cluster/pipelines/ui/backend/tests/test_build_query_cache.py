@@ -15,11 +15,18 @@ from pipeline_ui import build_query_cache as outcomes
 from pipeline_ui import konflux_activity as activity
 from pipeline_ui.cluster import UpstreamError
 from pipeline_ui.health_shared import SharedHealthCache
+from pipeline_ui.release_cache import SharedReleaseCache
+from pipeline_ui.run_cache import SharedRunCache
 
 GROUPS = ["acm-5.0", "mce-5.0"]
 
 
 class QueryKeyTests(unittest.TestCase):
+    def test_query_maintenance_lock_is_separate_from_collector_locks(self):
+        for collector in (SharedHealthCache, SharedReleaseCache, SharedRunCache):
+            with self.subTest(collector=collector.__name__):
+                self.assertNotEqual(outcomes.MAINTENANCE_LOCK, collector.lock)
+
     def test_equivalent_group_and_type_orders_share_a_key(self):
         filters = health.HealthQuery()
         key = outcomes.query_key(filters, GROUPS)
@@ -215,6 +222,27 @@ class SharedQueryTests(unittest.IsolatedAsyncioTestCase):
         await self.store.pool.execute(
             "UPDATE build_health_queries SET expires_at=clock_timestamp()-interval '1 second'"
         )
+
+    async def test_initialization_and_refresh_work_while_collectors_hold_their_locks(self):
+        locks = [collector.lock for collector in (SharedHealthCache, SharedReleaseCache, SharedRunCache)]
+        async with self.reader.pool.acquire() as connection:
+            try:
+                for lock in locks:
+                    self.assertTrue(await connection.fetchval("SELECT pg_try_advisory_lock($1)", lock))
+                async with asyncio.timeout(3):
+                    await self.cache.initialize()
+                    first = await self.cache.statistics(self.filters, GROUPS)
+                    self.assertEqual(first, jsonable_encoder(self.data))
+                    await self.expire()
+                    self.load.return_value = {"summary": {"total": 2}}
+                    self.assertEqual(await self.other.statistics(self.filters, GROUPS), self.load.return_value)
+                    self.assertEqual(self.load.await_count, 2)
+                    self.assertEqual(
+                        await self.store.pool.fetchval("SELECT count(*) FROM build_health_query_leases"), 0
+                    )
+            finally:
+                for lock in locks:
+                    await connection.execute("SELECT pg_advisory_unlock($1)", lock)
 
     async def test_replicas_reuse_serialized_results_until_expiry_then_refresh_on_demand(self):
         await asyncio.gather(self.cache.initialize(), self.other.initialize())

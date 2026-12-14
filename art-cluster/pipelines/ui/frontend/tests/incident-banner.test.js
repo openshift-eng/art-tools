@@ -49,7 +49,7 @@ test('global incident banner filters inactive and opted-out incidents and cycles
   assert.equal(clearedTimer, 42);
 
   const markup = renderToStaticMarkup(createElement(IncidentBanner, { incidents }));
-  assert.match(markup, /class="incident-announcement severity-danger"/);
+  assert.match(markup, /class="compact-alert compact-alert-danger incident-announcement severity-danger"/);
   assert.match(markup, /Another service issue\./);
   assert.match(markup, /Ticket/);
   assert.match(markup, /Previous incident/);
@@ -60,4 +60,9 @@ test('global incident banner filters inactive and opted-out incidents and cycles
   const single = renderToStaticMarkup(createElement(IncidentBanner, { incidents: [incidents[0]] }));
   assert.doesNotMatch(single, /Previous incident|Next incident|1 of 1/);
   assert.equal(activeBannerIncidents([]).length, 0);
+  const unavailable = renderToStaticMarkup(createElement(IncidentBanner, { error: 'Network failure' }));
+  assert.match(unavailable, /compact-alert-info incident-announcement/);
+  assert.match(unavailable, /role="status"/);
+  assert.match(unavailable, /Incident information is temporarily unavailable/);
+  assert.equal(renderToStaticMarkup(createElement(IncidentBanner, {})), '');
 });

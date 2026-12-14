@@ -1920,7 +1920,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 self.konflux_client.wait_for_pipelinerun.return_value = plr
                 self.konflux_client.verify_enterprise_contract.reset_mock()
                 self.konflux_client.verify_enterprise_contract.return_value = MagicMock(
-                    ec_failed=False, ec_pipeline_url="ec-url"
+                    ec_failed=False, ec_pipeline_url="ec-url", pipeline_runs=[plr]
                 )
                 bundle_file = MagicMock()
                 bundle_file.__aenter__.return_value.read = AsyncMock(
@@ -1943,7 +1943,10 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                     patch("doozerlib.backend.konflux_olm_bundler.aiofiles.open", return_value=bundle_file),
                     patch("doozerlib.backend.konflux_olm_bundler.get_reporter") as reporter,
                     patch.object(self.builder, "_start_build", new=AsyncMock(return_value=(plr, "url"))),
-                    patch.object(self.builder, "_update_konflux_db", new=AsyncMock()),
+                    patch.object(self.builder, "_update_konflux_db", new=AsyncMock()) as update_db,
+                    patch(
+                        "doozerlib.backend.konflux_olm_bundler.record_its_taskruns", new_callable=AsyncMock
+                    ) as store_its,
                     patch.object(
                         KonfluxBuildOutcome, "extract_from_pipelinerun_succeeded_condition", return_value=outcome
                     ),
@@ -1958,6 +1961,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                 verify = self.konflux_client.verify_enterprise_contract
                 if group.startswith("openshift-") and not skip and outcome is KonfluxBuildOutcome.SUCCESS:
                     verify.assert_awaited_once()
+                    self.assertEqual(store_its.await_args.args[:2], ([plr], update_db.return_value))
                     self.assertEqual(
                         verify.call_args.kwargs["ec_policy"],
                         "rhtap-releng-tenant/registry-art-logging-stage"
@@ -1966,6 +1970,7 @@ class TestKonfluxOlmBundleBuilder(IsolatedAsyncioTestCase):
                     )
                 else:
                     verify.assert_not_awaited()
+                    self.assertEqual(store_its.await_args.args[0], [])
 
     def setUp(self):
         self.base_dir = Path("/path/to/base/dir")

@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { architectureUsage, workerArchitectures, workerShare, workerTableRows } from './workerUsageUtils';
 import './workerUsage.css';
+import Alert from './CompactAlert';
 
 const count = (value) => value == null ? '—' : value.toLocaleString();
 
@@ -35,8 +36,8 @@ export default function WorkerUsage({ usage: receivedUsage, capacity, loading = 
   return <details className="worker-usage" aria-label={title}>
     <summary className="wu-heading"><svg className="wu-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg><div className="wu-heading-title"><h2>{title}{partial ? ' · partial' : ''}</h2><p>All tracked ART tenants · {usage ? `${usage.coverage.available} / ${usage.coverage.configured}` : 'Tracked'} tenants readable · Other teams excluded{!usage?.available && (loading ? ' · Reading allocations…' : ' · Usage unavailable')}</p></div><span className="wu-heading-counts"><span><b>{count(assigned)}</b> assigned tasks</span><span className="wu-waiting"><b>{count(usage?.waiting)}</b> waiting</span></span></summary>
     <div className="wu-content">
-      {!usage?.available ? <div className="wu-empty" role="status">{loading ? 'Reading worker allocations…' : 'Worker usage is unavailable. It will retry automatically.'}</div> : <>
-        {partial && <div className="wu-warning" role="status">Usage includes readable tenants only. Unavailable tenants are not counted as zero.<details><summary>Read coverage</summary><ul>{usage.errors.map((row) => <li key={row.name}>{row.name}: {row.error}</li>)}</ul></details></div>}
+      {!usage?.available ? <>{loading ? <div className="wu-empty" role="status">Reading worker allocations…</div> : <Alert variant="warning" className="wu-notice" title="Worker usage is unavailable">It will retry automatically.</Alert>}</> : <>
+        {partial && <Alert variant="warning" className="wu-notice" title="Usage includes readable tenants only">Unavailable tenants are not counted as zero.<details><summary>Read coverage</summary><ul>{usage.errors.map((row) => <li key={row.name}>{row.name}: {row.error}</li>)}</ul></details></Alert>}
         {expanded ? <><div className="wu-overview"><span><b>{count(assigned)}</b> assigned tasks · {count(usage.assigned)} remote · {count(usage.localAssigned)} local</span><span>One build can have worker tasks on several architectures.</span></div><WorkerPoolTable usage={usage} scopeLabel={scopeLabel} /></> : <WorkerArchitectureTiles usage={usage} scopeLabel={scopeLabel} />}
         <div className="wu-actions"><span>{expanded ? 'Capacity ratios apply to each platform pool.' : 'All platform flavors and local tasks are grouped by architecture.'}</span><button type="button" onClick={() => setExpanded(!expanded)} aria-expanded={expanded}>{expanded ? 'Architecture overview' : 'Platform table'} <span aria-hidden="true">{expanded ? '↑' : '↓'}</span></button></div>
         <p className="wu-table-note">Assigned and waiting TaskRuns, not PipelineRun or VM counts. One build can occupy several worker slots.</p>

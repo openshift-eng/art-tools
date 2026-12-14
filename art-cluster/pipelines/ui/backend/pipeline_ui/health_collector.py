@@ -5,21 +5,24 @@ import logging
 import os
 from functools import partial
 
-from .app import NAMESPACES, collect_health
+from .app import NAMESPACES, collect_health, collect_runs
 from .health_shared import SharedHealthCache
 from .release_cache import GITLAB_KEY, SharedReleaseCache, collect_release_health
+from .run_cache import SharedRunCache
 
 
 async def main():
     dsn = os.environ["HEALTH_CACHE_DATABASE_URL"]
     refresh_on_start = os.getenv("HEALTH_CACHE_REFRESH_ON_START") == "true"
     build_cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+    run_cache = SharedRunCache(NAMESPACES, build_cache.pool)
     release_cache = None
     try:
         if os.getenv("RELEASE_HEALTH_CACHE_ENABLED") == "true":
             release_cache = await SharedReleaseCache.connect((*NAMESPACES, GITLAB_KEY), dsn)
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(build_cache.run(collect_health, refresh_on_start=refresh_on_start))
+            tasks.create_task(run_cache.run(collect_runs, refresh_on_start=refresh_on_start))
             if release_cache:
                 tasks.create_task(
                     release_cache.run(partial(collect_release_health, NAMESPACES), refresh_on_start=refresh_on_start)

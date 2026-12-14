@@ -37,7 +37,7 @@ def build_row():
 def test_preserves_source_data_and_bson_types(driver, collection):
     row = build_row()
     original = copy.deepcopy(row)
-    firestore.mirror_records(collection, [row])
+    assert firestore.mirror_records(collection, [row]) is True
     insert = driver[constants.FIRESTORE_DATABASE_ID][collection].insert_many
     docs = insert.call_args.args[0]
     insert.assert_called_once_with(docs, ordered=False)
@@ -81,14 +81,14 @@ def test_invalid_retention_timestamp_is_nonfatal_and_not_written(driver, timesta
 def test_missing_retention_timestamp_is_not_written(driver):
     row = build_row()
     del row['ingestion_time']
-    firestore.mirror_records('builds', [row])
+    assert firestore.mirror_records('builds', [row]) is False
     driver.__getitem__.assert_not_called()
 
 
 @pytest.mark.parametrize('failure', [TimeoutError('secret'), AutoReconnect('secret'), OperationFailure('secret')])
 def test_driver_failure_does_not_escape_or_expose_payload(driver, failure, caplog):
     driver[constants.FIRESTORE_DATABASE_ID]['builds'].insert_many.side_effect = failure
-    firestore.mirror_records('builds', [build_row()])
+    assert firestore.mirror_records('builds', [build_row()]) is False
     assert type(failure).__name__ in caplog.text
     assert 'secret' not in caplog.text
     assert 'event-1' not in caplog.text
@@ -110,7 +110,7 @@ def test_unordered_duplicate_delivery_and_other_write_errors(driver, caplog, cod
             'writeConcernErrors': [],
         }
     )
-    firestore.mirror_records('builds', [build_row()])
+    assert firestore.mirror_records('builds', [build_row()]) is (not warn)
     assert bool(caplog.records) is warn
     assert 'secret' not in caplog.text
 
@@ -122,16 +122,16 @@ def test_write_concern_failure_is_nonfatal(driver, caplog):
             'writeConcernErrors': [{'code': 64, 'errmsg': 'secret'}],
         }
     )
-    firestore.mirror_records('builds', [build_row()])
+    assert firestore.mirror_records('builds', [build_row()]) is False
     assert 'BulkWriteError' in caplog.text
     assert 'secret' not in caplog.text
 
 
 def test_disabled_or_empty_mirror_does_not_initialize_client(monkeypatch):
     with patch.object(firestore, '_get_client') as client:
-        firestore.mirror_records('builds', [])
+        assert firestore.mirror_records('builds', []) is None
         monkeypatch.setenv('ART_FIRESTORE_ENABLED', 'false')
-        firestore.mirror_records('builds', [build_row()])
+        assert firestore.mirror_records('builds', [build_row()]) is None
         client.assert_not_called()
 
 

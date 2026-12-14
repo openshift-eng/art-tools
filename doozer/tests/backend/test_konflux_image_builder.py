@@ -381,8 +381,11 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ec_result_mock = MagicMock()
         ec_result_mock.ec_pipeline_url = "https://example.com/ec-pipeline"
         ec_result_mock.ec_failed = False
+        ec_result_mock.pipeline_runs = [PipelineRunInfo({"metadata": {"name": "its-run"}}, {})]
+        final_record = MagicMock(record_id="final-record", build_id="image-build")
 
         with (
+            patch("doozerlib.backend.konflux_image_builder.record_its_taskruns", new_callable=AsyncMock) as store_its,
             patch(
                 "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
                 new=AsyncMock(return_value=build_repo),
@@ -390,7 +393,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch.object(self.builder, "_parse_dockerfile", return_value=("test-uuid", "test-component", "1.0", "1")),
             patch.object(self.builder, "_wait_for_parent_members", new=AsyncMock(return_value=[])),
             patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)) as mock_start,
-            patch.object(self.builder, "update_konflux_db", new=AsyncMock(return_value=MagicMock(record_id="1"))),
+            patch.object(self.builder, "update_konflux_db", new=AsyncMock(return_value=final_record)),
             patch.object(self.builder, "_validate_build_attestation_and_signature", new=AsyncMock()) as mock_validate,
             patch.object(
                 self.builder._konflux_client, "verify_enterprise_contract", new=AsyncMock(return_value=ec_result_mock)
@@ -402,6 +405,9 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ):
             await self.builder.build(metadata)
 
+        store_its.assert_awaited_once_with(
+            ec_result_mock.pipeline_runs, final_record, self.builder._logger.getChild(f"[{metadata.distgit_key}]")
+        )
         mock_validate.assert_awaited_once_with("quay.io/test/image@sha256:testdigest", "test-image")
         self.assertEqual(mock_start.await_args.kwargs["build_priority"], expected_priority)
 
@@ -580,7 +586,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch('doozerlib.backend.konflux_image_builder.DockerfileParser') as parser,
             patch.object(self.builder, 'extract_parent_image_nvrs', new=AsyncMock(return_value=[])) as parents,
             patch.object(self.builder, '_run_bigquery_write', new=AsyncMock()) as write,
-            patch('doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient') as taskrun_client,
+            patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient') as taskrun_client,
         ):
             for outcome in (KonfluxBuildOutcome.PENDING, KonfluxBuildOutcome.SUCCESS, KonfluxBuildOutcome.FAILURE):
                 with self.subTest(outcome=outcome):
@@ -625,8 +631,8 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch("doozerlib.backend.konflux_image_builder.DockerfileParser") as mock_dockerfile_parser,
             patch.object(self.builder, "extract_parent_image_nvrs", new=AsyncMock(return_value=[])),
             patch.object(self.builder, "build_taskrun_records", return_value=[{"name": "test-taskrun"}]),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
-            patch("doozerlib.backend.konflux_image_builder.DEFAULT_RETRY") as mock_retry,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.DEFAULT_RETRY") as mock_retry,
         ):
             mock_dockerfile_parser.return_value.labels = {
                 "io.openshift.build.source-location": "https://example.com/source.git",
@@ -708,7 +714,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -772,7 +778,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -835,7 +841,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 self.builder, "extract_parent_image_nvrs", new=AsyncMock(return_value=["a-1-1", "b-1-1", "c-1-1"])
             ) as mock_extract,
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_bigquery_client.return_value.client.insert_rows_json.return_value = None
             await self.builder.update_konflux_db(
@@ -890,7 +896,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -958,7 +964,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=({"pkg-1.0-1"}, {"srcpkg-1.0-1"})),
             ) as mock_get_installed_packages,
             patch.object(self.builder, "_resolve_source_package_nvrs", return_value={"srcpkg-1.0-1"}),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1030,7 +1036,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1105,7 +1111,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1176,7 +1182,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1245,7 +1251,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1378,7 +1384,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -1449,7 +1455,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 "_resolve_source_package_nvrs",
                 return_value={"srcpkg-1.0-1"},
             ),
-            patch("doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient") as mock_bigquery_client,
+            patch("doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient") as mock_bigquery_client,
         ):
             mock_dockerfile = MagicMock()
             mock_dockerfile.labels = {
@@ -3584,7 +3590,7 @@ class TestTaskRunFirestore(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
-        bq_patcher = patch('doozerlib.backend.konflux_image_builder.bigquery.BigQueryClient')
+        bq_patcher = patch('doozerlib.backend.konflux_taskruns.bigquery.BigQueryClient')
         self.bq = bq_patcher.start().return_value.client.insert_rows_json
         self.addCleanup(bq_patcher.stop)
         client_patcher = patch('artcommonlib.firestore._get_client')

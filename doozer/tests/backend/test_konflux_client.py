@@ -17,6 +17,7 @@ from doozerlib.backend.konflux_client import (
     KonfluxClient,
     parse_github_api_url,
 )
+from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 
 # Shared minimal PLR template used by all _new_pipelinerun_for_image_build tests
 _MINIMAL_PLR_TEMPLATE = """
@@ -382,6 +383,15 @@ class TestEnsureIntegrationTestScenario(IsolatedAsyncioTestCase):
 
 
 class TestCustomIntegrationTestScenarios(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.captured_run = PipelineRunInfo({'metadata': {'name': 'check-run', 'namespace': 'tenant'}}, {})
+        self.collect = self.enterContext(
+            patch(
+                'doozerlib.backend.konflux_client.collect_its_pipeline_run',
+                new=AsyncMock(return_value=self.captured_run),
+            )
+        )
+
     async def _run_reported(self, client, **kwargs):
         callback = AsyncMock()
         result = await KonfluxClient.run_integration_test_scenarios(
@@ -422,9 +432,51 @@ class TestCustomIntegrationTestScenarios(IsolatedAsyncioTestCase):
                 )
                 result, callback = await self._run_reported(client, blocking_scenario_names=['qe'] if blocking else [])
                 self.assertEqual(result.blocking_failed, failed)
+                self.assertEqual(result.pipeline_runs, [self.captured_run])
+                self.collect.assert_awaited_with(client, "qe-run", client.default_namespace)
                 self.assertEqual(callback.await_args.args, ('qe', expected))
                 self.assertTrue(callback.await_args.kwargs['url'].endswith('/pipelineruns/qe-run'))
                 self.assertEqual(callback.await_args.kwargs['reason'], 'details')
+
+    async def test_collects_only_requested_custom_runs_without_reporting_callback(self):
+        client = self._client()
+        client._create = AsyncMock(return_value=self._snapshot([]))
+        client._trigger_integration_test_scenario = AsyncMock(
+            return_value=self._snapshot(
+                [
+                    {'scenario': 'qe', 'status': 'TestWarning', 'testPipelineRunName': 'qe-run'},
+                    {'scenario': 'unrelated', 'status': 'TestPassed', 'testPipelineRunName': 'unrelated-run'},
+                ]
+            )
+        )
+        result = await KonfluxClient.run_integration_test_scenarios(
+            client,
+            ['qe'],
+            application_name='app',
+            component_name='component',
+            image_pullspec='image',
+            source_url='source',
+            commit_sha='commit',
+            blocking_scenario_names=['qe'],
+        )
+        self.assertFalse(result.blocking_failed)
+        self.assertEqual(result.pipeline_runs, [self.captured_run])
+        self.collect.assert_awaited_once_with(client, 'qe-run', client.default_namespace)
+
+    async def test_custom_log_collection_error_does_not_fail_passing_its(self):
+        client = self._client()
+        client._create = AsyncMock(return_value=self._snapshot([]))
+        client._trigger_integration_test_scenario = AsyncMock(
+            return_value=self._snapshot(
+                [
+                    {'scenario': 'qe', 'status': 'TestPassed', 'testPipelineRunName': 'qe-run'},
+                ]
+            )
+        )
+        self.collect.side_effect = RuntimeError('logs unavailable')
+        result, _ = await self._run_reported(client, blocking_scenario_names=['qe'])
+        self.assertFalse(result.blocking_failed)
+        self.assertEqual(result.pipeline_runs, [])
 
     async def test_reports_running_then_passed(self):
         client = self._client()
@@ -1119,6 +1171,15 @@ class TestEnsureIntegrationTestScenarioNotFound(IsolatedAsyncioTestCase):
 
 
 class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.captured_run = PipelineRunInfo({'metadata': {'name': 'check-run', 'namespace': 'tenant'}}, {})
+        self.collect = self.enterContext(
+            patch(
+                'doozerlib.backend.konflux_client.collect_its_pipeline_run',
+                new=AsyncMock(return_value=self.captured_run),
+            )
+        )
+
     async def _run_reported(self, client, callback):
         return await KonfluxClient.verify_enterprise_contract(
             client,
@@ -1149,6 +1210,7 @@ class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
         result = await self._run_reported(client, callback)
         self.assertTrue(result.ec_failed)
         self.assertEqual(result.ec_pipeline_url, '')
+        self.assertEqual(result.pipeline_runs, [self.captured_run])
         callback.assert_awaited_with(
             'Conforma',
             'Failed',
@@ -1175,6 +1237,7 @@ class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
         from artcommonlib.util import KubeCondition
 
         client = MagicMock(spec=KonfluxClient)
+        client.dry_run = False
         client.ensure_integration_test_scenario = AsyncMock()
 
         ec_plr_mock = MagicMock()
@@ -1213,6 +1276,8 @@ class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
         )
 
         self.assertIsInstance(result, ECVerificationResult)
+        self.assertEqual(result.pipeline_runs, [self.captured_run])
+        self.collect.assert_awaited_once()
         self.assertFalse(result.ec_failed)
         self.assertEqual(result.ec_pipeline_url, "https://example.com/plr/test")
         client.ensure_integration_test_scenario.assert_called_once_with(
@@ -1256,6 +1321,20 @@ class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
         )
 
         self.assertTrue(result.ec_failed)
+
+    async def test_log_collection_failure_does_not_fail_verification(self):
+        client = self._make_client_with_ec_result(is_success=True)
+        self.collect.side_effect = RuntimeError('log API unavailable')
+        result = await self._run_reported(client, AsyncMock())
+        self.assertFalse(result.ec_failed)
+        self.assertEqual(result.pipeline_runs, [])
+
+    async def test_dry_run_does_not_collect_logs(self):
+        client = self._make_client_with_ec_result(is_success=True)
+        client.dry_run = True
+        result = await self._run_reported(client, AsyncMock())
+        self.assertFalse(result.ec_failed)
+        self.collect.assert_not_awaited()
 
     async def test_its_name_derived_from_fbc_policy(self):
         client = self._make_client_with_ec_result(is_success=True)

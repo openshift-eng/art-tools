@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
+import { Button, Label, Spinner, Title } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
 import { downloadJson, matchesBuild, outcomeName, safeUrl, stageResults } from './buildHistoryUtils';
 import HistoryFilters from './HistoryFilters';
@@ -207,8 +208,8 @@ export default function BuildHistory({ namespace, view, request, isArtMember = f
           <Button variant="secondary" className="history-download" isDisabled={!result || loading} onClick={() => downloadJson(rows, `${namespace || 'accessible-tenants'}-build-history.json`)}>Download results</Button>
           <details className="history-columns"><summary>Columns</summary><div>{columns.map(([key, label]) => <label className="history-check" key={key}><input type="checkbox" checked={visible.includes(key)} onChange={() => setVisible((current) => current.includes(key) ? current.filter((item) => item !== key) : [...current, key])} />{label}</label>)}</div></details>
         </div></div>
-        {result?.truncated && <Alert variant="warning" isInline className="notice" title={`Showing the newest ${result.limit} builds. Narrow your filters to see more specific results.`} />}
-        {localFilter && <Alert variant="info" isInline className="notice" title="Filtering fetched results only. Fetch builds to search outside this snapshot." />}
+        {result?.truncated && <Alert variant="warning" className="notice" title={`Showing the newest ${result.limit} builds. Narrow your filters to see more specific results.`} />}
+        {localFilter && <Alert variant="info" className="notice" title="Filtering fetched results only. Fetch builds to search outside this snapshot." />}
         {loading ? <div className="loading"><Spinner aria-label="Fetching build records" /></div> : !result ? <div className="empty"><h2>Explore your build history</h2><p>{groupsLoading ? 'Loading product groups…' : groupError ? 'Enabled groups could not be loaded. Reload to retry.' : !groups.length ? 'No build groups are configured for this tenant.' : 'Choose filters and select Fetch builds to search this product’s build history.'}</p></div> : !rows.length ? <div className="empty">No matching builds. Adjust your filters or date range.</div> : <>
           <div className="table-wrap history-table-scroll" role="region" aria-label="Scrollable build history" tabIndex={0}><table className="data-table history-table"><thead><tr>{columns.filter(([key]) => visible.includes(key)).map(([key, label]) => <th key={key} title={key === 'start_time' ? displayTimezone === 'UTC' ? 'Times are shown in UTC.' : "Times are shown in your browser's local timezone." : undefined} aria-sort={sort.key === key ? sort.descending ? 'descending' : 'ascending' : undefined}>{['stages', 'links'].includes(key) ? label : <div className={key === 'start_time' ? 'history-time-header' : undefined}><button onClick={() => { setSort({ key, descending: sort.key === key ? !sort.descending : false }); setPage(0); }}>{label}{sort.key === key && (sort.descending ? ' ↓' : ' ↑')}</button></div>}</th>)}</tr></thead><tbody>{rows.slice(page * 50, (page + 1) * 50).map((build) => {
             const detailView = { kind: 'build-history', filterNamespace: namespace, historySearch: view.historySearch, recordId: build.record_id, buildType: build.type };

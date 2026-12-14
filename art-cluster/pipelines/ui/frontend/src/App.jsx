@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Label, Spinner, Title } from '@patternfly/react-core';
+import { Button, Label, Spinner, Title } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
+import { RunListFreshness, useRunList } from './RunListCache';
 import { DocumentationText, PipelineDocumentation, BeforeStarting, AfterStarting, ParameterFields } from './PipelineDocumentation';
 import BuildHistory from './BuildHistory';
 import BuildHealthWorkspace from './BuildHealthWorkspace';
@@ -309,13 +311,14 @@ function App() {
 
 function Pipelines({ namespace }) {
   const [items, setItems] = useState([]);
-  const [latestRuns, setLatestRuns] = useState({});
-  const [latestLoading, setLatestLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [refreshKey, setRefreshKey] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [latestError, setLatestError] = useState('');
+  const latestUrl = `/api/pipelines/latest-runs${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`;
+  const { data: latestData, loading: latestLoading, error: latestFailure } = useRunList(latestUrl, request, refreshKey);
+  const latestRuns = Object.fromEntries((latestData?.items || []).map((item) => [`${item.namespace}/${item.pipeline}`, item]));
+  const latestError = latestFailure || (latestData?.errors?.length ? `Some latest runs could not be loaded (${[...new Set(latestData.errors.map((item) => item.namespace))].join(', ')})` : '');
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -326,25 +329,11 @@ function Pipelines({ namespace }) {
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [namespace, refreshKey]);
-  useEffect(() => {
-    let active = true;
-    setLatestRuns({});
-    setLatestLoading(true);
-    setLatestError('');
-    request(`/api/pipelines/latest-runs${namespace ? `?namespace=${encodeURIComponent(namespace)}` : ''}`)
-      .then((data) => {
-        if (!active) return;
-        setLatestRuns(Object.fromEntries(data.items.map((item) => [`${item.namespace}/${item.pipeline}`, item])));
-        if (data.errors?.length) setLatestError(`Some latest runs could not be loaded (${data.errors.map((item) => item.namespace).join(', ')})`);
-      })
-      .catch((cause) => { if (active) setLatestError(cause.message); })
-      .finally(() => { if (active) setLatestLoading(false); });
-    return () => { active = false; };
-  }, [namespace, refreshKey]);
   const filtered = items.filter((item) => item.name.toLowerCase().includes(search.toLowerCase()));
   return <>
     <div className="page-heading"><div><div className="eyebrow">PIPELINE CATALOG</div><Title headingLevel="h1" size="2xl">Pipelines</Title><p>Start a pipeline with its current parameters.</p></div><span className="count">{filtered.length} pipelines</span></div>
-    <div className="toolbar"><input className="search-input" placeholder="Search pipeline names" value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search pipelines" /><Button variant="secondary" onClick={() => setRefreshKey((value) => value + 1)}>Refresh</Button></div>
+    <div className="toolbar"><input className="search-input" placeholder="Search pipeline names" value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search pipelines" />{!latestData?.cache && <Button variant="secondary" onClick={() => setRefreshKey((value) => value + 1)}>Refresh</Button>}</div>
+    {latestData?.cache && <RunListFreshness cache={latestData.cache} loading={latestLoading} onRefresh={() => setRefreshKey((value) => value + 1)} />}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {latestError && <Alert variant="warning" title={latestError} className="notice" />}
     {loading ? <div className="loading"><Spinner size="lg" /></div> : filtered.length === 0 ? <div className="empty">No pipelines match this search.</div> :
@@ -365,43 +354,35 @@ function Pipelines({ namespace }) {
 
 function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = namespace }) {
   const { displayTimezone } = useTimePreferences();
-  const [items, setItems] = useState([]);
-  const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
   const [since, setSince] = useState('');
   const [until, setUntil] = useState('');
   const [submitted, setSubmitted] = useState({ search: '', status: '', since: '', until: '' });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [warnings, setWarnings] = useState([]);
+  const [refreshKey, setRefreshKey] = useState(0);
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 30000);
     return () => window.clearInterval(interval);
   }, []);
-  useEffect(() => {
-    const params = new URLSearchParams({ page: String(page), page_size: '50' });
-    if (namespace) params.set('namespace', namespace);
-    if (pipeline) params.set('pipeline', pipeline);
-    if (submitted.search) params.set('q', submitted.search);
-    if (submitted.status) params.set('status', submitted.status);
-    if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
-    if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
-    const controller = new AbortController();
-    setLoading(true);
-    request(`/api/runs?${params}`, { signal: controller.signal })
-      .then((data) => { if (!controller.signal.aborted) { setItems(data.items); setTotal(data.total); setWarnings(data.errors || []); setError(''); } })
-      .catch((cause) => { if (!controller.signal.aborted) setError(cause.message); })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    return () => controller.abort();
-  }, [namespace, pipeline, page, submitted]);
+  const params = new URLSearchParams({ page: String(page), page_size: '50' });
+  if (namespace) params.set('namespace', namespace);
+  if (pipeline) params.set('pipeline', pipeline);
+  if (submitted.search) params.set('q', submitted.search);
+  if (submitted.status) params.set('status', submitted.status);
+  if (submitted.since) params.set('since', new Date(`${submitted.since}T00:00:00${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+  if (submitted.until) params.set('until', new Date(`${submitted.until}T23:59:59${submitted.timezone === 'UTC' ? 'Z' : ''}`).toISOString());
+  const { data, loading, error } = useRunList(`/api/runs?${params}`, request, refreshKey);
+  const items = data?.items || [];
+  const total = data?.total || 0;
+  const warnings = data?.errors || [];
   const searchRuns = (event) => {
-    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until, timezone: displayTimezone });
+    event.preventDefault(); setPage(1); setSubmitted({ search, status, since, until, timezone: displayTimezone }); setRefreshKey((value) => value + 1);
   };
   return <>
     {embedded ? <div className="embedded-runs-heading"><h2>PipelineRuns</h2><span className="count">{total} runs</span></div> : <div className="page-heading"><div><div className="eyebrow">EXECUTION HISTORY</div><Title headingLevel="h1" size="2xl">PipelineRuns</Title><p>Find runs, inspect logs, or rebuild with new values.</p></div><span className="count">{total} runs</span></div>}
+    <RunListFreshness cache={data?.cache} loading={loading} onRefresh={() => setRefreshKey((value) => value + 1)} />
     <form className="toolbar run-filters" onSubmit={searchRuns}>
       <input className="search-input" placeholder={pipeline ? 'Search run names' : 'Pipeline or run name'} value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search runs" />
       <select value={status} onChange={(event) => setStatus(event.target.value)} aria-label="Status"><option value="">All statuses</option>{['Succeeded', 'Warning', 'Failed', 'Running', 'Cancelled', 'PipelineRunTimeout'].map((item) => <option key={item}>{item}</option>)}</select>
@@ -412,7 +393,7 @@ function Runs({ namespace, pipeline = '', embedded = false, filterNamespace = na
     {(submitted.since || submitted.until) && <p className="field-hint">Applied date filter: {submitted.timezone === 'UTC' ? 'UTC' : 'Local'}{submitted.timezone !== displayTimezone ? ' · Search again to apply the current time preference.' : ''}</p>}
     {error && <Alert variant="danger" title={error} className="notice" />}
     {warnings.length > 0 && <Alert variant="warning" title={`Some history could not be loaded (${warnings.map((item) => item.namespace).join(', ')})`} className="notice" />}
-    {loading ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>
+    {!items.length && (loading || data?.cache?.warming) ? <div className="loading"><Spinner size="lg" /></div> : items.length === 0 ? <div className="empty">No runs match these filters.</div> : <div className="table-wrap"><table className="data-table"><thead><tr><th>PipelineRun</th><th>Pipeline</th><th>Namespace</th><th>Status</th><th>Run state</th><th>Started</th><th>Duration</th></tr></thead><tbody>
       {items.map((item) => {
         const href = viewHref({ kind: 'run', ...item, filterNamespace });
         const onNavigate = (event) => navigateRow(event, href);
@@ -630,7 +611,7 @@ function RunDetail({ view, csrfToken }) {
       {activeTab === 'events' && <section className="panel events-panel" role="tabpanel"><div className="section-heading"><h2>Events</h2></div><p className="muted">Updates every 10 seconds while the run is active.</p>{eventsError && <Alert variant="danger" title={eventsError} className="notice" />}{!events && !eventsError ? <div className="loading"><Spinner size="lg" /></div> : events?.items.length ? <div className="table-wrap"><table className="data-table events-table"><thead><tr><th>Last seen</th><th>Type</th><th>Resource</th><th>Reason</th><th>Message</th><th>Count</th></tr></thead><tbody>{events.items.map((event) => <tr key={event.uid}><td>{formatDate(event.lastSeen)}</td><td><Label color={event.type === 'Warning' ? 'red' : 'grey'}>{event.type}</Label></td><td><strong>{event.kind}</strong><small>{event.object}</small></td><td>{event.reason || '—'}</td><td className="event-message">{event.message || '—'}</td><td>{event.count}</td></tr>)}</tbody></table></div> : !eventsError && <p className="muted">No events are available for this run.</p>}</section>}
       {activeTab === 'components' && <Components run={run} Status={Status} />}
       {activeTab === 'parameters' && <section className="panel" role="tabpanel"><h2>Parameters <span className="muted">{run.parameters.length}</span></h2>{run.parameters.length ? <div className="value-list">{run.parameters.map((param) => <div key={param.name}><span>{param.name}</span><code>{typeof param.value === 'string' ? param.value : JSON.stringify(param.value)}</code></div>)}</div> : <p className="muted">This run did not specify parameters.</p>}</section>}
-      {activeTab === 'tasks' && <section className="panel" role="tabpanel">{run.message && <div className="run-message">{run.message}</div>}<h2>Task runs</h2>{run.tasks.length ? <div className="task-list">{run.tasks.map((task) => <div key={task.name}><strong>{task.pipelineTaskName || task.name}</strong><small>{task.name}</small></div>)}</div> : <p className="muted">No task runs recorded.</p>}</section>}
+      {activeTab === 'tasks' && <section className="panel" role="tabpanel">{run.message && <Alert variant="warning" className="run-message" title={run.message} />}<h2>Task runs</h2>{run.tasks.length ? <div className="task-list">{run.tasks.map((task) => <div key={task.name}><strong>{task.pipelineTaskName || task.name}</strong><small>{task.name}</small></div>)}</div> : <p className="muted">No task runs recorded.</p>}</section>}
       {form && <RunForm namespace={run.namespace} pipeline={run.pipeline} sourceRun={{ name: run.name, uid: run.uid }} csrfToken={csrfToken} onClose={() => setForm(false)} />}
     </>}
   </>;

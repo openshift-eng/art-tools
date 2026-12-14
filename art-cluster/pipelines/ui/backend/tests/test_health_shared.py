@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, patch
 import asyncpg
 from pipeline_ui.health_shared import COLLECTOR_LOCK, SharedHealthCache, serialize
 from pipeline_ui.release_cache import GITLAB_KEY, SharedReleaseCache
+from pipeline_ui.run_cache import SharedRunCache
 
 
 class SnapshotLimitTests(unittest.TestCase):
@@ -20,7 +21,9 @@ class SnapshotLimitTests(unittest.TestCase):
 class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.cache = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
-        await self.cache.pool.execute("DROP TABLE IF EXISTS build_health_snapshots, release_health_snapshots")
+        await self.cache.pool.execute(
+            "DROP TABLE IF EXISTS build_health_snapshots, release_health_snapshots, pipeline_run_snapshots"
+        )
         await self.cache.initialize()
         self.reader = await SharedHealthCache.connect(("tenant",), os.environ["HEALTH_TEST_DATABASE_URL"])
         self.collect = AsyncMock(return_value={"tenant": {"items": [], "errors": []}})
@@ -187,3 +190,35 @@ class SharedCacheTests(unittest.IsolatedAsyncioTestCase):
                 self.collect.assert_not_awaited()
             finally:
                 await connection.execute("SELECT pg_advisory_unlock($1)", COLLECTOR_LOCK)
+
+    async def test_run_snapshots_share_generations_coalesce_and_preserve_failed_history(self):
+        store = SharedRunCache(("tenant",), self.cache.pool)
+        reader = SharedRunCache(("tenant",), self.reader.pool)
+        await store.initialize()
+        summary = {"uid": "run-uid", "namespace": "tenant", "pipeline": "lp-unified-fbc"}
+        collect = AsyncMock(return_value={"tenant": {"items": [summary], "errors": []}})
+        async with store.pool.acquire() as connection:
+            await store.collect_once(connection, collect)
+            view = await reader.read(("tenant",))
+            self.assertEqual(view.entries["tenant"]["items"], [summary])
+            self.assertEqual(view.entries["tenant"]["generation"], 1)
+            await asyncio.gather(*(reader.request(("tenant",), force=True) for _ in range(10)))
+            self.assertFalse(await connection.fetchval("SELECT requested FROM pipeline_run_snapshots"))
+            await connection.execute("UPDATE pipeline_run_snapshots SET attempted_at=now()-interval '61 seconds'")
+            await reader.request(("tenant",), force=True)
+            self.assertTrue(await connection.fetchval("SELECT requested FROM pipeline_run_snapshots"))
+            collect.return_value["tenant"] = {"items": [], "errors": ["Archive unavailable"]}
+            with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
+                await store.collect_once(connection, collect)
+            view = await reader.read(("tenant",))
+            self.assertEqual(view.entries["tenant"]["items"], [summary])
+            self.assertEqual(view.entries["tenant"]["generation"], 1)
+            self.assertTrue(view.metadata(("tenant",))["stale"])
+            await connection.execute("UPDATE pipeline_run_snapshots SET attempted_at=NULL, requested=true")
+            collect.return_value["tenant"] = {"items": ["x" * (16 * 1024 * 1024)], "errors": []}
+            with self.assertLogs("pipeline_ui.health_shared", level="ERROR"):
+                await store.collect_once(connection, collect)
+            self.assertEqual((await reader.read(("tenant",))).entries["tenant"]["generation"], 1)
+        await self.refresh()
+        self.assertEqual((await self.reader.read(("tenant",))).entries["tenant"]["generation"], 1)
+        self.assertNotEqual(store.lock, self.cache.lock)

@@ -1,5 +1,6 @@
 import React, { useId, useState } from 'react';
-import { Alert, Button, Label, Title } from '@patternfly/react-core';
+import { Button, Label, Title } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { incidentActivityTime, linkifyText, sortIncidentsNewestFirst } from './incidentUtils';
 import TimeDisplay from './TimeDisplay';
 

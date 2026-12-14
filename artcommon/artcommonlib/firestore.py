@@ -121,11 +121,12 @@ def _document(collection, row):
     return document
 
 
-def mirror_records(collection: str, rows: list[dict]) -> None:
+def mirror_records(collection: str, rows: list[dict]) -> bool | None:
     """Call only after BigQuery accepts these rows; Firestore errors never escape.
 
     This is a bounded, synchronous attempt, with no application retries or durable
     queue. BigQuery remains authoritative and failed copies can be backfilled.
+    Return True when all copies exist, False on failure, or None when skipped.
     """
     try:
         if os.environ.get('ART_FIRESTORE_ENABLED', 'true').lower() not in ('true', '1', 'yes') or not rows:
@@ -133,12 +134,16 @@ def mirror_records(collection: str, rows: list[dict]) -> None:
         documents = [_document(collection, row) for row in rows]
         with timeout(WRITE_TIMEOUT_SECONDS):
             _get_client()[constants.FIRESTORE_DATABASE_ID][collection].insert_many(documents, ordered=False)
+        return True
     except BulkWriteError as exc:
         # A repeated delivery must not overwrite the existing event or stop other rows.
         if exc.details.get('writeConcernErrors') or any(
             error.get('code') != 11000 for error in exc.details.get('writeErrors', [])
         ):
             LOGGER.warning('Firestore copy to %s failed (BulkWriteError); BigQuery data is retained', collection)
+            return False
+        return True
     except Exception as exc:
         # Driver errors may include the document or credentials; log only the category.
         LOGGER.warning('Firestore copy to %s failed (%s); BigQuery data is retained', collection, type(exc).__name__)
+        return False
