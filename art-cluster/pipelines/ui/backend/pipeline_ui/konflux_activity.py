@@ -295,6 +295,22 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None, c
     usage = data["workerUsage"]
     capacity = data["capacity"]
     missing = usage["coverage"]["configured"] - usage["coverage"]["available"]
+    by_build_type = {
+        kind: dict.fromkeys(("Running", "Pending", "Cancelling"), 0 if data["coverage"]["available"] else None)
+        for kind in ("multiArch", "singleArch", "unreported")
+    }
+    for tenant in data["tenants"]:
+        if not tenant["available"]:
+            continue
+        for build in tenant["builds"]:
+            targets = len(build.get("architectures", []))
+            kind = "multiArch" if targets > 1 else "singleArch" if targets == 1 else "unreported"
+            by_build_type[kind][build["status"]] += 1
+    ibm_limits = {
+        row["architecture"]: row["slots"]
+        for row in capacity.get("byArchitecture", [])
+        if row["architecture"] in ("ppc64le", "s390x")
+    }
     return {
         "scope": "tracked-art-tenants",
         "cluster": data["cluster"],
@@ -303,6 +319,7 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None, c
         "coverage": {key: data["coverage"][key] for key in ("configured", "available", "complete")},
         "summary": {
             "active": data["summary"]["active"],
+            "byBuildType": by_build_type,
             "counts": {key: data["summary"]["counts"][key] for key in ("Running", "Pending", "Cancelling")},
             "oldestPendingSeconds": data["summary"]["oldestPendingSeconds"],
         },
@@ -323,7 +340,14 @@ async def shared_load(gateway, access_namespace, namespaces, *, deadline=None, c
         },
         "capacity": {
             "available": bool(capacity.get("available")),
-            **({"minimum": capacity["minimum"]} if capacity.get("available") else {}),
+            **(
+                {
+                    "minimum": capacity["minimum"],
+                    "ibmMinimum": min(ibm_limits.values()) if len(ibm_limits) == 2 else None,
+                }
+                if capacity.get("available")
+                else {}
+            ),
             **{key: capacity[key] for key in ("sourceUrl", "templateUrl") if key in capacity},
         },
     }
