@@ -51,6 +51,15 @@ export function validateSharedLoad(data) {
   if (data?.scope !== 'tracked-art-tenants' || 'tenants' in data || !data.workerUsage || data.workerUsage.namespace !== '') throw new Error('Konflux returned invalid shared cluster load.');
   validateSnapshot({ ...data, tenants: [] });
   if (data.capacity?.available && (!Number.isSafeInteger(data.capacity.minimum) || data.capacity.minimum < 0)) throw new Error('Konflux returned invalid shared cluster capacity.');
+  if (data.capacity?.ibmMinimum != null && (!Number.isSafeInteger(data.capacity.ibmMinimum) || data.capacity.ibmMinimum < 0)) throw new Error('Konflux returned invalid shared IBM capacity.');
+  const types = data.summary.byBuildType;
+  if (types !== undefined) {
+    for (const state of ['Running', 'Pending', 'Cancelling']) {
+      const values = ['multiArch', 'singleArch', 'unreported'].map((kind) => types?.[kind]?.[state]);
+      const total = data.summary.counts[state];
+      if (total === null ? !values.every((value) => value === null) : !values.every((value) => Number.isSafeInteger(value) && value >= 0) || values.reduce((sum, value) => sum + value, 0) !== total) throw new Error('Konflux returned invalid shared build architecture counts.');
+    }
+  }
   return data;
 }
 
