@@ -272,6 +272,20 @@ class TestFindDtkBuildBrew(TestCase):
 
 
 class TestBuildAssemblyDefinition(TestCase):
+    def test_clears_inherited_microshift_shipment(self):
+        """
+        Resolve the generated assembly against bases with and without a MicroShift MR.
+        """
+        for parent_group in ({}, {"microshift_bootc_shipment": {"url": "https://gitlab.example.com/parent/mr/1"}}):
+            with self.subTest(parent_group=parent_group):
+                cli = _make_cli()
+                generated = cli._build_assembly_definition()
+                generated["releases"]["4.17.4"] = {"assembly": {"basis": {"assembly": "4.17.3"}}}
+                generated["releases"]["4.17.3"] = {"assembly": {"group": parent_group}}
+                resolved = assembly_group_config(Model(generated), "4.17.5", Model({}))
+                self.assertEqual(resolved.microshift_bootc_shipment.primitive(), {})
+                self.assertNotIn("microshift_bootc_shipment!", resolved)
+
     def test_assembly_definition_structure(self):
         """
         Assembly definition has correct structure with basis, issues, kernel dependencies and DTK pins, and RHCOS.

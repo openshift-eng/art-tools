@@ -662,6 +662,7 @@ class GenAssemblyTargetedCli:
             "advisories!": {"rpm": -1, "rhcos": -1},
             "release_jira": "ART-0",
             "shipment!": {"advisories": [{"kind": "image"}]},
+            "microshift_bootc_shipment!": {},
             "release_date": self.params.release_date or "",
             "upgrades": self.upgrades,
         }
