@@ -42,6 +42,22 @@ def _make_pipeline(runtime=None, **overrides):
 
 
 class TestGenAssemblyFromKernel(IsolatedAsyncioTestCase):
+    def test_invalid_in_flight_is_rejected_before_pipeline_setup(self):
+        for source in ("", "4.16", "4.17.4", "4.15.42"):
+            with self.subTest(source=source):
+                runtime = _make_runtime()
+                with self.assertRaises(ValueError):
+                    _make_pipeline(runtime=runtime, in_flight=source)
+                runtime.new_slack_client.assert_not_called()
+
+    @patch("pyartcd.pipelines.gen_assembly_targeted.exectools.cmd_gather_async", new_callable=AsyncMock)
+    async def test_forwards_in_flight_override(self, mock_cmd):
+        mock_cmd.return_value = (0, "releases: {}", "")
+        for source in ("4.21.47", "none"):
+            with self.subTest(source=source):
+                await _make_pipeline(group="openshift-4.22", in_flight=source)._gen_assembly_from_targeted()
+                self.assertIn(f"--in-flight={source}", mock_cmd.call_args[0][0])
+
     @patch("pyartcd.pipelines.gen_assembly_targeted.exectools.cmd_gather_async", new_callable=AsyncMock)
     async def test_constructs_correct_doozer_command(self, mock_cmd):
         """
@@ -88,6 +104,7 @@ class TestGenAssemblyFromKernel(IsolatedAsyncioTestCase):
         self.assertNotIn("--data-path", cmd_str)
         self.assertNotIn("--registry-config", cmd_str)
         self.assertNotIn("--date", cmd_str)
+        self.assertNotIn("--in-flight", cmd_str)
 
 
 class TestCreateOrUpdatePullRequest(IsolatedAsyncioTestCase):
