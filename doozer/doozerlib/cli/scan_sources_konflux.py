@@ -2501,7 +2501,8 @@ async def config_scan_source_changes_konflux(
         mode = 'images'
     else:
         mode = 'both'
-    runtime.initialize(mode=mode, clone_distgits=False)
+    # Check overlay RPM eligibility before resolving or cloning upstream sources.
+    runtime.initialize(mode=mode, clone_distgits=False, clone_source=False)
 
     async with aiohttp.ClientSession() as session:
         await ConfigScanSources(
