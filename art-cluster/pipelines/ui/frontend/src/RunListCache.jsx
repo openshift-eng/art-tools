@@ -34,7 +34,7 @@ export function useRunList(url, request, refreshKey = 0) {
 
 export function RunListFreshness({ cache, loading, onRefresh }) {
   const refreshing = Boolean(loading || cache?.refreshing);
-  return <div className="health-freshness">
+  return <div className="health-freshness run-list-freshness">
     {cache && <span className="count">{cache.warming ? 'Preparing run history…' : <>Data as of <TimeDisplay value={cache.updatedAt} /></>}</span>}
     <button type="button" className="health-refresh" disabled={refreshing} aria-busy={refreshing} onClick={onRefresh}>{refreshing ? 'Refreshing…' : 'Refresh'}</button>
     {cache?.stale && <span role="status">Run history may be out of date. Showing the last available data.</span>}
