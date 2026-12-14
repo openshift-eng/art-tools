@@ -195,10 +195,23 @@ mode, the namespace's existing `source` pull secret, and overlay-specific names.
 It does not read or copy settings, annotations, or verification jobs from another
 nightly ImageStream. No private nightly template is required.
 
-Verification is deferred: generated configuration always has `verify: {}` and no
-publishing actions. Assembly test overrides and upgrade-test selection are not
-applied yet. Creating a stream or seeing a payload Accepted does not demonstrate
-that any verification tests ran.
+For 4.22 overlays, generated configuration enables these three blocking private
+multi verification jobs with one retry:
+
+- `e2e-aws-ovn-multi-a-a`
+- `e2e-aws-ovn-multi-x-x`
+- `hypershift-e2e-aks-multi-x-ax`
+
+They reference the provisioned `-priv` Prow variants. HyperShift retains
+`upgrade: true` and `upgradeFrom: Previous`, so it requires a previous overlay
+payload and may be a no-op for the first payload. Other versions, including the
+4.14 pilot, retain `verify: {}`. No publishing actions are generated. Assembly
+test overrides and additional upgrade-from-basis selection remain deferred.
+
+The deployed Stable-stream controller still performs its own private-nightly
+lookup. An empty private nightly can block ReleasePayload creation and test
+execution even with these explicit jobs. Confirm actual Prow runs; creating a
+stream or seeing a payload Accepted does not demonstrate verification ran.
 
 Payload emission has a six-hour minimum interval. History retains the latest five
 tags plus at least two Accepted payloads. TRT locks are honored. Informational

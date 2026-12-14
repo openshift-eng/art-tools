@@ -6,7 +6,10 @@ import pytest
 from doozerlib.overlay_payload import overlay_history, release_controller_config
 
 
-@pytest.mark.parametrize(('version', 'basis'), [('4.12', 'stream'), ('4.14', '4.14.78')])
+@pytest.mark.parametrize(
+    ('version', 'basis'),
+    [('4.12', 'stream'), ('4.14', '4.14.78'), ('4.21', 'stream'), ('4.23', 'stream'), ('5.0', 'stream')],
+)
 def test_overlay_stream_configuration_has_no_tests_or_publication(version, basis):
     config = release_controller_config(version, 'art27474', basis)
     assert config['name'] == f'{version}.0-0.nightly-art27474-multi-priv'
@@ -18,6 +21,24 @@ def test_overlay_stream_configuration_has_no_tests_or_publication(version, basis
     assert 'publish' not in config
     assert 'alternateImageRepository' not in config
     assert 'overrideCLIImage' not in config
+
+
+def test_422_overlay_enables_the_three_provisioned_private_multi_jobs():
+    config = release_controller_config('4.22', 'art27475', 'stream')
+    expected = {
+        'e2e-aws-ovn-multi-a-a': 'periodic-ci-openshift-multiarch-main-nightly-4.22-ocp-e2e-aws-ovn-multi-a-a-priv',
+        'e2e-aws-ovn-multi-x-x': 'periodic-ci-openshift-multiarch-main-nightly-4.22-ocp-e2e-aws-ovn-multi-x-x-priv',
+        'hypershift-e2e-aks-multi-x-ax': 'periodic-ci-openshift-hypershift-release-4.22-periodics-e2e-aks-multi-x-ax-priv',
+    }
+    assert set(config['verify']) == set(expected)
+    for name, job in config['verify'].items():
+        assert job['prowJob']['name'] == expected[name]
+        assert job['disabled'] is False
+        assert job['optional'] is False
+        assert job['maxRetries'] == 1
+    assert config['verify']['hypershift-e2e-aks-multi-x-ax']['upgrade'] is True
+    assert config['verify']['hypershift-e2e-aks-multi-x-ax']['upgradeFrom'] == 'Previous'
+    assert 'publish' not in config
 
 
 def test_overlay_rc_config_does_not_read_other_imagestreams_or_test_overrides():
@@ -85,7 +106,8 @@ def test_overlay_component_markers_follow_real_issues_without_the_five_message_c
     assert messages[0] == 'real consistency failure' and len(messages) == 9
 
 
-def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_are_atomic(tmp_path):
+@pytest.mark.parametrize('version', ['4.12', '4.14', '4.22'])
+def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_are_atomic(tmp_path, version):
     import asyncio
     from types import SimpleNamespace
     from unittest.mock import Mock, patch
@@ -103,7 +125,7 @@ def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_a
         }
     )
     cli.runtime = SimpleNamespace(
-        get_minor_version=lambda: '4.12', assembly='art27474', overlay_plan=SimpleNamespace(basis='stream')
+        get_minor_version=lambda: version, assembly='art27474', overlay_plan=SimpleNamespace(basis='stream')
     )
     cli.is_imagestream_locked = lambda _: False
     cli.payload_generator = SimpleNamespace(
@@ -128,7 +150,7 @@ def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_a
         selector.return_value.object.side_effect = [None, obj]
         asyncio.run(
             cli.apply_overlay_imagestream_update(
-                'private@sha256:abc', 'overlay', '4.12.0-0.nightly-art27474-multi-priv-2026-01-01-000000'
+                'private@sha256:abc', 'overlay', f'{version}.0-0.nightly-art27474-multi-priv-2026-01-01-000000'
             )
         )
     result = obj.as_dict()
@@ -136,8 +158,12 @@ def test_overlay_imagestream_is_created_without_a_nightly_template_and_markers_a
     tag = result['spec']['tags'][-1]['annotations']
     assert top['release.openshift.io/inconsistency'] == tag['release.openshift.io/inconsistency']
     config = json.loads(top['release.openshift.io/config'])
-    assert config['verify'] == {}
-    assert config['name'] == '4.12.0-0.nightly-art27474-multi-priv'
+    assert set(config['verify']) == (
+        {'e2e-aws-ovn-multi-a-a', 'e2e-aws-ovn-multi-x-x', 'hypershift-e2e-aks-multi-x-ax'}
+        if version == '4.22'
+        else set()
+    )
+    assert config['name'] == f'{version}.0-0.nightly-art27474-multi-priv'
     assert tag['release.openshift.io/config'] == top['release.openshift.io/config']
     create.assert_called_once_with(
         {'apiVersion': 'image.openshift.io/v1', 'kind': 'ImageStream', 'metadata': {'name': 'overlay'}}

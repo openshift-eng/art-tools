@@ -18,6 +18,7 @@ from doozerlib.exceptions import DoozerFatalError
 CASES = [
     ('4.12', ['x86_64'], False),
     ('4.14', ['x86_64', 'aarch64', 's390x', 'ppc64le'], True),
+    ('4.22', ['x86_64', 'aarch64', 's390x', 'ppc64le'], True),
 ]
 
 
@@ -222,7 +223,11 @@ def test_overlay_payload_through_private_manifest_and_imagestream_sync(tmp_path,
     result = stream.as_dict()
     config = json.loads(result['metadata']['annotations']['release.openshift.io/config'])
     assert config['name'] == f'{version}.0-0.nightly-art27474-multi-priv' and 'publish' not in config
-    assert config['verify'] == {}
+    assert set(config['verify']) == (
+        {'e2e-aws-ovn-multi-a-a', 'e2e-aws-ovn-multi-x-x', 'hypershift-e2e-aks-multi-x-ax'}
+        if version == '4.22'
+        else set()
+    )
     assert config['as'] == 'Stable'
     tag = result['spec']['tags'][0]
     assert tag['name'].startswith(f'{version}.0-0.nightly-art27474-multi-priv-')

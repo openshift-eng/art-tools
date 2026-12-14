@@ -5,7 +5,29 @@ from datetime import datetime, timedelta, timezone
 
 
 def release_controller_config(version, assembly, basis):
-    """Describe an overlay stream without inheriting nightly settings or running tests."""
+    """Build standalone overlay configuration with private verification for the 4.22 pilot."""
+    verify = {}
+    if version == '4.22':
+        for architecture in ('a-a', 'x-x'):
+            name = f'e2e-aws-ovn-multi-{architecture}'
+            verify[name] = {
+                'disabled': False,
+                'optional': False,
+                'maxRetries': 1,
+                'prowJob': {
+                    'name': f'periodic-ci-openshift-multiarch-main-nightly-{version}-ocp-{name}-priv',
+                },
+            }
+        verify['hypershift-e2e-aks-multi-x-ax'] = {
+            'disabled': False,
+            'optional': False,
+            'maxRetries': 1,
+            'prowJob': {
+                'name': f'periodic-ci-openshift-hypershift-release-{version}-periodics-e2e-aks-multi-x-ax-priv',
+            },
+            'upgrade': True,
+            'upgradeFrom': 'Previous',
+        }
     return {
         'name': f'{version}.0-0.nightly-{assembly}-multi-priv',
         'as': 'Stable',
@@ -13,7 +35,7 @@ def release_controller_config(version, assembly, basis):
         'pullSecretName': 'source',
         'mirrorPrefix': f'{version}-art-assembly-{assembly}-multi-priv',
         'message': f'Private overlay {assembly} based on {basis}',
-        'verify': {},
+        'verify': verify,
     }
 
 
