@@ -15,6 +15,7 @@ from pathlib import Path
 
 import bashlex
 import bashlex.errors
+import bashlex.state
 from dockerfile_parse import DockerfileParser
 
 _RUN_INSTRUCTION_RE = re.compile(r"^(?P<prefix>[ \t]*RUN[ \t]+)(?P<body>.*)$", re.DOTALL | re.IGNORECASE)
@@ -254,12 +255,8 @@ def guard_bare_updates(df_content: str, no_update_arches: dict[int, set[str]]) -
 
 def _guard_bare_updates_in_shell(shell_body: str, arches: set[str]) -> str:
     """Guard executable update commands without changing other shell text."""
-    try:
-        nodes = bashlex.parse(shell_body, strictmode=False)
-    except (bashlex.errors.ParsingError, NotImplementedError):
-        return shell_body
-
-    guard_prefix = "(case \"$(rpm --eval '%{_arch}')\" in "
+    nodes = _parse_update_commands(shell_body)
+    guard_prefix = "(if [ \"$(rpm --eval '%{_arch}')\" != "
     commands = []
 
     def collect(node):
@@ -284,9 +281,63 @@ def _guard_bare_updates_in_shell(shell_body: str, arches: set[str]) -> str:
             continue
         start, end = command.pos
         original = shell_body[start:end]
-        guard = guard_prefix + "|".join(sorted(arches)) + f") : ;; *) {original} ;; esac)"
+        conditions = " && ".join(f"[ \"$(rpm --eval '%{{_arch}}')\" != {arch} ]" for arch in sorted(arches))
+        guard = f"(if {conditions}; then {original}; fi)"
         shell_body = shell_body[:start] + guard + shell_body[end:]
     return shell_body
+
+
+def _parse_update_commands(shell_body: str) -> list:
+    """Recover complete simple commands around syntax bashlex cannot parse."""
+    try:
+        return bashlex.parse(shell_body, strictmode=False)
+    except (bashlex.errors.ParsingError, NotImplementedError):
+        pass
+
+    try:
+        tokens = list(bashlex.tokenizer.tokenizer(shell_body, bashlex.state.parserstate(), strictmode=False))
+    except (bashlex.errors.ParsingError, NotImplementedError):
+        return []
+    # A lexer alone cannot distinguish heredoc data from executable lines.
+    # Leave such RUNs intact when the full parser could not understand them.
+    if any(token.ttype.name in {"LESS_LESS", "LESS_LESS_MINUS"} for token in tokens):
+        return []
+
+    commands = []
+    start = 0
+    in_conditional = False
+    parentheses = 0
+    for token in tokens:
+        if token.ttype.name == "COND_START":
+            in_conditional = True
+        elif token.value == "]]" and in_conditional:
+            in_conditional = False
+        if not in_conditional:
+            if token.ttype.name == "LEFT_PAREN":
+                parentheses += 1
+            elif token.ttype.name == "RIGHT_PAREN":
+                parentheses = max(0, parentheses - 1)
+        if in_conditional or parentheses or token.ttype.name not in {"AND_AND", "OR_OR", "SEMICOLON", "NEWLINE"}:
+            continue
+        commands.extend(_parse_simple_update_command(shell_body[start : token.lexpos], start))
+        start = token.endlexpos
+    commands.extend(_parse_simple_update_command(shell_body[start:], start))
+    return commands
+
+
+def _parse_simple_update_command(fragment: str, offset: int) -> list:
+    """Accept only a complete simple command, with positions in the original RUN."""
+    if not re.match(r"\s*(?:\\\n\s*)*(?:microdnf|dnf|yum)\b", fragment):
+        return []
+    try:
+        nodes = bashlex.parse(fragment, strictmode=False)
+    except (bashlex.errors.ParsingError, NotImplementedError):
+        return []
+    if len(nodes) != 1 or nodes[0].kind != "command":
+        return []
+    command = nodes[0]
+    command.pos = (command.pos[0] + offset, command.pos[1] + offset)
+    return [command]
 
 
 def strip_bare_updates(df_content: str) -> str:

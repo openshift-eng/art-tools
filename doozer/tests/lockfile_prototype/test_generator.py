@@ -1943,8 +1943,8 @@ class TestBareUpdateUpgradeResolution(unittest.TestCase):
         )
         generator, lockfile, transformed = self._generate_update_results([results])
         self.assertEqual(generator.no_update_arches, {0: {"x86_64", "aarch64"}})
-        self.assertIn("aarch64|x86_64) :", transformed)
-        self.assertIn("*) yum update -y", transformed)
+        self.assertIn("!= aarch64 ] && [", transformed)
+        self.assertIn("then yum update -y", transformed)
         self.assertEqual({entry["arch"] for entry in lockfile["arches"]}, {"ppc64le", "s390x"})
 
     def test_missing_inventory_is_not_treated_as_no_updates(self):
@@ -1973,7 +1973,7 @@ class TestBareUpdateUpgradeResolution(unittest.TestCase):
         )
         generator, _, transformed = self._generate_update_results([result])
         self.assertEqual(generator.no_update_arches, {0: set()})
-        self.assertNotIn("case ", transformed)
+        self.assertNotIn("rpm --eval", transformed)
 
     def test_solver_failure_does_not_become_no_updates(self):
         with self.assertRaisesRegex(RuntimeError, "repository unavailable"):

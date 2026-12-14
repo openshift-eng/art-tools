@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from doozerlib.lockfile_prototype.dockerfile_transforms import (
+    _guard_bare_updates_in_shell,
     add_installroot_gpg_key_import,
     fix_rpm_verify_commands,
     guard_bare_updates,
@@ -390,6 +391,36 @@ class TestFixRpmVerifyCommands(unittest.TestCase):
 
 class TestGuardBareUpdates(unittest.TestCase):
     @subprocess_calls_legit(
+        reason="Execute generated guards around case and Bash conditionals using local shell functions"
+    )
+    def test_guards_updates_around_unsupported_shell_constructs(self):
+        bodies = (
+            'yum update -y && case "$MODE" in *) echo branch ;; esac && dnf upgrade -y',
+            'yum update -y && [[ -n "$MODE" ]] && dnf upgrade -y',
+            '[[ "$MODE" == "yum update -y" ]] || yum update -y',
+            'echo "yum update -y" && case "$MODE" in *) : ;; esac && yum update -y openssl',
+        )
+        for body in bodies:
+            for arch in ("x86_64", "ppc64le"):
+                with self.subTest(body=body, arch=arch):
+                    transformed = guard_bare_updates("FROM base\nRUN " + body + "\n", {0: {"x86_64"}})
+                    shell = (
+                        f"rpm() {{ echo {arch}; }}; "
+                        'yum() { echo "yum:$*"; }; dnf() { echo "dnf:$*"; }; MODE=enabled; '
+                        + transformed.split("RUN ", 1)[1]
+                    )
+                    with TemporaryDirectory() as tmp:
+                        result = subprocess.run(["/bin/bash", "-ec", shell], cwd=tmp, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    bare_calls = [
+                        line for line in result.stdout.splitlines() if line in ("yum:update -y", "dnf:upgrade -y")
+                    ]
+                    self.assertEqual(bool(bare_calls), arch == "ppc64le" and "openssl" not in body)
+                    if "openssl" in body:
+                        self.assertIn("yum:update -y openssl", result.stdout)
+                        self.assertIn('echo "yum update -y"', transformed)
+
+    @subprocess_calls_legit(
         reason="Execute generated shell guards with fake RPM commands; no network or package operations"
     )
     def test_mixed_architectures_preserve_updates_cleanup_and_failure_status(self):
@@ -413,6 +444,32 @@ class TestGuardBareUpdates(unittest.TestCase):
                         self.assertEqual("updated" in result.stdout, not skipped)
                         self.assertEqual("cleaned" in result.stdout, skipped or update_status == 0)
 
+    @subprocess_calls_legit(reason="Check Bash array and conditional text remains data when recovering update commands")
+    def test_fallback_preserves_arrays_conditionals_and_guard_idempotence(self):
+        body = 'args=(yum update -y); printf "%s\\n" "${args[*]}"; [[ -n "$MODE" && yum == yum ]] && yum update -y'
+        transformed = _guard_bare_updates_in_shell(body, {"x86_64"})
+        self.assertIn('args=(yum update -y)', transformed)
+        self.assertIn('[[ -n "$MODE" && yum == yum ]]', transformed)
+        self.assertEqual(_guard_bare_updates_in_shell(transformed, {"x86_64"}), transformed)
+        shell = 'rpm() { echo x86_64; }; yum() { echo unexpected; }; MODE=enabled; ' + transformed
+        with TemporaryDirectory() as tmp:
+            result = subprocess.run(["/bin/bash", "-ec", shell], cwd=tmp, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "yum update -y\n")
+
+    def test_fallback_does_not_rewrite_heredoc_contents(self):
+        body = 'cat <<EOF\nyum update -y\nEOF\ncase "$MODE" in *) : ;; esac\nyum update -y'
+        self.assertEqual(_guard_bare_updates_in_shell(body, {"x86_64"}), body)
+
+    @subprocess_calls_legit(reason="Verify an architecture-query failure does not suppress real update errors")
+    def test_architecture_query_failure_keeps_update_failures_visible(self):
+        body = _guard_bare_updates_in_shell("yum update -y && echo unexpected", {"x86_64"})
+        shell = 'rpm() { return 17; }; yum() { return 23; }; ' + body
+        with TemporaryDirectory() as tmp:
+            result = subprocess.run(["/bin/sh", "-ec", shell], cwd=tmp, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertNotIn("unexpected", result.stdout)
+
     def test_preserves_named_updates_installs_quotes_and_exec_form(self):
         content = (
             "FROM base\n"
@@ -429,7 +486,7 @@ class TestGuardBareUpdates(unittest.TestCase):
         )
         once = guard_bare_updates(content, {1: {"aarch64"}})
         self.assertIn("RUN yum update -y\n", once)
-        self.assertIn("RUN --mount=type=cache,target=/tmp (case ", once)
+        self.assertIn("RUN --mount=type=cache,target=/tmp (if ", once)
         self.assertEqual(guard_bare_updates(once, {1: {"aarch64"}}), once)
 
     @subprocess_calls_legit(reason="Validate multiline generated shell using local shell functions only")
@@ -437,7 +494,7 @@ class TestGuardBareUpdates(unittest.TestCase):
         content = "FROM base\nRUN echo before && \\\n    yum update -y \\\n    && yum clean all\n"
         transformed = guard_bare_updates(content, {0: {"x86_64"}})
         self.assertIn("echo before &&", transformed)
-        self.assertIn("*) yum update -y", transformed)
+        self.assertIn("then yum update -y", transformed)
         self.assertIn("&& yum clean all", transformed)
         body = transformed.split("RUN ", 1)[1]
         shell = "rpm() { echo x86_64; }; yum() { echo unexpected; }; " + body
