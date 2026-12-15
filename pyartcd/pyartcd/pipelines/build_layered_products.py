@@ -500,8 +500,11 @@ class BuildLayeredProductsPipeline:
         else:
             self._logger.info(f"Building all images for assembly {self.assembly}")
 
-        if product == 'quay' and strategy == BuildStrategy.ONLY and image_list == 'quay-operator':
-            self._logger.warning('Using temporary priority-1 override for Quay operator builds')
+        quay_priority_override = image_list == 'quay-operator' or (
+            self.group == 'quay-5.0' and self.assembly == 'stream' and image_list == 'quay-quay'
+        )
+        if product == 'quay' and strategy == BuildStrategy.ONLY and quay_priority_override:
+            self._logger.warning('Using temporary priority-1 override for %s in %s', image_list, self.group)
             build_priority = resolve_image_build_priority('1', emergency_override=True)
         else:
             policy = await load_build_priority_policy()
