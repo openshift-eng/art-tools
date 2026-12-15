@@ -24,6 +24,32 @@ from pyartcd import util
 
 
 class TestUtil(IsolatedAsyncioTestCase):
+    def test_private_fixes_opt_in_and_scope(self):
+        for config, expected in (
+            ({}, False),
+            ({'konflux': {'fbc': {}}}, False),
+            ({'konflux': {'fbc': {'private_fixes': False}}}, False),
+            ({'konflux': {'fbc': {'private_fixes': True}}}, True),
+            ({'konflux': {'private_fixes_git_repo': 'https://github.com/example/private'}}, False),
+        ):
+            for group, assembly in (
+                ('acm-2.17', 'stream'),
+                ('oadp-1.5', 'stream'),
+                ('acm-2.17', '2.17.1'),
+                ('openshift-4.22', 'stream'),
+                ('okd-4.22', 'stream'),
+            ):
+                with self.subTest(config=config, group=group, assembly=assembly):
+                    self.assertIs(
+                        util.private_fixes_enabled(group, assembly, config),
+                        expected and assembly == 'stream' and group in ('acm-2.17', 'oadp-1.5'),
+                    )
+
+    def test_private_fixes_flag_rejects_non_boolean(self):
+        for value in ('true', 'false', 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'must be a boolean'):
+                util.private_fixes_enabled('acm-2.17', 'stream', {'konflux': {'fbc': {'private_fixes': value}}})
+
     @patch("pyartcd.util.validate_git_branch")
     @patch("pyartcd.util.gather_git_async")
     async def test_validate_build_data_branch_requires_a_branch_without_a_matching_tag(self, gather_git, validate):

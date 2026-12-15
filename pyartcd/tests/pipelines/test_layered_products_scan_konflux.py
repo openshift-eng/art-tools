@@ -675,6 +675,15 @@ class TestScanForMissingBundlesFbcs(unittest.IsolatedAsyncioTestCase):
             self.assertIn('BigQuery timeout', str(ctx.exception))
 
     @patch('pyartcd.pipelines.layered_products_scan_konflux.load_group_config', new_callable=AsyncMock)
+    async def test_private_fixes_flag_loaded(self, config):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                config.return_value = {'konflux': {'fbc': {'private_fixes': enabled}}}
+                pipeline = self._make_pipeline()
+                await pipeline.load_ocp_target_versions()
+                self.assertIs(pipeline.private_fixes_enabled, enabled)
+
+    @patch('pyartcd.pipelines.layered_products_scan_konflux.load_group_config', new_callable=AsyncMock)
     async def test_ocp_target_versions_loaded(self, mock_load_group_config):
         """OCP_TARGET_VERSIONS should be loaded from group config and stored on the pipeline."""
         mock_load_group_config.return_value = {'OCP_TARGET_VERSIONS': ['4.14', '4.15']}

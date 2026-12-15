@@ -850,6 +850,20 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.pipeline.embargoed_operators_skipped, [])
 
+    async def test_run_loads_private_fixes_flag(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                with (
+                    patch(
+                        'pyartcd.pipelines.build_layered_products.load_group_config',
+                        return_value={'konflux': {'fbc': {'private_fixes': enabled}}},
+                    ),
+                    patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock),
+                    patch.object(self.pipeline, 'trigger_bundle_build'),
+                ):
+                    await self.pipeline.run()
+                self.assertIs(self.pipeline.private_fixes_enabled, enabled)
+
     async def test_run_resolves_product_and_version(self):
         cases = [
             ('openshift-4.22', None, {}, 'ocp', '4.22'),

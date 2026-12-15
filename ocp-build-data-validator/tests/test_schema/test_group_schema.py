@@ -4,6 +4,16 @@ from validator.schema import group_schema
 
 
 class TestGroupSchema(unittest.TestCase):
+    def test_private_fbc_flag_is_boolean(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                config = {'konflux': {'fbc': {'private_fixes': enabled}}}
+                self.assertEqual('', group_schema.validate('group.yml', config))
+        for value in ('true', 'false', 1, None):
+            with self.subTest(value=value):
+                config = {'konflux': {'fbc': {'private_fixes': value}}}
+                self.assertIn('boolean', group_schema.validate('group.yml', config))
+
     def test_image_build_ordering_validated_without_version_history(self):
         for config, error in (
             ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'timestamp'}, ''),

@@ -72,20 +72,27 @@ class TestBuildFbcPipeline(unittest.IsolatedAsyncioTestCase):
         self.pipeline.kubeconfig = "/tmp/kubeconfig"
         operator = "demo-operator-1.0.0-1.p2"
         bundle = "demo-operator-bundle-1.0.0.1.p3-1"
-        private_repo = "https://github.com/example/private-catalogs.git"
         self.pipeline.operator_nvrs = f"{operator}={bundle}"
 
         with (
             patch.object(self.pipeline, "_run_doozer", new=AsyncMock()) as run_doozer,
             patch.object(self.pipeline, "_parse_record_log", new=AsyncMock(return_value=([], []))),
         ):
-            await self.pipeline._rebase_and_build(
-                "release", "message", {"konflux": {"private_fixes_git_repo": private_repo}}
-            )
+            await self.pipeline._rebase_and_build("release", "message", {"konflux": {"fbc": {"private_fixes": True}}})
         command = run_doozer.await_args.args[0]
         self.assertIn("--private-fixes", command)
-        self.assertEqual(command[command.index("--fbc-repo") + 1], private_repo)
+        self.assertNotIn("--fbc-repo", command)  # Doozer uses ART_FBC_GIT_REPO by default.
         self.assertEqual(command[-4:], ["--bundle-nvr", bundle, "--", operator])
+
+    async def test_private_bundle_requires_opt_in(self):
+        self.pipeline.group = "demo-1.0"
+        self.pipeline.kubeconfig = "/tmp/kubeconfig"
+        self.pipeline.operator_nvrs = "operator-1.0-1.p2=bundle-1.0.1.p3-1"
+        for config in ({}, {"konflux": {"fbc": {"private_fixes": False}}}):
+            with self.subTest(config=config), patch.object(self.pipeline, "_run_doozer", new=AsyncMock()) as run:
+                with self.assertRaisesRegex(ValueError, "konflux.fbc.private_fixes: true"):
+                    await self.pipeline._rebase_and_build("release", "message", config)
+                run.assert_not_awaited()
 
     async def test_skip_rebase_is_forwarded_only_when_enabled(self):
         self.pipeline.kubeconfig = "/tmp/kubeconfig"

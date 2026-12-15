@@ -498,6 +498,31 @@
       "description": "Konflux configuration",
       "type": "object",
       "properties": {
+        "fbc": {
+          "description": "File-based catalog build configuration.",
+          "type": "object",
+          "properties": {
+            "private_fixes": {
+              "description": "Enable private bundle and FBC builds for layered product stream assemblies.",
+              "type": "boolean"
+            },
+            "private_fixes!": {
+              "$ref": "#/properties/konflux/properties/fbc/properties/private_fixes"
+            },
+            "private_fixes?": {
+              "$ref": "#/properties/konflux/properties/fbc/properties/private_fixes"
+            },
+            "private_fixes-": {}
+          },
+          "additionalProperties": false
+        },
+        "fbc!": {
+          "$ref": "#/properties/konflux/properties/fbc"
+        },
+        "fbc?": {
+          "$ref": "#/properties/konflux/properties/fbc"
+        },
+        "fbc-": {},
         "image_repo": {
           "description": "Default Konflux build repository for images in this group.",
           "type": "string",
