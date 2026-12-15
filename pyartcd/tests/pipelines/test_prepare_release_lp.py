@@ -415,6 +415,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
             {"4.18": operator_nvrs, "4.19": operator_nvrs, "4.20": operator_nvrs},
         )
         self.assertEqual(kwargs["build_priority"], "2")
+        self.assertEqual(kwargs["max_concurrent_targets"], 2)
         self.assertFalse(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])
         self.assertFalse(kwargs["allow_partial"])
@@ -436,6 +437,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
         self.assertEqual(len(pullspecs), 1)
         self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["operator_nvrs_by_target"], {None: operator_nvrs})
         self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["build_priority"], "2")
+        self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["max_concurrent_targets"], 1)
 
     @patch.object(PrepareReleaseLPPipeline, '_load_ocp_target_versions', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.prepare_release_lp.build_fbc_catalogs', new_callable=AsyncMock)
@@ -446,6 +448,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "operator-b failed"):
             asyncio.run(pipeline._trigger_fbc_build(["operator-a-container-1", "operator-b-container-1"]))
         self.assertFalse(mock_build.await_args.kwargs["allow_partial"])
+        self.assertEqual(mock_build.await_args.kwargs["max_concurrent_targets"], 1)
 
     @patch.object(PrepareReleaseLPPipeline, '_load_ocp_target_versions', new_callable=AsyncMock)
     def test_trigger_fbc_build_dry_run_with_target_versions(self, mock_target_versions):

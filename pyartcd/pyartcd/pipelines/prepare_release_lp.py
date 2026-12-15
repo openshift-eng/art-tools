@@ -550,6 +550,7 @@ class PrepareReleaseLPPipeline:
             version=self.assembly,
             product=self.product or "ocp",
             operator_nvrs_by_target=requests,
+            max_concurrent_targets=max(1, len(requests) - 1),
             build_priority=str(KONFLUX_RELEASE_BUILD_PRIORITY),
             data_path=self.build_data_repo_url,
             force=self.refresh_fbcs,
