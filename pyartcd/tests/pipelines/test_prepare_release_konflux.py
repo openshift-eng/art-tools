@@ -484,6 +484,123 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                             pipeline.releases_config["releases"]["parent"]["assembly"]["group"], parent_group
                         )
 
+    async def test_update_build_data_preserves_raw_group_configuration(self):
+        """
+        Shipment metadata edits must preserve dependency operators and sparse inheritance.
+        """
+        yaml = new_roundtrip_yaml_handler()
+        old_kernel = "kernel-5.14.0-570.163.1.el9_6"
+        new_kernel = "kernel-5.14.0-570.165.1.el9_6"
+        parent_group = {
+            "dependencies": {"rpms": [{"el9": old_kernel}]},
+            "vars": {"INHERITED": "parent", "REMOVED": "parent"},
+            "shipment": {"url": "https://gitlab.example.com/shipments/parent"},
+            "advisories": {"rpm": 123, "rhcos": 456},
+        }
+        child_group = {
+            "dependencies": {"rpms!": [{"el9": new_kernel}]},
+            "vars": {"DEFAULT?": "child", "REMOVED-": True},
+            "shipment!": {"advisories": [{"kind": "image"}]},
+            "advisories!": {"rpm": -1, "rhcos": -1},
+            "microshift_bootc_shipment!": {},
+            "release_jira": "ART-0",
+        }
+        for has_basis in (True, False):
+            for field in ("shipment", "advisories", "release_jira"):
+                with self.subTest(has_basis=has_basis, field=field):
+                    pipeline = PrepareReleaseKonfluxPipeline(
+                        slack_client=self.mock_slack_client,
+                        runtime=self.runtime,
+                        group=self.group,
+                        assembly=self.assembly,
+                    )
+                    assembly_def = {"group": copy.deepcopy(child_group)}
+                    if has_basis:
+                        assembly_def["basis"] = {"assembly": "parent"}
+                    else:
+                        assembly_def["group"]["dependencies"] = {"rpms": [{"el9": new_kernel}]}
+                    pipeline.releases_config = {
+                        "releases": {
+                            "parent": {"assembly": {"group": copy.deepcopy(parent_group)}},
+                            self.assembly: {"assembly": assembly_def},
+                        }
+                    }
+                    pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+                    pipeline.build_data_repo.does_branch_exist_on_remote.return_value = False
+                    pipeline.build_data_repo.commit_push.return_value = True
+                    expected_group = copy.deepcopy(assembly_def["group"])
+                    if field == "shipment":
+                        expected_group["shipment!"]["url"] = "https://gitlab.example.com/shipments/child"
+                        expected_group["shipment!"]["advisories"][0]["live_id"] = 789
+                    elif field == "advisories":
+                        expected_group["advisories!"]["rpm"] = 789
+                    else:
+                        expected_group["release_jira"] = "ART-27573"
+
+                    # Saving again must preserve the same declaration and effective kernel.
+                    for _ in range(2):
+                        original = copy.deepcopy(pipeline.releases_config)
+                        updated = copy.deepcopy(pipeline.assembly_group_config.primitive())
+                        updated[field] = copy.deepcopy(expected_group.get(f"{field}!", expected_group.get(field)))
+                        pipeline.updated_assembly_group_config = Model(updated)
+
+                        self.assertTrue(await pipeline.update_build_data("update-assembly"))
+
+                        self.assertEqual(pipeline.releases_config, original)
+                        _, content = pipeline.build_data_repo.write_file.call_args.args
+                        saved = yaml.load(content)
+                        self.assertEqual(saved["releases"][self.assembly]["assembly"]["group"], expected_group)
+                        self.assertEqual(saved["releases"]["parent"]["assembly"]["group"], parent_group)
+                        pipeline.releases_config = saved
+                        self.assertEqual(
+                            pipeline.assembly_group_config.dependencies.rpms.primitive(), [{"el9": new_kernel}]
+                        )
+
+    async def test_update_build_data_keeps_inherited_fields_out_of_child(self):
+        """
+        Updating inherited metadata must not materialize unrelated parent settings.
+        """
+        yaml = new_roundtrip_yaml_handler()
+        for field in ("shipment", "advisories", "release_jira"):
+            with self.subTest(field=field):
+                pipeline = PrepareReleaseKonfluxPipeline(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=self.assembly,
+                )
+                parent_group = {
+                    "dependencies": {"rpms": [{"el9": "kernel-5.14.0-570.163.1.el9_6"}]},
+                    "vars": {"INHERITED": "parent"},
+                    "shipment": {"url": "https://gitlab.example.com/shipments/parent"},
+                    "advisories": {"rpm": 123},
+                    "release_jira": "ART-1",
+                }
+                pipeline.releases_config = {
+                    "releases": {
+                        "parent": {"assembly": {"group": copy.deepcopy(parent_group)}},
+                        self.assembly: {"assembly": {"basis": {"assembly": "parent"}}},
+                    }
+                }
+                pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+                pipeline.build_data_repo.does_branch_exist_on_remote.return_value = False
+                pipeline.build_data_repo.commit_push.return_value = True
+                updated = copy.deepcopy(pipeline.assembly_group_config.primitive())
+                if field == "shipment":
+                    updated[field]["url"] = "https://gitlab.example.com/shipments/child"
+                elif field == "advisories":
+                    updated[field]["rpm"] = 789
+                else:
+                    updated[field] = "ART-27573"
+                pipeline.updated_assembly_group_config = Model(updated)
+
+                self.assertTrue(await pipeline.update_build_data("update-assembly"))
+
+                _, content = pipeline.build_data_repo.write_file.call_args.args
+                saved = yaml.load(content)
+                key = field if field == "release_jira" else f"{field}!"
+                self.assertEqual(saved["releases"][self.assembly]["assembly"]["group"], {key: updated[field]})
+
     async def test_validate_assembly_valid(self):
         pipeline = PrepareReleaseKonfluxPipeline(
             slack_client=self.mock_slack_client,
