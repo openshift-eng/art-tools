@@ -8,6 +8,7 @@ import pytest
 from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.konflux.konflux_build_record import KonfluxBundleBuildRecord
 from doozerlib.cli.fbc import FbcRebaseAndBuildCli
+from doozerlib.overlay import OverlayPlan
 
 
 def setup_selection(private=True):
@@ -26,9 +27,11 @@ def setup_selection(private=True):
         assembly='art27474',
         assembly_type=AssemblyTypes.OVERLAY,
         group='openshift-4.14',
-        overlay_plan=SimpleNamespace(chain=['art27474', 'art123'], basis='stream'),
+        overlay_plan=SimpleNamespace(chain=['art27474', 'art123'], basis='stream', prepare_images=AsyncMock()),
         image_map={'operator': metas['operator']},
     )
+    plan = cli.runtime.overlay_plan
+    plan.bundle_is_eligible = lambda bundle: OverlayPlan.bundle_is_eligible(plan, bundle)
     cli.bundle_nvrs = {}
     cli.private_fixes = True
     bundle = Mock(spec=KonfluxBundleBuildRecord)
@@ -74,6 +77,8 @@ def test_basis_bundle_is_reusable_only_when_its_inputs_are_still_selected():
         'doozerlib.backend.konflux_olm_bundler.KonfluxOlmBundleRebaser._build_component_to_meta_map', return_value=metas
     ):
         assert asyncio.run(cli._overlay_bundle_matches(bundle, operator))
+        prepared = cli.runtime.overlay_plan.prepare_images.await_args.args[0]
+        assert list(prepared) == list(metas.values())
         metas['operand'].get_latest_konflux_build.return_value = SimpleNamespace(
             nvr='operand-v4.14.0-2.p3.assembly.art27474.el9'
         )

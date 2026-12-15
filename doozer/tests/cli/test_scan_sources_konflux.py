@@ -2274,6 +2274,8 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
         self.runtime.overlay_plan = MagicMock()
         self.runtime.overlay_plan.explicit_pin.return_value = None
         self.runtime.overlay_plan.owner.return_value = 'art27474'
+        self.runtime.overlay_plan.parent_build_changed = AsyncMock(return_value=False)
+        self.runtime.overlay_plan.image_pin_changes_basis = AsyncMock(return_value=None)
 
     async def test_overlay_explicit_skip_avoids_rpm_sources_and_preparation(self):
         self.overlay()

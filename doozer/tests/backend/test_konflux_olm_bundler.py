@@ -2978,6 +2978,7 @@ class TestNamedReleasePins(IsolatedAsyncioTestCase):
         self.metadata.runtime.image_map = {'operator': self.metadata}
         self.metadata.runtime.image_name_map = {'operand': self.operand.distgit_key}
         self.metadata.runtime.late_resolve_image.return_value = self.operand
+        self.metadata.runtime.overlay_plan.prepare_images = AsyncMock()
         self.metadata.runtime.overlay_plan.explicit_pin.side_effect = lambda meta: (
             self.pin if meta is self.operand else None
         )
@@ -2993,6 +2994,18 @@ class TestNamedReleasePins(IsolatedAsyncioTestCase):
         inspect.return_value = self.info
         result = await self.rebaser._resolve_operands_from_db(self.metadata, self.refs, {}, {})
         self.assertEqual(result['quay-rhel9'][1], 'quay.io/private@sha256:pinned')
+
+    async def test_overlay_late_operand_is_prepared_before_lookup_and_fails_if_missing(self):
+        self.overlay_setup()
+        prepared = self.metadata.runtime.overlay_plan.prepare_images
+
+        async def missing(**kwargs):
+            prepared.assert_awaited_once_with([self.operand])
+            return None
+
+        self.operand.get_latest_konflux_build.side_effect = missing
+        with self.assertRaisesRegex(KonfluxOlmBundleRebaseError, 'No selected overlay build'):
+            await self.rebaser._resolve_operands_from_db(self.metadata, self.refs, {}, {})
 
     @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
     async def test_overlay_legacy_operand_uses_the_selected_private_build(self, inspect):

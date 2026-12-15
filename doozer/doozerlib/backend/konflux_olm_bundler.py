@@ -863,6 +863,7 @@ class KonfluxOlmBundleRebaser:
         """
         logger = self._logger.getChild(f"[{metadata.distgit_key}]")
         csv_namespace = self._group_config.get("csv_namespace", "openshift")
+        is_overlay = metadata.runtime.assembly_type is AssemblyTypes.OVERLAY
         pins = self._release_image_pins(metadata)
         basis_cutoff = getattr(metadata.runtime, "assembly_basis_event", None)
         if not isinstance(basis_cutoff, datetime):
@@ -897,12 +898,23 @@ class KonfluxOlmBundleRebaser:
                     )
 
             entries_meta.append((name, spec, meta))
+
+        if is_overlay:
+            await metadata.runtime.overlay_plan.prepare_images([meta for _, _, meta in entries_meta])
+
+        for _, _, meta in entries_meta:
             el_target = f"el{meta.branch_el_target()}"
             pin = pins.get(meta.get_component_name())
-            if self.stream_visibility is not None and operator_build and meta.distgit_key == metadata.distgit_key:
+            if (
+                (is_overlay or self.stream_visibility is not None)
+                and operator_build
+                and meta.distgit_key == metadata.distgit_key
+            ):
                 build_coros.append(asyncio.sleep(0, result=operator_build))
             elif self.stream_visibility is not None:
                 build_coros.append(self._get_stream_operand_build(meta))
+            elif is_overlay:
+                build_coros.append(meta.get_latest_konflux_build(el_target=el_target, exclude_large_columns=True))
             elif pin:
                 build_coros.append(
                     self._konflux_db.get_build_record_by_nvr(pin, strict=True, exclude_large_columns=True)
@@ -924,6 +936,8 @@ class KonfluxOlmBundleRebaser:
         image_info_coros = []
         for (name, spec, meta), build in zip(entries_meta, builds, strict=True):
             if not build:
+                if is_overlay:
+                    raise KonfluxOlmBundleRebaseError(f'No selected overlay build for {meta.distgit_key}')
                 raise ValueError(f"Could not find latest Konflux build for {meta.distgit_key}")
 
             pin = pins.get(meta.get_component_name())
@@ -1157,6 +1171,7 @@ class KonfluxOlmBundleRebaser:
                 if operator_build and operand_meta.distgit_key == metadata.distgit_key:
                     build = operator_build
                 elif metadata.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                    await metadata.runtime.overlay_plan.prepare_images([operand_meta])
                     build = await operand_meta.get_latest_konflux_build(exclude_large_columns=True)
                     if not build:
                         raise KonfluxOlmBundleRebaseError(f'No selected overlay build for {operand_meta.distgit_key}')

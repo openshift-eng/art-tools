@@ -117,6 +117,7 @@ class ConfigScanSources:
         self.assessment_reason = dict()  # maps metadata qualified_key => message describing change
         self.assessment_code = dict()  # maps metadata qualified_key => RebuildHintCode
         self.issues = list()  # tracks issues that arose during the scan, which did not interrupt the job
+        self.overlay_pins_changed = False
 
         self.package_rpm_finder = PackageRpmFinder(runtime)
         self.latest_image_build_records_map: Dict[str, KonfluxBuildRecord] = {}
@@ -253,7 +254,12 @@ class ConfigScanSources:
 
         # Try to rebase into openshift-priv to reduce upstream merge -> downstream build time
         if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
-            await self.runtime.overlay_plan.prepare(skip_rpms=self.skip_rpms)
+            plan = self.runtime.overlay_plan
+            await plan.prepare(skip_rpms=self.skip_rpms)
+            for meta in self.runtime.image_metas():
+                if await plan.image_pin_changes_basis(meta):
+                    self.overlay_pins_changed = True
+                    break
 
         public_source = get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled
         if self.rebase_priv and self.runtime.assembly_type is not AssemblyTypes.OVERLAY and not public_source:
@@ -696,6 +702,12 @@ class ConfigScanSources:
                 return
 
             if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                if await self.runtime.overlay_plan.parent_build_changed(image_meta, latest_build_record):
+                    self.add_image_meta_change(
+                        image_meta,
+                        RebuildHint(RebuildHintCode.ANCESTOR_CHANGING, 'Selected overlay parent build changed'),
+                    )
+                    return
                 pins = self.runtime.overlay_plan.effective_pins.get(image_meta.distgit_key, {})
                 if not set(pins.values()).issubset(set(latest_build_record.installed_packages)):
                     previous_digest = await self.fetch_config_digest(latest_build_record)
@@ -805,7 +817,7 @@ class ConfigScanSources:
                 'update or remove the is pin to satisfy the cutoff. Automatic cutoff rebuild skipped.'
             )
             self.logger.warning('%s: %s', image_meta.distgit_key, issue)
-            self.issues.append({'name': image_meta.distgit_key, 'issue': issue})
+            self.issues.append({'name': image_meta.distgit_key, 'issue': issue, 'blocking': False})
             return False
 
         rebuild_interval = self.runtime.group_config.scan_freshness.threshold_hours or DEFAULT_THRESHOLD_HOURS
@@ -840,14 +852,7 @@ class ConfigScanSources:
         Get the upstream latest commit hash using git ls-remote
         """
         if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
-            source = self.runtime.overlay_plan.source(meta)
-            if source:
-                return source.commit
-            basis = self.runtime.overlay_plan.basis_metadata(meta)
-            record = basis.get_latest_build_sync(default=None, embargoed=False)
-            if not record or not record.commitish:
-                raise ValueError(f'{meta.distgit_key}: missing basis source provenance')
-            return record.commitish
+            return self.runtime.overlay_plan.source_commit(meta)
         if get_overlay_assembly_config(self.runtime.group, self.runtime.group_config).public_source_enabled:
             self.runtime.source_resolver.configure_public_source(meta)
         source_git = meta.config.content.source.git
@@ -2417,6 +2422,7 @@ class ConfigScanSources:
             results['issues'] = self.issues
             if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
                 results['data_gitref'] = self.runtime.gitdata.commit_hash
+                results['overlay_pins_changed'] = self.overlay_pins_changed
             click.echo(yaml.dump(results, indent=4, Dumper=util.NoAliasSafeDumper))
         else:
             # Log change results

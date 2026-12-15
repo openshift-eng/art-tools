@@ -26,3 +26,16 @@ class RPMDeliveries(RootModel):
 
     def __getitem__(self, item):
         return self.root[item]
+
+
+def delivery_brew_tags(group_config) -> dict[str, set[str]]:
+    """Map a package to the configured Brew tags that deliver it."""
+    group_vars = group_config.vars.primitive() if group_config.vars else {}
+    tags: dict[str, set[str]] = {}
+    if group_config.rpm_deliveries:
+        for delivery in RPMDeliveries.model_validate(group_config.rpm_deliveries.primitive()):
+            if delivery.target_tag:
+                tag = delivery.target_tag.format(**group_vars)
+                for package in delivery.packages:
+                    tags.setdefault(package, set()).add(tag)
+    return tags

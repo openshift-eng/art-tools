@@ -773,9 +773,10 @@ def start_olm_bundle_konflux(
     group: Optional[str] = None,
     force_release: bool = False,
     propagate_params: Optional[dict] = None,
+    reconcile_overlay: bool = False,
     **kwargs,
 ) -> Optional[str]:
-    if not operator_nvrs:
+    if not operator_nvrs and not reconcile_overlay:
         logger.warning('Empty operator NVR received: skipping olm-bundle')
         return
 

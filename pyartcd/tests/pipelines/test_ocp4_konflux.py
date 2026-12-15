@@ -167,13 +167,18 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
     @patch('pyartcd.pipelines.ocp4_konflux.jenkins.update_description')
     @patch('pyartcd.pipelines.ocp4_konflux.jenkins.start_build_plashets')
     async def test_overlay_reuses_stream_only_after_rpm_builds(self, start_plashets, _description, _override):
-        for reuse in (False, True):
-            with self.subTest(reuse=reuse):
+        for reuse, result in [
+            (True, None),
+            (False, 'SUCCESS'),
+            *[(False, status) for status in ('FAILURE', 'ABORTED', 'UNSTABLE', None)],
+        ]:
+            with self.subTest(reuse=reuse, result=result):
                 start_plashets.reset_mock()
+                start_plashets.return_value = result
                 pipeline = self.make_pipeline(
                     'art27475', data_path='https://github.com/openshift-priv/ocp-build-data', data_gitref='a' * 40
                 )
-                pipeline.runtime.dry_run = True
+                pipeline.runtime.dry_run = False
                 for method in (
                     'initialize',
                     'rebase_and_build_rpms',
@@ -181,6 +186,7 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                     'sync_images',
                     'sweep_bugs',
                     'sweep_golang_bugs',
+                    'sweep_second_fix_bugs',
                     'mirror_streams_to_ci',
                     'mirror_test_builds_to_quay',
                     'clean_up',
@@ -196,14 +202,42 @@ class TestGlobalAutomationFreeze(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(kwargs['data_gitref'], pipeline.data_gitref)
                     return reuse
 
-                with patch('pyartcd.pipelines.ocp4_konflux.util.can_reuse_stream_plashets', side_effect=plan) as query:
-                    await pipeline._run_pipeline()
+                with (
+                    patch('pyartcd.pipelines.ocp4_konflux.util.can_reuse_stream_plashets', side_effect=plan) as query,
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.util.load_releases_config',
+                        return_value={'releases': {'art27475': {'assembly': {'type': 'overlay'}}}},
+                    ),
+                ):
+                    if reuse or result == 'SUCCESS':
+                        await pipeline._run_pipeline()
+                        pipeline.rebase_and_build_images.assert_awaited_once()
+                        pipeline.sync_images.assert_awaited_once()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'Required overlay plashet build did not succeed'):
+                            await pipeline._run_pipeline()
+                        pipeline.rebase_and_build_images.assert_not_awaited()
+                        pipeline.sync_images.assert_not_awaited()
+                        pipeline.trigger_bundle_build.assert_not_called()
                 query.assert_awaited_once()
                 self.assertEqual(start_plashets.call_count, 0 if reuse else 1)
                 if not reuse:
                     self.assertEqual(start_plashets.call_args.kwargs['data_path'], pipeline.data_path)
                     self.assertEqual(start_plashets.call_args.kwargs['data_gitref'], 'a' * 40)
-                pipeline.rebase_and_build_images.assert_awaited_once()
+
+    @patch('pyartcd.pipelines.ocp4_konflux.exectools.cmd_assert_async', side_effect=ChildProcessError)
+    async def test_rpm_build_failure_propagates_for_overlays(self, build):
+        pipeline = self.make_pipeline('art27475')
+        pipeline.build_plan.rpm_build_strategy = pipeline.build_plan.rpm_build_strategy.ALL
+        pipeline.handle_rpm_build_failure = MagicMock()
+        pipeline.is_overlay = True
+        with self.assertRaises(ChildProcessError):
+            await pipeline.rebase_and_build_rpms('test')
+        pipeline.handle_rpm_build_failure.assert_called_once()
+        build.assert_awaited_once()
+
+        pipeline.is_overlay = False
+        await pipeline.rebase_and_build_rpms('test')
 
     async def test_overlay_does_not_run_stream_bug_cleanup(self):
         for assembly in ('stream', '4.14.1', 'art27475'):
@@ -592,6 +626,21 @@ class TestDryRunSideEffects(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(submit.call_count, int(not dry_run))
                 if not dry_run:
                     self.assertEqual(submit.call_args.kwargs['params']['OPERATOR_NVRS'], 'example-operator-v5.1.0-test')
+
+    async def test_successful_operand_build_reconciles_bundles_with_unchanged_operators(self):
+        pipeline = self.make_pipeline(False, 'art27475')
+        pipeline.is_overlay = True
+        pipeline.data_gitref = 'b' * 40
+        pipeline.parse_record_log = MagicMock(
+            return_value={'image_build_konflux': [{'has_olm_bundle': '0', 'status': '0', 'nvrs': 'operand-1-1.p3'}]}
+        )
+        with patch('pyartcd.jenkins.start_build') as submit:
+            pipeline.trigger_bundle_build()
+
+        submit.assert_called_once()
+        params = submit.call_args.kwargs['params']
+        self.assertEqual(params['OPERATOR_NVRS'], '')
+        self.assertEqual(params['DOOZER_DATA_GITREF'], 'b' * 40)
 
     async def test_branch_protection_notification_requires_live_stream_build(self):
         Path(self.temp_dir.name, 'record.log').touch()

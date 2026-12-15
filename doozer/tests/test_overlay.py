@@ -65,7 +65,12 @@ def component(name='component', repo='component'):
         }
     )
     return SimpleNamespace(
-        meta_type='image', distgit_key=name, config=config, raw_config=config, branch_el_target=lambda: 8
+        meta_type='image',
+        distgit_key=name,
+        config=config,
+        raw_config=config,
+        branch_el_target=lambda: 8,
+        get_assembly_rpm_package_dependencies=lambda _: ({}, {}),
     )
 
 
@@ -819,3 +824,105 @@ def test_unselected_missing_parent_is_still_fatal():
     plan.source = Mock(return_value=None)
     with pytest.raises(DoozerFatalError, match='Unable to resolve image metadata'):
         plan.owner(child)
+
+
+@pytest.mark.parametrize('pin', [None, 'parent-1-1.p2', 'parent-2-1.p3'])
+@pytest.mark.parametrize('builder', [False, True])
+def test_pinned_parent_selection_reaches_filtered_descendants(pin, builder):
+    rt = runtime()
+    parent, child, grandchild = map(component, ('parent', 'child', 'grandchild'))
+    child.config['from'] = {'builder': [{'member': 'parent'}]} if builder else {'member': 'parent'}
+    grandchild.config['from'] = {'member': 'child'}
+    rt.image_metas = lambda: [grandchild]
+    rt.late_resolve_image = lambda name, **kwargs: {'parent': parent, 'child': child}[name]
+    rt.releases_config.releases.art27474.assembly['basis'] = {'assembly': 'art123'}
+    members = [{'distgit_key': 'parent', 'metadata': {'is': {'nvr': pin}}}] if pin else []
+    rt.releases_config.releases['art123'] = {
+        'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}, 'members': {'images': members}}
+    }
+    plan = OverlayPlan(rt)
+    plan.source = Mock(return_value=None)
+    bases = {
+        'parent': SimpleNamespace(nvr='parent-1-1.p2'),
+        'child': SimpleNamespace(nvr='child-1-1.p2', parent_images=['parent-1-1.p2']),
+    }
+    plan.basis_build = AsyncMock(side_effect=lambda meta, **kwargs: bases[meta.distgit_key])
+    rt.konflux_db.get_build_record_by_nvr.return_value = SimpleNamespace(nvr=pin)
+    asyncio.run(plan.prepare_images([grandchild]))
+
+    changed = pin == 'parent-2-1.p3'
+    assert plan.owner(parent) is None
+    assert plan.owner(child) == (rt.assembly if changed else None)
+    assert plan.owner(grandchild) == (rt.assembly if changed else None)
+    if changed:
+        stale = SimpleNamespace(parent_images=['parent-1-1.p2'])
+        assert asyncio.run(plan.parent_build_changed(child, stale))
+        assert not asyncio.run(plan.parent_build_changed(child, SimpleNamespace(parent_images=[pin])))
+    assert rt.image_metas() == [grandchild]
+
+
+@pytest.mark.parametrize('reverted', [True, False])
+def test_scan_rebase_and_build_search_share_basis_commit(reverted):
+    from doozerlib.cli.scan_sources_konflux import ConfigScanSources
+
+    rt = runtime()
+    plan = rt.overlay_plan = OverlayPlan(rt)
+    meta = component()
+    meta.is_payload = True
+    plan.pin_rebuilds.add(meta.distgit_key)
+    plan.source = Mock(return_value=None)
+    tip = SimpleNamespace(nvr='component-2-1.p2', commitish='r2')
+    plan.basis_metadata = Mock(return_value=SimpleNamespace(get_latest_konflux_build=AsyncMock(return_value=tip)))
+    record = SimpleNamespace(nvr='component-1-1.p2', commitish='r1') if reverted else tip
+    plan.apply_stream_revert = AsyncMock(return_value=record)
+
+    asyncio.run(plan.get_build(meta))
+    plan.configure_source(meta)
+    scan_commit = ConfigScanSources.find_upstream_commit_hash(SimpleNamespace(runtime=rt), meta)
+
+    assert meta.commitish == scan_commit == record.commitish
+    assert rt.konflux_db.get_latest_build.await_args.kwargs['extra_patterns']['commitish'] == record.commitish
+    plan.apply_stream_revert.assert_awaited_once_with(meta, tip)
+
+
+@pytest.mark.parametrize(
+    'tag,disabled,exclude,package,expected',
+    [
+        ('delivery', False, [], 'a', True),
+        ('unrelated', False, [], 'a', False),
+        ('delivery', True, [], 'a', False),
+        ('delivery', False, ['a'], 'a', False),
+        ('delivery', False, [], 'unknown-package', None),
+    ],
+)
+def test_overlay_private_plashet_must_match_package_delivery(tag, disabled, exclude, package, expected):
+    rt = runtime()
+    rt.group_config['all_repos'] = []
+    rt.group_config['rpm_deliveries'] = [
+        {'packages': ['a'], 'integration_tag': 'integration', 'stop_ship_tag': 'stop', 'target_tag': 'delivery'}
+    ]
+    plashet = SimpleNamespace(
+        include_embargoed=True,
+        include_packages=[],
+        exclude_packages=exclude,
+        source=SimpleNamespace(type='brew', from_tags=[SimpleNamespace(name=tag)]),
+    )
+    repo = SimpleNamespace(name='private', disabled=disabled, plashet=plashet)
+    rt._get_repos_config = lambda: SimpleNamespace(root=[repo])
+    meta = component()
+    meta.config['enabled_repos'] = ['private']
+    assert OverlayPlan(rt).can_deliver(meta, package) is expected
+
+
+def test_delivery_check_ignores_pins_already_installed_in_basis():
+    rt = runtime()
+    meta = component()
+    meta.get_assembly_rpm_package_dependencies = lambda _: ({}, {'a': 'a-1-1', 'b': 'b-2-1'})
+    plan = OverlayPlan(rt)
+    plan.basis_build = AsyncMock(return_value=SimpleNamespace(installed_packages=['a-1-1', 'b-1-1']))
+    plan.can_deliver = Mock(side_effect=lambda _, package: package == 'b')
+
+    asyncio.run(plan.prepare_images([meta]))
+
+    plan.can_deliver.assert_called_once_with(meta, 'b')
+    assert meta.distgit_key in plan.pin_rebuilds

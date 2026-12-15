@@ -577,7 +577,7 @@ class FbcRebaseAndBuildCli:
             self.runtime.images = list(dgk_records.keys())
             self.runtime.initialize(mode='images', clone_distgits=False)
             if getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
-                await self.runtime.overlay_plan.prepare()
+                await self.runtime.overlay_plan.prepare_images(self.runtime.image_metas())
             for dgk in dgk_records.keys():
                 metadata = self.runtime.image_map[dgk]
                 if not metadata.is_olm_operator:
@@ -586,7 +586,7 @@ class FbcRebaseAndBuildCli:
             # Get latest build records for all specified operators
             self.runtime.initialize(mode='images', clone_distgits=False)
             if getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
-                await self.runtime.overlay_plan.prepare()
+                await self.runtime.overlay_plan.prepare_images(self.runtime.image_metas())
             LOGGER.info("Fetching latest operator builds from Konflux DB...")
             operator_metas: List[ImageMetadata] = [
                 operator_meta for operator_meta in self.runtime.ordered_image_metas() if operator_meta.is_olm_operator
@@ -655,22 +655,18 @@ class FbcRebaseAndBuildCli:
         from doozerlib.backend.konflux_olm_bundler import KonfluxOlmBundleRebaser
 
         plan = self.runtime.overlay_plan
-        if bundle.assembly not in {*plan.chain, plan.basis, 'stream'}:
-            return False
-        if bundle.assembly in plan.chain:
-            if get_konflux_nvr_visibility(bundle.nvr) is not BuildVisibility.PRIVATE:
-                return False
-        elif plan.basis == 'stream' and not bundle_matches_stream_visibility(
-            bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, BuildVisibility.PUBLIC
-        ):
+        if not plan.bundle_is_eligible(bundle):
             return False
         metas = KonfluxOlmBundleRebaser._build_component_to_meta_map(self.runtime)
-        for nvr in [operator_build.nvr, *bundle.operand_nvrs]:
-            if nvr == 'external':
-                continue
-            meta = metas.get(parse_nvr(nvr)['name'])
-            if meta is None:
-                return False
+        inputs = {
+            nvr: metas.get(parse_nvr(nvr)['name'])
+            for nvr in [operator_build.nvr, *bundle.operand_nvrs]
+            if nvr != 'external'
+        }
+        if any(meta is None for meta in inputs.values()):
+            return False
+        await plan.prepare_images(inputs.values())
+        for nvr, meta in inputs.items():
             selected = await meta.get_latest_konflux_build(exclude_large_columns=True)
             if not selected or selected.nvr != nvr:
                 return False

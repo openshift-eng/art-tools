@@ -118,13 +118,19 @@ class Ocp4ScanPipeline:
             await self.get_rhcos_inconsistencies()
             await self.handle_bridge_bug_mirroring()
 
+        if self.is_overlay:
+            self._report_issues()
+            self._finalize()
+            if any(issue.get('blocking', True) for issue in self.issues):
+                raise RuntimeError('Overlay scan could not complete artifact selection. See scan-sources output.')
+
         # Handle image source changes
-        self.handle_source_changes()
+        build_dispatched = self.handle_source_changes()
 
         # Handle RHCOS changes or inconsistencies
         if not self.is_overlay:
             await self.handle_rhcos_changes()
-        elif not self.changes and not self.command_failed and not self.runtime.dry_run:
+        elif not build_dispatched and not self.runtime.dry_run:
             # Inherited stream content can change without any overlay source rebuilds.
             jenkins.start_build_sync_multi(
                 version=self.version,
@@ -133,10 +139,20 @@ class Ocp4ScanPipeline:
                 doozer_data_path=self.data_path,
                 doozer_data_gitref=self.data_gitref,
             )
+            if self.report.get('overlay_pins_changed'):
+                jenkins.start_olm_bundle_konflux(
+                    build_version=self.version,
+                    assembly=self.assembly,
+                    operator_nvrs=[],
+                    doozer_data_path=self.data_path,
+                    doozer_data_gitref=self.data_gitref,
+                    reconcile_overlay=True,
+                )
 
-        self._report_issues()
-        await self._handle_scan_issues()
-        self._finalize()
+        if not self.is_overlay:
+            self._report_issues()
+            await self._handle_scan_issues()
+            self._finalize()
 
     def check_params(self):
         """
@@ -226,6 +242,10 @@ class Ocp4ScanPipeline:
         if not self.issues:
             return
 
+        if self.is_overlay:
+            self._update_description('Overlay scan reported issues. Check scan-sources output<br/>')
+            return
+
         image_names = sorted({issue.get('name') for issue in self.issues if issue.get('name')})
 
         if 1 <= len(image_names) <= 10:
@@ -247,8 +267,8 @@ class Ocp4ScanPipeline:
         Failures are logged but do not fail the pipeline.
         """
 
-        if not self.issues:
-            return  # all good
+        if self.is_overlay or not self.issues:
+            return
 
         try:
             slack_client = self.runtime.new_slack_client()
@@ -295,9 +315,9 @@ class Ocp4ScanPipeline:
             span.set_attribute("rhcos_inconsistent", True)
             span.set_status(StatusCode.ERROR, str(e)[:500])
 
-    def handle_source_changes(self):
+    def handle_source_changes(self) -> bool:
         if not self.changes:
-            return
+            return False
 
         self.logger.info('Detected source changes')
 
@@ -308,11 +328,11 @@ class Ocp4ScanPipeline:
         # Note: OCP5 uses the same ocp4-konflux job as OCP4
         match major_version:
             case 5 | 4:
-                self.trigger_ocp4()
+                return self.trigger_ocp4()
             case _:
                 raise ValueError(f'Unsupported OCP major version: {major_version}')
 
-    def trigger_ocp4(self):
+    def trigger_ocp4(self) -> bool:
         changed_rpm = self.changes.get('rpms', [])
 
         # Filter out okd-only images (mode: disabled, okd.mode: enabled)
@@ -325,7 +345,7 @@ class Ocp4ScanPipeline:
 
         if not changed_ocp_images and not changed_rpm:
             self.logger.info('No OCP images/RPMs to build')
-            return
+            return False
 
         # Update Jenkins title and description
         self._update_title(' [SOURCE CHANGES]')
@@ -336,7 +356,7 @@ class Ocp4ScanPipeline:
 
         if self.runtime.dry_run:
             self.logger.info('Would have triggered a %s ocp4 build for %s', self.version, ','.join(changed_ocp_images))
-            return
+            return False
 
         # Trigger ocp4-konflux
         self.logger.info('Triggering a %s ocp4-konflux build with %d images', self.version, len(changed_ocp_images))
@@ -348,6 +368,7 @@ class Ocp4ScanPipeline:
             data_path=self.data_path,
             data_gitref=self.data_gitref,
         )
+        return True
 
     @start_as_current_span_async(TRACER, "ocp4-scan-konflux.handle-rhcos-changes")
     async def handle_rhcos_changes(self):

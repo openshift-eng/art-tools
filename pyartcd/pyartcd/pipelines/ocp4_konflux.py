@@ -131,6 +131,7 @@ class KonfluxOcpPipeline:
         self.plr_template = plr_template
         self.lock_identifier = lock_identifier
         self.skip_plashets = skip_plashets
+        self.is_overlay = False
         self.reuse_stream_plashets = False
         self.build_priority = build_priority
         self.use_mass_rebuild_locks = use_mass_rebuild_locks
@@ -757,7 +758,17 @@ class KonfluxOcpPipeline:
             for record in records:
                 if record['has_olm_bundle'] == '1' and record['status'] == '0' and record.get('nvrs', None):
                     operator_nvrs.append(record['nvrs'].split(',')[0])
-            if operator_nvrs:
+            if self.is_overlay and any(record['status'] == '0' for record in records):
+                # An unchanged operator can reference a newly built operand.
+                jenkins.start_olm_bundle_konflux(
+                    build_version=self.version,
+                    assembly=self.assembly,
+                    operator_nvrs=[],
+                    doozer_data_path=self.data_path or '',
+                    doozer_data_gitref=self.data_gitref or '',
+                    reconcile_overlay=True,
+                )
+            elif operator_nvrs:
                 jenkins.start_olm_bundle_konflux(
                     build_version=self.version,
                     assembly=self.assembly,
@@ -1017,6 +1028,14 @@ class KonfluxOcpPipeline:
         )
         jenkins.update_description(f'<a href="{build_history_url}">Status of image builds</a><br/>')
 
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
+            releases = await util.load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            definition = releases.get('releases', {}).get(self.assembly, {}).get('assembly', {})
+            self.is_overlay = definition.get('type') == 'overlay'
+
         # Rebase and build RPMs
         await self.rebase_and_build_rpms(self.release)
 
@@ -1034,7 +1053,7 @@ class KonfluxOcpPipeline:
             LOGGER.info('Using public stream plashets for %s; no overlay RPM overrides', self.assembly)
         elif not self.skip_plashets and uses_konflux_imagestream_override(self.version):
             group_param = f"openshift-{self.version}"
-            jenkins.start_build_plashets(
+            result = jenkins.start_build_plashets(
                 group=group_param,
                 release=self.release,
                 assembly=self.assembly,
@@ -1044,6 +1063,10 @@ class KonfluxOcpPipeline:
                 ignore_automation_freeze=self.ignore_automation_freeze,
                 block_until_complete=True,
             )
+            if self.is_overlay and not self.runtime.dry_run and result != 'SUCCESS':
+                raise RuntimeError(f'Required overlay plashet build did not succeed (result: {result})')
+        elif self.is_overlay and not self.runtime.dry_run:
+            raise RuntimeError('Required overlay plashet build was skipped')
 
         try:
             if self.use_mass_rebuild_locks and self.mass_rebuild:
@@ -1110,6 +1133,8 @@ class KonfluxOcpPipeline:
 
         except ChildProcessError:
             self.handle_rpm_build_failure()
+            if self.is_overlay:
+                raise
 
     def handle_rpm_build_failure(self):
         """
