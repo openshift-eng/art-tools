@@ -15,7 +15,7 @@ LOGGER = logging.getLogger(__name__)
 
 STAGE_RELEASE_SUCCESS_LABEL = "stage-release-success"
 STAGE_TESTING_LABELS = {"stage-testing-triggered", "stage-testing-success", "stage-testing-fail"}
-RELEASE_NAME_PATTERN = re.compile(r"Shipment for (\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?")
+RELEASE_NAME_PATTERN = re.compile(r"Shipment for (?:ocp )?(\d+)\.(\d+)\.(\d+)(?:-([a-zA-Z0-9.]+))?")
 
 
 async def scan_and_trigger(runtime: Runtime):
