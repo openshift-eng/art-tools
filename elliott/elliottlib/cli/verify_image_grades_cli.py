@@ -168,7 +168,7 @@ def fetch_shipment_components(mr_url: str) -> tuple[list[tuple[str, str]], str]:
         file_ref = mr.source_branch
 
     title = mr.title or ""
-    match = re.search(r"Shipment for (\d+\.\d+\.\d+(?:-\S+)?)", title, re.IGNORECASE)
+    match = re.search(r"Shipment for (?:ocp )?(\d+\.\d+\.\d+(?:-\S+)?)", title, re.IGNORECASE)
     version = match.group(1) if match else ""
 
     diff_versions = mr.diffs.list(all=True)

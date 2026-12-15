@@ -367,12 +367,19 @@ Running remains a count of PipelineRuns. Every authorized tenant group sees
 running, pending, active and oldest-pending counts cover all configured tracked
 ART tenants, including the viewer's own work. This lets a team compare its own
 queue with shared demand without browsing other teams' builds. The shared load
-dropdown starts collapsed and keeps the running-build ratio visible, for example
-**25 / 104 builds running**. Expanding it shows running, pending, active and
-oldest-pending counts. The denominator is the lowest configured limit across
-x86_64, arm64, ppc64le and s390x. x86 and ARM platform variants are grouped rather
-than added together. Each running PipelineRun counts once, including multi-arch
-builds. This is a shared build-capacity reference, not a tenant quota or idle-worker count.
+dropdown starts collapsed and keeps only the running PipelineRun count visible.
+Expanding it shows active, pending and oldest-pending totals, plus running and
+pending counts for multi-arch builds (two or more distinct target architectures)
+and single-arch builds. Missing target metadata is reported separately and stays
+included in the shared totals. Each PipelineRun counts once; platform aliases and
+flavors do not turn a single architecture into a multi-arch build.
+
+IBM capacity appears separately as the lowest configured worker-slot limit across
+ppc64le and s390x. It applies to worker tasks targeting those architectures,
+including single-arch IBM builds. Running PipelineRuns are never divided by this
+limit or labeled as a capacity percentage. A nested **IBM worker usage** dropdown
+shows allocated slots, configured limits and waiting tasks per IBM platform;
+partial worker coverage and unknown capacity remain explicit.
 
 `/api/konflux-load?access_namespace=<ART tenant>` verifies the viewer's access to
 that configured ART tenant before reading shared Konflux totals with the mounted
@@ -404,11 +411,10 @@ of PipelineRun coverage; failed reads are never represented as zero usage.
 Each worker snapshot reads kflux-ocp-p01's `host-values.yaml` and inherited ring-2
 host configuration chart from `redhat-appstudio/infra-deployments` on GitHub.
 Static host concurrency is summed per platform. Rendered Linux cloud pools use
-their individual `max-instances` overrides or chart defaults. The shared build-capacity
-denominator takes the lowest architecture limit, using the lowest individual
-cloud-pool limit within x86 and ARM rather than summing variants. Unknown capacity
-stays unknown while build counts remain available. The tenant summary does not
-display individual architecture or worker-pool tiles. Other teams are
+their individual `max-instances` overrides or chart defaults. Architecture limits
+use the lowest individual cloud-pool limit within x86 and ARM rather than summing
+variants. Shared load uses only the IBM limits for its separate capacity reference.
+Unknown capacity stays unknown while build counts remain available. Other teams are
 excluded from usage and may occupy unfilled capacity. These values describe ART
 worker allocations against shared configured limits, not idle VMs, tenant quotas,
 or measured CPU utilization. The page polls every 60 seconds and reuses the
@@ -422,8 +428,9 @@ draft. Changing only Time display preserves the current tenant selection.
 Acceptance: switch tenants and then source tabs, compare each source's totals,
 check exact mixed architecture badges and filters, sort both directions, and open
 PipelineRun console links. Test partial coverage, failed refresh with a previous
-snapshot, a missing tenant mapping, and an idle tenant. Expand the shared load dropdown, compare the running count and capacity minimum,
-verify no architecture tiles appear, and confirm refreshing preserves its open state;
+snapshot, a missing tenant mapping, and an idle tenant. Expand the shared load
+dropdown, compare the multi-arch, single-arch and unreported counts with the shared totals, and expand IBM worker usage. Confirm
+both dropdowns start collapsed and refreshing preserves their open state;
 check unknown capacity and partial build coverage remain explicit;
 confirm a single-tenant group sees its own build details alongside shared totals
 from all tracked ART tenants. Verify the aggregate response contains no other

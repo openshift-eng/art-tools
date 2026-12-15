@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -1453,9 +1454,9 @@ class PrepareReleaseKonfluxPipeline:
 
         # Include shipping date in MR title if available
         if self.release_date:
-            mr_title = f"Draft: Shipment for {self.release_name} (ship date: {self.release_date})"
+            mr_title = f"Draft: Shipment for {self.product} {self.release_name} (ship date: {self.release_date})"
         else:
-            mr_title = f"Draft: Shipment for {self.release_name}"
+            mr_title = f"Draft: Shipment for {self.product} {self.release_name}"
         mr_description = f"Created by job: {self.job_url}\n\n" if self.job_url else commit_message
 
         if self.dry_run:
@@ -1749,18 +1750,25 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info('Creating new branch %s', branch)
             await self.build_data_repo.create_branch(branch)
 
-        new_releases_config = self.releases_config.copy()
+        raw_releases_config = (
+            self.releases_config.primitive() if isinstance(self.releases_config, Model) else self.releases_config
+        )
+        new_releases_config = copy.deepcopy(raw_releases_config)
+        original_group_config = Model(self.assembly_group_config).primitive()
         updated_group_config = self.updated_assembly_group_config.primitive()
 
-        # Restore override markers consumed while resolving the assembly so saving it
-        # cannot reintroduce parent shipment URLs or advisories on subsequent runs.
+        # Patch only changed release metadata into the raw definition. Resolved group
+        # configuration has consumed merge operators and includes inherited fields.
         assembly_def = new_releases_config["releases"][self.assembly]["assembly"]
-        if assembly_def.get("basis", {}).get("assembly"):
-            for key in ("shipment", "advisories", "microshift_bootc_shipment"):
-                if key in updated_group_config:
-                    updated_group_config[f"{key}!"] = updated_group_config.pop(key)
-
-        new_releases_config["releases"][self.assembly]["assembly"]["group"] = updated_group_config
+        has_basis = bool(assembly_def.get("basis", {}).get("assembly"))
+        for key in ("shipment", "advisories", "release_jira"):
+            if key not in updated_group_config or updated_group_config[key] == original_group_config.get(key):
+                continue
+            raw_group_config = assembly_def.setdefault("group", {})
+            replace = f"{key}!" in raw_group_config or (has_basis and key in ("shipment", "advisories"))
+            for suffix in ("", "!", "?", "-"):
+                raw_group_config.pop(f"{key}{suffix}", None)
+            raw_group_config[f"{key}!" if replace else key] = updated_group_config[key]
 
         out = StringIO()
         yaml.dump(new_releases_config, out)

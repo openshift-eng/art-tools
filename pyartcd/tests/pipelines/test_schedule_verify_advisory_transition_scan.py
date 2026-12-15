@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, call, patch
 
+from parameterized import parameterized
 from pyartcd.pipelines.scheduled.schedule_verify_advisory_transition_scan import scan_and_trigger
 
 MODULE = "pyartcd.pipelines.scheduled.schedule_verify_advisory_transition_scan"
@@ -23,12 +24,13 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
         self.gitlab = self.enterContext(patch(f"{MODULE}.GitLabClient.from_url")).return_value
         self.trigger = self.enterContext(patch(f"{MODULE}.jenkins.start_verify_advisory_transition"))
 
-    async def test_queries_all_states_and_triggers_each_release(self):
+    @parameterized.expand([("",), ("ocp ",)])
+    async def test_queries_all_states_and_triggers_each_release(self, product_prefix):
         self.gitlab.list_merge_requests.return_value = [
-            make_mr("Shipment for 4.22.9", state="closed"),
-            make_mr("Shipment for 4.22.10 (ship date: 2026-10-23)", state="merged"),
-            make_mr("Draft: Shipment for 5.0.0-rc.6"),
-            make_mr("Shipment for 5.0.0-ec.2", state="merged"),
+            make_mr(f"Shipment for {product_prefix}4.22.9", state="closed"),
+            make_mr(f"Shipment for {product_prefix}4.22.10 (ship date: 2026-10-23)", state="merged"),
+            make_mr(f"Draft: Shipment for {product_prefix}5.0.0-rc.6"),
+            make_mr(f"Shipment for {product_prefix}5.0.0-ec.2", state="merged"),
         ]
         await scan_and_trigger(self.runtime)
         self.gitlab.list_merge_requests.assert_called_once_with(
@@ -57,10 +59,13 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
             ],
         )
 
-    async def test_skips_eligible_rc_and_ec_shipments(self):
+    @parameterized.expand([("",), ("ocp ",)])
+    async def test_skips_eligible_rc_and_ec_shipments(self, product_prefix):
         for assembly in ("rc.6", "ec.2"):
             with self.subTest(assembly=assembly):
-                self.gitlab.list_merge_requests.return_value = [make_mr(f"Shipment for 5.0.0-{assembly}")]
+                self.gitlab.list_merge_requests.return_value = [
+                    make_mr(f"Shipment for {product_prefix}5.0.0-{assembly}")
+                ]
                 await scan_and_trigger(self.runtime)
                 self.trigger.assert_not_called()
 
@@ -135,7 +140,7 @@ class TestScheduleVerifyAdvisoryTransitionScan(unittest.IsolatedAsyncioTestCase)
         self.trigger.assert_not_called()
 
     async def test_deduplicates_release_within_scan(self):
-        self.gitlab.list_merge_requests.return_value = [make_mr(), make_mr(iid=43)]
+        self.gitlab.list_merge_requests.return_value = [make_mr(), make_mr("Shipment for ocp 4.22.9", iid=43)]
         await scan_and_trigger(self.runtime)
         self.trigger.assert_called_once()
 

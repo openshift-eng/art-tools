@@ -90,6 +90,36 @@ class TestScopedLineageHelpers(unittest.TestCase):
         self.assertEqual(lineage.resolve_inflight_schedule_group(4, 24), 'openshift-4.23')
         self.assertEqual(lineage.resolve_inflight_schedule_group(5, 0), 'openshift-4.22')
 
+    def test_validate_inflight_upgrade_source(self):
+        for target, source in (
+            ((4, 22), '4.21.47'),
+            ((5, 0), '4.22.27'),
+            ((5, 1), '5.0.1'),
+            ((4, 23), '4.22.27'),
+            ((4, 24), '4.23.1'),
+            ((4, 22), 'none'),
+        ):
+            with self.subTest(target=target, source=source):
+                lineage.validate_inflight_upgrade_source(source, *target)
+
+    def test_reject_invalid_inflight_upgrade_sources(self):
+        for source in (
+            '',
+            ' ',
+            'None',
+            '4.21',
+            '04.21.47',
+            '4.21.47;echo bad',
+            '4.21.47-rc.1',
+            '4.21.47+build',
+            '4.22.26',
+            '4.20.80',
+            '5.0.0',
+        ):
+            with self.subTest(source=source):
+                with self.assertRaises(ValueError):
+                    lineage.validate_inflight_upgrade_source(source, 4, 22)
+
     def test_get_second_fix_reference_version(self):
         self.assertEqual(lineage.get_second_fix_reference_version(4, 22), (4, 21))
         self.assertEqual(lineage.get_second_fix_reference_version(4, 23), (4, 22))

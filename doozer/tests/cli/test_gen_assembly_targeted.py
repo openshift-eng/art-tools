@@ -1,7 +1,7 @@
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from artcommonlib.assembly import assembly_group_config
+from artcommonlib.assembly import assembly_group_config, assembly_metadata_config
 from artcommonlib.model import Model
 from doozerlib.cli.release_gen_assembly_targeted import AssemblyParams, GenAssemblyTargetedCli, KernelInfo
 from doozerlib.image import ImageMetadata
@@ -52,6 +52,15 @@ def _make_cli(**overrides):
 
 
 class TestAssemblyParamsValidation(TestCase):
+    def test_in_flight_requires_previous_line_or_none(self):
+        for value in (None, "none", "4.16.42"):
+            with self.subTest(value=value):
+                self.assertEqual(_make_cli(in_flight=value).params.in_flight, value)
+        for value in ("", "4.16", "4.17.4", "4.15.42"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    _make_cli(in_flight=value)
+
     def test_non_kernel_nvr_rejected(self):
         """
         Pydantic rejects NVR whose name is not exactly 'kernel'.
@@ -470,6 +479,81 @@ class TestBuildAssemblyDefinition(TestCase):
         self.assertEqual(assembly["members"]["images"][0]["distgit_key"], "ose-installer")
         self.assertEqual(assembly["rhcos"], {})
 
+    def test_explicit_dtk_pins_are_not_duplicated(self):
+        """
+        Repeating automatically selected DTKs as explicit images produces one pin each.
+        """
+        dtk_nvrs = {
+            "driver-toolkit": "driver-toolkit-container-v4.22.0-202612141443.assembly.stream.el9",
+            "driver-toolkit-rhel10": "driver-toolkit-rhel10-container-v4.22.0-202612141443.assembly.stream.el10",
+        }
+        cli = _make_cli(image_nvrs=tuple(dtk_nvrs.values()) * 2)
+        cli.kernel_info = [_make_kernel_info()]
+        cli.dtk_nvrs = dtk_nvrs
+
+        generated = cli._build_assembly_definition()
+        images = generated["releases"]["4.17.5"]["assembly"]["members"]["images"]
+        self.assertEqual(len(images), 2)
+        self.assertEqual({pin["distgit_key"]: pin["metadata"]["is"]["nvr"] for pin in images}, dtk_nvrs)
+
+    def test_unvalidated_dtk_conflict_is_rejected(self):
+        """
+        A conflicting explicit image cannot bypass validation by replacing the selected DTK.
+        """
+        for name, el_ver in (("driver-toolkit", 9), ("driver-toolkit-rhel10", 10)):
+            with self.subTest(name=name):
+                selected = f"{name}-container-v4.22.0-202612141443.assembly.stream.el{el_ver}"
+                explicit = f"{name}-container-v4.22.0-202612131443.assembly.stream.el{el_ver}"
+                cli = _make_cli(image_nvrs=(explicit,))
+                cli.kernel_info = [_make_kernel_info()]
+                cli.dtk_nvrs = {name: selected}
+
+                with self.assertRaisesRegex(ValueError, f"Conflicting image pins for {name}") as ctx:
+                    cli._build_assembly_definition()
+                self.assertIn(selected, str(ctx.exception))
+                self.assertIn(explicit, str(ctx.exception))
+
+    def test_image_only_duplicate_pins(self):
+        """
+        Image-only assemblies also coalesce identical pins and reject conflicting NVRs.
+        """
+        nvr = "driver-toolkit-container-v4.22.0-202612141443.assembly.stream.el9"
+        cli = _make_cli(kernel_nvrs=(), image_nvrs=(nvr, nvr))
+        images = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]["members"]["images"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["metadata"]["is"]["nvr"], nvr)
+
+        cli = _make_cli(
+            kernel_nvrs=(),
+            image_nvrs=(nvr, "driver-toolkit-container-v4.22.0-202612131443.assembly.stream.el9"),
+        )
+        with self.assertRaisesRegex(ValueError, "Conflicting image pins for driver-toolkit"):
+            cli._build_assembly_definition()
+
+    def test_selected_dtk_replaces_inherited_pin(self):
+        """
+        The kernel-matched DTK is the effective pin even when the basis pins an older DTK.
+        """
+        selected = "driver-toolkit-container-v4.17.0-202612141443.assembly.stream.el9"
+        cli = _make_cli(image_nvrs=(selected,))
+        cli.kernel_info = [_make_kernel_info()]
+        cli.dtk_nvrs = {"driver-toolkit": selected}
+        generated = cli._build_assembly_definition()
+        generated["releases"]["4.17.4"] = {
+            "assembly": {
+                "members": {
+                    "images": [
+                        {
+                            "distgit_key": "driver-toolkit",
+                            "metadata": {"is": {"nvr": "driver-toolkit-container-v4.17.0-old.el9"}},
+                        }
+                    ]
+                }
+            }
+        }
+        resolved = assembly_metadata_config(Model(generated), "4.17.5", "image", "driver-toolkit", Model({}))
+        self.assertEqual(resolved["is"].nvr, selected)
+
     def test_release_date_in_group_config(self):
         """
         Release date included in group config when provided.
@@ -485,15 +569,68 @@ class TestBuildAssemblyDefinition(TestCase):
         self.assertEqual(assembly["group"]["release_date"], "2026-Jun-15")
 
 
+class TestComputeUpgrades(IsolatedAsyncioTestCase):
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value="4.16.42")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_schedule_source_and_all_arches_are_included(self, mock_sources, mock_inflight):
+        mock_sources.side_effect = [["4.17.4", "4.16.40"], ["4.17.3", "4.16.40"]]
+        cli = _make_cli(release_date="2026-Dec-16")
+        await cli._compute_upgrades()
+        mock_inflight.assert_called_once_with("4.17.5", "openshift-4.17", "2026-Dec-16")
+        self.assertEqual(mock_sources.await_args_list, [call("4.17.5", "x86_64"), call("4.17.5", "aarch64")])
+        self.assertEqual(cli.upgrades, "4.16.40,4.16.42,4.17.3,4.17.4")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_explicit_source_bypasses_schedule(self, mock_sources, mock_inflight):
+        mock_sources.return_value = ["4.22.26"]
+        runtime = _make_runtime()
+        runtime.group_config.vars.MINOR = 22
+        cli = _make_cli(runtime=runtime, assembly_name="4.22.27", basis_assembly="4.22.26", in_flight="4.21.47")
+        await cli._compute_upgrades()
+        mock_inflight.assert_not_called()
+        group = cli._build_assembly_definition()["releases"]["4.22.27"]["assembly"]["group"]
+        self.assertEqual(group["upgrades"], "4.21.47,4.22.26")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_none_disables_schedule_lookup(self, mock_sources, mock_inflight):
+        mock_sources.return_value = ["4.17.4"]
+        cli = _make_cli(in_flight="none")
+        await cli._compute_upgrades()
+        mock_inflight.assert_not_called()
+        self.assertEqual(cli.upgrades, "4.17.4")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value=None)
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_missing_schedule_source_warns(self, mock_sources, _mock_inflight):
+        mock_sources.return_value = ["4.17.4"]
+        cli = _make_cli()
+        await cli._compute_upgrades()
+        self.assertEqual(cli.upgrades, "4.17.4")
+        self.assertIn("--in-flight", cli.logger.warning.call_args[0][0])
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value=None)
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_graph_failure_stops_generation(self, mock_sources, _mock_inflight):
+        mock_sources.side_effect = RuntimeError("graph unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Failed to calculate upgrade sources for arch x86_64"):
+            await _make_cli()._compute_upgrades()
+
+
 class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
     async def _run_lookup(
-        self, missing_name: str | None = None, dtk_targets: dict[str, int] | None = None
+        self,
+        missing_name: str | None = None,
+        dtk_targets: dict[str, int] | None = None,
+        non_payload: set[str] | None = None,
+        image_nvrs: tuple[str, ...] = (),
+        extra_builds: dict[str, list[tuple[str, str]]] | None = None,
     ) -> GenAssemblyTargetedCli:
         """
-        Run DTK selection with RHEL 9 and RHEL 10 image metadata.
+        Generate an assembly with real DTK selection and mocked RHCOS and upgrade lookups.
         """
-        cli = _make_cli()
-        cli.kernel_info = [
+        kernel_info = [
             _make_kernel_info(),
             _make_kernel_info(
                 nvr="kernel-6.12.0-211.73.1.el10_2",
@@ -502,10 +639,11 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
                 kernel_devel_nvr="kernel-devel-6.12.0-211.73.1.el10_2",
             ),
         ]
+        cli = _make_cli(kernel_nvrs=tuple(ki.nvr for ki in kernel_info), image_nvrs=image_nvrs)
         targets = dtk_targets if dtk_targets is not None else {"driver-toolkit": 9, "driver-toolkit-rhel10": 10}
         metas = []
         for name, target in targets.items():
-            meta = MagicMock(distgit_key=name, is_payload=True)
+            meta = MagicMock(distgit_key=name, is_payload=name not in (non_payload or set()))
             meta.determine_rhel_targets.return_value = [target]
             metas.append(meta)
         cli.runtime.image_metas.return_value = metas
@@ -516,13 +654,52 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
             """
             name = kwargs["where"]["name"]
             expected_kernel = next(ki for ki in cli.kernel_info if ki.el_ver == targets[name])
+            expected_where = {
+                "name": name,
+                "group": "openshift-4.17",
+                "el_target": f"el{targets[name]}",
+                "outcome": "success",
+            }
+            explicit_nvr = next((nvr for nvr in image_nvrs if nvr.startswith(f"{name}-container-")), None)
+            if explicit_nvr:
+                expected_where["nvr"] = explicit_nvr
+            self.assertEqual(kwargs["where"], expected_where)
             self.assertEqual(kwargs["array_contains"], {"installed_rpms": expected_kernel.kernel_devel_nvr})
+            self.assertEqual(kwargs["order_by"], "start_time")
+            self.assertEqual(kwargs["sorting"], "DESC")
+            self.assertEqual(kwargs["limit"], 1)
             if name != missing_name:
-                yield MagicMock(nvr=f"{name}-container-v5.0.0-test.el{targets[name]}")
+                builds = [
+                    (f"{name}-container-v5.0.0-test.el{targets[name]}", expected_kernel.kernel_devel_nvr),
+                    *(extra_builds or {}).get(name, []),
+                ]
+                for nvr, kernel_devel in builds:
+                    if kwargs["where"].get("nvr", nvr) != nvr:
+                        continue
+                    if kwargs["array_contains"]["installed_rpms"] != kernel_devel:
+                        continue
+                    yield MagicMock(nvr=nvr)
+                    return
 
-        with patch("artcommonlib.konflux.konflux_db.KonfluxDb") as mock_db:
+        with (
+            patch("artcommonlib.konflux.konflux_db.KonfluxDb") as mock_db,
+            patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession") as mock_koji,
+            patch.object(
+                cli, "_validate_and_parse_kernel_nvrs", side_effect=lambda: cli.kernel_info.extend(kernel_info)
+            ),
+            patch.object(cli, "_find_rhcos_build", new_callable=AsyncMock),
+            patch.object(cli, "_compute_upgrades", new_callable=AsyncMock),
+            patch.object(cli, "_build_assembly_definition", wraps=cli._build_assembly_definition) as build_definition,
+        ):
             mock_db.return_value.search_builds_by_fields.side_effect = search_builds
-            await cli._find_dtk_build_konflux()
+            try:
+                await cli.run()
+            except RuntimeError:
+                mock_koji.assert_not_called()
+                build_definition.assert_not_called()
+                raise
+            mock_koji.assert_not_called()
+            build_definition.assert_called_once()
         return cli
 
     async def test_pins_both_dtk_targets(self):
@@ -530,7 +707,9 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
         Both DTKs get pins matching their RHEL kernels.
         """
         cli = await self._run_lookup()
+        self.assertEqual(cli.params.image_nvrs, ())
         assembly = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]
+        self.assertEqual(len(assembly["members"]["images"]), 2)
         pins = {pin["distgit_key"]: pin["metadata"]["is"]["nvr"] for pin in assembly["members"]["images"]}
         self.assertEqual(
             pins,
@@ -546,6 +725,59 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
         """
         with self.assertRaisesRegex(RuntimeError, "No driver-toolkit-rhel10 build found"):
             await self._run_lookup(missing_name="driver-toolkit-rhel10")
+
+    async def test_older_explicit_dtks_with_matching_kernels_are_pinned_once(self):
+        """
+        A newer compatible DTK must not invalidate an older compatible explicit build.
+        """
+        pins = {
+            "driver-toolkit": "driver-toolkit-container-v5.0.0-older.el9",
+            "driver-toolkit-rhel10": "driver-toolkit-rhel10-container-v5.0.0-older.el10",
+        }
+        cli = await self._run_lookup(
+            image_nvrs=tuple(pins.values()) * 2,
+            extra_builds={
+                "driver-toolkit": [(pins["driver-toolkit"], "kernel-devel-5.14.0-284.28.1.el9_2")],
+                "driver-toolkit-rhel10": [(pins["driver-toolkit-rhel10"], "kernel-devel-6.12.0-211.73.1.el10_2")],
+            },
+        )
+        images = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]["members"]["images"]
+        self.assertEqual(len(images), 2)
+        self.assertEqual({pin["distgit_key"]: pin["metadata"]["is"]["nvr"] for pin in images}, pins)
+
+    async def test_explicit_dtk_with_wrong_kernel_is_rejected(self):
+        """
+        Reject an incompatible explicit DTK even when another build matches the target kernel.
+        """
+        for name, el_ver in (("driver-toolkit", 9), ("driver-toolkit-rhel10", 10)):
+            with self.subTest(name=name):
+                nvr = f"{name}-container-v5.0.0-older.el{el_ver}"
+                with self.assertRaisesRegex(RuntimeError, f"Explicit {name} build {nvr} .* containing kernel-devel"):
+                    await self._run_lookup(
+                        image_nvrs=(nvr,),
+                        extra_builds={name: [(nvr, f"kernel-devel-1.0.0-wrong.el{el_ver}")]},
+                    )
+
+    async def test_unknown_explicit_dtk_is_rejected(self):
+        """
+        Missing explicit build records cannot fall back to an automatically selected DTK.
+        """
+        with self.assertRaisesRegex(RuntimeError, "Explicit driver-toolkit build .* containing kernel-devel"):
+            await self._run_lookup(image_nvrs=("driver-toolkit-container-v5.0.0-unknown.el9",))
+
+    async def test_missing_rhel9_build_fails(self):
+        """
+        A configured RHEL 9 DTK must match before an assembly can be emitted.
+        """
+        with self.assertRaisesRegex(RuntimeError, "No driver-toolkit build found"):
+            await self._run_lookup(missing_name="driver-toolkit")
+
+    async def test_non_payload_dtk_is_not_required(self):
+        """
+        A DTK configured outside the payload does not require a matching build.
+        """
+        cli = await self._run_lookup(missing_name="driver-toolkit-rhel10", non_payload={"driver-toolkit-rhel10"})
+        self.assertEqual(set(cli.dtk_nvrs), {"driver-toolkit"})
 
     async def test_rhel10_rhcos_without_rhel10_dtk(self):
         """
