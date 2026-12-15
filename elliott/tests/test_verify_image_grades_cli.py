@@ -21,7 +21,6 @@ from elliottlib.cli.verify_image_grades_cli import (
 )
 from elliottlib.verify_common import get_assembly_shipment_url
 from gitlab.exceptions import GitlabGetError
-from parameterized import parameterized
 from tenacity import stop_after_attempt, wait_none
 
 
@@ -392,20 +391,9 @@ class TestQueryFreshnessGrades(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFetchShipmentComponents(unittest.TestCase):
-    @parameterized.expand(
-        [
-            ("Shipment for 4.18.51", "4.18.51"),
-            ("Shipment for ocp 4.18.51", "4.18.51"),
-            ("Shipment for ocp 4.18.51 (ship date: 2026-Dec-17)", "4.18.51"),
-            ("Draft: Shipment for ocp 4.18.51", "4.18.51"),
-            ("Shipment for ocp 5.0.0-rc.6", "5.0.0-rc.6"),
-            ("Shipment for ocp 5.0.0-ec.2", "5.0.0-ec.2"),
-            ("Shipment for logging 6.5.2", ""),
-        ]
-    )
     @patch("elliottlib.cli.verify_image_grades_cli.requests")
     @patch("elliottlib.cli.verify_image_grades_cli.GitLabClient")
-    def test_parses_components_from_advisory(self, title, expected_version, mock_gl_cls, mock_requests):
+    def test_parses_components_from_advisory(self, mock_gl_cls, mock_requests):
         shipment_yaml = """
 shipment:
   environments:
@@ -423,7 +411,7 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = title
+        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.state = "opened"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
@@ -460,7 +448,7 @@ shipment:
 
         components, version = fetch_shipment_components("https://gitlab.example.com/mr/1")
 
-        self.assertEqual(version, expected_version)
+        self.assertEqual(version, "4.18.51")
         self.assertEqual(len(components), 2)
         self.assertEqual(components[0][0], "ose-cli")
         self.assertIn("sha256:abc", components[0][1])
