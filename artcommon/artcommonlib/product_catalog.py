@@ -205,7 +205,10 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         ),
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-mta-stage",
-            fbc_policy="rhtap-releng-tenant/fbc-stage",
+            # MTA 8.3 ships goose (agent-base) whose bundled Rust crypto (aws-lc,
+            # ring) fails fbc-fips-check-oci-ta; OCPEXCEPT-85 waives that task
+            # via the dedicated fbc-art-mta-stage/prod policies (konflux-release-data !!25458).
+            fbc_policy="rhtap-releng-tenant/fbc-art-mta-stage",
         ),
         fbc_stage_release_plans={
             (8, 0): "mta-advisory-stage-auto-8-0",
