@@ -298,6 +298,11 @@ class TestTriggerProwJob(TestCase):
         self.assertEqual(job_id, "job-456")
         self.assertIn("4.22-stage-testing", job_name)
         call_kwargs = mock_session.return_value.post.call_args
+        self.assertEqual(
+            call_kwargs.kwargs["url"],
+            "https://gangway-ci.apps.master.ci.devcluster.openshift.com/v1/executions/"
+            "periodic-ci-openshift-openshift-tests-private-release-4.22-stage-testing-e2e-aws-ipi",
+        )
         data = call_kwargs.kwargs["json"]
         self.assertEqual(
             data["pod_spec_options"]["envs"]["RELEASE_IMAGE_LATEST"],
