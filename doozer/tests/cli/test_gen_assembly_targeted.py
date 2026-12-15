@@ -235,31 +235,6 @@ class TestFindRhcosBuildNonlayered(TestCase):
 
 class TestFindDtkBuildBrew(TestCase):
     @patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession")
-    def test_explicit_dtk_is_validated_and_pinned_once(self, mock_koji_cls):
-        """
-        Accept an explicit Brew DTK only when its completed build contains the target headers.
-        """
-        nvr = "driver-toolkit-container-v4.17.0-202401140000.el9"
-        session = mock_koji_cls.return_value
-        session.getBuild.return_value = {"nvr": nvr, "build_id": 100, "state": 1}
-        session.listArchives.return_value = [{"id": 200}]
-        session.listRPMs.return_value = [
-            {"name": "kernel-devel", "version": "5.14.0", "release": "284.28.1.el9_2"},
-        ]
-        cli = _make_cli(image_nvrs=(nvr, nvr))
-        cli.runtime.build_system = "brew"
-        cli.kernel_info = [_make_kernel_info()]
-        cli._find_dtk_build_brew()
-        images = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]["members"]["images"]
-        self.assertEqual(len(images), 1)
-        self.assertEqual(images[0]["metadata"]["is"]["nvr"], nvr)
-        session.listTagged.assert_not_called()
-
-        session.listRPMs.return_value[0]["release"] = "284.27.1.el9_2"
-        with self.assertRaisesRegex(RuntimeError, "Explicit driver-toolkit build .* containing"):
-            cli._find_dtk_build_brew()
-
-    @patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession")
     def test_find_matching_dtk(self, mock_koji_cls):
         """
         DTK build found in Brew when it contains matching kernel-devel.
@@ -708,6 +683,7 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
 
         with (
             patch("artcommonlib.konflux.konflux_db.KonfluxDb") as mock_db,
+            patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession") as mock_koji,
             patch.object(
                 cli, "_validate_and_parse_kernel_nvrs", side_effect=lambda: cli.kernel_info.extend(kernel_info)
             ),
@@ -719,8 +695,10 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
             try:
                 await cli.run()
             except RuntimeError:
+                mock_koji.assert_not_called()
                 build_definition.assert_not_called()
                 raise
+            mock_koji.assert_not_called()
             build_definition.assert_called_once()
         return cli
 

@@ -477,21 +477,6 @@ class GenAssemblyTargetedCli:
         target_devel_nvrs = {ki.kernel_devel_nvr for ki in self.kernel_info}
         koji_session = koji.ClientSession(BREW_HUB)
 
-        explicit_nvr = self._explicit_image_nvrs().get("driver-toolkit")
-        if explicit_nvr:
-            build = koji_session.getBuild(explicit_nvr)
-            if (
-                not build
-                or build["state"] != koji.BUILD_STATES["COMPLETE"]
-                or not self._dtk_build_has_kernel_devel(koji_session, build, target_devel_nvrs)
-            ):
-                raise RuntimeError(
-                    f"Explicit driver-toolkit build {explicit_nvr} is not a complete build containing "
-                    f"{target_devel_nvrs}. Omit its --image-nvr to select a matching DTK automatically."
-                )
-            self.dtk_nvrs["driver-toolkit"] = explicit_nvr
-            return
-
         for ki in self.kernel_info:
             candidate_tag = f"rhaos-{self._ocp_major}.{self._ocp_minor}-rhel-{ki.el_ver}-candidate"
             self.logger.info("Searching for DTK builds in tag %s", candidate_tag)
