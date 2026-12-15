@@ -500,8 +500,12 @@ class BuildLayeredProductsPipeline:
         else:
             self._logger.info(f"Building all images for assembly {self.assembly}")
 
-        policy = await load_build_priority_policy()
-        build_priority = resolve_image_build_priority(policy.priority_for(product, self.group) or '3')
+        if product == 'quay' and strategy == BuildStrategy.ONLY and image_list == 'quay-operator':
+            self._logger.warning('Using temporary priority-1 override for Quay operator builds')
+            build_priority = resolve_image_build_priority('1', emergency_override=True)
+        else:
+            policy = await load_build_priority_policy()
+            build_priority = resolve_image_build_priority(policy.priority_for(product, self.group) or '3')
         build_cmd = self._doozer_base_command(build_variant)
         if strategy == BuildStrategy.ONLY:
             build_cmd.append(f"--images={image_list}")

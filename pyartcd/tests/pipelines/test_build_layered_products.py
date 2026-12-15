@@ -680,6 +680,48 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertFalse(any(arg.startswith('--exclude=') for arg in cmd))
         self.assertIn('--build-priority=3', cmd)
 
+    async def test_quay_operator_override_submits_emergency_priority(self):
+        self.pipeline.group = 'quay-3.14'
+        with (
+            patch('pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock) as cmd,
+            patch(
+                'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                return_value='/tmp/quay-kube',
+            ),
+        ):
+            await self.pipeline._build(
+                BuildStrategy.ONLY, 'quay-operator', [], 'quay', KONFLUX_DEFAULT_IMAGE_REPO, BuildVariant.QUAY
+            )
+
+        self.policy_loader.assert_not_awaited()
+        self.assertIn('--build-priority=1', cmd.call_args.args[0])
+        self.assertIn('--images=quay-operator', cmd.call_args.args[0])
+        self.assertIn('--konflux-namespace=art-quay-tenant', cmd.call_args.args[0])
+
+    async def test_quay_operator_override_preserves_policy_for_other_builds(self):
+        self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=5)
+        cases = [
+            ('quay', BuildStrategy.ONLY, 'quay-builder', BuildVariant.QUAY),
+            ('quay', BuildStrategy.ONLY, 'quay-operator,quay-quay', BuildVariant.QUAY),
+            ('quay', BuildStrategy.ALL, None, BuildVariant.QUAY),
+            ('oadp', BuildStrategy.ONLY, 'quay-operator', BuildVariant.OADP),
+        ]
+        for product, strategy, images, variant in cases:
+            with (
+                self.subTest(product=product, strategy=strategy, images=images),
+                patch(
+                    'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock
+                ) as cmd,
+                patch(
+                    'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                    return_value='/tmp/kube',
+                ),
+            ):
+                await self.pipeline._build(strategy, images, [], product, KONFLUX_DEFAULT_IMAGE_REPO, variant)
+                self.assertIn('--build-priority=5', cmd.call_args.args[0])
+                self.assertNotIn('--build-priority=1', cmd.call_args.args[0])
+        self.assertEqual(self.policy_loader.await_count, len(cases))
+
     async def test_enabled_policy_cannot_promote_images_into_release_tier(self):
         self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=2)
         with (
