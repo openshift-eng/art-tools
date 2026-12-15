@@ -12,6 +12,7 @@ Example usage (kernel fix):
         --kernel-nvr kernel-5.14.0-284.28.1.el9_2 \
         --bug-id OCPBUGS-85292 \
         --cve-id CVE-2025-XXXX \
+        --in-flight 4.16.42 \
         --date 2026-Jun-15
 
 Example usage (image pin for RC transition):
@@ -37,6 +38,7 @@ from artcommonlib.constants import BREW_HUB
 from artcommonlib.exectools import cmd_assert
 from artcommonlib.model import Missing
 from artcommonlib.ocp_version_ancestry import calc_upgrade_sources_async
+from artcommonlib.ocp_version_lineage import validate_inflight_upgrade_source
 from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rhcos import (
     RhcosMissingContainerException,
@@ -81,6 +83,7 @@ class AssemblyParams(BaseModel, frozen=True):
     cve_ids: tuple[str, ...] = ()
     image_nvrs: tuple[str, ...] = ()
     release_date: str | None = None
+    in_flight: str | None = None
 
     @field_validator("kernel_nvrs")
     @classmethod
@@ -155,6 +158,13 @@ class AssemblyParams(BaseModel, frozen=True):
     help="Expected release date (e.g. 2026-Jun-15)",
 )
 @click.option(
+    "--in-flight",
+    metavar="EDGE",
+    default=None,
+    help="In-flight X.Y.Z release from the previous release line (e.g. 4.21.47 for 4.22). "
+    "Omit to use the release schedule, or use 'none' to disable lookup.",
+)
+@click.option(
     "--output-file",
     "-o",
     required=False,
@@ -172,6 +182,7 @@ async def gen_assembly_from_targeted(
     cve_ids: tuple[str, ...],
     image_nvrs: tuple[str, ...],
     date: str | None,
+    in_flight: str | None,
     output_file: str | None,
 ):
     runtime.initialize(config_only=True)
@@ -189,6 +200,7 @@ async def gen_assembly_from_targeted(
         cve_ids=cve_ids,
         image_nvrs=image_nvrs,
         release_date=date,
+        in_flight=in_flight,
     )
 
     assembly_def = await GenAssemblyTargetedCli(runtime=runtime, params=params).run()
@@ -221,6 +233,8 @@ class GenAssemblyTargetedCli:
         if runtime:
             self._ocp_major = runtime.group_config.vars.MAJOR
             self._ocp_minor = runtime.group_config.vars.MINOR
+            if params and params.in_flight is not None:
+                validate_inflight_upgrade_source(params.in_flight, self._ocp_major, self._ocp_minor)
 
     async def run(self) -> dict:
         """
@@ -598,9 +612,19 @@ class GenAssemblyTargetedCli:
 
         all_sources: set[str] = set()
 
-        in_flight = get_inflight(version, group, self.params.release_date)
+        in_flight = self.params.in_flight
+        if in_flight is None:
+            in_flight = get_inflight(version, group, self.params.release_date)
+            if not in_flight:
+                self.logger.warning(
+                    "No in-flight upgrade source found for %s. Check the previous release line's planned releases "
+                    "and use --in-flight to include any missing source.",
+                    version,
+                )
+        elif in_flight == "none":
+            in_flight = None
         if in_flight:
-            self.logger.info("Found in-flight release from previous minor: %s", in_flight)
+            self.logger.info("Including in-flight upgrade source: %s", in_flight)
             all_sources.add(in_flight)
 
         for arch in arches:

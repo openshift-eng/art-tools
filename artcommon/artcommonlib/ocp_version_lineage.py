@@ -6,6 +6,7 @@ bridge siblings, release schedules, bug workflow). Use the feature-specific
 helpers in this module rather than generic version arithmetic.
 """
 
+import semver
 from artcommonlib.constants import LAST_OCP_MINOR_VERSION, OCP5_BRIDGE_MINOR_BASE
 
 
@@ -128,6 +129,29 @@ def resolve_inflight_schedule_group(major: int, minor: int) -> str:
 
     prev_major, prev_minor = get_standard_train_previous(major, minor)
     return group_from_version(prev_major, prev_minor)
+
+
+def validate_inflight_upgrade_source(value: str, major: int, minor: int) -> None:
+    """
+    Require 'none' or an X.Y.Z release from the target's previous release line.
+
+    Use the schedule lineage so major transitions and bridge releases agree
+    with automatic in-flight detection. A planned release need not exist yet.
+    """
+    if value == "none":
+        return
+    try:
+        source = semver.VersionInfo.parse(value)
+    except ValueError as exc:
+        raise ValueError("In-flight upgrade source must be 'none' or an X.Y.Z release (e.g. 4.21.47)") from exc
+    if source.prerelease or source.build:
+        raise ValueError("In-flight upgrade source must be an X.Y.Z release without prerelease or build metadata")
+    expected_group = resolve_inflight_schedule_group(major, minor)
+    if group_from_version(source.major, source.minor) != expected_group:
+        raise ValueError(
+            f"In-flight upgrade source {value} must belong to {expected_group}, "
+            f"the previous release line for openshift-{major}.{minor}"
+        )
 
 
 def get_second_fix_reference_version(major: int, minor: int) -> tuple[int, int]:

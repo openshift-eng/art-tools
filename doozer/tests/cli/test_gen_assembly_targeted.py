@@ -1,5 +1,5 @@
 from unittest import IsolatedAsyncioTestCase, TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from artcommonlib.assembly import assembly_group_config
 from artcommonlib.model import Model
@@ -52,6 +52,15 @@ def _make_cli(**overrides):
 
 
 class TestAssemblyParamsValidation(TestCase):
+    def test_in_flight_requires_previous_line_or_none(self):
+        for value in (None, "none", "4.16.42"):
+            with self.subTest(value=value):
+                self.assertEqual(_make_cli(in_flight=value).params.in_flight, value)
+        for value in ("", "4.16", "4.17.4", "4.15.42"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    _make_cli(in_flight=value)
+
     def test_non_kernel_nvr_rejected(self):
         """
         Pydantic rejects NVR whose name is not exactly 'kernel'.
@@ -483,6 +492,55 @@ class TestBuildAssemblyDefinition(TestCase):
         assembly = result["releases"]["4.17.5"]["assembly"]
 
         self.assertEqual(assembly["group"]["release_date"], "2026-Jun-15")
+
+
+class TestComputeUpgrades(IsolatedAsyncioTestCase):
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value="4.16.42")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_schedule_source_and_all_arches_are_included(self, mock_sources, mock_inflight):
+        mock_sources.side_effect = [["4.17.4", "4.16.40"], ["4.17.3", "4.16.40"]]
+        cli = _make_cli(release_date="2026-Dec-16")
+        await cli._compute_upgrades()
+        mock_inflight.assert_called_once_with("4.17.5", "openshift-4.17", "2026-Dec-16")
+        self.assertEqual(mock_sources.await_args_list, [call("4.17.5", "x86_64"), call("4.17.5", "aarch64")])
+        self.assertEqual(cli.upgrades, "4.16.40,4.16.42,4.17.3,4.17.4")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_explicit_source_bypasses_schedule(self, mock_sources, mock_inflight):
+        mock_sources.return_value = ["4.22.26"]
+        runtime = _make_runtime()
+        runtime.group_config.vars.MINOR = 22
+        cli = _make_cli(runtime=runtime, assembly_name="4.22.27", basis_assembly="4.22.26", in_flight="4.21.47")
+        await cli._compute_upgrades()
+        mock_inflight.assert_not_called()
+        group = cli._build_assembly_definition()["releases"]["4.22.27"]["assembly"]["group"]
+        self.assertEqual(group["upgrades"], "4.21.47,4.22.26")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight")
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_none_disables_schedule_lookup(self, mock_sources, mock_inflight):
+        mock_sources.return_value = ["4.17.4"]
+        cli = _make_cli(in_flight="none")
+        await cli._compute_upgrades()
+        mock_inflight.assert_not_called()
+        self.assertEqual(cli.upgrades, "4.17.4")
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value=None)
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_missing_schedule_source_warns(self, mock_sources, _mock_inflight):
+        mock_sources.return_value = ["4.17.4"]
+        cli = _make_cli()
+        await cli._compute_upgrades()
+        self.assertEqual(cli.upgrades, "4.17.4")
+        self.assertIn("--in-flight", cli.logger.warning.call_args[0][0])
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight", return_value=None)
+    @patch("doozerlib.cli.release_gen_assembly_targeted.calc_upgrade_sources_async", new_callable=AsyncMock)
+    async def test_graph_failure_stops_generation(self, mock_sources, _mock_inflight):
+        mock_sources.side_effect = RuntimeError("graph unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Failed to calculate upgrade sources for arch x86_64"):
+            await _make_cli()._compute_upgrades()
 
 
 class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
