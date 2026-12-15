@@ -295,7 +295,8 @@ class GenAssemblyTargetedPipeline:
     metavar="NVR",
     multiple=True,
     required=False,
-    help="[MULTIPLE] Additional image NVR(s) to pin alongside kernel/DTK.",
+    help="[MULTIPLE] Additional image NVR(s) to pin alongside kernel/DTK. "
+    "DTKs are selected automatically for --kernel-nvr; explicit pins must agree with that selection.",
 )
 @click.option(
     "--build-system",

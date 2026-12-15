@@ -149,7 +149,8 @@ class AssemblyParams(BaseModel, frozen=True):
     metavar="NVR",
     multiple=True,
     required=False,
-    help="[MULTIPLE] Additional image NVR(s) to pin (e.g. ose-installer-container-v4.18.0-202502110000.p0.el9).",
+    help="[MULTIPLE] Additional image NVR(s) to pin (e.g. ose-installer-container-v4.18.0-202502110000.p0.el9). "
+    "DTKs are selected automatically for --kernel-nvr; explicit pins must agree with that selection.",
 )
 @click.option(
     "--date",
@@ -550,8 +551,11 @@ class GenAssemblyTargetedCli:
 
     async def _find_dtk_build_konflux(self) -> None:
         """
-        For Konflux: query KonfluxDB for driver-toolkit builds
-        containing the target kernel-devel RPM. Sets self.dtk_nvrs.
+        Select the newest successful Konflux DTK containing the target kernel-devel RPM.
+
+        BigQuery filters installed_rpms before sorting and limiting, so newer builds
+        with a different kernel are skipped. No explicit image NVR is needed.
+        Sets self.dtk_nvrs.
         """
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
         from artcommonlib.konflux.konflux_db import KonfluxDb
@@ -574,9 +578,12 @@ class GenAssemblyTargetedCli:
                     where={
                         "name": meta.distgit_key,
                         "group": group,
+                        "el_target": f"el{el_ver}",
                         "outcome": str(KonfluxBuildOutcome.SUCCESS),
                     },
                     array_contains={"installed_rpms": ki.kernel_devel_nvr},
+                    order_by="start_time",
+                    sorting="DESC",
                     limit=1,
                 ):
                     self.logger.info("Found matching DTK build in Konflux: %s", record.nvr)
@@ -671,16 +678,21 @@ class GenAssemblyTargetedCli:
 
         why = f"CVE fix for {', '.join(self.params.cve_ids)}" if self.params.cve_ids else "Targeted pin"
 
-        image_pins = []
-
-        if self.kernel_info:
-            for distgit_key, nvr in self.dtk_nvrs.items():
-                image_pins.append({"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}})
-
+        image_nvrs = dict(self.dtk_nvrs) if self.kernel_info else {}
         for nvr in self.params.image_nvrs:
             parsed = parse_nvr(nvr)
             distgit_key = parsed["name"].removesuffix("-container")
-            image_pins.append({"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}})
+            selected_nvr = image_nvrs.get(distgit_key)
+            if selected_nvr is not None and selected_nvr != nvr:
+                raise ValueError(
+                    f"Conflicting image pins for {distgit_key}: {selected_nvr} and {nvr}. "
+                    "Specify only one NVR per image. DTKs are selected automatically to match --kernel-nvr."
+                )
+            image_nvrs[distgit_key] = nvr
+        image_pins = [
+            {"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}}
+            for distgit_key, nvr in image_nvrs.items()
+        ]
 
         group_config = {
             "advisories!": {"rpm": -1, "rhcos": -1},
