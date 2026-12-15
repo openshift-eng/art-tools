@@ -78,11 +78,11 @@ button { cursor: pointer; }
 .nav-dropdown-panel a:focus-visible { outline: 2px solid var(--ui-link); outline-offset: -2px; }
 .nav-dropdown-panel a[aria-current='page'] { color: var(--ui-link); background: var(--ui-blue-bg); }
 
-.topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
 .namespace-select, .theme-toggle { height: 39px; background: #26343e; border: 1px solid #52616b; border-radius: 5px; color: #fff; font-size: 13.75px; }
-.tenant-control { width: 218px; min-width: 0; }
-.namespace-select { width: 100%; min-width: 0; padding: 0 9px; }
-.tenant-name { color: #fff; font-size: 13.75px; overflow-wrap: anywhere; }
+.tenant-control { width: 184px; min-width: 0; }
+.namespace-select { width: 100%; min-width: 0; padding: 0 6px; }
+.tenant-name { display: block; color: #fff; font-size: 13.75px; text-align: right; overflow-wrap: anywhere; }
 .theme-toggle { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 39px; padding: 0; }
 .theme-toggle svg { width: 18px; height: 18px; flex: 0 0 18px; }
 .theme-toggle:hover { background: #344550; }
@@ -99,7 +99,6 @@ button { cursor: pointer; }
 .user-menu-identity .user-avatar { width: 36px; height: 36px; font-size: 16px; }
 .user-menu-role { display: block; margin-top: 2px; color: var(--ui-muted); font-size: 12px; }
 .user-menu button:disabled, .impersonation-banner button:disabled { opacity: .65; cursor: wait; }
-.impersonation-badge { color: #ffe3a3; background: #3d3523; font-size: 11px; padding: 3px 6px; border-radius: 4px; }
 .impersonation-banner.compact-alert, .impersonation-error.compact-alert { margin: 0; border-top: 0; border-right: 0; border-radius: 0; padding: 10px var(--ui-gutter); }
 .impersonation-banner strong { overflow-wrap: anywhere; }
 
@@ -446,8 +445,7 @@ button { cursor: pointer; }
   .theme-toggle { grid-row: 1; grid-column: 2; }
   .topbar .user-menu { grid-row: 1; grid-column: 3; }
   .topbar .user-menu-trigger { padding: 6px; gap: 4px; }
-  .topbar .impersonation-badge { grid-row: 3; grid-column: 1 / -1; justify-self: start; }
-  .topnav { grid-row: 4; }
+  .topnav { grid-row: 3; }
   .nav { font-size: 13px; }
   .page-heading h1 { font-size: 28px; }
 }
