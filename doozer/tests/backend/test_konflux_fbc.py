@@ -5054,7 +5054,7 @@ class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
                 ('ocp', 'openshift-4.22', 'ocp-art-tenant', 'fbc-ocp-art-stage'),
                 ('rhacm2', 'acm-2.17', 'art-acm-tenant', 'fbc-art-acm-stage'),
                 ('oadp', 'oadp-1.5', 'art-oadp-tenant', 'fbc-art-oadp-stage'),
-                ('mta', 'mta-8.3', 'art-mta-tenant', 'fbc-stage'),
+                ('mta', 'mta-8.3', 'art-mta-tenant', 'fbc-art-mta-stage'),
             ):
                 with self.subTest(assembly=assembly, product=product):
                     self.builder.assembly = assembly
