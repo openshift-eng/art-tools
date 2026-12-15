@@ -235,6 +235,31 @@ class TestFindRhcosBuildNonlayered(TestCase):
 
 class TestFindDtkBuildBrew(TestCase):
     @patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession")
+    def test_explicit_dtk_is_validated_and_pinned_once(self, mock_koji_cls):
+        """
+        Accept an explicit Brew DTK only when its completed build contains the target headers.
+        """
+        nvr = "driver-toolkit-container-v4.17.0-202401140000.el9"
+        session = mock_koji_cls.return_value
+        session.getBuild.return_value = {"nvr": nvr, "build_id": 100, "state": 1}
+        session.listArchives.return_value = [{"id": 200}]
+        session.listRPMs.return_value = [
+            {"name": "kernel-devel", "version": "5.14.0", "release": "284.28.1.el9_2"},
+        ]
+        cli = _make_cli(image_nvrs=(nvr, nvr))
+        cli.runtime.build_system = "brew"
+        cli.kernel_info = [_make_kernel_info()]
+        cli._find_dtk_build_brew()
+        images = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]["members"]["images"]
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["metadata"]["is"]["nvr"], nvr)
+        session.listTagged.assert_not_called()
+
+        session.listRPMs.return_value[0]["release"] = "284.27.1.el9_2"
+        with self.assertRaisesRegex(RuntimeError, "Explicit driver-toolkit build .* containing"):
+            cli._find_dtk_build_brew()
+
+    @patch("doozerlib.cli.release_gen_assembly_targeted.koji.ClientSession")
     def test_find_matching_dtk(self, mock_koji_cls):
         """
         DTK build found in Brew when it contains matching kernel-devel.
@@ -496,9 +521,9 @@ class TestBuildAssemblyDefinition(TestCase):
         self.assertEqual(len(images), 2)
         self.assertEqual({pin["distgit_key"]: pin["metadata"]["is"]["nvr"] for pin in images}, dtk_nvrs)
 
-    def test_conflicting_explicit_dtk_pin_is_rejected(self):
+    def test_unvalidated_dtk_conflict_is_rejected(self):
         """
-        An explicit image cannot silently override the DTK selected for a kernel.
+        A conflicting explicit image cannot bypass validation by replacing the selected DTK.
         """
         for name, el_ver in (("driver-toolkit", 9), ("driver-toolkit-rhel10", 10)):
             with self.subTest(name=name):
@@ -624,6 +649,8 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
         missing_name: str | None = None,
         dtk_targets: dict[str, int] | None = None,
         non_payload: set[str] | None = None,
+        image_nvrs: tuple[str, ...] = (),
+        extra_builds: dict[str, list[tuple[str, str]]] | None = None,
     ) -> GenAssemblyTargetedCli:
         """
         Generate an assembly with real DTK selection and mocked RHCOS and upgrade lookups.
@@ -637,7 +664,7 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
                 kernel_devel_nvr="kernel-devel-6.12.0-211.73.1.el10_2",
             ),
         ]
-        cli = _make_cli(kernel_nvrs=tuple(ki.nvr for ki in kernel_info))
+        cli = _make_cli(kernel_nvrs=tuple(ki.nvr for ki in kernel_info), image_nvrs=image_nvrs)
         targets = dtk_targets if dtk_targets is not None else {"driver-toolkit": 9, "driver-toolkit-rhel10": 10}
         metas = []
         for name, target in targets.items():
@@ -652,21 +679,32 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
             """
             name = kwargs["where"]["name"]
             expected_kernel = next(ki for ki in cli.kernel_info if ki.el_ver == targets[name])
-            self.assertEqual(
-                kwargs["where"],
-                {
-                    "name": name,
-                    "group": "openshift-4.17",
-                    "el_target": f"el{targets[name]}",
-                    "outcome": "success",
-                },
-            )
+            expected_where = {
+                "name": name,
+                "group": "openshift-4.17",
+                "el_target": f"el{targets[name]}",
+                "outcome": "success",
+            }
+            explicit_nvr = next((nvr for nvr in image_nvrs if nvr.startswith(f"{name}-container-")), None)
+            if explicit_nvr:
+                expected_where["nvr"] = explicit_nvr
+            self.assertEqual(kwargs["where"], expected_where)
             self.assertEqual(kwargs["array_contains"], {"installed_rpms": expected_kernel.kernel_devel_nvr})
             self.assertEqual(kwargs["order_by"], "start_time")
             self.assertEqual(kwargs["sorting"], "DESC")
             self.assertEqual(kwargs["limit"], 1)
             if name != missing_name:
-                yield MagicMock(nvr=f"{name}-container-v5.0.0-test.el{targets[name]}")
+                builds = [
+                    (f"{name}-container-v5.0.0-test.el{targets[name]}", expected_kernel.kernel_devel_nvr),
+                    *(extra_builds or {}).get(name, []),
+                ]
+                for nvr, kernel_devel in builds:
+                    if kwargs["where"].get("nvr", nvr) != nvr:
+                        continue
+                    if kwargs["array_contains"]["installed_rpms"] != kernel_devel:
+                        continue
+                    yield MagicMock(nvr=nvr)
+                    return
 
         with (
             patch("artcommonlib.konflux.konflux_db.KonfluxDb") as mock_db,
@@ -709,6 +747,45 @@ class TestFindDtkBuildKonflux(IsolatedAsyncioTestCase):
         """
         with self.assertRaisesRegex(RuntimeError, "No driver-toolkit-rhel10 build found"):
             await self._run_lookup(missing_name="driver-toolkit-rhel10")
+
+    async def test_older_explicit_dtks_with_matching_kernels_are_pinned_once(self):
+        """
+        A newer compatible DTK must not invalidate an older compatible explicit build.
+        """
+        pins = {
+            "driver-toolkit": "driver-toolkit-container-v5.0.0-older.el9",
+            "driver-toolkit-rhel10": "driver-toolkit-rhel10-container-v5.0.0-older.el10",
+        }
+        cli = await self._run_lookup(
+            image_nvrs=tuple(pins.values()) * 2,
+            extra_builds={
+                "driver-toolkit": [(pins["driver-toolkit"], "kernel-devel-5.14.0-284.28.1.el9_2")],
+                "driver-toolkit-rhel10": [(pins["driver-toolkit-rhel10"], "kernel-devel-6.12.0-211.73.1.el10_2")],
+            },
+        )
+        images = cli._build_assembly_definition()["releases"]["4.17.5"]["assembly"]["members"]["images"]
+        self.assertEqual(len(images), 2)
+        self.assertEqual({pin["distgit_key"]: pin["metadata"]["is"]["nvr"] for pin in images}, pins)
+
+    async def test_explicit_dtk_with_wrong_kernel_is_rejected(self):
+        """
+        Reject an incompatible explicit DTK even when another build matches the target kernel.
+        """
+        for name, el_ver in (("driver-toolkit", 9), ("driver-toolkit-rhel10", 10)):
+            with self.subTest(name=name):
+                nvr = f"{name}-container-v5.0.0-older.el{el_ver}"
+                with self.assertRaisesRegex(RuntimeError, f"Explicit {name} build {nvr} .* containing kernel-devel"):
+                    await self._run_lookup(
+                        image_nvrs=(nvr,),
+                        extra_builds={name: [(nvr, f"kernel-devel-1.0.0-wrong.el{el_ver}")]},
+                    )
+
+    async def test_unknown_explicit_dtk_is_rejected(self):
+        """
+        Missing explicit build records cannot fall back to an automatically selected DTK.
+        """
+        with self.assertRaisesRegex(RuntimeError, "Explicit driver-toolkit build .* containing kernel-devel"):
+            await self._run_lookup(image_nvrs=("driver-toolkit-container-v5.0.0-unknown.el9",))
 
     async def test_missing_rhel9_build_fails(self):
         """

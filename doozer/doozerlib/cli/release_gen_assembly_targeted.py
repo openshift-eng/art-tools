@@ -150,7 +150,7 @@ class AssemblyParams(BaseModel, frozen=True):
     multiple=True,
     required=False,
     help="[MULTIPLE] Additional image NVR(s) to pin (e.g. ose-installer-container-v4.18.0-202502110000.p0.el9). "
-    "DTKs are selected automatically for --kernel-nvr; explicit pins must agree with that selection.",
+    "DTKs are selected automatically for --kernel-nvr; explicit DTK pins must contain the matching kernel-devel RPM.",
 )
 @click.option(
     "--date",
@@ -477,6 +477,21 @@ class GenAssemblyTargetedCli:
         target_devel_nvrs = {ki.kernel_devel_nvr for ki in self.kernel_info}
         koji_session = koji.ClientSession(BREW_HUB)
 
+        explicit_nvr = self._explicit_image_nvrs().get("driver-toolkit")
+        if explicit_nvr:
+            build = koji_session.getBuild(explicit_nvr)
+            if (
+                not build
+                or build["state"] != koji.BUILD_STATES["COMPLETE"]
+                or not self._dtk_build_has_kernel_devel(koji_session, build, target_devel_nvrs)
+            ):
+                raise RuntimeError(
+                    f"Explicit driver-toolkit build {explicit_nvr} is not a complete build containing "
+                    f"{target_devel_nvrs}. Omit its --image-nvr to select a matching DTK automatically."
+                )
+            self.dtk_nvrs["driver-toolkit"] = explicit_nvr
+            return
+
         for ki in self.kernel_info:
             candidate_tag = f"rhaos-{self._ocp_major}.{self._ocp_minor}-rhel-{ki.el_ver}-candidate"
             self.logger.info("Searching for DTK builds in tag %s", candidate_tag)
@@ -551,10 +566,11 @@ class GenAssemblyTargetedCli:
 
     async def _find_dtk_build_konflux(self) -> None:
         """
-        Select the newest successful Konflux DTK containing the target kernel-devel RPM.
+        Select a successful Konflux DTK containing the target kernel-devel RPM.
 
         BigQuery filters installed_rpms before sorting and limiting, so newer builds
-        with a different kernel are skipped. No explicit image NVR is needed.
+        with a different kernel are skipped. An explicit DTK NVR is validated and
+        used when supplied; otherwise select the newest matching build.
         Sets self.dtk_nvrs.
         """
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
@@ -565,6 +581,7 @@ class GenAssemblyTargetedCli:
 
         group = f"openshift-{self._ocp_major}.{self._ocp_minor}"
         kernels_by_el = {ki.el_ver: ki for ki in self.kernel_info}
+        explicit_nvrs = self._explicit_image_nvrs()
         matched_targets: set[int] = set()
         for meta in self.runtime.image_metas():
             if not meta.distgit_key.startswith("driver-toolkit") or not meta.is_payload:
@@ -573,14 +590,19 @@ class GenAssemblyTargetedCli:
                 ki = kernels_by_el.get(el_ver)
                 if ki is None:
                     continue
+                explicit_nvr = explicit_nvrs.get(meta.distgit_key)
+                where = {
+                    "name": meta.distgit_key,
+                    "group": group,
+                    "el_target": f"el{el_ver}",
+                    "outcome": str(KonfluxBuildOutcome.SUCCESS),
+                }
+                if explicit_nvr:
+                    where["nvr"] = explicit_nvr
+                    self.logger.info("Validating explicit DTK build %s", explicit_nvr)
                 self.logger.info("Searching Konflux DB for %s with %s", meta.distgit_key, ki.kernel_devel_nvr)
                 async for record in konflux_db.search_builds_by_fields(
-                    where={
-                        "name": meta.distgit_key,
-                        "group": group,
-                        "el_target": f"el{el_ver}",
-                        "outcome": str(KonfluxBuildOutcome.SUCCESS),
-                    },
+                    where=where,
                     array_contains={"installed_rpms": ki.kernel_devel_nvr},
                     order_by="start_time",
                     sorting="DESC",
@@ -591,6 +613,12 @@ class GenAssemblyTargetedCli:
                     matched_targets.add(el_ver)
                     break
                 else:
+                    if explicit_nvr:
+                        raise RuntimeError(
+                            f"Explicit {meta.distgit_key} build {explicit_nvr} is not a successful {group} "
+                            f"el{el_ver} build containing {ki.kernel_devel_nvr}. "
+                            "Omit its --image-nvr to select a matching DTK automatically."
+                        )
                     raise RuntimeError(
                         f"No {meta.distgit_key} build found in Konflux DB containing {ki.kernel_devel_nvr}. "
                         f"DTK may need rebuilding with the target kernel headers."
@@ -667,6 +695,21 @@ class GenAssemblyTargetedCli:
         dependencies.extend({f"el{ki.el_ver}": ki.nvr, "why": why, "non_gc_tag": "hotfix"} for ki in self.kernel_info)
         return {"rpms!" if has_rpms else "rpms": dependencies}
 
+    def _explicit_image_nvrs(self) -> dict[str, str]:
+        """
+        Index explicit image pins by distgit key and reject conflicting explicit NVRs.
+        """
+        image_nvrs = {}
+        for nvr in self.params.image_nvrs:
+            distgit_key = parse_nvr(nvr)["name"].removesuffix("-container")
+            if distgit_key in image_nvrs and image_nvrs[distgit_key] != nvr:
+                raise ValueError(
+                    f"Conflicting image pins for {distgit_key}: {image_nvrs[distgit_key]} and {nvr}. "
+                    "Specify only one NVR per image."
+                )
+            image_nvrs[distgit_key] = nvr
+        return image_nvrs
+
     def _build_assembly_definition(self) -> dict:
         """
         Construct the assembly YAML definition.
@@ -679,14 +722,12 @@ class GenAssemblyTargetedCli:
         why = f"CVE fix for {', '.join(self.params.cve_ids)}" if self.params.cve_ids else "Targeted pin"
 
         image_nvrs = dict(self.dtk_nvrs) if self.kernel_info else {}
-        for nvr in self.params.image_nvrs:
-            parsed = parse_nvr(nvr)
-            distgit_key = parsed["name"].removesuffix("-container")
+        for distgit_key, nvr in self._explicit_image_nvrs().items():
             selected_nvr = image_nvrs.get(distgit_key)
             if selected_nvr is not None and selected_nvr != nvr:
                 raise ValueError(
                     f"Conflicting image pins for {distgit_key}: {selected_nvr} and {nvr}. "
-                    "Specify only one NVR per image. DTKs are selected automatically to match --kernel-nvr."
+                    "Explicit DTK pins must be validated against the target kernel before generating an assembly."
                 )
             image_nvrs[distgit_key] = nvr
         image_pins = [
