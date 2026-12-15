@@ -265,7 +265,6 @@ function App() {
         <div className="tenant-control"><TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} /></div>
         <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
-        {session?.canImpersonate && session.impersonatingGroup && <span className="impersonation-badge">Impersonating</span>}
         <UserMenu session={session} request={request} disabled={!session} onPreferences={() => setPreferencesOpen(true)} />
       </div>
     </header>
