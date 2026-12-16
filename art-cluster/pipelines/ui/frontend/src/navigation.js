@@ -1,6 +1,6 @@
 export const pipelineTabs = ['details', 'runs'];
 export const runTabs = ['details', 'components', 'logs', 'events', 'parameters', 'tasks'];
-const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history', 'build-health', 'konflux-activity'];
+const listRoutes = ['runs', 'cronjobs', 'health', 'release-status', 'incidents', 'build-history', 'build-health', 'konflux-activity', 'pod-usage', 'node-usage', 'scaling-scheduling', 'rightsizing'];
 
 export function withTenantFilter(view, namespaces) {
   if (namespaces?.length !== 1 || view.filterNamespace === namespaces[0]) return view;
@@ -10,7 +10,7 @@ export function withTenantFilter(view, namespaces) {
 export function parseHash(hash = window.location.hash) {
   const [path, search] = hash.replace(/^#\/?/, '').split('?');
   const [route, namespace, name] = path.split('/');
-  const kind = route === 'releases' ? 'release-status' : route;
+  const kind = route === 'releases' ? 'release-status' : route === 'resource-usage' ? 'pod-usage' : route;
   const params = new URLSearchParams(search);
   const filterNamespace = params.get('namespace') || '';
   if (kind === 'build-health') return { kind, filterNamespace,

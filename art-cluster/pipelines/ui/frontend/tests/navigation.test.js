@@ -116,3 +116,10 @@ test('Build Health source and historical drill-down survive shared links', () =>
     assert.deepEqual(parseHash(viewHref(view)), view);
   }
 });
+
+test('Observability routes and the previous resource usage link resolve correctly', () => {
+  for (const kind of ['pod-usage', 'node-usage', 'scaling-scheduling', 'rightsizing']) {
+    assert.equal(parseHash(viewHref({ kind, filterNamespace: 'art-acm-tenant' })).kind, kind);
+  }
+  assert.equal(parseHash('#/resource-usage').kind, 'pod-usage');
+});
