@@ -269,7 +269,21 @@ def _effective_image_config(runtime, distgit_key: str, config: Model) -> Model:
         if isinstance(okd, (Model, dict)) and okd:
             okd_raw = okd.primitive() if isinstance(okd, Model) else dict(okd)
             config = Model(deep_merge(config.primitive(), okd_raw))
-    return config
+    return _apply_konflux_overlay(config)
+
+
+def _apply_konflux_overlay(config: Model) -> Model:
+    """Merge ``konflux`` over the image config, matching Konflux rebase.
+
+    Rebase resolves ``konflux.content.source`` instead of the root source. The
+    nested ``konflux`` mapping stays in place so ``konflux.mintmaker`` and
+    ``konflux.component.name_override`` still apply.
+    """
+    konflux = dict.get(config, "konflux")
+    if not isinstance(konflux, (Model, dict)) or not konflux:
+        return config
+    konflux_raw = konflux.primitive() if isinstance(konflux, Model) else dict(konflux)
+    return Model(deep_merge(config.primitive(), konflux_raw))
 
 
 def _load_image_configs(runtime) -> Optional[dict[str, Model]]:
@@ -295,8 +309,10 @@ def _load_image_configs(runtime) -> Optional[dict[str, Model]]:
     for key, obj in loaded.items():
         config = _config_from_loaded(obj)
         if config is None:
-            LOGGER.warning("Skipping image config %s because it is not a mapping", key)
-            continue
+            raise ValueError(
+                f"Image config {key} is not a mapping. MintMaker reconciliation refuses to continue "
+                "because a malformed file must not be treated as a removed image."
+            )
         configs[str(key)] = _effective_image_config(runtime, str(key), config)
     return configs
 

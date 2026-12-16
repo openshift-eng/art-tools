@@ -1190,7 +1190,7 @@ class KonfluxClient:
                 return existing
             component = self._new_mintmaker_component(name, application, source_url, revision)
             try:
-                return await self._create_or_replace(component)
+                return await KonfluxClient._create_or_replace_mintmaker_component(self, component, application)
             except exceptions.ConflictError as exc:
                 summary = exc.summary() if hasattr(exc, "summary") else ""
                 if attempt == 0 and "already exists" in str(summary):
@@ -1198,6 +1198,44 @@ class KonfluxClient:
                     continue
                 raise
         raise RuntimeError(f"MintMaker component {name} was not created")
+
+    async def _create_or_replace_mintmaker_component(self, manifest: dict, application: str):
+        """Create or replace a MintMaker Component without taking another Application's name.
+
+        ``_create_or_replace`` replaces whatever object it finds. A Component
+        created for another Application between the caller's lookup and this
+        fetch must be rejected before that replace.
+        """
+        api_version, kind, name, namespace = KonfluxClient._extract_manifest_metadata(self, manifest)
+
+        def reject_foreign(existing):
+            if KonfluxClient._mintmaker_application(existing) != application:
+                raise ValueError(KonfluxClient._mintmaker_name_collision(name, existing))
+
+        existing = await self._get(api_version, kind, name, namespace, strict=False)
+        if not existing:
+            try:
+                return await self._create(manifest)
+            except exceptions.ConflictError as exc:
+                summary = exc.summary() if hasattr(exc, "summary") else ""
+                if "already exists" not in str(summary):
+                    raise
+                existing = await self._get(api_version, kind, name, namespace, strict=False)
+                if existing:
+                    reject_foreign(existing)
+                raise
+        reject_foreign(existing)
+        if not manifest.get("metadata", {}).get("resourceVersion"):
+            manifest.setdefault("metadata", {})["resourceVersion"] = existing.metadata.resourceVersion
+        while True:
+            try:
+                return await self._replace(manifest)
+            except exceptions.ConflictError:
+                existing = await self._get(api_version, kind, name, namespace, strict=False)
+                if not existing:
+                    raise
+                reject_foreign(existing)
+                manifest["metadata"]["resourceVersion"] = existing.metadata.resourceVersion
 
     async def reconcile_mintmaker_components(
         self,

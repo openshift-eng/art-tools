@@ -358,6 +358,57 @@ class TestSyncGroupMintMaker(IsolatedAsyncioTestCase):
         await sync_group_mintmaker(client, MagicMock(), "openshift-4.18")
         client.reconcile_mintmaker_components.assert_not_called()
 
+    async def test_konflux_source_override_is_the_managed_repository(self):
+        runtime = Runtime(
+            {
+                "operator": {
+                    "content": {
+                        "source": {
+                            "git": {
+                                "url": "https://github.com/openshift/old",
+                                "branch": {"target": "old"},
+                            }
+                        }
+                    },
+                    "konflux": {
+                        "mintmaker": True,
+                        "component": {"name_override": "short-name"},
+                        "content": {
+                            "source": {
+                                "git": {
+                                    "url": "https://github.com/openshift/new",
+                                    "branch": {"target": "main"},
+                                }
+                            }
+                        },
+                    },
+                }
+            },
+            _group(mintmaker=False),
+        )
+        client = AsyncMock()
+        client.default_namespace = "test-ns"
+        await sync_group_mintmaker(client, SimpleNamespace(runtime=runtime), "acm-5.1")
+        specs = client.reconcile_mintmaker_components.await_args.args[1]
+        self.assertEqual(specs[0].source_url, "https://github.com/openshift/new")
+        self.assertEqual(specs[0].revision, "main")
+        self.assertEqual(specs[0].candidate_names[0], "mintmaker-short-name")
+
+    async def test_malformed_image_config_stops_reconciliation(self):
+        runtime = Runtime(
+            {
+                "agent": None,
+                "operator": _image("https://github.com/openshift/operator", "main"),
+            },
+            _group(mintmaker=True),
+        )
+        client = AsyncMock()
+        client.default_namespace = "test-ns"
+        with self.assertRaises(ValueError) as ctx:
+            await sync_group_mintmaker(client, SimpleNamespace(runtime=runtime), "acm-5.1")
+        self.assertIn("agent", str(ctx.exception))
+        client.reconcile_mintmaker_components.assert_not_called()
+
     async def test_repeated_sync_reuses_the_same_spec(self):
         runtime = Runtime(
             {"agent": _image("https://github.com/openshift/agent", "main")},
