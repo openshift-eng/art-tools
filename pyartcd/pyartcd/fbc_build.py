@@ -163,6 +163,7 @@ async def build_fbc_catalogs(
     allow_partial: bool = False,
     failures_out: Optional[list[str]] = None,
     build_priority: Optional[str] = None,
+    max_concurrent_targets: Optional[int] = None,
 ) -> list[FbcBuildResult]:
     """Build FBC catalogs and wait for every target to finish.
 
@@ -187,15 +188,21 @@ async def build_fbc_catalogs(
         failures_out: Optional list populated with reported and structural
             failures when partial results are allowed.
         build_priority: Optional numeric Kueue priority override (1 is highest).
+        max_concurrent_targets: Maximum target builds active at once. Defaults
+            to running every requested target concurrently.
 
     Returns:
         Successful results in the same order as ``operator_nvrs_by_target``.
 
     Raises:
-        ValueError: If a build request has no operator NVRs.
+        ValueError: If a build request has no operator NVRs or the concurrency
+            limit is less than one.
         RuntimeError: If strict validation is enabled and any target fails or
             returns an incomplete result.
     """
+    if max_concurrent_targets is not None and max_concurrent_targets < 1:
+        raise ValueError("FBC target concurrency must be at least one")
+
     if build_priority is not None:
         if build_priority == "auto":
             raise ValueError("FBC build priority must be a number between 1-10")
@@ -208,6 +215,7 @@ async def build_fbc_catalogs(
     build_variant = get_build_variant_for_product(product or "ocp")
     registry_auth = os.getenv("KONFLUX_OPERATOR_INDEX_AUTH_FILE") or os.getenv("QUAY_AUTH_FILE")
     lock_identifier = jenkins.get_build_path_or_random()
+    concurrency = asyncio.Semaphore(max_concurrent_targets or max(1, len(operator_nvrs_by_target)))
 
     async def _build_one(target_version: Optional[str], requested_nvrs: Sequence[str]) -> FbcBuildResult:
         operator_nvrs = tuple(dict.fromkeys(requested_nvrs))
@@ -271,12 +279,13 @@ async def build_fbc_catalogs(
             )
 
         lock_name = generate_fbc_lock_name(group, target_version, allow_missing_target=True)
-        return await locks.run_with_lock(
-            coro=_run(),
-            lock=locks.Lock.FBC_BUILD,
-            lock_name=lock_name,
-            lock_id=lock_identifier,
-        )
+        async with concurrency:
+            return await locks.run_with_lock(
+                coro=_run(),
+                lock=locks.Lock.FBC_BUILD,
+                lock_name=lock_name,
+                lock_id=lock_identifier,
+            )
 
     results = await asyncio.gather(
         *(

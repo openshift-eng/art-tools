@@ -86,6 +86,82 @@ class TestFbcBuild(unittest.TestCase):
     @patch("pyartcd.fbc_build.jenkins.get_build_path_or_random", return_value="job/build/1")
     @patch("pyartcd.fbc_build.locks.run_with_lock", new_callable=AsyncMock)
     @patch("pyartcd.fbc_build.exectools.cmd_gather_async", new_callable=AsyncMock)
+    def test_limits_active_targets_and_preserves_result_order(self, mock_cmd, mock_lock, _mock_lock_id):
+        async def await_build(coro, **_kwargs):
+            return await coro
+
+        mock_lock.side_effect = await_build
+        targets = {
+            "4.18": ["operator-container-1.8.18-1"],
+            "4.19": ["operator-container-1.8.18-1"],
+            "4.20": ["operator-container-1.8.18-1"],
+        }
+        runtime = MagicMock(dry_run=False)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            runtime.working_dir = Path(temp_dir)
+            for limit, expected_peak in [(None, 3), (2, 2), (1, 1)]:
+                with self.subTest(limit=limit):
+                    active = 0
+                    peak = 0
+
+                    async def command_result(cmd, **_kwargs):
+                        nonlocal active, peak
+                        target = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--major-minor="))
+                        active += 1
+                        peak = max(peak, active)
+                        try:
+                            await asyncio.sleep(0)
+                            return (
+                                0,
+                                json.dumps(
+                                    {
+                                        "nvrs": [f"operator-fbc-1.8.18-1.ocp{target}"],
+                                        "pullspecs": [f"quay.io/example/fbc@sha256:{target.replace('.', '')}"],
+                                    }
+                                ),
+                                "",
+                            )
+                        finally:
+                            active -= 1
+
+                    mock_cmd.side_effect = command_result
+                    results = asyncio.run(
+                        build_fbc_catalogs(
+                            runtime=runtime,
+                            group="mtc-1.8",
+                            assembly="1.8.18",
+                            version="1.8.18",
+                            product="rhmtc",
+                            operator_nvrs_by_target=targets,
+                            max_concurrent_targets=limit,
+                        )
+                    )
+                    self.assertEqual(peak, expected_peak)
+                    self.assertEqual(active, 0)
+                    self.assertEqual([result.target_version for result in results], list(targets))
+
+    @patch("pyartcd.fbc_build.exectools.cmd_gather_async", new_callable=AsyncMock)
+    def test_rejects_nonpositive_concurrency_before_starting_builds(self, mock_cmd):
+        runtime = MagicMock(dry_run=False)
+        for limit in (0, -1):
+            with self.subTest(limit=limit):
+                with self.assertRaisesRegex(ValueError, "concurrency must be at least one"):
+                    asyncio.run(
+                        build_fbc_catalogs(
+                            runtime=runtime,
+                            group="mtc-1.8",
+                            assembly="1.8.18",
+                            version="1.8.18",
+                            product="rhmtc",
+                            operator_nvrs_by_target={"4.20": ["operator-container-1.8.18-1"]},
+                            max_concurrent_targets=limit,
+                        )
+                    )
+        mock_cmd.assert_not_awaited()
+
+    @patch("pyartcd.fbc_build.jenkins.get_build_path_or_random", return_value="job/build/1")
+    @patch("pyartcd.fbc_build.locks.run_with_lock", new_callable=AsyncMock)
+    @patch("pyartcd.fbc_build.exectools.cmd_gather_async", new_callable=AsyncMock)
     def test_rejects_partial_result(self, mock_cmd, mock_lock, _mock_lock_id):
         async def await_build(coro, **_kwargs):
             return await coro
@@ -206,6 +282,7 @@ class TestFbcBuild(unittest.TestCase):
                         },
                         force=True,
                         reset_to_prod=True,
+                        max_concurrent_targets=1,
                     )
                 )
 
