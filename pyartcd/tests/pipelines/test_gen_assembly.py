@@ -8,6 +8,8 @@ import click
 from pyartcd.click_validators import validate_release_date
 from pyartcd.pipelines.gen_assembly import GenAssemblyPipeline
 
+from pyartcd import constants
+
 
 class TestGenAssemblyPipeline(IsolatedAsyncioTestCase):
     @patch("artcommonlib.exectools.cmd_gather_async", autospec=True, return_value=(0, "a b c", ""))
@@ -169,7 +171,7 @@ releases:
             "openshift-4.12",
             "4.12.99",
             "brew",
-            "https://example.com/ocp-build-data.git",
+            constants.OCP_BUILD_DATA_URL,
             nightlies=(),
             allow_pending=False,
             allow_rejected=False,
@@ -273,7 +275,7 @@ releases:
             "openshift-4.12",
             "4.12.99",
             "brew",
-            "https://example.com/ocp-build-data.git",
+            constants.OCP_BUILD_DATA_URL,
             nightlies=(),
             allow_pending=False,
             allow_rejected=False,
@@ -297,6 +299,76 @@ releases:
         get_nightlies.assert_awaited_once_with(pipeline)
         _gen_assembly_from_releases.assert_awaited_once_with(pipeline, ['nightly1', 'nightly2', 'nightly3', 'nightly4'])
         _create_or_update_pull_request.assert_awaited_once_with(pipeline, ANY)
+
+
+class TestGenAssemblyBuildData(IsolatedAsyncioTestCase):
+    def _make_pipeline(self, dry_run, data_path=None, data_gitref='', configured_path=None):
+        runtime = MagicMock(
+            dry_run=dry_run,
+            config={'build_config': {'ocp_build_data_url': configured_path}} if configured_path else {},
+        )
+        return GenAssemblyPipeline(
+            runtime=runtime,
+            group='openshift-5.1',
+            assembly='5.1.1',
+            build_system='konflux',
+            data_path=data_path,
+            data_gitref=data_gitref,
+            nightlies=(),
+            allow_pending=False,
+            allow_rejected=False,
+            allow_inconsistency=False,
+            custom=False,
+            arches=(),
+            in_flight='none',
+            previous_list=(),
+            auto_previous=True,
+            auto_trigger_build_sync=False,
+            skip_get_nightlies=False,
+        )
+
+    def test_live_build_rejects_data_overrides(self):
+        for data_path, data_gitref, configured_path in (
+            ('https://github.com/locriandev/ocp-build-data', '', None),
+            ('/tmp/ocp-build-data', '', None),
+            (None, 'feature/test', None),
+            (None, 'openshift-5.1', None),
+            (None, 'abc123', None),
+            (None, '', 'https://github.com/locriandev/ocp-build-data'),
+        ):
+            with self.subTest(data_path=data_path, data_gitref=data_gitref, configured_path=configured_path):
+                with self.assertRaisesRegex(ValueError, 'require --dry-run'):
+                    self._make_pipeline(False, data_path, data_gitref, configured_path)
+
+    def test_live_build_keeps_default_repository_and_group(self):
+        for path in (None, '', constants.OCP_BUILD_DATA_URL, f'{constants.OCP_BUILD_DATA_URL}.git/'):
+            with self.subTest(path=path):
+                pipeline = self._make_pipeline(False, data_path=path)
+                self.assertEqual(pipeline._doozer_group, 'openshift-5.1')
+                self.assertEqual(pipeline._doozer_env_vars['DOOZER_DATA_PATH'], path or constants.OCP_BUILD_DATA_URL)
+        pipeline = self._make_pipeline(False, configured_path=f'{constants.OCP_BUILD_DATA_URL}.git')
+        self.assertEqual(pipeline._doozer_env_vars['DOOZER_DATA_PATH'], f'{constants.OCP_BUILD_DATA_URL}.git')
+
+    @patch('artcommonlib.exectools.cmd_gather_async', autospec=True)
+    async def test_dry_run_applies_ref_to_both_doozer_commands(self, cmd_gather_async):
+        path = 'https://github.com/locriandev/ocp-build-data'
+        for gitref in ('feature/rhcos-from-konflux-5.1', 'test-tag', 'abc123', ''):
+            with self.subTest(gitref=gitref):
+                pipeline = self._make_pipeline(True, data_path=path, data_gitref=gitref)
+                expected_group = f'openshift-5.1@{gitref}' if gitref else 'openshift-5.1'
+                cmd_gather_async.reset_mock()
+                cmd_gather_async.return_value = (0, 'nightly1 nightly2', '')
+                self.assertEqual(await pipeline._get_nightlies(), ['nightly1', 'nightly2'])
+                cmd_gather_async.return_value = (0, 'releases: {}', '')
+                self.assertEqual(await pipeline._gen_assembly_from_releases(['nightly1']), {'releases': {}})
+
+                self.assertEqual(cmd_gather_async.await_count, 2)
+                for args in cmd_gather_async.await_args_list:
+                    cmd = args.args[0]
+                    self.assertEqual(cmd[cmd.index('--group') + 1], expected_group)
+                    self.assertEqual(args.kwargs['env']['DOOZER_DATA_PATH'], path)
+                self.assertEqual(pipeline.group, 'openshift-5.1')
+                self.assertEqual(pipeline._ocp_version, (5, 1))
 
 
 class TestValidateReleaseDate(TestCase):
