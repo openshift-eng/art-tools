@@ -25,6 +25,9 @@ class TestInstallerPayload(IsolatedAsyncioTestCase):
         )
         policy_patcher.start()
         self.addCleanup(policy_patcher.stop)
+        mintmaker_patcher = patch.object(BuildLayeredProductsPipeline, "_sync_mintmaker", new_callable=AsyncMock)
+        mintmaker_patcher.start()
+        self.addCleanup(mintmaker_patcher.stop)
 
     def pipeline(self, payload=None):
         with patch('pyartcd.pipelines.build_layered_products.tekton.is_tekton_context', return_value=True):
@@ -177,8 +180,12 @@ class TestInstallerPayloadCli(TestCase):
                 with self.subTest(product=product, supplied=supplied), tempfile.TemporaryDirectory() as tmpdir:
                     runtime = Runtime({}, Path(tmpdir), dry_run=True)
                     commands = []
+                    sync_commands = []
 
                     async def run_doozer(command, **kwargs):
+                        if "mintmaker:sync" in command:
+                            sync_commands.append(list(command))
+                            return
                         index = command.index('beta:images:konflux:build')
                         with images_konflux_build.make_context(
                             'beta:images:konflux:build', command[index + 1 :]
@@ -221,8 +228,12 @@ class TestInstallerPayloadCli(TestCase):
                     self.assertEqual(result.exit_code, 0 if accepted else 2, result.output or str(result.exception))
                     if not accepted:
                         self.assertEqual(commands, [])
+                        self.assertEqual(sync_commands, [])
                         continue
                     self.assertEqual(len(commands), 1)
+                    self.assertEqual(len(sync_commands), 1)
+                    self.assertNotIn("--images", " ".join(sync_commands[0]))
+                    self.assertNotIn("art-agent-installer-iso", sync_commands[0])
                     self.assertTrue(commands[0]['dry_run'])
                     if supplied:
                         self.assertIn('RELEASE_VALUE=' + payload, commands[0]['build_args'])

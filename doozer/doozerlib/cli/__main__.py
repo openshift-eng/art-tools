@@ -63,6 +63,7 @@ from doozerlib.cli.images_konflux import (
 from doozerlib.cli.images_okd import images_okd
 from doozerlib.cli.images_streams import images_streams, images_streams_gen_buildconfigs, images_streams_mirror
 from doozerlib.cli.inspect_stream import inspect_stream
+from doozerlib.cli.mintmaker import mintmaker_sync
 from doozerlib.cli.olm_bundle import list_olm_operators, olm_bundles_print, rebase_and_build_olm_bundle
 from doozerlib.cli.release_gen_assembly import gen_assembly_from_releases, releases_gen_assembly
 from doozerlib.cli.release_gen_assembly_targeted import gen_assembly_from_targeted

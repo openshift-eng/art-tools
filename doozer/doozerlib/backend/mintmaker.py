@@ -10,7 +10,9 @@ import logging
 import threading
 from typing import Optional
 
+from artcommonlib.assembly import assembly_metadata_config
 from artcommonlib.model import Missing, Model
+from artcommonlib.util import deep_merge
 from artcommonlib.variants import BuildVariant
 from doozerlib import util
 from doozerlib.backend.konflux_client import (
@@ -45,7 +47,16 @@ def _as_model(value) -> Model:
     return Model({})
 
 
-def _optional_bool(config: Model, key: str) -> Optional[bool]:
+def _konflux_config(config) -> Optional[Model]:
+    if not isinstance(config, (Model, dict)):
+        return None
+    konflux = dict.get(config, "konflux")
+    if not isinstance(konflux, (Model, dict)):
+        return None
+    return konflux
+
+
+def _optional_bool(config, key: str) -> Optional[bool]:
     """Return a configured boolean, or None when the key is absent."""
     if not isinstance(config, (Model, dict)) or key not in config:
         return None
@@ -54,15 +65,15 @@ def _optional_bool(config: Model, key: str) -> Optional[bool]:
         return None
     if isinstance(value, bool):
         return value
-    raise ValueError(f"{key} must be true or false, got {value!r}")
+    raise ValueError(f"konflux.{key} must be true or false, got {value!r}")
 
 
 def mintmaker_enabled(image_config: Model, group_config: Model) -> bool:
-    """Image value wins. An absent value means disabled."""
-    image_flag = _optional_bool(image_config, "mintmaker")
+    """Image ``konflux.mintmaker`` wins. An absent value means disabled."""
+    image_flag = _optional_bool(_konflux_config(image_config), "mintmaker")
     if image_flag is not None:
         return image_flag
-    return bool(_optional_bool(group_config, "mintmaker"))
+    return bool(_optional_bool(_konflux_config(group_config), "mintmaker"))
 
 
 def _branch_name(branch) -> Optional[str]:
@@ -196,10 +207,13 @@ def desired_mintmaker_components(
                 _name_too_long_detail(build_application, distgit_key, _as_model(image_configs[distgit_key]))
                 for distgit_key, _name in images
             )
-            raise ValueError(
-                f"MintMaker component name for {url}@{revision} exceeds the 63-char limit ({details}). "
-                "Set 'konflux.component.name_override' in the image config so the mintmaker- prefixed "
-                "name fits in 63 characters."
+            LOGGER.warning(
+                "MintMaker component name for %s@%s exceeds the 63-char limit (%s). "
+                "An existing Component for this repository and branch will be kept; "
+                "creating one requires 'konflux.component.name_override'.",
+                url,
+                revision,
+                details,
             )
         specs.append(
             MintMakerComponentSpec(
@@ -211,6 +225,8 @@ def desired_mintmaker_components(
 
     preferred_owners: dict[str, str] = {}
     for spec in specs:
+        if not spec.candidate_names:
+            continue
         preferred = spec.candidate_names[0]
         owner = f"{spec.source_url}@{spec.revision}"
         previous = preferred_owners.get(preferred)
@@ -231,6 +247,29 @@ def _config_from_loaded(obj) -> Optional[Model]:
     if isinstance(data, (Model, dict)):
         return _as_model(data)
     return None
+
+
+def _effective_image_config(runtime, distgit_key: str, config: Model) -> Model:
+    """Apply the same assembly and variant config to every image.
+
+    Selection for a build must not decide whether assembly overrides are visible.
+    A partial overlay would delete a Component that another build still needs.
+    """
+    get_releases = getattr(runtime, "get_releases_config", None)
+    if callable(get_releases):
+        config = assembly_metadata_config(
+            get_releases(),
+            getattr(runtime, "assembly", None),
+            "image",
+            distgit_key,
+            config,
+        )
+    if getattr(runtime, "variant", None) is BuildVariant.OKD:
+        okd = dict.get(config, "okd")
+        if isinstance(okd, (Model, dict)) and okd:
+            okd_raw = okd.primitive() if isinstance(okd, Model) else dict(okd)
+            config = Model(deep_merge(config.primitive(), okd_raw))
+    return config
 
 
 def _load_image_configs(runtime) -> Optional[dict[str, Model]]:
@@ -258,14 +297,7 @@ def _load_image_configs(runtime) -> Optional[dict[str, Model]]:
         if config is None:
             LOGGER.warning("Skipping image config %s because it is not a mapping", key)
             continue
-        configs[str(key)] = config
-
-    image_map = getattr(runtime, "image_map", None)
-    if isinstance(image_map, dict):
-        for key, meta in image_map.items():
-            config = getattr(meta, "config", None)
-            if isinstance(config, (Model, dict)):
-                configs[str(key)] = _as_model(config)
+        configs[str(key)] = _effective_image_config(runtime, str(key), config)
     return configs
 
 
@@ -292,12 +324,10 @@ def mintmaker_application_name(build_application: str) -> str:
 async def sync_group_mintmaker(client: KonfluxClient, metadata, group_name: str) -> None:
     """Create, reuse, or delete MintMaker resources for the whole group.
 
-    Called beside ``ensure_component`` from image, bundle, and per-image FBC
-    builds. A removed image is not built, so cleanup runs from whichever
-    configured image is built next and considers every image config in the
-    group, not only the images selected for this invocation. Rendered FBC
-    catalog builds are not callers: the catalog repository is not a MintMaker
-    source.
+    Called by ``mintmaker:sync``. The command considers every image config in
+    the group, including images that are not selected for the current build, so
+    removing an image config can delete its Component. Rendered FBC catalogs are
+    not a source: only image configs with a public upstream are.
     """
     runtime = getattr(metadata, "runtime", None)
     configs = _load_image_configs(runtime)

@@ -26,17 +26,22 @@ def _image(url, branch, mintmaker=None, name_override=None):
             }
         }
     }
+    konflux = {}
     if mintmaker is not None:
-        data["mintmaker"] = mintmaker
+        konflux["mintmaker"] = mintmaker
     if name_override is not None:
-        data["konflux"] = {"component": {"name_override": name_override}}
+        konflux["component"] = {"name_override": name_override}
+    if konflux:
+        data["konflux"] = konflux
     return data
 
 
 def _group(mintmaker=None, **extra):
     data = dict(extra)
     if mintmaker is not None:
-        data["mintmaker"] = mintmaker
+        konflux = dict(data.get("konflux") or {})
+        konflux["mintmaker"] = mintmaker
+        data["konflux"] = konflux
     return Model(data)
 
 
@@ -80,16 +85,16 @@ class TestMintMakerEnabled(TestCase):
         self.assertTrue(mintmaker_enabled(Model({}), _group(mintmaker=True)))
 
     def test_image_false_overrides_group_true(self):
-        image = Model({"mintmaker": False})
+        image = Model({"konflux": {"mintmaker": False}})
         self.assertFalse(mintmaker_enabled(image, _group(mintmaker=True)))
 
     def test_image_true_overrides_group_false(self):
-        image = Model({"mintmaker": True})
+        image = Model({"konflux": {"mintmaker": True}})
         self.assertTrue(mintmaker_enabled(image, _group(mintmaker=False)))
 
     def test_non_boolean_is_rejected(self):
         with self.assertRaises(ValueError):
-            mintmaker_enabled(Model({"mintmaker": "true"}), Model({}))
+            mintmaker_enabled(Model({"konflux": {"mintmaker": "true"}}), Model({}))
 
 
 class TestDesiredMintMakerComponents(TestCase):
@@ -231,15 +236,13 @@ class TestDesiredMintMakerComponents(TestCase):
         )
         self.assertEqual([spec.source_url for spec in specs], ["https://github.com/openshift/operator"])
 
-    def test_prefixed_name_over_63_chars_raises(self):
+    def test_prefixed_name_over_63_chars_has_no_new_candidate(self):
         long_key = "n" * 50
-        with self.assertRaises(ValueError) as ctx:
-            self._desired(
-                {long_key: _image("https://github.com/openshift/operator", "main")},
-                _group(mintmaker=True),
-            )
-        self.assertIn("63-char limit", str(ctx.exception))
-        self.assertIn("konflux.component.name_override", str(ctx.exception))
+        specs = self._desired(
+            {long_key: _image("https://github.com/openshift/operator", "main")},
+            _group(mintmaker=True),
+        )
+        self.assertEqual(specs[0].candidate_names, ())
 
     def test_another_image_supplies_a_name_that_fits(self):
         long_key = "a" * 50
@@ -286,12 +289,38 @@ class TestSyncGroupMintMaker(IsolatedAsyncioTestCase):
             {"https://github.com/openshift/agent", "https://github.com/openshift/operator"},
         )
 
-    async def test_effective_image_config_overrides_the_file(self):
+    async def test_assembly_override_applies_to_images_outside_the_build_selection(self):
         url = "https://github.com/openshift/operator"
         runtime = Runtime(
-            {"operator": _image(url, "main", mintmaker=False)},
+            {
+                "operator": _image(url, "main", mintmaker=False),
+                "agent": _image("https://github.com/openshift/agent", "main"),
+            },
             _group(mintmaker=False),
-            image_map={"operator": SimpleNamespace(config=Model(_image(url, "main", mintmaker=True)))},
+            image_map={
+                "agent": SimpleNamespace(
+                    config=Model(_image("https://github.com/openshift/agent", "main", mintmaker=True))
+                )
+            },
+        )
+        runtime.assembly = "art"
+        runtime.get_releases_config = lambda: Model(
+            {
+                "releases": {
+                    "art": {
+                        "assembly": {
+                            "members": {
+                                "images": [
+                                    {
+                                        "distgit_key": "operator",
+                                        "metadata": {"konflux": {"mintmaker": True}},
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
         )
         client = AsyncMock()
         client.default_namespace = "test-ns"

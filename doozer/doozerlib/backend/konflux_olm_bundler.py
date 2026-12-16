@@ -39,7 +39,6 @@ from doozerlib import constants, util
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
 from doozerlib.backend.konflux_taskruns import record_its_taskruns
-from doozerlib.backend.mintmaker import sync_group_mintmaker
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.image import ImageMetadata
@@ -1735,7 +1734,6 @@ class KonfluxOlmBundleBuilder:
                 source_url=bundle_build_repo.https_url,
                 revision=target_branch,
             )
-        await sync_group_mintmaker(konflux_client, metadata, self.group)
         # Start a PipelineRun
         build_kwargs = dict(
             generate_name=f"{component_name}-",
