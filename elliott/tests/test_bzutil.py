@@ -6,6 +6,7 @@ from unittest import mock
 
 import requests
 from artcommonlib.jira_config import JIRA_SERVER_URL, get_jira_browse_url
+from artcommonlib.model import Model
 from elliottlib import bzutil, constants, exceptions
 from elliottlib.bzutil import (
     Bug,
@@ -1709,11 +1710,7 @@ class TestBZUtil(unittest.IsolatedAsyncioTestCase):
 
         # Mock image meta for openshift4/some-image delivery repo matching
         mock_meta = flexmock()
-        mock_config = flexmock()
-        mock_delivery = flexmock()
-        mock_delivery.delivery_repo_names = ["openshift4/some-image"]
-        mock_config.delivery = mock_delivery
-        mock_meta.config = mock_config
+        mock_meta.config = Model({'delivery': {'delivery_repo_names': ['openshift4/some-image']}})
         mock_meta.should_receive("get_component_name").and_return("some-image-component")
 
         mock_runtime.should_receive("image_metas").and_return([mock_meta])
