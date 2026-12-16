@@ -5,6 +5,7 @@ import re
 import traceback
 from io import StringIO
 from typing import Iterable, Optional, OrderedDict, Tuple
+from urllib.parse import urlparse
 
 import aiohttp
 import click
@@ -59,12 +60,31 @@ class GenAssemblyPipeline:
         logger: Optional[logging.Logger] = None,
         gen_microshift: bool = False,
         date: Optional[str] = None,
+        data_gitref: str = '',
     ):
         self.runtime = runtime
         self.group = group
         self.assembly = assembly
         self.build_system = build_system
-        self.data_path = data_path
+        self.data_path = (
+            data_path
+            or runtime.config.get("build_config", {}).get("ocp_build_data_url")
+            or constants.OCP_BUILD_DATA_URL
+        )
+        self.data_gitref = data_gitref.strip()
+        if not runtime.dry_run and (
+            self.data_gitref or self.data_path.rstrip('/').removesuffix('.git') != constants.OCP_BUILD_DATA_URL
+        ):
+            raise ValueError('Custom build-data paths or refs require --dry-run')
+        data_url = urlparse(self.data_path)
+        is_local = data_url.scheme == 'file' or (not data_url.scheme and ':' not in data_url.path)
+        if is_local and self.data_gitref:
+            raise ValueError(
+                '--data-gitref cannot be used with a local --data-path: '
+                'Doozer reads the working tree without checking out the requested ref. '
+                'Check out the desired revision yourself and unset --data-gitref, or use a remote Git URL.'
+            )
+        self._doozer_group = f'{group}@{self.data_gitref}' if self.data_gitref else group
         self.nightlies = nightlies
         self.ignore_non_x86_nightlies = ignore_non_x86_nightlies
         self.allow_pending = allow_pending
@@ -102,9 +122,7 @@ class GenAssemblyPipeline:
         # sets environment variables for Doozer
         self._doozer_env_vars = os.environ.copy()
         self._doozer_env_vars["DOOZER_WORKING_DIR"] = str(self._working_dir / "doozer-working")
-        self._doozer_env_vars["DOOZER_DATA_PATH"] = (
-            data_path if data_path else self.runtime.config.get("build_config", {}).get("ocp_build_data_url")
-        )
+        self._doozer_env_vars["DOOZER_DATA_PATH"] = self.data_path
 
         # Registry config will be set up in run() method
         self._registry_config: str | None = None
@@ -241,7 +259,7 @@ class GenAssemblyPipeline:
         cmd = [
             "doozer",
             "--group",
-            self.group,
+            self._doozer_group,
             "--assembly",
             "stream",
             "--build-system",
@@ -273,7 +291,7 @@ class GenAssemblyPipeline:
         cmd = [
             "doozer",
             "--group",
-            self.group,
+            self._doozer_group,
             "--assembly",
             "stream",
             "--build-system",
@@ -335,7 +353,12 @@ class GenAssemblyPipeline:
     "--data-path",
     metavar='BUILD_DATA',
     default=None,
-    help=f"Git repo or directory containing groups metadata e.g. {constants.OCP_BUILD_DATA_URL}",
+    help=f"Build-data repository or directory. Overriding {constants.OCP_BUILD_DATA_URL} requires --dry-run.",
+)
+@click.option(
+    "--data-gitref",
+    default='',
+    help="Build-data branch, tag, or commit (requires --dry-run). Empty uses the group branch.",
 )
 @click.option(
     "-g",
@@ -431,6 +454,7 @@ class GenAssemblyPipeline:
 async def gen_assembly(
     runtime: Runtime,
     data_path: str,
+    data_gitref: str,
     group: str,
     assembly: str,
     build_system: str,
@@ -459,6 +483,7 @@ async def gen_assembly(
         assembly=assembly,
         build_system=build_system,
         data_path=data_path,
+        data_gitref=data_gitref,
         nightlies=nightlies,
         allow_pending=allow_pending,
         allow_rejected=allow_rejected,

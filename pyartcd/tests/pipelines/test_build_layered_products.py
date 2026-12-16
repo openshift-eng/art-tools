@@ -1,3 +1,4 @@
+import itertools
 import os
 import tempfile
 from pathlib import Path
@@ -701,9 +702,8 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertFalse(any(arg.startswith('--exclude=') for arg in cmd))
         self.assertIn('--build-priority=3', cmd)
 
-    async def test_mta82_override_submits_emergency_priority(self):
-        self.pipeline.group = 'mta-8.2'
-        for images in (
+    async def test_mta_override_submits_emergency_priority(self):
+        images_to_build = (
             'mta-hub',
             'mta-operator',
             'mta-hub,mta-operator',
@@ -712,9 +712,12 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             'mta-ui',
             'mta-analyzer-lsp,mta-ui',
             'mta-ui, mta-analyzer-lsp',
-        ):
+            'mta-hub,mta-operator,mta-analyzer-lsp,mta-ui',
+        )
+        for group, images in itertools.product(('mta-8.2', 'mta-8.3'), images_to_build):
+            self.pipeline.group = group
             with (
-                self.subTest(images=images),
+                self.subTest(group=group, images=images),
                 patch(
                     'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock
                 ) as cmd,
@@ -731,11 +734,13 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
                 self.assertIn('--konflux-namespace=art-mta-tenant', cmd.call_args.args[0])
         self.policy_loader.assert_not_awaited()
 
-    async def test_mta82_override_preserves_policy_for_other_builds(self):
+    async def test_mta_override_preserves_policy_for_other_builds(self):
         self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=5)
         cases = [
-            ('mta', 'mta-8.3', 'stream', BuildStrategy.ONLY, 'mta-hub'),
+            ('mta', 'mta-8.4', 'stream', BuildStrategy.ONLY, 'mta-hub'),
             ('mta', 'mta-8.2', 'test', BuildStrategy.ONLY, 'mta-hub'),
+            ('mta', 'mta-8.3', 'test', BuildStrategy.ONLY, 'mta-hub'),
+            ('mta', 'mta-8.3', 'stream', BuildStrategy.ONLY, 'mta-analyzer-lsp,mta-cli'),
             ('oadp', 'mta-8.2', 'stream', BuildStrategy.ONLY, 'mta-hub'),
             ('mta', 'mta-8.2', 'stream', BuildStrategy.ALL, None),
             ('mta', 'mta-8.2', 'stream', BuildStrategy.ONLY, ''),

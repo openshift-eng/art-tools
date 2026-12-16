@@ -503,7 +503,7 @@ class BuildLayeredProductsPipeline:
         selected_images = {image.strip() for image in (image_list or '').split(',') if image.strip()}
         if (
             product == 'mta'
-            and self.group == 'mta-8.2'
+            and self.group in {'mta-8.2', 'mta-8.3'}
             and self.assembly == 'stream'
             and strategy == BuildStrategy.ONLY
             and selected_images

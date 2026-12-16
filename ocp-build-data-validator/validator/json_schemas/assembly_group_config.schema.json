@@ -393,7 +393,16 @@
       "description": "RHCOS needs special config as it is a special build",
       "type": "object",
       "properties": {
+        "from_art": {
+          "description": "RHCOS builds come from ART rather than the RHCOS team and use the payload/image shipment release flow. Defaults to false. Independent of mirror_to_release_dev.",
+          "type": "boolean",
+          "default": false
+        },
         "allow_missing_brew_rpms": {
+          "type": "boolean"
+        },
+        "mirror_to_release_dev": {
+          "description": "Mirror RHCOS payload images to openshift-release-dev using digest-derived tags. Independent of from_art.",
           "type": "boolean"
         },
         "payload_tags": {
