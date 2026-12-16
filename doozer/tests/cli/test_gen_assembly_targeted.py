@@ -15,6 +15,7 @@ def _make_runtime():
     runtime.group_config.vars.MINOR = 17
     runtime.group_config.arches = ["x86_64", "aarch64"]
     runtime.group_config.rhcos.get.return_value = False
+    runtime.group_config.get.return_value = {}
     runtime.group_config.primitive.return_value = {}
     runtime.get_releases_config.return_value = Model({"releases": {"4.17.4": {"assembly": {}}}})
     return runtime
@@ -281,6 +282,38 @@ class TestFindDtkBuildBrew(TestCase):
 
 
 class TestBuildAssemblyDefinition(TestCase):
+    def test_rhcos_output_follows_build_source(self):
+        for mirror in (False, True):
+            baseline = None
+            for source in (None, False, True):
+                with self.subTest(source=source, mirror=mirror):
+                    cli = _make_cli()
+                    cli.runtime.group_config = Model(
+                        {
+                            'rhcos': {
+                                'mirror_to_release_dev': mirror,
+                                **({'from_art': source} if source is not None else {}),
+                            }
+                        }
+                    )
+                    cli.kernel_info = [_make_kernel_info()]
+                    cli.rhcos_config = {'rhel-coreos': {'images': {'x86_64': 'quay.io/test@sha256:abc'}}}
+                    cli.dtk_nvrs = {'driver-toolkit': 'driver-toolkit-container-v4.17.0-test.el9'}
+
+                    generated = cli._build_assembly_definition()
+                    assembly = generated['releases']['4.17.5']['assembly']
+                    if source is None:
+                        baseline = generated
+                        self.assertEqual(assembly['rhcos'], cli.rhcos_config)
+                        self.assertEqual(assembly['group']['advisories!'], {'rpm': -1, 'rhcos': -1})
+                    elif source is False:
+                        self.assertEqual(generated, baseline)
+                    else:
+                        expected_assembly = baseline['releases']['4.17.5']['assembly']
+                        del expected_assembly['rhcos']
+                        del expected_assembly['group']['advisories!']['rhcos']
+                        self.assertEqual(generated, baseline)
+
     def test_clears_inherited_microshift_shipment(self):
         """
         Resolve the generated assembly against bases with and without a MicroShift MR.
