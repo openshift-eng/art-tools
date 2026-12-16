@@ -6,6 +6,25 @@ from artcommonlib import rhcos
 from artcommonlib.model import Model
 
 
+class TestIsRhcosFromArt(unittest.TestCase):
+    def test_source_flag_is_independent_of_mirroring(self):
+        for config, expected in (
+            ({}, False),
+            ({'rhcos': {}}, False),
+            ({'rhcos': {'mirror_to_release_dev': False}}, False),
+            ({'rhcos': {'mirror_to_release_dev': True}}, False),
+            ({'rhcos': {'from_art': True}}, True),
+            ({'rhcos': {'from_art': False}}, False),
+            ({'rhcos': {'from_art': True, 'mirror_to_release_dev': False}}, True),
+            ({'rhcos': {'from_art': True, 'mirror_to_release_dev': True}}, True),
+            ({'rhcos': {'from_art': False, 'mirror_to_release_dev': False}}, False),
+            ({'rhcos': {'from_art': False, 'mirror_to_release_dev': True}}, False),
+        ):
+            for config_type in (dict, Model):
+                with self.subTest(config=config, config_type=config_type):
+                    self.assertIs(rhcos.is_rhcos_from_art(config_type(config)), expected)
+
+
 class TestGetLatestLayeredRhcosBuild(unittest.TestCase):
     @patch("artcommonlib.rhcos.oc_image_info__cached")
     def test_pullspec_repo_taken_from_config(self, oc_info_mock):

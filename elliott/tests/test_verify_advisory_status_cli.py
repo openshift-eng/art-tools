@@ -43,9 +43,18 @@ class TestVerifyAdvisoryStatusCLI(TestCase):
         data = json.loads(result.output)
         self.assertTrue(data["passed"])
         self.assertEqual([a["status"] for a in data["advisories"]], ["REL_PREP", "REL_PREP"])
+        self.assertEqual(
+            [a["url"] for a in data["advisories"]],
+            ["https://errata.devel.redhat.com/advisory/100", "https://errata.devel.redhat.com/advisory/101"],
+        )
         self.runtime.initialize.assert_called_once_with(no_group=False)
         self.assembly_ids.assert_called_once_with(self.runtime)
         self.gitlab_cls.from_url.assert_not_called()
+
+    def test_text_output_includes_advisory_link(self):
+        result = CliRunner().invoke(verify_advisory_status_cli, obj=self.runtime)
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertIn("100: PASS (REL_PREP) https://errata.devel.redhat.com/advisory/100", result.output)
 
     def test_all_states_follow_post_qe_policy(self):
         for state in [*constants.errata_states, "UNRECOGNIZED_STATE", None]:

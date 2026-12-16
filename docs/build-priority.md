@@ -70,6 +70,31 @@ Kueue admission still depends on the deployed priority classes, queue/cohort
 configuration, quotas, and available hardware. This policy does not impose a
 barrier requiring an entire product to finish before another starts.
 
+## Automatic OCP lifecycle priorities
+
+With the central policy disabled or absent, OCP image builds without an explicit
+image or group priority use `software_lifecycle.phase` from their build-data group:
+
+| OCP lifecycle phase | Parent image | Leaf image |
+| --- | --- | --- |
+| `pre-release` or `signing` | 3 | 4 |
+| `release` | 4 | 5 |
+| `extended-support` | 6 | 6 |
+
+Lower numbers have higher priority. Every extended-support image therefore has
+lower queue priority than every release image. Extended-support parents and leaves
+share priority 6 to stay within the image tier; children still wait for their
+parents to build successfully. These defaults follow lifecycle configuration,
+not hard-coded version ranges or a release calendar. The OCP release and extended-support
+comparisons are case-insensitive and accept both `extended-support` and
+`extended_support`, matching `SoftwareLifecyclePhase.from_name`.
+
+Other lifecycle phases retain the default parent/leaf priorities of 5/6.
+Other products retain their existing priorities, including OKD overrides.
+`artcd build-layered-products` and Golang builders continue to default to 3.
+An enabled central policy, image/group settings, and explicit numeric CLI
+priorities retain their existing precedence over lifecycle defaults.
+
 ## Release and background builds
 
 Lower numbers have higher priority. Normal workflows use these tiers:

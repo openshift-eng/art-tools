@@ -513,7 +513,9 @@ class BuildLayeredProductsPipeline:
         if strategy == BuildStrategy.ONLY:
             build_cmd.append(f"--images={image_list}")
         elif excluded:
-            build_cmd.extend(["--images=", f"--exclude={','.join(excluded)}"])
+            build_cmd.append("--images=")
+        if excluded:
+            build_cmd.append(f"--exclude={','.join(excluded)}")
         build_cmd.extend(
             [
                 "beta:images:konflux:build",

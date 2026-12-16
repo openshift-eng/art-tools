@@ -18,6 +18,7 @@ from doozerlib.cli import release_gen_payload as rgp_cli
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.image import ImageMetadata
 from flexmock import flexmock
+from parameterized import parameterized
 
 
 # ART regulates the frequency of multi payloads by extracting a timestamp
@@ -1994,13 +1995,38 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ["good_src=good_pullspec"],  # mismatched_image notably absent
         )
 
+    @parameterized.expand(
+        [
+            ('legacy', {'rhcos': {'mirror_to_release_dev': True}}, True),
+            ('art_without_mirroring', {'rhcos': {'from_art': True}}, False),
+            (
+                'art_mirroring_disabled',
+                {'rhcos': {'from_art': True, 'mirror_to_release_dev': False}},
+                False,
+            ),
+            ('art_mirroring_enabled', {'rhcos': {'from_art': True, 'mirror_to_release_dev': True}}, True),
+            (
+                'rhcos_team_mirroring_enabled',
+                {'rhcos': {'from_art': False, 'mirror_to_release_dev': True}},
+                True,
+            ),
+            (
+                'rhcos_team_mirroring_disabled',
+                {'rhcos': {'from_art': False, 'mirror_to_release_dev': False}},
+                False,
+            ),
+            ('default', {}, False),
+        ]
+    )
     @patch("aiofiles.open")
     @patch("artcommonlib.exectools.cmd_assert_async")
-    async def test_mirror_payload_content_rhcos_digest_reference(self, exec_mock, open_mock):
+    async def test_mirror_payload_content_rhcos_digest_reference(
+        self, _name, group_config, should_mirror, exec_mock, open_mock
+    ):
         """Test that RHCOS images use digest references for IS spec entries,
         while the mirror destination uses the pseudo-tag format for GC prevention."""
         runtime = MagicMock(build_system='brew')
-        runtime.group_config = Model(dict(rhcos=dict(mirror_to_release_dev=True)))
+        runtime.group_config = Model(group_config)
         gpcli = rgp_cli.GenPayloadCli(output_dir="/tmp", apply=True, runtime=runtime)
 
         rhcos_src = "quay.io/redhat-user-workloads/some-tenant@sha256:faebd703abcd1234567890abcdef1234567890abcdef1234567890abcdef1234"
@@ -2026,11 +2052,13 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         # The mirror file should use the pseudo-tag format for the mirror destination (GC prevention)
         mirror_lines = sorted(buffer.getvalue().splitlines())
+        if not should_mirror:
+            self.assertEqual(mirror_lines, ['spam_src=spam_pullspec'])
+            self.assertEqual(payload_entries['rhel_coreos'].dest_pullspec, rhcos_src)
+            return
+
         expected_mirror_dest = f"{dest_repo}:sha256-faebd703abcd1234567890abcdef1234567890abcdef1234567890abcdef1234"
-        self.assertTrue(
-            any(expected_mirror_dest in line for line in mirror_lines),
-            f"Expected pseudo-tag mirror destination in mirror lines, got: {mirror_lines}",
-        )
+        self.assertEqual(mirror_lines, [f'{rhcos_src}={expected_mirror_dest}', 'spam_src=spam_pullspec'])
 
         # The IS spec entry (payload_entries dest_pullspec) should use digest reference format
         rhcos_entry = payload_entries["rhel_coreos"]

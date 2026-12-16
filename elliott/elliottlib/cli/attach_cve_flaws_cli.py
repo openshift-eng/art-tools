@@ -40,22 +40,22 @@ YAML = new_roundtrip_yaml_handler()
 
 
 def get_konflux_component_by_component(runtime: Runtime, component_name: str) -> Optional[str]:
-    """Get the konflux build component name from the component name
+    """Get the Konflux build component name from an image or OLM bundle component name
     For example, "sriov-network-device-plugin-container" -> "ose-4-18-sriov-network-device-plugin"
     """
     if not runtime.image_metas():
         raise ValueError("No image metas found. Forgot to initialize runtime with mode='images'?")
 
-    image_meta = None
     for image in runtime.image_metas():
         if component_name == image.get_component_name():
-            image_meta = image
-            break
-    if not image_meta:
-        return None
+            application = konflux_application_name(runtime.group)
+            return konflux_image_component_name(application, image.distgit_key)
 
-    application = konflux_application_name(runtime.group)
-    return konflux_image_component_name(application, image_meta.distgit_key)
+    for image in runtime.image_metas():
+        if image.is_olm_operator and component_name == image.get_olm_bundle_brew_component_name():
+            application = konflux_application_name(runtime.group)
+            return image.get_konflux_bundle_component_name(application)
+    return None
 
 
 def _get_components_using_builder(runtime: Runtime, attached_components: Set[str], logger) -> Set[str]:

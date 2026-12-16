@@ -780,6 +780,7 @@ class Runtime(GroupRuntime):
                 scanner.matches = regexen
 
             exclude_keys = flatten_list(self.exclude)
+            self.exclude = exclude_keys
             image_ex = list(exclude_keys)
             rpm_ex = list(exclude_keys)
             image_keys = flatten_list(self.images)
@@ -1258,6 +1259,12 @@ class Runtime(GroupRuntime):
         :param required: If False, return None if the image is not enabled
         :return: Image meta
         """
+
+        if add and distgit_name in (self.exclude or []):
+            if required:
+                raise DoozerFatalError('Attempted to load excluded image {}'.format(distgit_name))
+            self._logger.warning("Image %s will not be loaded because it is excluded", distgit_name)
+            return None
 
         if distgit_name in self.image_map:
             return self.image_map[distgit_name]

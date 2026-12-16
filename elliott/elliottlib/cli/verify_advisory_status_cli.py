@@ -31,6 +31,10 @@ class AdvisoryStatusResult:
     error: str | None = None
 
     @property
+    def url(self) -> str:
+        return f"{constants.errata_url}/advisory/{self.advisory_id}"
+
+    @property
     def passed(self) -> bool:
         return (self.skipped or self.status in POST_QE_STATES) and not self.error
 
@@ -51,7 +55,7 @@ class VerifyAdvisoryStatusResult(VerifyResultBase):
     def to_dict(self) -> dict:
         return {
             "passed": self.passed,
-            "advisories": [dict(asdict(a), passed=a.passed) for a in self.advisories],
+            "advisories": [dict(asdict(a), passed=a.passed, url=a.url) for a in self.advisories],
             "mr_url": self.mr_url,
             "label": self.label,
             "label_added": self.label_added,
@@ -63,7 +67,7 @@ class VerifyAdvisoryStatusResult(VerifyResultBase):
         lines = ["Advisory status verification"]
         for a in self.advisories:
             outcome = "SKIP" if a.skipped else ("PASS" if a.passed else "FAIL")
-            lines.append(f"  {a.advisory_id}: {outcome} ({a.status or 'unknown'})")
+            lines.append(f"  {a.advisory_id}: {outcome} ({a.status or 'unknown'}) {a.url}")
             if a.error:
                 lines.append(f"    {a.error}")
         if self.label:
