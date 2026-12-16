@@ -63,6 +63,30 @@ class TestFbcMergeLayeredCli(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(factory.call_args.kwargs['skip_checks'])
         self.assertEqual(factory.call_args.kwargs['skip_tasks'], ())
 
+    async def test_build_priority_is_parsed_and_forwarded(self):
+        runtime = Mock(spec=Runtime, product='quay', group='quay-3.18', upcycle=False)
+        for extra_args, expected in (([], '7'), (['--build-priority=2'], '2'), (['--build-priority=1'], '1')):
+            with self.subTest(priority=expected):
+                args = ['--major-minor=4.22', '--fbc-build=source-fbc', *extra_args]
+                with fbc_merge_layered.make_context('beta:fbc:merge-layered', args) as context:
+                    options = context.params
+                merger = Mock(prepare=AsyncMock(), merge=AsyncMock(return_value={}))
+                with (
+                    patch('doozerlib.cli.fbc_merge.LayeredFbcMerger', return_value=merger) as factory,
+                    patch('doozerlib.cli.fbc_merge.resolve_konflux_kubeconfig_by_product', return_value=None),
+                    patch('doozerlib.cli.fbc_merge.click.echo'),
+                ):
+                    await inspect.unwrap(fbc_merge_layered.callback)(runtime, **options)
+                self.assertEqual(factory.call_args.kwargs['build_priority'], expected)
+
+    def test_invalid_build_priority_is_rejected(self):
+        for priority in ('0', '11', 'auto'):
+            with self.subTest(priority=priority):
+                with self.assertRaises(click.BadParameter):
+                    fbc_merge_layered.make_context(
+                        'beta:fbc:merge-layered', ['--major-minor=4.22', f'--build-priority={priority}']
+                    )
+
     async def test_empty_build_inputs_require_custom_branch(self):
         runtime = Mock(spec=Runtime, product='quay', group='quay-3.16', upcycle=False)
         for branch in (None, 'codex/production'):

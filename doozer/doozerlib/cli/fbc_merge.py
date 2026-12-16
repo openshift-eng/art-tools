@@ -9,6 +9,7 @@ from artcommonlib.git_helper import validate_git_branch, validate_git_remote_url
 from artcommonlib.util import resolve_konflux_kubeconfig_by_product, resolve_konflux_namespace_by_product
 
 from doozerlib import constants
+from doozerlib.backend.konflux_fbc import FBC_BUILD_PRIORITY
 from doozerlib.backend.konflux_fbc_merge import LayeredFbcMerger
 from doozerlib.cli import cli, click_coroutine, pass_runtime
 from doozerlib.runtime import Runtime
@@ -42,6 +43,13 @@ from doozerlib.runtime import Runtime
 @click.option(
     '--force-rebuild', is_flag=True, help='Build a fresh unified catalog without checking for reusable builds.'
 )
+@click.option(
+    '--build-priority',
+    type=click.Choice([str(priority) for priority in range(1, 11)]),
+    default=FBC_BUILD_PRIORITY,
+    show_default=True,
+    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
+)
 @click.option('--skip-task', 'skip_tasks', multiple=True)
 @click.option('--dry-run', is_flag=True, help='Render and validate locally without remote writes.')
 @click.option('--output-file', type=click.Path(dir_okay=False), help='Write the JSON build result to this file.')
@@ -62,6 +70,7 @@ async def fbc_merge_layered(
     skip_checks: bool,
     skip_rebase: bool,
     force_rebuild: bool,
+    build_priority: str,
     skip_tasks: tuple[str, ...],
     dry_run: bool,
     output_file: str | None,
@@ -82,6 +91,7 @@ async def fbc_merge_layered(
         registry_auth=registry_auth,
         fbc_branch=fbc_branch,
         force_rebuild=force_rebuild,
+        build_priority=build_priority,
         fbc_git_repo=fbc_repo,
         fbc_git_username=os.environ.get('FBC_GIT_USERNAME'),
         fbc_git_password=os.environ.get('FBC_GIT_PASSWORD'),
