@@ -349,6 +349,36 @@ class TestGenAssemblyBuildData(IsolatedAsyncioTestCase):
         pipeline = self._make_pipeline(False, configured_path=f'{constants.OCP_BUILD_DATA_URL}.git')
         self.assertEqual(pipeline._doozer_env_vars['DOOZER_DATA_PATH'], f'{constants.OCP_BUILD_DATA_URL}.git')
 
+    def test_dry_run_rejects_local_paths_with_refs(self):
+        for path in ('/tmp/ocp-build-data', './ocp-build-data', '../ocp-build-data', 'file:///tmp/ocp-build-data'):
+            for configured in (False, True):
+                with self.subTest(path=path, configured=configured):
+                    with self.assertRaisesRegex(ValueError, '--data-gitref cannot be used with a local --data-path'):
+                        self._make_pipeline(
+                            True,
+                            data_path=None if configured else path,
+                            data_gitref='feature/test',
+                            configured_path=path if configured else None,
+                        )
+
+    def test_dry_run_keeps_local_working_tree_without_ref(self):
+        for path in ('/tmp/ocp-build-data', './ocp-build-data'):
+            with self.subTest(path=path):
+                pipeline = self._make_pipeline(True, data_path=path)
+                self.assertEqual(pipeline._doozer_env_vars['DOOZER_DATA_PATH'], path)
+                self.assertEqual(pipeline._doozer_group, 'openshift-5.1')
+
+    def test_dry_run_accepts_remote_paths_with_refs(self):
+        for path in (
+            'https://github.com/locriandev/ocp-build-data',
+            'git@github.com:locriandev/ocp-build-data.git',
+            'ssh://git@github.com/locriandev/ocp-build-data.git',
+        ):
+            with self.subTest(path=path):
+                pipeline = self._make_pipeline(True, data_path=path, data_gitref='feature/test')
+                self.assertEqual(pipeline._doozer_env_vars['DOOZER_DATA_PATH'], path)
+                self.assertEqual(pipeline._doozer_group, 'openshift-5.1@feature/test')
+
     @patch('artcommonlib.exectools.cmd_gather_async', autospec=True)
     async def test_dry_run_applies_ref_to_both_doozer_commands(self, cmd_gather_async):
         path = 'https://github.com/locriandev/ocp-build-data'

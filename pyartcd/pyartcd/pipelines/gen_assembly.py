@@ -5,6 +5,7 @@ import re
 import traceback
 from io import StringIO
 from typing import Iterable, Optional, OrderedDict, Tuple
+from urllib.parse import urlparse
 
 import aiohttp
 import click
@@ -75,6 +76,14 @@ class GenAssemblyPipeline:
             self.data_gitref or self.data_path.rstrip('/').removesuffix('.git') != constants.OCP_BUILD_DATA_URL
         ):
             raise ValueError('Custom build-data paths or refs require --dry-run')
+        data_url = urlparse(self.data_path)
+        is_local = data_url.scheme == 'file' or (not data_url.scheme and ':' not in data_url.path)
+        if is_local and self.data_gitref:
+            raise ValueError(
+                '--data-gitref cannot be used with a local --data-path: '
+                'Doozer reads the working tree without checking out the requested ref. '
+                'Check out the desired revision yourself and unset --data-gitref, or use a remote Git URL.'
+            )
         self._doozer_group = f'{group}@{self.data_gitref}' if self.data_gitref else group
         self.nightlies = nightlies
         self.ignore_non_x86_nightlies = ignore_non_x86_nightlies
