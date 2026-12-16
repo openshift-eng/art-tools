@@ -215,7 +215,7 @@ def minor_version_tuple(bz_target):
 
 
 def get_component_by_delivery_repo(runtime, delivery_repo_name: str) -> Optional[str]:
-    """Get the image component name from an image or bundle delivery repo name.
+    """Get the component name from an image or bundle delivery repo name.
     For example, "openshift4/ose-sriov-network-device-plugin-rhel9" -> "sriov-network-device-plugin-container"
     """
     if not runtime.image_metas():
@@ -226,11 +226,10 @@ def get_component_by_delivery_repo(runtime, delivery_repo_name: str) -> Optional
         return re.sub(r"-rhel\d+$", "", name)
 
     for image in runtime.image_metas():
-        delivery_repo_names = list(image.config.delivery.delivery_repo_names)
         bundle_delivery_repo_name = image.config.delivery.get('bundle_delivery_repo_name')
-        if bundle_delivery_repo_name:
-            delivery_repo_names.append(bundle_delivery_repo_name)
-        if _strip(delivery_repo_name) in [_strip(r) for r in delivery_repo_names]:
+        if bundle_delivery_repo_name and _strip(delivery_repo_name) == _strip(bundle_delivery_repo_name):
+            return image.get_olm_bundle_brew_component_name()
+        if _strip(delivery_repo_name) in [_strip(r) for r in image.config.delivery.delivery_repo_names]:
             return image.get_component_name()
     return None
 
