@@ -702,7 +702,14 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertIn('--build-priority=3', cmd)
 
     async def test_quay_override_submits_emergency_priority(self):
-        for group, image in [('quay-3.14', 'quay-operator'), ('quay-5.0', 'quay-quay')]:
+        for group, image in [
+            ('quay-3.14', 'quay-operator'),
+            ('quay-5.0', 'quay-quay'),
+            ('quay-3.16', 'container-security-operator'),
+            ('quay-3.17', 'quay-bridge-operator'),
+            ('quay-3.18', 'quay-operator,quay-bridge-operator,container-security-operator'),
+            ('quay-5.0', 'quay-operator,quay-bridge-operator,container-security-operator'),
+        ]:
             self.pipeline.group = group
             with (
                 self.subTest(group=group, image=image),
@@ -730,6 +737,7 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             ('quay', BuildStrategy.ONLY, 'quay-builder', BuildVariant.QUAY),
             ('quay', BuildStrategy.ONLY, 'quay-quay', BuildVariant.QUAY),
             ('quay', BuildStrategy.ONLY, 'quay-operator,quay-quay', BuildVariant.QUAY),
+            ('quay', BuildStrategy.ONLY, 'quay-bridge-operator,quay-builder', BuildVariant.QUAY),
             ('quay', BuildStrategy.ALL, None, BuildVariant.QUAY),
             ('oadp', BuildStrategy.ONLY, 'quay-operator', BuildVariant.OADP),
         ]
