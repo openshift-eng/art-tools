@@ -2,6 +2,7 @@ import asyncio
 import unittest
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.gitdata import DataObj
 from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Model
@@ -80,6 +81,7 @@ class TestImagesCli(unittest.TestCase):
     def test_show_ancestors(self):
         runtime = Mock(spec=Runtime)
         runtime.assembly = 'test'
+        runtime.assembly_type = AssemblyTypes.STREAM
         runtime.group_config = MagicMock()
         runtime.assembly_basis_event = None
         runtime.late_resolve_image.return_value = None

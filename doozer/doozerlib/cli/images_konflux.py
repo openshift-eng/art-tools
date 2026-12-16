@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_priority import load_build_priority_policy
 from artcommonlib.build_visibility import (
     KONFLUX_PUBLIC_IMAGE_PATTERNS,
@@ -166,6 +167,8 @@ class KonfluxRebaseCli:
         else:
             runtime.initialize(mode='images', clone_distgits=False, build_system='konflux')
             metas = runtime.ordered_image_metas()
+        if getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+            await runtime.overlay_plan.prepare()
         assert runtime.source_resolver is not None, "source_resolver is required for this command"
 
         # Update span name to include metas count
@@ -874,6 +877,8 @@ class KonfluxBundleCli:
             # Load image metas for the given operators
             runtime.images = list(dgk_records.keys())
             runtime.initialize(mode='images', clone_distgits=False)
+            if getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+                await runtime.overlay_plan.prepare_images(runtime.image_metas())
             for dgk in dgk_records.keys():
                 metadata = runtime.image_map[dgk]
                 if not metadata.is_olm_operator:
@@ -885,6 +890,8 @@ class KonfluxBundleCli:
             operator_metas: List[ImageMetadata] = [
                 operator_meta for operator_meta in runtime.ordered_image_metas() if operator_meta.is_olm_operator
             ]
+            if getattr(runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY:
+                await runtime.overlay_plan.prepare_images(operator_metas)
             records = await asyncio.gather(
                 *(metadata.get_latest_build(exclude_large_columns=True) for metadata in operator_metas)
             )
@@ -897,7 +904,7 @@ class KonfluxBundleCli:
         return dgk_records
 
     async def _get_bundle_build_for(
-        self, operator_build: KonfluxBuildRecord, strict: bool = True
+        self, operator_build: KonfluxBuildRecord, strict: bool = True, operand_nvrs: set[str] | None = None
     ) -> Optional[KonfluxBundleBuildRecord]:
         """Get bundle build record for the given operator build.
 
@@ -910,17 +917,23 @@ class KonfluxBundleCli:
         where = {
             "name": bundle_name,
             "group": self.runtime.group,
-            "assembly": self.runtime.assembly,
             "operator_nvr": operator_build.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
+        overlay = getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        if not overlay:
+            where["assembly"] = self.runtime.assembly
         bundle_build = await anext(
             (
                 build
                 async for build in self._db_for_bundles.search_builds_by_fields(where=where)
-                if self.runtime.assembly != "stream"
-                or bundle_matches_stream_visibility(
-                    build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                if (operand_nvrs is None or (set(build.operand_nvrs) == operand_nvrs and build.image_pullspec))
+                and (not overlay or self.runtime.overlay_plan.bundle_is_eligible(build))
+                and (
+                    self.runtime.assembly != "stream"
+                    or bundle_matches_stream_visibility(
+                        build.nvr, build.operator_nvr, build.operand_nvrs, BuildVisibility.PUBLIC
+                    )
                 )
             ),
             None,
@@ -965,7 +978,14 @@ class KonfluxBundleCli:
         report = get_reporter().component('bundle', image_meta.distgit_key, dry_run=self.dry_run)
         async with report.preparing():
             input_release = self.release
-            if not self.force or not input_release:
+            is_overlay = getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+            if is_overlay:
+                input_release = (
+                    input_release
+                    if self.force and input_release
+                    else await self._next_bundle_release(image_meta, operator_build)
+                )
+            elif not self.force or not input_release:
                 logger.info("Checking if a previous bundle build exists...")
                 bundle_build = await self._get_bundle_build_for(operator_build, strict=False)
                 if bundle_build is not None:
@@ -977,7 +997,28 @@ class KonfluxBundleCli:
                 input_release = await self._next_bundle_release(image_meta, operator_build)
 
             logger.info("Rebasing OLM bundle...")
-            nvr = await rebaser.rebase(image_meta, operator_build, input_release)
+            reused = None
+
+            async def find_existing(operands):
+                nonlocal reused
+                reused = await self._get_bundle_build_for(operator_build, strict=False, operand_nvrs=operands)
+                return reused.nvr if reused else None
+
+            if is_overlay and not self.force:
+                nvr = await rebaser.rebase(image_meta, operator_build, input_release, find_existing=find_existing)
+                if reused:
+                    if self.runtime.record_logger:
+                        self.runtime.record_logger.add_record(
+                            'build_olm_bundle_konflux',
+                            status=0,
+                            operator_nvr=operator_build.nvr,
+                            bundle_nvr=nvr,
+                            reused='true',
+                        )
+                    await report.set_status('Reused', reason='Existing successful bundle reused')
+                    return nvr
+            else:
+                nvr = await rebaser.rebase(image_meta, operator_build, input_release)
 
             # The assembly-scoped lookup above determines whether this assembly already has a
             # bundle for the operator. The resulting NVR, however, is derived from the operator's

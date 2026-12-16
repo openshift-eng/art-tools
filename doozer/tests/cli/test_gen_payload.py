@@ -980,7 +980,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             runtime=Mock(
                 assembly="prod",
                 assembly_type=AssemblyTypes.STREAM,
-                releases_config=Mock(releases=dict(prod="assembly definition")),
+                releases_config=Model({"releases": {"prod": {"assembly": {"type": "stream"}}}}),
             ),
         )
         with self.assertRaises(ValueError):
@@ -995,6 +995,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             apply_multi_arch=True,
             runtime=MagicMock(
                 assembly="stream",
+                releases_config=Model({}),
                 exclude=["some-random-image"],
             ),
         )

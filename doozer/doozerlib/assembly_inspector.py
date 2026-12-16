@@ -23,7 +23,7 @@ from doozerlib.build_info import BrewBuildRecordInspector, BuildRecordInspector,
 from doozerlib.image import ImageMetadata
 from doozerlib.plashet import PlashetBuilder
 from doozerlib.rhcos import RHCOSBuildFinder, RHCOSBuildInspector
-from doozerlib.rpm_delivery import RPMDeliveries, RPMDelivery
+from doozerlib.rpm_delivery import RPMDeliveries, RPMDelivery, delivery_brew_tags
 from doozerlib.rpmcfg import RPMMetadata
 from doozerlib.source_resolver import SourceResolver
 
@@ -49,14 +49,8 @@ class AssemblyInspector:
         ] = {}  # Dict[tag] -> Dict[distgit_key] -> Optional[BuildDict]
         self._permits = assembly_permits(self.runtime.releases_config, self.runtime.group_config, self.runtime.assembly)
         self._rpm_deliveries: Dict[str, List[RPMDelivery]] = {}  # Dict[package_name] => list of RpmDelivery configs
-        self._delivery_brew_tags: Dict[str, set[str]] = {}
+        self._delivery_brew_tags = delivery_brew_tags(self.runtime.group_config)
         self._group_vars = self.runtime.group_config.vars.primitive() if self.runtime.group_config.vars else {}
-        if self.runtime.group_config.rpm_deliveries:
-            for delivery in RPMDeliveries.model_validate(self.runtime.group_config.rpm_deliveries.primitive()):
-                if delivery.target_tag:
-                    target_tag = delivery.target_tag.format(**self._group_vars)
-                    for package in delivery.packages:
-                        self._delivery_brew_tags.setdefault(package, set()).add(target_tag)
         self._release_build_record_inspectors: Dict[str, Optional[BuildRecordInspector]] = dict()
 
     async def initialize(self, lookup_mode: Optional[str] = "both"):
@@ -102,6 +96,8 @@ class AssemblyInspector:
         is actually permitted when it is time to construct a payload.
         :return: Returns True if the issue is permitted to exist in the assembly payload.
         """
+        if self.assembly_type is AssemblyTypes.OVERLAY and issue.code is AssemblyIssueCode.OVERLAID_COMPONENT:
+            return True
         for permit in self._permits:
             if issue.code == AssemblyIssueCode.IMPERMISSIBLE:
                 # permitting '*' still doesn't permit impermissible
@@ -821,8 +817,10 @@ class AssemblyInspector:
                 pullspec_for_tag[container_conf.name] = assembly_rhcos_arch_pullspec
                 continue
 
-            # for non-stream assemblies we expect explicit config for RHCOS
-            if self.runtime.assembly_type != AssemblyTypes.STREAM:
+            # Stream-based overlays inherit public RHCOS for each architecture.
+            # Named bases still require their inherited pins.
+            stream_basis = runtime.assembly_type is AssemblyTypes.OVERLAY and runtime.overlay_plan.basis == 'stream'
+            if runtime.assembly_type is not AssemblyTypes.STREAM and not stream_basis:
                 if container_conf.primary:
                     raise Exception(
                         f'Assembly {runtime.assembly} is not type STREAM but no assembly.rhcos.{container_conf.name} image data for {brew_arch}; all RHCOS image data must be populated for this assembly to be valid'

@@ -1,0 +1,135 @@
+"""Independent group rollout controls for OpenShift overlay assemblies."""
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class OverlayAssemblyConfig:
+    enabled: bool = False
+    public_source_enabled: bool = False
+
+    def require_enabled(self) -> None:
+        """Guard overlay entry points independently of the public-source cutover."""
+        if not self.enabled:
+            raise ValueError('Overlay assemblies require overlay_assemblies.enabled: true in group.yml')
+
+
+def get_overlay_assembly_config(group: str | None, group_config: Mapping) -> OverlayAssemblyConfig:
+    """Validate rollout flags without treating strings or other values as booleans.
+
+    Both missing flags default to false. Public source remains independently
+    enabled when overlay execution is disabled. Individual overlay activation
+    and the restricted Jira gate are additional checks for overlay callers.
+    """
+    config = group_config.get('overlay_assemblies', {})
+    if not isinstance(config, Mapping):
+        raise ValueError('overlay_assemblies must be a mapping')
+    fields = ('enabled', 'public_source_enabled')
+    if set(config) - set(fields):
+        raise ValueError('overlay_assemblies only supports enabled and public_source_enabled')
+    for field in fields:
+        if type(config.get(field, False)) is not bool:
+            raise ValueError(f'overlay_assemblies.{field} must be a boolean')
+    result = OverlayAssemblyConfig(**config)
+    if (result.enabled or result.public_source_enabled) and (
+        not isinstance(group, str)
+        or re.fullmatch(r'openshift-\d+\.\d+', group) is None
+        or group_config.get('product', 'ocp') != 'ocp'
+    ):
+        raise ValueError('overlay_assemblies flags may only be enabled for OpenShift groups')
+    return result
+
+
+SHIPPING_FIELDS = frozenset(
+    {'advisories', 'shipment', 'release_jira', 'release_date', 'upgrades', 'microshift_bootc_shipment'}
+)
+
+
+def overlay_chain(releases: Mapping, assembly: str) -> list[str]:
+    """Return overlay ancestors in source-selection order; reject invalid bases and cycles."""
+    chain = []
+    definitions = releases.get('releases', {})
+    current = assembly
+    visited = set()
+    while current in definitions:
+        if current in visited:
+            raise ValueError(f'Overlay basis cycle involving {current}')
+        visited.add(current)
+        current = definitions[current].get('assembly', {}).get('basis', {}).get('assembly')
+    current = assembly
+    while current in definitions:
+        if current in chain:
+            raise ValueError(f'Overlay basis cycle involving {current}')
+        definition = definitions[current].get('assembly', {})
+        if definition.get('type') != 'overlay':
+            break
+        allowed_fields = {
+            'type',
+            'active',
+            'visibility',
+            'basis',
+            'overlay',
+            'group',
+            'members',
+            'rhcos',
+            'streams',
+            'permits',
+            'prerelease_permits',
+            'issues',
+        }
+        if set(definition) - allowed_fields:
+            raise ValueError(f'{current}: unsupported overlay assembly fields')
+        if not re.fullmatch(r'art[0-9]+', current):
+            raise ValueError(f'Invalid overlay name {current!r}; expected art followed by digits')
+        if type(definition.get('active', True)) is not bool:
+            raise ValueError(f'{current}: active must be a boolean')
+        if definition.get('visibility', 'private') != 'private':
+            raise ValueError(f'{current}: only private overlays are supported')
+        options = definition.get('overlay', {})
+        if not isinstance(options, Mapping) or set(options) - {
+            'branch_suffix',
+            'fork_point',
+            'upgrade_from',
+            'release_controller',
+        }:
+            raise ValueError(f'{current}: unsupported overlay options')
+        if options.get('fork_point', 'head') not in ('head', 'base'):
+            raise ValueError(f'{current}: fork_point must be head or base')
+        suffix = options.get('branch_suffix', '--' + current)
+        if (
+            not isinstance(suffix, str)
+            or not re.fullmatch(r'--[A-Za-z0-9_.-]+', suffix)
+            or '..' in suffix
+            or suffix.endswith(('.', '.lock'))
+        ):
+            raise ValueError(f'{current}: invalid overlay branch suffix')
+        group = definition.get('group', {})
+        forbidden = {key.rstrip('!?-') for key in group} & SHIPPING_FIELDS
+        if forbidden or 'issues' in definition:
+            raise ValueError(f'{current}: overlays cannot define release shipping metadata')
+        basis = definition.get('basis', {})
+        if any(key.rstrip('!?-') == 'reference_releases' for key in basis):
+            raise ValueError(f'{current}: overlays cannot define basis.reference_releases')
+        parent = basis.get('assembly')
+        if not isinstance(parent, str) or not parent:
+            raise ValueError(f'{current}: an explicit basis.assembly is required')
+        if parent != 'stream' and parent not in definitions:
+            raise ValueError(f'{current}: unknown basis assembly {parent!r}')
+        chain.append(current)
+        current = parent
+    return chain
+
+
+def verify_overlay_jira(releases: Mapping, assembly: str, client) -> None:
+    """Require the centrally allow-listed Security Level on every overlay in the chain."""
+    from artcommonlib.jira_config import JIRA_OVERLAY_SECURITY_ALLOWLIST
+
+    for name in overlay_chain(releases, assembly):
+        issue = client.issue(f'ART-{name[3:]}', fields='security')
+        security = issue.raw.get('fields', {}).get('security')
+        level_name = security.get('name') if isinstance(security, dict) else None
+        if not isinstance(level_name, str) or level_name not in JIRA_OVERLAY_SECURITY_ALLOWLIST:
+            allowed = ', '.join(sorted(JIRA_OVERLAY_SECURITY_ALLOWLIST))
+            raise ValueError(f'{name}: Jira tracker Security Level must be one of: {allowed}')

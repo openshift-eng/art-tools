@@ -18,6 +18,7 @@ from artcommonlib.assembly import AssemblyTypes, assembly_type
 from artcommonlib.build_util import find_latest_builds
 from artcommonlib.build_visibility import VISIBILITY_SUFFIX, BuildVisibility
 from artcommonlib.logutil import get_logger
+from artcommonlib.model import Model
 from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rpm_utils import _rpmvercmp, compare_nvr, parse_nvr
 from artcommonlib.util import isolate_el_version_in_brew_tag
@@ -858,6 +859,25 @@ def from_tags(
         # and eligible for plashet inclusion
         disabled=True,
     )
+    if runtime.assembly_type is AssemblyTypes.OVERLAY:
+        for rpm_meta in runtime.rpm_metas():
+            if not runtime.overlay_plan.source(rpm_meta):
+                continue
+            for target in rpm_meta.determine_rhel_targets():
+                record = rpm_meta.get_latest_build_sync(default=None, el_target=target)
+                if not record:
+                    raise DoozerFatalError(
+                        f'{rpm_meta.distgit_key}: overlay RPM build is required before composing a plashet'
+                    )
+                definition = runtime.releases_config.releases[runtime.assembly].assembly
+                if not definition.members:
+                    definition['members'] = Model({})
+                if not definition.members.rpms:
+                    definition.members['rpms'] = []
+                if not runtime.overlay_plan.explicit_pin(rpm_meta, target):
+                    definition.members.rpms.append(
+                        {'distgit_key': rpm_meta.distgit_key, 'metadata': {'is': {f'el{target}': record.nvr}}}
+                    )
     assembly = runtime.assembly
     koji_proxy = runtime.build_retrying_koji_client()
     koji_proxy.gssapi_login()
@@ -947,6 +967,8 @@ def from_tags(
             assembly = 'stream'
 
         # If assemblies are disabled, the true latest rpm builds from the tag will be collected; Otherwise we will only collect the rpm builds specific to that assembly.
+        if runtime.assembly_type is AssemblyTypes.OVERLAY:
+            assembly = runtime.overlay_plan.basis
         tagged_builds = builder.from_tag(tag, inherit, assembly, event)
         component_builds.update(tagged_builds)
 
@@ -994,6 +1016,28 @@ def from_tags(
                         dep_build["nvr"],
                     )
             component_builds.update(group_deps)
+
+        if runtime.assembly_type is AssemblyTypes.OVERLAY and el_version:
+            from types import SimpleNamespace as _ImageKey
+
+            image_dependencies = {}
+            for overlay in runtime.overlay_plan.chain:
+                members = runtime.releases_config.releases[overlay].assembly.members.images or []
+                for member in members:
+                    meta = _ImageKey(distgit_key=member.distgit_key, config=Model({}))
+                    dependencies = builder.from_image_member_deps(
+                        el_version, runtime.assembly, runtime.get_releases_config(), meta, runtime.rpm_map
+                    )
+                    for component, build in dependencies.items():
+                        if component in image_dependencies and image_dependencies[component]['id'] != build['id']:
+                            raise DoozerFatalError(
+                                f'Conflicting image-specific pins for {component} require separate delivery plashets'
+                            )
+                        image_dependencies[component] = build
+            for component, build in image_dependencies.items():
+                if component not in pinned_by_is:
+                    component_builds[component] = build
+                    pinned_nvres[component] = to_nvre(build)
 
         # --replace overrides always win, regardless of tag membership or assembly pinning.
         # Only apply overrides whose own RHEL version matches this tag's (or whose RHEL

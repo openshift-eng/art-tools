@@ -28,6 +28,156 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             skip_rpms=False,
         )
 
+    async def test_live_scans_require_the_matching_public_or_private_repository(self):
+        public = 'https://github.com/openshift-eng/ocp-build-data'
+        private = 'https://github.com/openshift-priv/ocp-build-data'
+        self.runtime.dry_run = False
+        for assembly, path, ref, allowed in (
+            ('stream', public, '', True),
+            ('stream', private, '', False),
+            ('stream', public, 'a' * 40, False),
+            ('art27475', private, '', True),
+            ('art27475', private, 'a' * 40, True),
+            ('art27475', public, 'a' * 40, False),
+            ('art27475', private, 'pilot-branch', False),
+            ('art27475', 'https://github.com/example/ocp-build-data', 'a' * 40, False),
+        ):
+            with self.subTest(assembly=assembly, path=path, ref=ref):
+                pipeline = Ocp4ScanPipeline(self.runtime, '4.14', path, assembly, ref, '', False)
+                if allowed:
+                    pipeline.check_params()
+                else:
+                    with self.assertRaises(ValueError):
+                        pipeline.check_params()
+                self.runtime.dry_run = True
+                pipeline.check_params()
+                self.runtime.dry_run = False
+
+    async def test_overlay_source_changes_keep_private_repository_and_snapshot(self):
+        pipeline = Ocp4ScanPipeline(
+            self.runtime, '4.14', 'https://github.com/openshift-priv/ocp-build-data', 'art27475', 'a' * 40, '', False
+        )
+        self.runtime.dry_run = False
+        pipeline.changes = {'images': ['openshift-enterprise-cli']}
+        pipeline.report = {'images': [{'name': 'openshift-enterprise-cli', 'changed': True}]}
+        with (
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_ocp4_konflux') as build,
+            patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_title'),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_description', return_value=None),
+        ):
+            pipeline.handle_source_changes()
+        self.assertEqual(build.call_args.kwargs['data_path'], pipeline.data_path)
+        self.assertEqual(build.call_args.kwargs['data_gitref'], 'a' * 40)
+        self.assertEqual(build.call_args.kwargs['assembly'], 'art27475')
+
+    async def test_unchanged_overlay_sync_keeps_private_repository_and_snapshot(self):
+        private = 'https://github.com/openshift-priv/ocp-build-data'
+        pipeline = Ocp4ScanPipeline(self.runtime, '4.14', private, 'art27475', 'a' * 40, '', False)
+        self.runtime.dry_run = False
+        pipeline.get_changes = AsyncMock()
+        pipeline._report_issues = Mock()
+        pipeline._handle_scan_issues = AsyncMock()
+        pipeline._finalize = Mock()
+        with (
+            patch(
+                'pyartcd.pipelines.ocp4_scan_konflux.util.load_releases_config',
+                AsyncMock(return_value={'releases': {'art27475': {'assembly': {'type': 'overlay'}}}}),
+            ),
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync_multi') as sync,
+            patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync') as single,
+        ):
+            await pipeline.run()
+        self.assertEqual(sync.call_args.kwargs['doozer_data_path'], private)
+        self.assertEqual(sync.call_args.kwargs['doozer_data_gitref'], 'a' * 40)
+        self.assertEqual(sync.call_args.kwargs['assembly'], 'art27475')
+        self.assertEqual(sync.call_args.kwargs['multi_model'], '')
+        single.assert_not_called()
+
+    async def test_overlay_dispatch_requires_complete_selection_and_uses_eligible_changes(self):
+        rhcos = {'rhcos': [{'name': '4.14-x86_64', 'changed': True, 'updated': True}]}
+        images = {'images': [{'name': 'an-image', 'changed': True}]}
+        okd = {'images': [{'name': 'okd-image', 'changed': True, 'okd_only': True}]}
+        cases = [
+            ('RHCOS only', rhcos, 0, False, (0, 1)),
+            ('OKD only', okd, 0, False, (0, 1)),
+            ('pin only', {'overlay_pins_changed': True}, 0, False, (0, 1)),
+            ('mixed changes', {**images, **rhcos}, 0, False, (1, 0)),
+            ('dry run', rhcos, 0, True, (0, 0)),
+            ('failed command', images, 1, False, (0, 0)),
+            ('incomplete selection', {'issues': [{'name': 'embargoed', 'issue': 'details'}]}, 0, False, (0, 0)),
+            ('warning', {'issues': [{'issue': 'warning', 'blocking': False}]}, 0, False, (0, 1)),
+        ]
+        for case, report, rc, dry_run, (builds, syncs) in cases:
+            with self.subTest(case=case):
+                self.runtime.reset_mock()
+                self.runtime.dry_run = dry_run
+                private = 'https://github.com/openshift-priv/ocp-build-data'
+                pipeline = Ocp4ScanPipeline(
+                    self.runtime, '4.14', private, 'art27475', 'a' * 40, '', False, ci_kubeconfig='/ci/config'
+                )
+
+                with (
+                    patch(
+                        'pyartcd.pipelines.ocp4_scan_konflux.util.load_releases_config',
+                        return_value={'releases': {'art27475': {'assembly': {'type': 'overlay'}}}},
+                    ),
+                    patch(
+                        'pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async',
+                        return_value=(rc, yaml.safe_dump({**report, 'data_gitref': 'b' * 40}), ''),
+                    ),
+                    patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_ocp4_konflux') as build,
+                    patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_build_sync_multi') as sync,
+                    patch('pyartcd.pipelines.ocp4_scan_konflux.jenkins.start_olm_bundle_konflux') as bundles,
+                    patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_title'),
+                    patch('pyartcd.pipelines.ocp4_scan_konflux.util.update_run_description', return_value=None),
+                ):
+                    if case in ('failed command', 'incomplete selection'):
+                        with self.assertRaises(RuntimeError):
+                            await pipeline.run()
+                    else:
+                        await pipeline.run()
+
+                self.runtime.new_slack_client.assert_not_called()
+                self.assertEqual(build.call_count, builds)
+                self.assertEqual(sync.call_count, syncs)
+                self.assertEqual(bundles.call_count, int(case == 'pin only'))
+                if case == 'pin only':
+                    self.assertEqual(bundles.call_args.kwargs['doozer_data_gitref'], 'b' * 40)
+                if syncs:
+                    self.assertEqual(sync.call_args.kwargs['doozer_data_gitref'], 'b' * 40)
+                    self.assertEqual(sync.call_args.kwargs['doozer_data_path'], private)
+
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
+    async def test_overlay_and_stream_honor_explicit_skip_rpms(self, mock_cmd_gather):
+        mock_cmd_gather.return_value = (0, yaml.safe_dump({'images': [], 'rpms': []}), '')
+        for assembly in ('stream', 'art27475'):
+            for skip_rpms in (False, True):
+                with self.subTest(assembly=assembly, skip_rpms=skip_rpms):
+                    pipeline = Ocp4ScanPipeline(
+                        runtime=self.runtime,
+                        version='4.14',
+                        data_path='https://github.com/openshift-eng/ocp-build-data',
+                        assembly=assembly,
+                        data_gitref='',
+                        image_list='openshift-enterprise-cli',
+                        skip_rpms=skip_rpms,
+                        ci_kubeconfig='/ci/kubeconfig',
+                    )
+                    await pipeline.get_changes()
+                    self.assertEqual('--skip-rpms' in mock_cmd_gather.call_args.args[0], skip_rpms)
+
+    @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
+    async def test_get_changes_passes_skip_plashet_checks_only_when_requested(self, command):
+        command.return_value = (0, '{}', '')
+        pipeline = self._make_pipeline()
+        pipeline.ci_kubeconfig = '/ci/kubeconfig'
+        self.assertFalse(pipeline.skip_plashet_checks)
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                pipeline.skip_plashet_checks = skip
+                await pipeline.get_changes()
+                self.assertEqual('--skip-plashet-checks' in command.call_args.args[0], skip)
+
     @patch.dict(os.environ, {'KUBECONFIG': '/path/to/kubeconfig'})
     @patch('pyartcd.pipelines.ocp4_scan_konflux.exectools.cmd_gather_async')
     async def test_get_changes_passes_cutoff_override_or_uses_doozer_default(self, mock_cmd_gather):
@@ -304,7 +454,12 @@ class TestTektonScanner(unittest.IsolatedAsyncioTestCase):
         update_title.assert_not_called()
         update_description.assert_not_called()
         jenkins.start_ocp4_konflux.assert_called_once_with(
-            build_version='5.1', assembly='stream', image_list=['operator'], rpm_list=['rpm']
+            build_version='5.1',
+            assembly='stream',
+            image_list=['operator'],
+            rpm_list=['rpm'],
+            data_path='',
+            data_gitref='',
         )
         annotate.assert_any_call({'art.openshift.io/scan-status': '[SOURCE CHANGES]'})
         annotate.assert_called_with({'art.openshift.io/scan-summary': 'Changed 1 RPMs; Changed 1 OCP images'})

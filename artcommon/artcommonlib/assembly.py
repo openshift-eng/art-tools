@@ -5,10 +5,12 @@ from datetime import datetime, timezone
 from enum import Enum
 
 from artcommonlib.model import ListModel, Missing, Model
+from artcommonlib.overlay_assemblies import SHIPPING_FIELDS, overlay_chain
 from artcommonlib.rpm_utils import parse_nvr
 
 
 class AssemblyTypes(Enum):
+    OVERLAY = "overlay"  # Private, continuously updated assembly over a stream or named basis
     STREAM = "stream"  # Default assembly type - indicates continuous build and no basis event
     STANDARD = "standard"  # All constraints / checks enforced (e.g. consistent RPMs / siblings)
     CANDIDATE = "candidate"  # Indicates release candidate or feature candidate
@@ -86,6 +88,8 @@ class AssemblyIssueCode(Enum):
     # (e.g. kube-apiserver from hyperkube).
     MISMATCHED_RPM_IMAGE_SIBLINGS = 13
 
+    OVERLAID_COMPONENT = 14
+
 
 class AssemblyIssue:
     """
@@ -125,6 +129,8 @@ def assembly_type(releases_config: Model, assembly: typing.Optional[str]) -> Ass
     if not target_assembly:
         return AssemblyTypes.STREAM
 
+    if target_assembly.type == 'overlay':
+        overlay_chain(releases_config.primitive(), assembly)
     str_type = assembly_config_struct(releases_config, assembly, 'type', 'standard')
     for assem_type in AssemblyTypes:
         if str_type == assem_type.value:
@@ -135,8 +141,13 @@ def assembly_type(releases_config: Model, assembly: typing.Optional[str]) -> Ass
 
 def assembly_is_private(releases_config: Model, assembly: typing.Optional[str]) -> bool:
     """Resolve the assembly's private visibility through its basis chain."""
-    if not isinstance(releases_config, Model):
-        return False
+    if not isinstance(releases_config, (Model, dict)):
+        raise TypeError('Assembly privacy requires resolved releases configuration')
+    if isinstance(releases_config, dict):
+        releases_config = Model(releases_config)
+    if releases_config.releases[assembly].assembly.type == 'overlay':
+        overlay_chain(releases_config.primitive(), assembly)
+        return True
 
     visibility = assembly_field(releases_config.primitive(), assembly, "visibility", Missing)
     if visibility is Missing:
@@ -315,11 +326,27 @@ def assembly_field(releases_config: dict, assembly: typing.Optional[str], key: s
     _check_recursion(releases_config, assembly)
     target_assembly = releases_config.get('releases', {}).get(assembly, {}).get('assembly', {})
     if basis_assembly := target_assembly.get('basis', {}).get('assembly'):
+        parent_type = releases_config.get('releases', {}).get(basis_assembly, {}).get('assembly', {}).get('type')
+        if parent_type == 'overlay' and target_assembly.get('type') != 'overlay':
+            raise ValueError('A non-overlay assembly cannot directly inherit from an overlay; select a payload instead')
         # Recursive apply ancestor assemblies
         parent_val = assembly_field(releases_config, basis_assembly, key, default)
         val = _merger(target_assembly[key], parent_val) if key in target_assembly else parent_val
     else:
         val = _merger(target_assembly[key], default) if key in target_assembly else default
+    if target_assembly.get('type') == 'overlay':
+        if key == 'type':
+            return 'overlay'
+        if key == 'visibility':
+            return target_assembly.get('visibility', 'private')
+        if key == 'active':
+            return target_assembly.get('active', True)
+        if key == 'issues':
+            return {}
+        if key == 'group':
+            val = {k: v for k, v in val.items() if k.rstrip('!?-') not in SHIPPING_FIELDS}
+        if key == 'basis':
+            val = {k: v for k, v in val.items() if k.rstrip('!?-') != 'reference_releases'}
     return val
 
 

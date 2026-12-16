@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from enum import Enum
@@ -130,6 +131,8 @@ class KonfluxOcpPipeline:
         self.plr_template = plr_template
         self.lock_identifier = lock_identifier
         self.skip_plashets = skip_plashets
+        self.is_overlay = False
+        self.reuse_stream_plashets = False
         self.build_priority = build_priority
         self.use_mass_rebuild_locks = use_mass_rebuild_locks
         self.network_mode = network_mode
@@ -437,7 +440,7 @@ class KonfluxOcpPipeline:
             return
 
         if self.skip_build_sync_konflux:
-            LOGGER.warning("Skipping build-sync-konflux step because --skip-build-sync-konflux flag is set")
+            LOGGER.warning("Skipping payload sync because --skip-build-sync-konflux flag is set")
             return
 
         # Determine arches to be excluded as the difference between the group configured arches,
@@ -453,6 +456,22 @@ class KonfluxOcpPipeline:
             exclude_arches = new_roundtrip_yaml_handler().load(out.strip())
             for arch in self.arches:
                 exclude_arches.remove(arch)
+
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
+            releases = await util.load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            if releases.get('releases', {}).get(self.assembly, {}).get('assembly', {}).get('type') == 'overlay':
+                jenkins.start_build_sync_multi(
+                    version=self.version,
+                    assembly=self.assembly,
+                    multi_model='',
+                    doozer_data_path=self.data_path,
+                    doozer_data_gitref=self.data_gitref,
+                    exclude_arches=exclude_arches,
+                )
+                return
 
         jenkins.start_build_sync(
             build_version=self.version,
@@ -552,6 +571,9 @@ class KonfluxOcpPipeline:
             await self.slack_client.say(f'Golang bug sweep failed for {self.version}. Please investigate')
 
     async def sweep_second_fix_bugs(self):
+        if re.fullmatch(r'art[0-9]+', self.assembly):
+            LOGGER.info('Skipping stream second-fix bug cleanup for overlay %s', self.assembly)
+            return
         # find-bugs:second-fix closes CVE trackers that are not first-fix in pre-release branches
         # The command itself checks the software lifecycle phase and only runs for pre-release/signing phases
         cmd = [
@@ -579,15 +601,18 @@ class KonfluxOcpPipeline:
         )
         self.build_plan.active_image_count = len(self.group_images)
 
-        # Get the number of RPMs in the current group (microshift is excluded by default)
-        group_rpms = await get_group_rpms(
-            group=f'openshift-{self.version}',
-            assembly=self.assembly,
-            working_dir=Path(self.runtime.doozer_working),
-            doozer_data_path=self.data_path,
-            doozer_data_gitref=self.data_gitref,
-        )
-        self.build_plan.active_rpm_count = len(group_rpms)
+        self.build_plan.active_rpm_count = 0
+        if self.build_plan.rpm_build_strategy != BuildStrategy.NONE:
+            # Get the number of RPMs only when RPM builds are requested.
+            group_rpms = await get_group_rpms(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                doozer_data_path=self.data_path,
+                doozer_data_gitref=self.data_gitref,
+                build_system='konflux',
+            )
+            self.build_plan.active_rpm_count = len(group_rpms)
 
         # Set the image and RPM lists based on the build strategies
         self.check_building_images()
@@ -733,7 +758,17 @@ class KonfluxOcpPipeline:
             for record in records:
                 if record['has_olm_bundle'] == '1' and record['status'] == '0' and record.get('nvrs', None):
                     operator_nvrs.append(record['nvrs'].split(',')[0])
-            if operator_nvrs:
+            if self.is_overlay and any(record['status'] == '0' for record in records):
+                # An unchanged operator can reference a newly built operand.
+                jenkins.start_olm_bundle_konflux(
+                    build_version=self.version,
+                    assembly=self.assembly,
+                    operator_nvrs=[],
+                    doozer_data_path=self.data_path or '',
+                    doozer_data_gitref=self.data_gitref or '',
+                    reconcile_overlay=True,
+                )
+            elif operator_nvrs:
                 jenkins.start_olm_bundle_konflux(
                     build_version=self.version,
                     assembly=self.assembly,
@@ -993,13 +1028,32 @@ class KonfluxOcpPipeline:
         )
         jenkins.update_description(f'<a href="{build_history_url}">Status of image builds</a><br/>')
 
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
+            releases = await util.load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            definition = releases.get('releases', {}).get(self.assembly, {}).get('assembly', {})
+            self.is_overlay = definition.get('type') == 'overlay'
+
         # Rebase and build RPMs
         await self.rebase_and_build_rpms(self.release)
 
+        if self.assembly not in ('stream', 'test'):
+            self.reuse_stream_plashets = await util.can_reuse_stream_plashets(
+                group=f'openshift-{self.version}',
+                assembly=self.assembly,
+                working_dir=Path(self.runtime.doozer_working),
+                data_path=self.data_path,
+                data_gitref=self.data_gitref,
+            )
+
         # Build plashets if needed
-        if not self.skip_plashets and uses_konflux_imagestream_override(self.version):
+        if self.reuse_stream_plashets:
+            LOGGER.info('Using public stream plashets for %s; no overlay RPM overrides', self.assembly)
+        elif not self.skip_plashets and uses_konflux_imagestream_override(self.version):
             group_param = f"openshift-{self.version}"
-            jenkins.start_build_plashets(
+            result = jenkins.start_build_plashets(
                 group=group_param,
                 release=self.release,
                 assembly=self.assembly,
@@ -1009,6 +1063,10 @@ class KonfluxOcpPipeline:
                 ignore_automation_freeze=self.ignore_automation_freeze,
                 block_until_complete=True,
             )
+            if self.is_overlay and not self.runtime.dry_run and result != 'SUCCESS':
+                raise RuntimeError(f'Required overlay plashet build did not succeed (result: {result})')
+        elif self.is_overlay and not self.runtime.dry_run:
+            raise RuntimeError('Required overlay plashet build was skipped')
 
         try:
             if self.use_mass_rebuild_locks and self.mass_rebuild:
@@ -1075,6 +1133,8 @@ class KonfluxOcpPipeline:
 
         except ChildProcessError:
             self.handle_rpm_build_failure()
+            if self.is_overlay:
+                raise
 
     def handle_rpm_build_failure(self):
         """
@@ -1142,7 +1202,7 @@ class KonfluxOcpPipeline:
 )
 @click.option("--skip-rebase", is_flag=True, help="(For testing) Skip the rebase step")
 @click.option("--skip-bundle-build", is_flag=True, help="(For testing) Skip the bundle build step")
-@click.option("--skip-build-sync-konflux", is_flag=True, help="(For testing) Skip the build-sync-konflux step")
+@click.option("--skip-build-sync-konflux", is_flag=True, help="(For testing) Skip the downstream payload sync")
 @click.option(
     "--skip-ec-verify", is_flag=True, default=False, help="Skip Enterprise Contract verification for built images"
 )
