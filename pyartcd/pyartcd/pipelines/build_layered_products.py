@@ -500,8 +500,20 @@ class BuildLayeredProductsPipeline:
         else:
             self._logger.info(f"Building all images for assembly {self.assembly}")
 
-        policy = await load_build_priority_policy()
-        build_priority = resolve_image_build_priority(policy.priority_for(product, self.group) or '3')
+        selected_images = {image.strip() for image in (image_list or '').split(',') if image.strip()}
+        if (
+            product == 'mta'
+            and self.group == 'mta-8.2'
+            and self.assembly == 'stream'
+            and strategy == BuildStrategy.ONLY
+            and selected_images
+            and selected_images <= {'mta-hub', 'mta-operator'}
+        ):
+            self._logger.warning('Using temporary priority-1 override for %s in %s', image_list, self.group)
+            build_priority = resolve_image_build_priority('1', emergency_override=True)
+        else:
+            policy = await load_build_priority_policy()
+            build_priority = resolve_image_build_priority(policy.priority_for(product, self.group) or '3')
         build_cmd = self._doozer_base_command(build_variant)
         if strategy == BuildStrategy.ONLY:
             build_cmd.append(f"--images={image_list}")

@@ -680,6 +680,56 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.assertFalse(any(arg.startswith('--exclude=') for arg in cmd))
         self.assertIn('--build-priority=3', cmd)
 
+    async def test_mta82_override_submits_emergency_priority(self):
+        self.pipeline.group = 'mta-8.2'
+        for images in ('mta-hub', 'mta-operator', 'mta-hub,mta-operator', 'mta-operator, mta-hub'):
+            with (
+                self.subTest(images=images),
+                patch(
+                    'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock
+                ) as cmd,
+                patch(
+                    'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                    return_value='/tmp/mta-kube',
+                ),
+            ):
+                await self.pipeline._build(
+                    BuildStrategy.ONLY, images, [], 'mta', KONFLUX_DEFAULT_IMAGE_REPO, BuildVariant.MTA
+                )
+                self.assertIn('--build-priority=1', cmd.call_args.args[0])
+                self.assertIn(f'--images={images}', cmd.call_args.args[0])
+                self.assertIn('--konflux-namespace=art-mta-tenant', cmd.call_args.args[0])
+        self.policy_loader.assert_not_awaited()
+
+    async def test_mta82_override_preserves_policy_for_other_builds(self):
+        self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=5)
+        cases = [
+            ('mta', 'mta-8.3', 'stream', BuildStrategy.ONLY, 'mta-hub'),
+            ('mta', 'mta-8.2', 'test', BuildStrategy.ONLY, 'mta-hub'),
+            ('oadp', 'mta-8.2', 'stream', BuildStrategy.ONLY, 'mta-hub'),
+            ('mta', 'mta-8.2', 'stream', BuildStrategy.ALL, None),
+            ('mta', 'mta-8.2', 'stream', BuildStrategy.ONLY, ''),
+            ('mta', 'mta-8.2', 'stream', BuildStrategy.ONLY, 'mta-ui'),
+            ('mta', 'mta-8.2', 'stream', BuildStrategy.ONLY, 'mta-hub,mta-ui'),
+        ]
+        for product, group, assembly, strategy, images in cases:
+            self.pipeline.group = group
+            self.pipeline.assembly = assembly
+            with (
+                self.subTest(product=product, group=group, assembly=assembly, strategy=strategy, images=images),
+                patch(
+                    'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async', new_callable=AsyncMock
+                ) as cmd,
+                patch(
+                    'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                    return_value='/tmp/kube',
+                ),
+            ):
+                await self.pipeline._build(strategy, images, [], product, KONFLUX_DEFAULT_IMAGE_REPO, BuildVariant.MTA)
+                self.assertIn('--build-priority=5', cmd.call_args.args[0])
+                self.assertNotIn('--build-priority=1', cmd.call_args.args[0])
+        self.assertEqual(self.policy_loader.await_count, len(cases))
+
     async def test_enabled_policy_cannot_promote_images_into_release_tier(self):
         self.policy_loader.return_value = BuildPriorityPolicy(enabled=True, default_priority=2)
         with (
