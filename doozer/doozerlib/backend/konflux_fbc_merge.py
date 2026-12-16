@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from artcommonlib import exectools
 from artcommonlib.arch_util import go_arch_for_brew_arch
 from artcommonlib.config import BuildDataLoader
+from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.git_helper import validate_git_branch, validate_git_group_name, validate_git_remote_url
 from artcommonlib.gitdata import GitData
 from artcommonlib.github_auth import get_github_client_for_org
@@ -25,12 +26,14 @@ from artcommonlib.konflux.konflux_build_record import (
     KonfluxFbcBuildRecord,
 )
 from artcommonlib.konflux.konflux_db import KonfluxDb
+from artcommonlib.pipeline_report import get_reporter
 from artcommonlib.product_catalog import find_product_config
 from artcommonlib.util import convert_remote_git_to_https, extract_ocp_version_from_fbc_nvr
 from artcommonlib.variants import get_build_variant_for_product
 from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
 from doozerlib.backend.build_repo import BuildRepo
+from doozerlib.backend.konflux_client import ECVerificationResult
 from doozerlib.backend.konflux_fbc import (
     LIFECYCLE_SCHEMA,
     PRODUCTION_INDEX_PULLSPEC_FORMAT,
@@ -38,6 +41,7 @@ from doozerlib.backend.konflux_fbc import (
     KonfluxFbcRebaser,
     get_target_fbc_arches,
 )
+from doozerlib.backend.konflux_taskruns import record_its_taskruns
 
 
 @dataclass
@@ -735,12 +739,34 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         }
         (build_repo.local_dir / 'unified-provenance.json').write_text(json.dumps(self.provenance, indent=2) + '\n')
 
-    async def _record_build(self, build_repo, plr_info, outcome):
+    async def _verify_build(self, build_repo, plr_info, report) -> ECVerificationResult | None:
+        policy = resolve_stage_policy(self.product, build_type='fbc')
+        if not policy:
+            self._logger.info('Skipping FBC Conforma verification: no FBC policy configured for %s', self.product)
+            return None
+        results = {
+            result['name']: result['value'] for result in plr_info.to_dict().get('status', {}).get('results', [])
+        }
+        if not results.get('IMAGE_URL') or not results.get('IMAGE_DIGEST'):
+            raise ValueError(f'Unified FBC PipelineRun {plr_info.name} has no image URL or digest for Conforma')
+        return await self._konflux_client.verify_enterprise_contract(
+            namespace=self.konflux_namespace,
+            application_name=self.get_application_name(self.group),
+            component_name=self.get_component_name(self.group),
+            image_pullspec=f"{results['IMAGE_URL'].rsplit(':', 1)[0]}@{results['IMAGE_DIGEST']}",
+            source_url=build_repo.https_url,
+            commit_sha=build_repo.commit_hash,
+            ec_policy=policy,
+            logger=self._logger,
+            on_check_update=report.check_callback('conforma'),
+        )
+
+    async def _record_build(self, build_repo, plr_info, outcome, ec_result: ECVerificationResult | None = None):
         plr = plr_info.to_dict()
         status = plr.get('status', {})
         results = {result['name']: result['value'] for result in status.get('results', [])}
         pullspec = None
-        if outcome == KonfluxBuildOutcome.SUCCESS:
+        if outcome in (KonfluxBuildOutcome.SUCCESS, KonfluxBuildOutcome.ITS_ERROR):
             if not results.get('IMAGE_URL') or not results.get('IMAGE_DIGEST'):
                 raise ValueError('Successful unified FBC PipelineRun has no IMAGE_URL or IMAGE_DIGEST')
             pullspec = f"{results['IMAGE_URL'].rsplit(':', 1)[0]}@{results['IMAGE_DIGEST']}"
@@ -759,6 +785,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             build_id=plr_info.name,
             build_pipeline_url=self._konflux_client.resource_url(plr),
             build_component=self.get_component_name(self.group),
+            ec_pipeline_url=ec_result.ec_pipeline_url if ec_result else '',
             image_pullspec=pullspec,
             image_tag=self.nvr if pullspec else None,
             art_job_url=os.environ.get('BUILD_URL', ''),
@@ -773,16 +800,26 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             else None,
         )
         await asyncio.to_thread(self.db.add_build, record)
+        if ec_result:
+            await record_its_taskruns(ec_result.pipeline_runs, record, self._logger)
 
     async def _build(self, build_repo, target_index, git_auth_secret):
         if self.dry_run:
             return None
+        report = get_reporter().component('fbc', self.identity, display_name=self.name, dry_run=self.dry_run)
+        await report.set_status('Pending')
+        policy = resolve_stage_policy(self.product, build_type='fbc')
+        await report.configure_checks([{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if policy else [])
         client = self._konflux_client
         secret = await client.ensure_git_auth_secret(namespace=self.konflux_namespace)
         refresh = asyncio.create_task(client.token_refresh_loop(namespace=self.konflux_namespace))
         try:
-            return await super()._build(build_repo, target_index, secret)
+            return await super()._build(build_repo, target_index, secret, report=report)
+        except Exception as exc:
+            await report.failed(str(exc))
+            raise
         finally:
+            await report.finish_checks()
             refresh.cancel()
             try:
                 await refresh
