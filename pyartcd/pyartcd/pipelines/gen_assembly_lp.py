@@ -7,6 +7,8 @@ import click
 from artcommonlib import exectools
 from artcommonlib.assembly import assembly_image_pins
 from artcommonlib.github_auth import get_github_client_for_org
+from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord
+from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.metadata import MetadataBase
 from artcommonlib.model import Model
 from artcommonlib.rpm_utils import parse_nvr
@@ -30,7 +32,7 @@ logger = logging.getLogger(__name__)
 class GenAssemblyLPPipeline:
     """
     Pipeline for generating assembly definitions for Layered Products (ACM, MCE, etc.)
-    from FBC images.
+    from FBC images or the latest stream builds.
 
     This is the LP equivalent of the OCP gen-assembly pipeline. Instead of introspecting
     nightlies and computing a basis brew event, it extracts operand NVRs from FBC images
@@ -49,6 +51,8 @@ class GenAssemblyLPPipeline:
         include: Optional[List[str]] = None,
         extra_image_nvrs: Optional[List[str]] = None,
         data_path: Optional[str] = None,
+        mode: str = 'fbc',
+        include_embargoed: bool = False,
     ) -> None:
         self.runtime = runtime
         self.group = group
@@ -58,6 +62,8 @@ class GenAssemblyLPPipeline:
         self.include = include or []
         self.extra_image_nvrs = extra_image_nvrs or []
         self.data_path = data_path or constants.OCP_BUILD_DATA_URL
+        self.mode = mode
+        self.include_embargoed = include_embargoed
 
         self._working_dir = self.runtime.working_dir.absolute()
         self._logger = logging.getLogger(__name__)
@@ -65,9 +71,16 @@ class GenAssemblyLPPipeline:
         self.product: Optional[str] = None
         self._component_to_distgit_key: Optional[Dict[str, str]] = None
         self._non_release_image_keys: set[str] = set()
+        self._stream_image_keys: List[str] = []
 
-        if not self.fbc_pullspecs and not self.basis_assembly:
-            raise ValueError("At least one of --fbc-pullspecs or --basis-assembly must be provided")
+        if self.mode not in ('fbc', 'stream'):
+            raise ValueError(f"Unknown mode: {self.mode}")
+        if self.mode == 'stream' and self.fbc_pullspecs:
+            raise ValueError("--fbc-pullspecs cannot be used with --mode stream")
+        if self.include_embargoed and self.mode != 'stream':
+            raise ValueError("--include-embargoed requires --mode stream")
+        if self.mode == 'fbc' and not self.fbc_pullspecs and not self.basis_assembly:
+            raise ValueError("Provide --fbc-pullspecs, --basis-assembly, or --mode stream")
 
     async def _load_product_from_group_config(self) -> str:
         try:
@@ -106,12 +119,48 @@ class GenAssemblyLPPipeline:
             key for key, config in images.items() if config.get('base_only') or not config.get('for_release', True)
         }
         result = {}
+        self._stream_image_keys = []
         for key, config in images.items():
             _, component = MetadataBase.extract_component_info('image', key, Model(config))
             if component in result and result[component] != key:
                 raise click.ClickException(f"Component '{component}' maps to multiple Doozer image keys")
             result[component] = key
+            if (
+                config.get('for_release') is True
+                and not config.get('base_only', False)
+                and config.get('mode', 'enabled') == 'enabled'
+                and not component.endswith('-fbc')
+                and '-metadata-container' not in component
+            ):
+                self._stream_image_keys.append(key)
         return result
+
+    async def _resolve_stream_operands(self) -> Dict[str, str]:
+        """Pin the latest successful p2 (or p2/p3) stream build for each release image."""
+        names = sorted(self._stream_image_keys)
+        if not names:
+            raise click.ClickException(f"No enabled images with for_release: true found in {self.group}")
+
+        db = KonfluxDb()
+        db.bind(KonfluxBuildRecord)
+        builds = await db.get_latest_builds(
+            names=names,
+            group=self.group,
+            assembly='stream',
+            outcome='success',
+            artifact_type='image',
+            engine='konflux',
+            embargoed=None if self.include_embargoed else False,
+            extra_patterns={'release': r'\.p[23]\.' if self.include_embargoed else r'\.p2\.'},
+            exclude_large_columns=True,
+        )
+        missing = [name for name, build in zip(names, builds) if build is None]
+        if missing:
+            pflags = 'p2/p3' if self.include_embargoed else 'p2'
+            raise click.ClickException(
+                f"No successful {pflags} stream build found in {self.group} for: {', '.join(missing)}"
+            )
+        return self._nvrs_to_distgit_map([build.nvr for build in builds])
 
     def _distgit_key_for_nvr(self, nvr: str) -> str:
         component = parse_nvr(nvr)['name']
@@ -440,12 +489,12 @@ class GenAssemblyLPPipeline:
 
         if self.basis_assembly:
             parent_operand_map = await self._resolve_parent_operands()
-            if self.fbc_pullspecs:
-                operand_map = await self._extract_nvrs_from_fbc()
-            else:
-                operand_map = dict(parent_operand_map)
-        else:
+        if self.mode == 'stream':
+            operand_map = await self._resolve_stream_operands()
+        elif self.fbc_pullspecs:
             operand_map = await self._extract_nvrs_from_fbc()
+        else:
+            operand_map = dict(parent_operand_map)
 
         operand_map = self._apply_includes(operand_map)
         operand_map = self._apply_extra_image_nvrs(operand_map)
@@ -495,13 +544,25 @@ class GenAssemblyLPPipeline:
     help="The assembly name to generate (e.g. 2.17.3)",
 )
 @click.option(
+    "--mode",
+    type=click.Choice(['fbc', 'stream']),
+    default='fbc',
+    show_default=True,
+    help="Select operands from FBCs/a basis assembly, or sweep the latest stream builds of enabled for_release: true images.",
+)
+@click.option(
+    "--include-embargoed",
+    is_flag=True,
+    help="With --mode stream, select the latest p2 or p3 build per image. Defaults to p2 builds only.",
+)
+@click.option(
     "--fbc-pullspecs",
     metavar="FBC_PULLSPECS",
     default="",
     help="Comma-separated FBC image pullspecs to extract baseline operand NVRs from. "
     "Provide one pullspec per OCP target version for multi-OCP products. "
     "Selected source bundle versions and final related images after overrides must "
-    "agree across OCP targets. Required unless --basis-assembly is provided.",
+    "agree across OCP targets. Required unless --basis-assembly or --mode stream is provided.",
 )
 @click.option(
     "--basis-assembly",
@@ -539,9 +600,11 @@ async def gen_assembly_lp(
     include: Tuple[str, ...],
     extra_image_nvrs: str,
     data_path: Optional[str],
+    mode: str,
+    include_embargoed: bool,
 ):
     """
-    Generate an assembly definition for Layered Products from FBC images.
+    Generate an assembly definition for Layered Products from FBCs or stream builds.
 
     This command extracts operand NVRs from FBC images (excluding bundle and FBC
     artifacts themselves), applies any --include overrides, and creates a PR to
@@ -549,6 +612,15 @@ async def gen_assembly_lp(
 
     Supports assembly inheritance: use --basis-assembly to create lightweight
     z-stream assemblies that only record the delta from a parent.
+
+    Stream mode selects the latest successful p2 build of each enabled image with
+    for_release: true, excluding base images, bundles, and FBCs. Add
+    --include-embargoed to allow p3 builds too; the newest eligible build wins.
+
+    \b
+    # Sweep stream builds, including embargoed builds:
+    $ artcd gen-assembly-lp -g acm-2.17 --assembly 2.17.3 \\
+        --mode stream --include-embargoed
 
     \b
     # Fresh assembly from FBC:
@@ -570,8 +642,12 @@ async def gen_assembly_lp(
     fbc_pullspecs_list = [s.strip() for s in fbc_pullspecs.split(',') if s.strip()]
     extra_nvrs_list = [s.strip() for s in extra_image_nvrs.split(',') if s.strip()]
 
-    if not fbc_pullspecs_list and not basis_assembly:
-        raise click.ClickException("At least one of --fbc-pullspecs or --basis-assembly must be provided")
+    if mode == 'stream' and fbc_pullspecs_list:
+        raise click.ClickException("--fbc-pullspecs cannot be used with --mode stream")
+    if include_embargoed and mode != 'stream':
+        raise click.ClickException("--include-embargoed requires --mode stream")
+    if mode == 'fbc' and not fbc_pullspecs_list and not basis_assembly:
+        raise click.ClickException("Provide --fbc-pullspecs, --basis-assembly, or --mode stream")
 
     pipeline = GenAssemblyLPPipeline(
         runtime=runtime,
@@ -582,6 +658,8 @@ async def gen_assembly_lp(
         include=list(include),
         extra_image_nvrs=extra_nvrs_list,
         data_path=data_path,
+        mode=mode,
+        include_embargoed=include_embargoed,
     )
 
     await pipeline.run()
