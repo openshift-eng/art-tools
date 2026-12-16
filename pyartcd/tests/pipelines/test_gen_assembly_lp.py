@@ -513,6 +513,36 @@ class TestCanonicalAssemblyKeys(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await pipeline._extract_nvrs_from_fbc(), {'quay-quay': self.pin})
         self.assertEqual(validate.await_args.kwargs['image_components'], {'quay-quay-container'})
 
+    async def test_fbc_extraction_ignores_conflicting_non_release_builds(self):
+        pipeline = self.pipeline
+        pipeline.product = 'quay'
+        pipeline.fbc_pullspecs = ['quay.io/test/ocp416', 'quay.io/test/ocp418']
+        labels = [
+            {'doozer_key': 'quay-operator', 'nvr': 'quay-operator-fbc-3.18.2-1.ocp4.16'},
+            {'doozer_key': 'quay-operator', 'nvr': 'quay-operator-fbc-3.18.2-1.ocp4.18'},
+        ]
+        for component in ('base-rhel9-container', 'custom-base-component'):
+            with self.subTest(component=component):
+                pipeline._component_to_distgit_key = {'quay-quay-container': 'quay-quay', component: 'base-rhel9'}
+                pipeline._non_release_image_keys = {'base-rhel9'}
+                with (
+                    patch('pyartcd.fbc_util.extract_fbc_labels', new_callable=AsyncMock, side_effect=labels),
+                    patch(
+                        'pyartcd.fbc_util._get_source_bundle_versions',
+                        new_callable=AsyncMock,
+                        return_value={label['nvr']: '3.18.2' for label in labels},
+                    ),
+                    patch(
+                        'pyartcd.fbc_util.extract_nvrs_from_fbc',
+                        new_callable=AsyncMock,
+                        side_effect=[
+                            [self.pin, f'{component}-3.18.0-1'],
+                            [self.pin, f'{component}-3.18.0-2'],
+                        ],
+                    ),
+                ):
+                    self.assertEqual(await pipeline._extract_nvrs_from_fbc(), {'quay-quay': self.pin})
+
     async def test_generation_emits_canonical_key_and_keeps_exact_private_pin(self):
         pipeline = self.pipeline
         pipeline._load_product_from_group_config = AsyncMock(return_value='quay')

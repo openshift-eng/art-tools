@@ -170,7 +170,9 @@ class GenAssemblyLPPipeline:
         all_related_nvrs = sorted(set(all_related_nvrs))
         categorized = self._categorize_nvrs(all_related_nvrs)
 
-        image_nvrs = categorized["image"]
+        image_nvrs = [
+            nvr for nvr in categorized["image"] if self._distgit_key_for_nvr(nvr) not in self._non_release_image_keys
+        ]
         if categorized["bundle"]:
             self._logger.info(
                 "Filtered %d bundle/metadata NVRs (rebuilt by prepare-release-lp): %s",
