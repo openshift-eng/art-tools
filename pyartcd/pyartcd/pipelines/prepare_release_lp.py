@@ -22,6 +22,7 @@ from artcommonlib.gitlab import GitLabClient
 from artcommonlib.image_version import get_image_build_ordering
 from artcommonlib.konflux.konflux_build_record import KonfluxBundleBuildRecord, KonfluxFbcBuildRecord
 from artcommonlib.konflux.konflux_db import KonfluxDb
+from artcommonlib.metadata import MetadataBase
 from artcommonlib.model import Model
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import (
@@ -170,6 +171,7 @@ class PrepareReleaseLPPipeline:
         self._auto_build_version = False
         self._image_build_ordering = 'nvr'
         self._releases_config: Optional[Dict] = None
+        self._non_release_image_components: set[str] = set()
         self._fbc_refresh_records: list[FbcRefreshRecord] = []
 
         shipment_data_pull_url = (
@@ -289,7 +291,28 @@ class PrepareReleaseLPPipeline:
 
         self._releases_config = releases_config
         self._configured_shipment_mr_url = get_shipment_mr_url(releases_config, self.assembly)
+        self._non_release_image_components = await self._load_non_release_image_components()
         return assembly
+
+    async def _load_non_release_image_components(self) -> set[str]:
+        """Resolve shipment exclusions using the named assembly's effective metadata."""
+        cmd = [
+            *self._doozer_base_command,
+            f'--working-dir={self._working_dir / "doozer-working"}',
+            '--load-disabled',
+            'config:print',
+            '--yaml',
+        ]
+        _, output, _ = await exectools.cmd_gather_async(cmd)
+        images = (yaml.load(output) or {}).get('images')
+        if not isinstance(images, dict) or not images:
+            raise click.ClickException("Doozer returned no image configurations for shipment filtering")
+        excluded = set()
+        for key, config in images.items():
+            if config.get('base_only') or not config.get('for_release', True):
+                _, component = MetadataBase.extract_component_info('image', key, Model(config))
+                excluded.add(component)
+        return excluded
 
     def _extract_operand_nvrs(self, assembly_config: Dict) -> List[str]:
         """Extract pinned operand NVRs from the assembly definition.
@@ -1058,7 +1081,13 @@ class PrepareReleaseLPPipeline:
 
         shipments_by_kind: Dict[str, ShipmentConfig] = {}
 
-        image_nvrs = list(dict.fromkeys(operand_nvrs + bundle_nvrs))
+        release_operand_nvrs = []
+        for nvr in operand_nvrs:
+            if parse_nvr(nvr)['name'] in self._non_release_image_components:
+                self._logger.info("Skipping non-release image in shipment snapshot: %s", nvr)
+                continue
+            release_operand_nvrs.append(nvr)
+        image_nvrs = list(dict.fromkeys(release_operand_nvrs + bundle_nvrs))
         if image_nvrs:
             image_snapshots = await self._create_snapshot(image_nvrs)
             for i, snapshot in enumerate(image_snapshots, start=1):
