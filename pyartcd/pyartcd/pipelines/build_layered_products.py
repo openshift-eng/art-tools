@@ -507,7 +507,7 @@ class BuildLayeredProductsPipeline:
             and self.assembly == 'stream'
             and strategy == BuildStrategy.ONLY
             and selected_images
-            and selected_images <= {'mta-hub', 'mta-operator'}
+            and selected_images <= {'mta-hub', 'mta-operator', 'mta-analyzer-lsp', 'mta-ui'}
         ):
             self._logger.warning('Using temporary priority-1 override for %s in %s', image_list, self.group)
             build_priority = resolve_image_build_priority('1', emergency_override=True)
@@ -518,7 +518,9 @@ class BuildLayeredProductsPipeline:
         if strategy == BuildStrategy.ONLY:
             build_cmd.append(f"--images={image_list}")
         elif excluded:
-            build_cmd.extend(["--images=", f"--exclude={','.join(excluded)}"])
+            build_cmd.append("--images=")
+        if excluded:
+            build_cmd.append(f"--exclude={','.join(excluded)}")
         build_cmd.extend(
             [
                 "beta:images:konflux:build",
