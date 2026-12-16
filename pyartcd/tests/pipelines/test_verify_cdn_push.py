@@ -7,7 +7,7 @@ from pyartcd.pipelines.verify_cdn_push import VerifyCdnPushPipeline
 
 class TestVerifyCdnPushPipeline(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.runtime = MagicMock()
+        self.runtime = MagicMock(dry_run=False)
         self.runtime.working_dir = MagicMock()
         self.runtime.working_dir.__truediv__ = MagicMock(return_value=MagicMock(mkdir=MagicMock()))
 
@@ -51,6 +51,29 @@ class TestVerifyCdnPushPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["passed"])
         self.assertEqual(mock_gather.call_count, 2)
         mock_sleep.assert_called_once_with(10)
+
+    @patch("pyartcd.pipelines.verify_cdn_push.asyncio.sleep", new_callable=AsyncMock)
+    @patch("pyartcd.pipelines.verify_cdn_push.exectools.cmd_gather_async", new_callable=AsyncMock)
+    async def test_dry_run_checks_pending_status_once_without_pushing(self, mock_gather, mock_sleep):
+        self.runtime.dry_run = True
+        pending = {
+            "passed": False,
+            "failed": False,
+            "advisories": [{"advisory_id": 123, "pending": True, "push_jobs": []}],
+        }
+        mock_gather.return_value = (1, json.dumps(pending), "")
+        pipeline = VerifyCdnPushPipeline(
+            runtime=self.runtime,
+            version="4.19",
+            assembly="4.19.42",
+        )
+
+        self.assertEqual(await pipeline.run(), pending)
+        mock_gather.assert_awaited_once()
+        command = mock_gather.await_args.args[0]
+        self.assertIn("--no-push", command)
+        self.assertNotIn("--push", command)
+        mock_sleep.assert_not_awaited()
 
     @patch("pyartcd.pipelines.verify_cdn_push.asyncio.sleep", new_callable=AsyncMock)
     @patch("pyartcd.pipelines.verify_cdn_push.exectools.cmd_gather_async", new_callable=AsyncMock)
