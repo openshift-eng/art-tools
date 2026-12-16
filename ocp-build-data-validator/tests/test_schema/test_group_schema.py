@@ -4,6 +4,14 @@ from validator.schema import group_schema
 
 
 class TestGroupSchema(unittest.TestCase):
+    def test_rhcos_from_art_is_boolean(self):
+        for value in (True, False):
+            with self.subTest(value=value):
+                self.assertEqual('', group_schema.validate('group.yml', {'rhcos': {'from_art': value}}))
+        for value in ('true', 1, None):
+            with self.subTest(value=value):
+                self.assertIn('boolean', group_schema.validate('group.yml', {'rhcos': {'from_art': value}}))
+
     def test_image_build_ordering_validated_without_version_history(self):
         for config, error in (
             ({'name': 'logging-6.5', 'version': 'auto', 'image_build_ordering': 'timestamp'}, ''),
