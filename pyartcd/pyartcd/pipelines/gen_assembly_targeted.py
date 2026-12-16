@@ -12,6 +12,7 @@ Example usage (kernel fix):
         --basis-assembly 4.17.4 \
         --kernel-nvr kernel-5.14.0-284.28.1.el9_2 \
         --bug-id CVE-2025-XXXX \
+        --in-flight 4.16.42 \
         --auto-trigger-build-sync
 
 Example usage (image pin for RC transition):
@@ -34,8 +35,9 @@ from artcommonlib.constants import (
     REGISTRY_CI_OPENSHIFT,
     REGISTRY_QUAY_OCP_RELEASE_DEV,
 )
+from artcommonlib.ocp_version_lineage import validate_inflight_upgrade_source
 from artcommonlib.registry_config import RegistryConfig
-from artcommonlib.util import new_roundtrip_yaml_handler
+from artcommonlib.util import get_ocp_version_from_group, new_roundtrip_yaml_handler
 
 from pyartcd import constants, jenkins
 from pyartcd.cli import cli, click_coroutine, pass_runtime
@@ -66,7 +68,11 @@ class GenAssemblyTargetedPipeline:
         data_path: str | None = None,
         release_date: str | None = None,
         auto_trigger_build_sync: bool = False,
+        in_flight: str | None = None,
     ):
+        if in_flight is not None:
+            major, minor = get_ocp_version_from_group(group)
+            validate_inflight_upgrade_source(in_flight, major, minor)
         self.runtime = runtime
         self.group = group
         self.assembly = assembly
@@ -79,6 +85,7 @@ class GenAssemblyTargetedPipeline:
         self.data_path = data_path
         self.release_date = release_date
         self.auto_trigger_build_sync = auto_trigger_build_sync
+        self.in_flight = in_flight
         self._logger = logging.getLogger(__name__)
         self._slack_client = self.runtime.new_slack_client()
         self._working_dir = self.runtime.working_dir.absolute()
@@ -194,6 +201,8 @@ class GenAssemblyTargetedPipeline:
             cmd.append(f"--image-nvr={nvr}")
         if self.release_date:
             cmd.append(f"--date={self.release_date}")
+        if self.in_flight is not None:
+            cmd.append(f"--in-flight={self.in_flight}")
 
         rc, out, _ = await exectools.cmd_gather_async(cmd, stderr=None, env=self._doozer_env_vars)
         if rc != 0:
@@ -286,7 +295,8 @@ class GenAssemblyTargetedPipeline:
     metavar="NVR",
     multiple=True,
     required=False,
-    help="[MULTIPLE] Additional image NVR(s) to pin alongside kernel/DTK.",
+    help="[MULTIPLE] Additional image NVR(s) to pin alongside kernel/DTK. "
+    "DTKs are selected automatically for --kernel-nvr; explicit DTK pins must contain the matching kernel-devel RPM.",
 )
 @click.option(
     "--build-system",
@@ -301,6 +311,13 @@ class GenAssemblyTargetedPipeline:
     default=None,
     callback=validate_release_date,
     help="Expected release date (e.g. 2026-Mar-31 or 2026-03-31)",
+)
+@click.option(
+    "--in-flight",
+    metavar="EDGE",
+    default=None,
+    help="In-flight X.Y.Z release from the previous release line (e.g. 4.21.47 for 4.22). "
+    "Omit to use the release schedule, or use 'none' to disable lookup.",
 )
 @click.option(
     "--auto-trigger-build-sync",
@@ -322,6 +339,7 @@ async def gen_assembly_targeted(
     build_system: str,
     release_date: str | None,
     auto_trigger_build_sync: bool,
+    in_flight: str | None,
 ):
     pipeline = GenAssemblyTargetedPipeline(
         runtime=runtime,
@@ -336,5 +354,6 @@ async def gen_assembly_targeted(
         data_path=data_path,
         release_date=release_date,
         auto_trigger_build_sync=auto_trigger_build_sync,
+        in_flight=in_flight,
     )
     await pipeline.run()

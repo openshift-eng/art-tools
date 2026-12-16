@@ -139,7 +139,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
 
     @patch("pyartcd.jenkins.start_build")
     def test_trigger_verify_cdn_push_uses_selected_repo_and_ref_for_rhcos(self, start_build):
-        repo = "https://github.com/openshift-priv/ocp-build-data.git@assembly-branch"
+        repo = "https://github.com/openshift-priv/ocp-build-data.git@openshift-4.18"
         pipeline = PrepareReleaseKonfluxPipeline(
             slack_client=self.mock_slack_client,
             runtime=self.runtime,
@@ -222,13 +222,13 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             runtime=self.runtime,
             group=self.group,
             assembly=self.assembly,
-            build_data_repo_url="https://github.com/foo/build-repo@branch",
+            build_data_repo_url="https://github.com/foo/build-repo@openshift-4.18",
             shipment_data_repo_url="https://gitlab.com/bar/shipment-repo",
         )
         pipeline.gitlab_token = self.gitlab_token
 
         self.assertEqual(pipeline.build_data_repo_pull_url, "https://github.com/foo/build-repo")
-        self.assertEqual(pipeline.build_data_gitref, "branch")
+        self.assertEqual(pipeline.build_data_gitref, self.group)
         self.assertEqual(pipeline.build_data_push_url, self.runtime.config["build_config"]["ocp_build_data_push_url"])
         self.assertEqual(pipeline.shipment_data_repo_pull_url, "https://gitlab.com/bar/shipment-repo")
         self.assertEqual(
@@ -242,7 +242,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 runtime=self.runtime,
                 group=self.group,
                 assembly=self.assembly,
-                build_data_repo_url="https://github.com/example/ocp-build-data@assembly",
+                build_data_repo_url="https://github.com/example/ocp-build-data@openshift-4.18",
             )
 
     def test_inject_build_data_repo_requires_shipment_compatible_repository(self):
@@ -259,7 +259,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                     runtime=self.runtime,
                     group=self.group,
                     assembly=self.assembly,
-                    build_data_repo_url=f"{repo}@release/assembly",
+                    build_data_repo_url=f"{repo}@{self.group}",
                     inject_build_data_repo=inject,
                 )
                 if valid:
@@ -325,6 +325,32 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pipeline.group_config, {'group_key': 'group_value'})
 
     @patch("pyartcd.pipelines.prepare_release_konflux.validate_build_data_branch")
+    async def test_group_branch_refs_are_normalized_before_repository_setup(self, validate_branch):
+        repo = constants.OCP_BUILD_DATA_URL
+        for ref in (self.group, f"refs/heads/{self.group}"):
+            with self.subTest(ref=ref):
+                validate_branch.reset_mock()
+                pipeline = PrepareReleaseKonfluxPipeline(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=self.assembly,
+                    build_data_repo_url=f"{repo}@{ref}",
+                )
+                pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+                pipeline.build_data_repo.read_file.return_value = "{}"
+                pipeline.shipment_data_repo = AsyncMock(spec=GitRepository)
+                pipeline.gitlab_token = self.gitlab_token
+
+                await pipeline.setup_repos()
+
+                self.assertEqual(pipeline.build_data_gitref, self.group)
+                validate_branch.assert_awaited_once_with(repo, self.group)
+                pipeline.build_data_repo.fetch_switch_branch.assert_awaited_once_with(
+                    self.group, upstream_ref=f"refs/heads/{self.group}"
+                )
+
+    @patch("pyartcd.pipelines.prepare_release_konflux.validate_build_data_branch")
     async def test_live_override_rejects_a_missing_or_ambiguous_branch_before_repo_setup(self, validate_branch):
         repo = "https://github.com/openshift-priv/ocp-build-data"
         pipeline = PrepareReleaseKonfluxPipeline(
@@ -332,7 +358,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             runtime=self.runtime,
             group=self.group,
             assembly=self.assembly,
-            build_data_repo_url=f"{repo}@release/assembly",
+            build_data_repo_url=f"{repo}@{self.group}",
         )
         pipeline.build_data_repo = AsyncMock(spec=GitRepository)
         pipeline.shipment_data_repo = AsyncMock(spec=GitRepository)
@@ -344,7 +370,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     await pipeline.setup_repos()
 
-                validate_branch.assert_awaited_once_with(repo, "release/assembly")
+                validate_branch.assert_awaited_once_with(repo, self.group)
                 pipeline.build_data_repo.setup.assert_not_called()
                 pipeline.shipment_data_repo.setup.assert_not_called()
 
@@ -354,7 +380,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             with self.subTest(owner=owner):
                 get_client.reset_mock()
                 repo_url = f"https://github.com/{owner}/ocp-build-data.git"
-                base = "release/assembly"
+                base = self.group
                 pipeline = PrepareReleaseKonfluxPipeline(
                     slack_client=AsyncMock(spec=SlackClient),
                     runtime=self.runtime,
@@ -382,30 +408,33 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                 repo.get_pull.assert_called_once_with(42)
                 repo.get_pull.return_value.merge.assert_called_once_with()
 
-    @patch("pyartcd.pipelines.prepare_release_konflux.get_github_client_for_org")
-    async def test_dry_run_can_read_an_immutable_ref_without_pr_lookup(self, get_client):
-        self.runtime.dry_run = True
-        for ref in ("a" * 40, "release-tag"):
-            with self.subTest(ref=ref):
-                pipeline = PrepareReleaseKonfluxPipeline(
-                    slack_client=self.mock_slack_client,
-                    runtime=self.runtime,
-                    group=self.group,
-                    assembly=self.assembly,
-                    build_data_repo_url=f"https://github.com/openshift-priv/ocp-build-data@{ref}",
-                )
-                pipeline.release_name = "4.18.1"
-                pipeline.gitlab_token = self.gitlab_token
-                pipeline.build_data_repo = AsyncMock(spec=GitRepository)
-                pipeline.build_data_repo.read_file.return_value = "{}"
-                pipeline.shipment_data_repo = AsyncMock(spec=GitRepository)
-                pipeline.update_build_data = AsyncMock(return_value=True)
-
-                await pipeline.setup_repos()
-                self.assertTrue(await pipeline.create_update_build_data_pr())
-
-                pipeline.build_data_repo.fetch_switch_branch.assert_awaited_once_with(ref)
-                get_client.assert_not_called()
+    @patch("pyartcd.pipelines.prepare_release_konflux.GitRepository")
+    def test_custom_build_data_refs_are_rejected_before_repository_setup(self, repository):
+        for dry_run in (False, True):
+            for ref in (
+                "auto-gen-assembly-openshift-4.18-4.18.1",
+                "refs/heads/custom",
+                f"refs/heads/refs/heads/{self.group}",
+                "release-tag",
+                "a" * 40,
+            ):
+                for source in ("argument", "config", "group"):
+                    with self.subTest(dry_run=dry_run, ref=ref, source=source):
+                        repository.reset_mock()
+                        self.runtime.dry_run = dry_run
+                        repo = f"{constants.OCP_BUILD_DATA_URL}@{ref}"
+                        self.runtime.config["build_config"]["ocp_build_data_url"] = (
+                            repo if source == "config" else constants.OCP_BUILD_DATA_URL
+                        )
+                        with self.assertRaisesRegex(ValueError, "Merge the assembly definition into 'openshift-4.18'"):
+                            PrepareReleaseKonfluxPipeline(
+                                slack_client=self.mock_slack_client,
+                                runtime=self.runtime,
+                                group=f"{self.group}@{ref}" if source == "group" else self.group,
+                                assembly=self.assembly,
+                                build_data_repo_url=repo if source == "argument" else None,
+                            )
+                        repository.assert_not_called()
 
     async def test_update_build_data_preserves_microshift_bootc_inheritance(self) -> None:
         """
@@ -454,6 +483,123 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(
                             pipeline.releases_config["releases"]["parent"]["assembly"]["group"], parent_group
                         )
+
+    async def test_update_build_data_preserves_raw_group_configuration(self):
+        """
+        Shipment metadata edits must preserve dependency operators and sparse inheritance.
+        """
+        yaml = new_roundtrip_yaml_handler()
+        old_kernel = "kernel-5.14.0-570.163.1.el9_6"
+        new_kernel = "kernel-5.14.0-570.165.1.el9_6"
+        parent_group = {
+            "dependencies": {"rpms": [{"el9": old_kernel}]},
+            "vars": {"INHERITED": "parent", "REMOVED": "parent"},
+            "shipment": {"url": "https://gitlab.example.com/shipments/parent"},
+            "advisories": {"rpm": 123, "rhcos": 456},
+        }
+        child_group = {
+            "dependencies": {"rpms!": [{"el9": new_kernel}]},
+            "vars": {"DEFAULT?": "child", "REMOVED-": True},
+            "shipment!": {"advisories": [{"kind": "image"}]},
+            "advisories!": {"rpm": -1, "rhcos": -1},
+            "microshift_bootc_shipment!": {},
+            "release_jira": "ART-0",
+        }
+        for has_basis in (True, False):
+            for field in ("shipment", "advisories", "release_jira"):
+                with self.subTest(has_basis=has_basis, field=field):
+                    pipeline = PrepareReleaseKonfluxPipeline(
+                        slack_client=self.mock_slack_client,
+                        runtime=self.runtime,
+                        group=self.group,
+                        assembly=self.assembly,
+                    )
+                    assembly_def = {"group": copy.deepcopy(child_group)}
+                    if has_basis:
+                        assembly_def["basis"] = {"assembly": "parent"}
+                    else:
+                        assembly_def["group"]["dependencies"] = {"rpms": [{"el9": new_kernel}]}
+                    pipeline.releases_config = {
+                        "releases": {
+                            "parent": {"assembly": {"group": copy.deepcopy(parent_group)}},
+                            self.assembly: {"assembly": assembly_def},
+                        }
+                    }
+                    pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+                    pipeline.build_data_repo.does_branch_exist_on_remote.return_value = False
+                    pipeline.build_data_repo.commit_push.return_value = True
+                    expected_group = copy.deepcopy(assembly_def["group"])
+                    if field == "shipment":
+                        expected_group["shipment!"]["url"] = "https://gitlab.example.com/shipments/child"
+                        expected_group["shipment!"]["advisories"][0]["live_id"] = 789
+                    elif field == "advisories":
+                        expected_group["advisories!"]["rpm"] = 789
+                    else:
+                        expected_group["release_jira"] = "ART-27573"
+
+                    # Saving again must preserve the same declaration and effective kernel.
+                    for _ in range(2):
+                        original = copy.deepcopy(pipeline.releases_config)
+                        updated = copy.deepcopy(pipeline.assembly_group_config.primitive())
+                        updated[field] = copy.deepcopy(expected_group.get(f"{field}!", expected_group.get(field)))
+                        pipeline.updated_assembly_group_config = Model(updated)
+
+                        self.assertTrue(await pipeline.update_build_data("update-assembly"))
+
+                        self.assertEqual(pipeline.releases_config, original)
+                        _, content = pipeline.build_data_repo.write_file.call_args.args
+                        saved = yaml.load(content)
+                        self.assertEqual(saved["releases"][self.assembly]["assembly"]["group"], expected_group)
+                        self.assertEqual(saved["releases"]["parent"]["assembly"]["group"], parent_group)
+                        pipeline.releases_config = saved
+                        self.assertEqual(
+                            pipeline.assembly_group_config.dependencies.rpms.primitive(), [{"el9": new_kernel}]
+                        )
+
+    async def test_update_build_data_keeps_inherited_fields_out_of_child(self):
+        """
+        Updating inherited metadata must not materialize unrelated parent settings.
+        """
+        yaml = new_roundtrip_yaml_handler()
+        for field in ("shipment", "advisories", "release_jira"):
+            with self.subTest(field=field):
+                pipeline = PrepareReleaseKonfluxPipeline(
+                    slack_client=self.mock_slack_client,
+                    runtime=self.runtime,
+                    group=self.group,
+                    assembly=self.assembly,
+                )
+                parent_group = {
+                    "dependencies": {"rpms": [{"el9": "kernel-5.14.0-570.163.1.el9_6"}]},
+                    "vars": {"INHERITED": "parent"},
+                    "shipment": {"url": "https://gitlab.example.com/shipments/parent"},
+                    "advisories": {"rpm": 123},
+                    "release_jira": "ART-1",
+                }
+                pipeline.releases_config = {
+                    "releases": {
+                        "parent": {"assembly": {"group": copy.deepcopy(parent_group)}},
+                        self.assembly: {"assembly": {"basis": {"assembly": "parent"}}},
+                    }
+                }
+                pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+                pipeline.build_data_repo.does_branch_exist_on_remote.return_value = False
+                pipeline.build_data_repo.commit_push.return_value = True
+                updated = copy.deepcopy(pipeline.assembly_group_config.primitive())
+                if field == "shipment":
+                    updated[field]["url"] = "https://gitlab.example.com/shipments/child"
+                elif field == "advisories":
+                    updated[field]["rpm"] = 789
+                else:
+                    updated[field] = "ART-27573"
+                pipeline.updated_assembly_group_config = Model(updated)
+
+                self.assertTrue(await pipeline.update_build_data("update-assembly"))
+
+                _, content = pipeline.build_data_repo.write_file.call_args.args
+                saved = yaml.load(content)
+                key = field if field == "release_jira" else f"{field}!"
+                self.assertEqual(saved["releases"][self.assembly]["assembly"]["group"], {key: updated[field]})
 
     async def test_validate_assembly_valid(self):
         pipeline = PrepareReleaseKonfluxPipeline(

@@ -106,6 +106,28 @@ Component. Removing an image deletes the Component only when no other image in
 the group still uses the same repository and branch. The build Component stays
 unchanged.
 
+### Post-build ITS log storage
+
+Doozer captures all available container logs for post-build Conforma runs on
+images, bundles, and FBCs, and for configured custom IntegrationTestScenarios.
+Successful runs are included because warnings do not fail an ITS. This includes
+successful report steps such as `step-report-json` and `step-summary`; their
+output is preserved verbatim for later processing.
+
+ITS tasks use the existing BigQuery `taskruns` table and Firestore `taskruns`
+collection, with logs in `containers[].log_output`. Each row retains the ITS
+PipelineRun and TaskRun identifiers and links to the owning build's `build_id`
+and final `record_id`. BigQuery remains authoritative and Firestore copies are
+best effort. No schema migration or warning/violation extraction is included.
+The ART job log reports separately whether each ITS run's logs were saved to
+BigQuery and Firestore, including partial saves and disabled Firestore copying.
+
+Collection reads the available pod logs when verification finishes or stops
+waiting. Missing logs or storage errors are reported without changing the
+verification outcome; unfinished runs may have only partial logs. Dry runs do
+not collect or persist ITS logs. Image build log collection remains limited to
+failed containers.
+
 [Apache License 2.0]: https://github.com/openshift-eng/doozer/blob/master/LICENSE
 [doozerlib/dotconfig.py]: https://github.com/openshift-eng/doozer/blob/master/doozerlib/dotconfig.py
 [doozerlib/gitdata.py]: https://github.com/openshift-eng/doozer/blob/master/doozerlib/gitdata.py

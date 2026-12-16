@@ -38,6 +38,7 @@ from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
 from doozerlib.backend.build_repo import BuildRepo
 from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
+from doozerlib.backend.konflux_taskruns import record_its_taskruns
 from doozerlib.backend.mintmaker import sync_group_mintmaker
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.image import ImageMetadata
@@ -2225,6 +2226,7 @@ class KonfluxFbcBuilder:
                 succeeded_condition = pipelinerun_info.find_condition('Succeeded')
                 outcome = KonfluxBuildOutcome.extract_from_pipelinerun_succeeded_condition(succeeded_condition)
                 ec_pipeline_url = ''
+                its_pipeline_runs = []
 
                 if outcome is KonfluxBuildOutcome.SUCCESS and ec_policy:
                     if self.dry_run:
@@ -2249,6 +2251,7 @@ class KonfluxFbcBuilder:
                             logger=logger,
                             on_check_update=report.check_callback('conforma'),
                         )
+                        its_pipeline_runs.extend(ec_result.pipeline_runs)
                         ec_pipeline_url = ec_result.ec_pipeline_url
                         record["ec_pipeline_url"] = ec_pipeline_url
                         if ec_result.ec_failed:
@@ -2288,7 +2291,7 @@ class KonfluxFbcBuilder:
                 if self.dry_run:
                     logger.info("Dry run: Would have inserted build record in Konflux DB")
                 else:
-                    await self._update_konflux_db(
+                    build_record = await self._update_konflux_db(
                         metadata,
                         build_repo,
                         pipelinerun_info,
@@ -2298,6 +2301,7 @@ class KonfluxFbcBuilder:
                         ec_pipeline_url=ec_pipeline_url,
                         published_pullspec=published_pullspec,
                     )
+                    await record_its_taskruns(its_pipeline_runs, build_record, logger)
 
                 if outcome is not KonfluxBuildOutcome.SUCCESS:
                     error = KonfluxFbcBuildError(
@@ -2440,9 +2444,9 @@ class KonfluxFbcBuilder:
                     ) as destination_config,
                 ):
                     cmd.extend(['--from-registry-config', source_config, '--to-registry-config', destination_config])
-                    await exectools.cmd_assert_async(cmd)
+                    await exectools.cmd_assert_async(cmd, log_stdout=True)
             else:
-                await exectools.cmd_assert_async(cmd)
+                await exectools.cmd_assert_async(cmd, log_stdout=True)
 
             # Tekton Chains also publishes legacy cosign signature/attestation tags,
             # which are not OCI referrers. Copy these before exposing consumer tags.
@@ -2472,9 +2476,9 @@ class KonfluxFbcBuilder:
                         encoding='utf-8',
                     )
                     env['DOCKER_CONFIG'] = docker_config
-                    await exectools.cmd_assert_async(cmd, env=env)
+                    await exectools.cmd_assert_async(cmd, env=env, log_stdout=True)
             else:
-                await exectools.cmd_assert_async(cmd, env=env)
+                await exectools.cmd_assert_async(cmd, env=env, log_stdout=True)
 
         await artlib_util.sync_to_quay(source_pullspec, self.image_repo, tags=list(dict.fromkeys(tags)))
 
@@ -2668,6 +2672,7 @@ class KonfluxFbcBuilder:
             build_record = KonfluxFbcBuildRecord(**build_record_params)
             db.add_build(build_record)
             logger.info('Konflux build %s info stored successfully with status %s', build_record.nvr, outcome)
+            return build_record
 
         except Exception:
             logger.exception('Failed writing record to the konflux DB')

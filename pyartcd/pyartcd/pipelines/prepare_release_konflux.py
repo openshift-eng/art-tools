@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -77,6 +78,7 @@ from pyartcd.util import (
     select_package_owner,
     split_build_data_repo_url,
     validate_build_data_branch,
+    validate_release_build_data_ref,
 )
 
 yaml = new_roundtrip_yaml_handler()
@@ -197,6 +199,7 @@ class PrepareReleaseKonfluxPipeline:
             or constants.OCP_BUILD_DATA_URL
         )
         build_data_repo_pull_url, build_data_gitref = split_build_data_repo_url(build_data_repo_pull_url)
+        validate_release_build_data_ref(self.group, build_data_gitref)
         build_data_push_url = (
             self.runtime.config.get("build_config", {}).get("ocp_build_data_push_url") or constants.OCP_BUILD_DATA_URL
         )
@@ -1747,18 +1750,25 @@ class PrepareReleaseKonfluxPipeline:
             self.logger.info('Creating new branch %s', branch)
             await self.build_data_repo.create_branch(branch)
 
-        new_releases_config = self.releases_config.copy()
+        raw_releases_config = (
+            self.releases_config.primitive() if isinstance(self.releases_config, Model) else self.releases_config
+        )
+        new_releases_config = copy.deepcopy(raw_releases_config)
+        original_group_config = Model(self.assembly_group_config).primitive()
         updated_group_config = self.updated_assembly_group_config.primitive()
 
-        # Restore override markers consumed while resolving the assembly so saving it
-        # cannot reintroduce parent shipment URLs or advisories on subsequent runs.
+        # Patch only changed release metadata into the raw definition. Resolved group
+        # configuration has consumed merge operators and includes inherited fields.
         assembly_def = new_releases_config["releases"][self.assembly]["assembly"]
-        if assembly_def.get("basis", {}).get("assembly"):
-            for key in ("shipment", "advisories", "microshift_bootc_shipment"):
-                if key in updated_group_config:
-                    updated_group_config[f"{key}!"] = updated_group_config.pop(key)
-
-        new_releases_config["releases"][self.assembly]["assembly"]["group"] = updated_group_config
+        has_basis = bool(assembly_def.get("basis", {}).get("assembly"))
+        for key in ("shipment", "advisories", "release_jira"):
+            if key not in updated_group_config or updated_group_config[key] == original_group_config.get(key):
+                continue
+            raw_group_config = assembly_def.setdefault("group", {})
+            replace = f"{key}!" in raw_group_config or (has_basis and key in ("shipment", "advisories"))
+            for suffix in ("", "!", "?", "-"):
+                raw_group_config.pop(f"{key}{suffix}", None)
+            raw_group_config[f"{key}!" if replace else key] = updated_group_config[key]
 
         out = StringIO()
         yaml.dump(new_releases_config, out)
@@ -2086,9 +2096,8 @@ class PrepareReleaseKonfluxPipeline:
 @click.option(
     '--build-data-repo-url',
     help=(
-        'Build-data repository, optionally as repo@branch. Defaults to the group branch. '
-        'Live updates merge into that branch of the same openshift-eng or openshift-priv repository. '
-        'A SHA or tag can be used for dry runs.'
+        'Build-data repository. Only the group branch is supported, including for dry runs. '
+        'Live updates merge into the group branch of the same openshift-eng or openshift-priv repository.'
     ),
 )
 @click.option(

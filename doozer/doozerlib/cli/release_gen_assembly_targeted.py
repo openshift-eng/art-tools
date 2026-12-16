@@ -12,6 +12,7 @@ Example usage (kernel fix):
         --kernel-nvr kernel-5.14.0-284.28.1.el9_2 \
         --bug-id OCPBUGS-85292 \
         --cve-id CVE-2025-XXXX \
+        --in-flight 4.16.42 \
         --date 2026-Jun-15
 
 Example usage (image pin for RC transition):
@@ -32,10 +33,12 @@ import click
 import koji
 import requests
 import semver
+from artcommonlib.assembly import assembly_group_config
 from artcommonlib.constants import BREW_HUB
 from artcommonlib.exectools import cmd_assert
 from artcommonlib.model import Missing
 from artcommonlib.ocp_version_ancestry import calc_upgrade_sources_async
+from artcommonlib.ocp_version_lineage import validate_inflight_upgrade_source
 from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rhcos import (
     RhcosMissingContainerException,
@@ -80,6 +83,7 @@ class AssemblyParams(BaseModel, frozen=True):
     cve_ids: tuple[str, ...] = ()
     image_nvrs: tuple[str, ...] = ()
     release_date: str | None = None
+    in_flight: str | None = None
 
     @field_validator("kernel_nvrs")
     @classmethod
@@ -145,13 +149,21 @@ class AssemblyParams(BaseModel, frozen=True):
     metavar="NVR",
     multiple=True,
     required=False,
-    help="[MULTIPLE] Additional image NVR(s) to pin (e.g. ose-installer-container-v4.18.0-202502110000.p0.el9).",
+    help="[MULTIPLE] Additional image NVR(s) to pin (e.g. ose-installer-container-v4.18.0-202502110000.p0.el9). "
+    "DTKs are selected automatically for --kernel-nvr; explicit DTK pins must contain the matching kernel-devel RPM.",
 )
 @click.option(
     "--date",
     metavar="YYYY-Mon-DD",
     default=None,
     help="Expected release date (e.g. 2026-Jun-15)",
+)
+@click.option(
+    "--in-flight",
+    metavar="EDGE",
+    default=None,
+    help="In-flight X.Y.Z release from the previous release line (e.g. 4.21.47 for 4.22). "
+    "Omit to use the release schedule, or use 'none' to disable lookup.",
 )
 @click.option(
     "--output-file",
@@ -171,6 +183,7 @@ async def gen_assembly_from_targeted(
     cve_ids: tuple[str, ...],
     image_nvrs: tuple[str, ...],
     date: str | None,
+    in_flight: str | None,
     output_file: str | None,
 ):
     runtime.initialize(config_only=True)
@@ -188,6 +201,7 @@ async def gen_assembly_from_targeted(
         cve_ids=cve_ids,
         image_nvrs=image_nvrs,
         release_date=date,
+        in_flight=in_flight,
     )
 
     assembly_def = await GenAssemblyTargetedCli(runtime=runtime, params=params).run()
@@ -220,6 +234,8 @@ class GenAssemblyTargetedCli:
         if runtime:
             self._ocp_major = runtime.group_config.vars.MAJOR
             self._ocp_minor = runtime.group_config.vars.MINOR
+            if params and params.in_flight is not None:
+                validate_inflight_upgrade_source(params.in_flight, self._ocp_major, self._ocp_minor)
 
     async def run(self) -> dict:
         """
@@ -535,8 +551,12 @@ class GenAssemblyTargetedCli:
 
     async def _find_dtk_build_konflux(self) -> None:
         """
-        For Konflux: query KonfluxDB for driver-toolkit builds
-        containing the target kernel-devel RPM. Sets self.dtk_nvrs.
+        Select a successful Konflux DTK containing the target kernel-devel RPM.
+
+        BigQuery filters installed_rpms before sorting and limiting, so newer builds
+        with a different kernel are skipped. An explicit DTK NVR is validated and
+        used when supplied; otherwise select the newest matching build.
+        Sets self.dtk_nvrs.
         """
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
         from artcommonlib.konflux.konflux_db import KonfluxDb
@@ -546,6 +566,7 @@ class GenAssemblyTargetedCli:
 
         group = f"openshift-{self._ocp_major}.{self._ocp_minor}"
         kernels_by_el = {ki.el_ver: ki for ki in self.kernel_info}
+        explicit_nvrs = self._explicit_image_nvrs()
         matched_targets: set[int] = set()
         for meta in self.runtime.image_metas():
             if not meta.distgit_key.startswith("driver-toolkit") or not meta.is_payload:
@@ -554,14 +575,22 @@ class GenAssemblyTargetedCli:
                 ki = kernels_by_el.get(el_ver)
                 if ki is None:
                     continue
+                explicit_nvr = explicit_nvrs.get(meta.distgit_key)
+                where = {
+                    "name": meta.distgit_key,
+                    "group": group,
+                    "el_target": f"el{el_ver}",
+                    "outcome": str(KonfluxBuildOutcome.SUCCESS),
+                }
+                if explicit_nvr:
+                    where["nvr"] = explicit_nvr
+                    self.logger.info("Validating explicit DTK build %s", explicit_nvr)
                 self.logger.info("Searching Konflux DB for %s with %s", meta.distgit_key, ki.kernel_devel_nvr)
                 async for record in konflux_db.search_builds_by_fields(
-                    where={
-                        "name": meta.distgit_key,
-                        "group": group,
-                        "outcome": str(KonfluxBuildOutcome.SUCCESS),
-                    },
+                    where=where,
                     array_contains={"installed_rpms": ki.kernel_devel_nvr},
+                    order_by="start_time",
+                    sorting="DESC",
                     limit=1,
                 ):
                     self.logger.info("Found matching DTK build in Konflux: %s", record.nvr)
@@ -569,14 +598,23 @@ class GenAssemblyTargetedCli:
                     matched_targets.add(el_ver)
                     break
                 else:
+                    if explicit_nvr:
+                        raise RuntimeError(
+                            f"Explicit {meta.distgit_key} build {explicit_nvr} is not a successful {group} "
+                            f"el{el_ver} build containing {ki.kernel_devel_nvr}. "
+                            "Omit its --image-nvr to select a matching DTK automatically."
+                        )
                     raise RuntimeError(
                         f"No {meta.distgit_key} build found in Konflux DB containing {ki.kernel_devel_nvr}. "
                         f"DTK may need rebuilding with the target kernel headers."
                     )
 
-        missing_targets = kernels_by_el.keys() - matched_targets
-        if missing_targets:
-            raise RuntimeError(f"No driver-toolkit image configured for RHEL targets {sorted(missing_targets)}")
+        rhcos_only_targets = kernels_by_el.keys() - matched_targets
+        if rhcos_only_targets:
+            self.logger.info(
+                "No payload driver-toolkit image configured for RHEL targets %s; retaining kernel pins without DTK overrides",
+                sorted(rhcos_only_targets),
+            )
 
     async def _compute_upgrades(self) -> None:
         """
@@ -594,9 +632,19 @@ class GenAssemblyTargetedCli:
 
         all_sources: set[str] = set()
 
-        in_flight = get_inflight(version, group, self.params.release_date)
+        in_flight = self.params.in_flight
+        if in_flight is None:
+            in_flight = get_inflight(version, group, self.params.release_date)
+            if not in_flight:
+                self.logger.warning(
+                    "No in-flight upgrade source found for %s. Check the previous release line's planned releases "
+                    "and use --in-flight to include any missing source.",
+                    version,
+                )
+        elif in_flight == "none":
+            in_flight = None
         if in_flight:
-            self.logger.info("Found in-flight release from previous minor: %s", in_flight)
+            self.logger.info("Including in-flight upgrade source: %s", in_flight)
             all_sources.add(in_flight)
 
         for arch in arches:
@@ -610,6 +658,43 @@ class GenAssemblyTargetedCli:
             self.upgrades = ",".join(sorted(all_sources, key=functools.cmp_to_key(semver.compare)))
             self.logger.info("Computed %d upgrade sources", len(all_sources))
 
+    def _kernel_dependencies(self, why: str) -> dict[str, list[dict]]:
+        """
+        Replace an existing RPM dependency list, or introduce it without a merge operator.
+        Preserve dependencies other than the requested kernel targets.
+        """
+        basis_group = assembly_group_config(
+            self.runtime.get_releases_config(), self.params.basis_assembly, self.runtime.group_config
+        )
+        has_rpms = "rpms" in basis_group.dependencies
+        dependencies = []
+        target_keys = {f"el{ki.el_ver}" for ki in self.kernel_info}
+        for entry in basis_group.dependencies.rpms or []:
+            preserved = {
+                key: value
+                for key, value in entry.primitive().items()
+                if key not in target_keys or parse_nvr(value)["name"] != "kernel"
+            }
+            if any(key.startswith("el") for key in preserved):
+                dependencies.append(preserved)
+        dependencies.extend({f"el{ki.el_ver}": ki.nvr, "why": why, "non_gc_tag": "hotfix"} for ki in self.kernel_info)
+        return {"rpms!" if has_rpms else "rpms": dependencies}
+
+    def _explicit_image_nvrs(self) -> dict[str, str]:
+        """
+        Index explicit image pins by distgit key and reject conflicting explicit NVRs.
+        """
+        image_nvrs = {}
+        for nvr in self.params.image_nvrs:
+            distgit_key = parse_nvr(nvr)["name"].removesuffix("-container")
+            if distgit_key in image_nvrs and image_nvrs[distgit_key] != nvr:
+                raise ValueError(
+                    f"Conflicting image pins for {distgit_key}: {image_nvrs[distgit_key]} and {nvr}. "
+                    "Specify only one NVR per image."
+                )
+            image_nvrs[distgit_key] = nvr
+        return image_nvrs
+
     def _build_assembly_definition(self) -> dict:
         """
         Construct the assembly YAML definition.
@@ -621,29 +706,31 @@ class GenAssemblyTargetedCli:
 
         why = f"CVE fix for {', '.join(self.params.cve_ids)}" if self.params.cve_ids else "Targeted pin"
 
-        image_pins = []
-
-        if self.kernel_info:
-            for distgit_key, nvr in self.dtk_nvrs.items():
-                image_pins.append({"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}})
-
-        for nvr in self.params.image_nvrs:
-            parsed = parse_nvr(nvr)
-            distgit_key = parsed["name"].removesuffix("-container")
-            image_pins.append({"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}})
+        image_nvrs = dict(self.dtk_nvrs) if self.kernel_info else {}
+        for distgit_key, nvr in self._explicit_image_nvrs().items():
+            selected_nvr = image_nvrs.get(distgit_key)
+            if selected_nvr is not None and selected_nvr != nvr:
+                raise ValueError(
+                    f"Conflicting image pins for {distgit_key}: {selected_nvr} and {nvr}. "
+                    "Explicit DTK pins must be validated against the target kernel before generating an assembly."
+                )
+            image_nvrs[distgit_key] = nvr
+        image_pins = [
+            {"distgit_key": distgit_key, "why": why, "metadata": {"is": {"nvr": nvr}}}
+            for distgit_key, nvr in image_nvrs.items()
+        ]
 
         group_config = {
             "advisories!": {"rpm": -1, "rhcos": -1},
             "release_jira": "ART-0",
             "shipment!": {"advisories": [{"kind": "image"}]},
+            "microshift_bootc_shipment!": {},
             "release_date": self.params.release_date or "",
             "upgrades": self.upgrades,
         }
 
         if self.kernel_info:
-            group_config["dependencies"] = {
-                "rpms!": [{f"el{ki.el_ver}": ki.nvr, "why": why, "non_gc_tag": "hotfix"} for ki in self.kernel_info]
-            }
+            group_config["dependencies"] = self._kernel_dependencies(why)
 
         issues_config = {}
         if self.params.bug_ids:

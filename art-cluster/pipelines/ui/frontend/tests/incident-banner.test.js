@@ -49,7 +49,7 @@ test('global incident banner filters inactive and opted-out incidents and cycles
   assert.equal(clearedTimer, 42);
 
   const markup = renderToStaticMarkup(createElement(IncidentBanner, { incidents }));
-  assert.match(markup, /class="incident-announcement severity-danger"/);
+  assert.match(markup, /class="compact-alert compact-alert-danger incident-announcement severity-danger"/);
   assert.match(markup, /Another service issue\./);
   assert.match(markup, /Ticket/);
   assert.match(markup, /Previous incident/);
@@ -59,5 +59,36 @@ test('global incident banner filters inactive and opted-out incidents and cycles
 
   const single = renderToStaticMarkup(createElement(IncidentBanner, { incidents: [incidents[0]] }));
   assert.doesNotMatch(single, /Previous incident|Next incident|1 of 1/);
+  const slackUrl = 'https://redhat-internal.slack.com/archives/C06B1LDC69X/p1797005625454269';
+  const linked = renderToStaticMarkup(createElement(IncidentBanner, { incidents: [{
+    ...incidents[0], message: `Release staging is paused (${slackUrl}). See https://status.example/events/123?view=full&lang=en.`,
+  }] }));
+  assert.ok(linked.includes(`Release staging is paused (<a href="${slackUrl}" target="_blank" rel="noopener noreferrer">Slack thread</a>).`));
+  assert.match(linked, /href="https:\/\/status\.example\/events\/123\?view=full&amp;lang=en"[^>]*>status\.example<\/a>\./);
+  for (const [url, prefix, suffix] of [
+    ['https://en.wikipedia.org/wiki/HTTP_(protocol)', '', ''],
+    ['https://en.wikipedia.org/wiki/HTTP_(protocol)', '(', ').'],
+    ['https://status.example/events/(release_(stage))', '(', ').'],
+    ['https://status.example/events/[release]', '[', '].'],
+    ['https://status.example/events/{release}', '{', '}.'],
+    ['https://[2001:db8::1]', '(', ').'],
+  ]) {
+    const balanced = renderToStaticMarkup(createElement(IncidentBanner, { incidents: [{
+      ...incidents[0], links: [], message: `See ${prefix}${url}${suffix}`,
+    }] }));
+    assert.ok(balanced.includes(`See ${prefix}<a href="${url}" target="_blank" rel="noopener noreferrer">`), `Preserve destination in ${prefix}${url}${suffix}`);
+    assert.ok(balanced.includes(`</a>${suffix}</span>`), `Keep enclosing punctuation outside ${url}`);
+  }
+  const plain = renderToStaticMarkup(createElement(IncidentBanner, { incidents: [{
+    ...incidents[0], links: [], message: 'Keep https:// and javascript:alert(1) as plain text. <b>Release paused</b>',
+  }] }));
+  assert.match(plain, /Keep https:\/\/ and javascript:alert\(1\) as plain text\./);
+  assert.match(plain, /&lt;b&gt;Release paused&lt;\/b&gt;/);
+  assert.doesNotMatch(plain, /<a |<b>/);
   assert.equal(activeBannerIncidents([]).length, 0);
+  const unavailable = renderToStaticMarkup(createElement(IncidentBanner, { error: 'Network failure' }));
+  assert.match(unavailable, /compact-alert-info incident-announcement/);
+  assert.match(unavailable, /role="status"/);
+  assert.match(unavailable, /Incident information is temporarily unavailable/);
+  assert.equal(renderToStaticMarkup(createElement(IncidentBanner, {})), '');
 });

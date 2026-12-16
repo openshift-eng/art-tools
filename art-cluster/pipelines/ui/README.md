@@ -124,7 +124,7 @@ Testing: run the backend suite and run `tests.test_health_shared` with `HEALTH_T
 
 ## Results fetching and autoscaling
 
-Results record requests use `RESULTS_PAGE_SIZE`, defaulting to 1,000 records per page. The value must be an integer between 1 and 10,000. Invalid values prevent backend startup. The backend follows every continuation token. Uncached run views read current archive and live data on each request. BuildStatus polls ten seconds after a response completes while work is active and thirty seconds otherwise, pausing requests while the tab is hidden. With background caching enabled, those requests return snapshots and poll once per second while a refresh is pending.
+Results record requests use `RESULTS_PAGE_SIZE`, defaulting to 1,000 records per page. The value must be an integer between 1 and 10,000. Invalid values prevent backend startup. The backend follows every continuation token. Without shared caching, run lists read current archive and live data on each request. BuildStatus polls ten seconds after a response completes while work is active and thirty seconds otherwise, pausing requests while the tab is hidden. With background caching enabled, those requests return snapshots and poll once per second while a refresh is pending.
 
 The Argo CD Deployment manifest sets `RESULTS_PAGE_SIZE=1000` in the app container's environment, so changing it rolls the pods. The app requests 500m CPU and 512Mi memory, with limits of one CPU and 1Gi memory. The OAuth proxy requests 50m CPU and 64Mi memory with a 256Mi memory limit. Four steady UI replicas reserve 2.2 CPUs and 2.25Gi memory including the proxies; a rolling update can temporarily add one extra pod.
 
@@ -133,6 +133,16 @@ The Argo CD HPA manifest manages one to four replicas using the `app` container'
 The Argo CD Application ignores the Deployment's `/spec/replicas` field and uses `RespectIgnoreDifferences=true` so syncs preserve HPA decisions. Sync the Application configuration before enabling the HPA. Keep the page size, resources, and HPA settings in the GitOps manifests. After merging backend changes, build the application from Git using the existing BuildConfig and let the ImageStream trigger roll out the new image.
 
 Testing plan: run the backend suite, including multi-page Results fetching, health, authentication, and live-over-archive deduplication. Validate the Deployment, HPA, and Application with server dry runs. After rollout, measure Quay and all-tenant loads, peak memory, and sustained traffic from multiple browser sessions. Confirm fresh run states arrive through periodic polling, HPA metrics are available, replicas scale within one to four, and scale-down occurs when both metrics fall below their targets. Verify OAuth sessions across replicas and confirm an Argo sync preserves the HPA's replica count. Monitor memory, restarts, and Results latency.
+
+## Cached PipelineRun lists
+
+When `HEALTH_CACHE_DATABASE_URL` is configured, the existing dedicated collector also publishes `pipeline_run_snapshots`. Both `/api/runs` (including each Pipeline's PipelineRuns tab) and `/api/pipelines/latest-runs` use these summaries. All pipeline types and the complete available history are collected; live records replace archived records with the same UID. Filtering, totals, and pagination operate on the summaries without fetching Kubernetes or Results history again. Detail, log, event, and Start/Rebuild requests retain their existing paths.
+
+The dataset shares the existing PostgreSQL pool and refresh machinery, with its own collector lock. It refreshes about every 60 seconds while used and pauses after five idle minutes. Each request checks the viewer's current permissions, including tenant group impersonation. Viewers with only partial source permissions continue using their own authorized source reads instead of receiving the collector's broader snapshot. Without a database, lists keep using viewer-authorized reads.
+
+The UI shows the observation time, pending refresh, and stale-data state. Visible cached lists refresh every minute and poll more frequently while collection is pending; hidden tabs pause polling. Manual Refresh requests coalesce under the existing one-minute minimum interval. Initial collection returns a warming response rather than an empty-history claim. Failed, incomplete, or oversized refreshes retain the last complete snapshot. Each namespace remains subject to the existing 16 MiB payload limit and the database-wide 512 MiB write budget; history is never silently truncated to fit.
+
+Roll out the collector image before the UI image so it creates and warms the new table. No new credentials, RBAC, database service, or GitOps setting is needed. BuildStatus readiness remains independent of run-list warmup. For acceptance, open the `art-acm-tenant/lp-unified-fbc` PipelineRuns tab, exercise search/status/date filters and pagination, and compare counts and UID links with source history. Confirm fresh states appear after collection, manual refresh retains visible rows, hidden tabs pause polling, and revoked or impersonated tenant access cannot expose shared history. Monitor collection duration, payload size, database size, and list latency.
 
 ## ReleaseStatus (read only)
 
@@ -338,7 +348,7 @@ available within Build outcomes. Sidebar counts appear on Live builds and count
 active PipelineRuns; the historical sidebar identifies the Firestore tenant scope
 without issuing additional per-tenant history queries.
 
-Live builds poll every 30 seconds automatically, without refresh controls.
+Live builds poll every 60 seconds automatically, without refresh controls.
 With the shared database configured, Konflux PipelineRun and worker reads are
 reused across replicas for 60 seconds and refresh only on demand. Viewer access
 is checked for each tenant before reading cached PipelineRuns. Overlapping requests
@@ -357,12 +367,19 @@ Running remains a count of PipelineRuns. Every authorized tenant group sees
 running, pending, active and oldest-pending counts cover all configured tracked
 ART tenants, including the viewer's own work. This lets a team compare its own
 queue with shared demand without browsing other teams' builds. The shared load
-dropdown starts collapsed and keeps the running-build ratio visible, for example
-**25 / 104 builds running**. Expanding it shows running, pending, active and
-oldest-pending counts. The denominator is the lowest configured limit across
-x86_64, arm64, ppc64le and s390x. x86 and ARM platform variants are grouped rather
-than added together. Each running PipelineRun counts once, including multi-arch
-builds. This is a shared build-capacity reference, not a tenant quota or idle-worker count.
+dropdown starts collapsed and keeps only the running PipelineRun count visible.
+Expanding it shows active, pending and oldest-pending totals, plus running and
+pending counts for multi-arch builds (two or more distinct target architectures)
+and single-arch builds. Missing target metadata is reported separately and stays
+included in the shared totals. Each PipelineRun counts once; platform aliases and
+flavors do not turn a single architecture into a multi-arch build.
+
+IBM capacity appears separately as the lowest configured worker-slot limit across
+ppc64le and s390x. It applies to worker tasks targeting those architectures,
+including single-arch IBM builds. Running PipelineRuns are never divided by this
+limit or labeled as a capacity percentage. A nested **IBM worker usage** dropdown
+shows allocated slots, configured limits and waiting tasks per IBM platform;
+partial worker coverage and unknown capacity remain explicit.
 
 `/api/konflux-load?access_namespace=<ART tenant>` verifies the viewer's access to
 that configured ART tenant before reading shared Konflux totals with the mounted
@@ -394,14 +411,13 @@ of PipelineRun coverage; failed reads are never represented as zero usage.
 Each worker snapshot reads kflux-ocp-p01's `host-values.yaml` and inherited ring-2
 host configuration chart from `redhat-appstudio/infra-deployments` on GitHub.
 Static host concurrency is summed per platform. Rendered Linux cloud pools use
-their individual `max-instances` overrides or chart defaults. The shared build-capacity
-denominator takes the lowest architecture limit, using the lowest individual
-cloud-pool limit within x86 and ARM rather than summing variants. Unknown capacity
-stays unknown while build counts remain available. The tenant summary does not
-display individual architecture or worker-pool tiles. Other teams are
+their individual `max-instances` overrides or chart defaults. Architecture limits
+use the lowest individual cloud-pool limit within x86 and ARM rather than summing
+variants. Shared load uses only the IBM limits for its separate capacity reference.
+Unknown capacity stays unknown while build counts remain available. Other teams are
 excluded from usage and may occupy unfilled capacity. These values describe ART
 worker allocations against shared configured limits, not idle VMs, tenant quotas,
-or measured CPU utilization. The page polls every 30 seconds and reuses the
+or measured CPU utilization. The page polls every 60 seconds and reuses the
 60-second shared source cache. Snapshot timestamps retain their source
 observation time, while pending ages are recalculated for each response.
 
@@ -412,8 +428,9 @@ draft. Changing only Time display preserves the current tenant selection.
 Acceptance: switch tenants and then source tabs, compare each source's totals,
 check exact mixed architecture badges and filters, sort both directions, and open
 PipelineRun console links. Test partial coverage, failed refresh with a previous
-snapshot, a missing tenant mapping, and an idle tenant. Expand the shared load dropdown, compare the running count and capacity minimum,
-verify no architecture tiles appear, and confirm refreshing preserves its open state;
+snapshot, a missing tenant mapping, and an idle tenant. Expand the shared load
+dropdown, compare the multi-arch, single-arch and unreported counts with the shared totals, and expand IBM worker usage. Confirm
+both dropdowns start collapsed and refreshing preserves their open state;
 check unknown capacity and partial build coverage remain explicit;
 confirm a single-tenant group sees its own build details alongside shared totals
 from all tracked ART tenants. Verify the aggregate response contains no other

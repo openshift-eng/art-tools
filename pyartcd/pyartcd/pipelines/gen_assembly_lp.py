@@ -64,6 +64,7 @@ class GenAssemblyLPPipeline:
 
         self.product: Optional[str] = None
         self._component_to_distgit_key: Optional[Dict[str, str]] = None
+        self._non_release_image_keys: set[str] = set()
 
         if not self.fbc_pullspecs and not self.basis_assembly:
             raise ValueError("At least one of --fbc-pullspecs or --basis-assembly must be provided")
@@ -101,6 +102,9 @@ class GenAssemblyLPPipeline:
         images = configs.get('images')
         if not isinstance(images, dict) or not images:
             raise click.ClickException("Doozer returned no image configurations for canonical assembly keys")
+        self._non_release_image_keys = {
+            key for key, config in images.items() if config.get('base_only') or not config.get('for_release', True)
+        }
         result = {}
         for key, config in images.items():
             _, component = MetadataBase.extract_component_info('image', key, Model(config))
@@ -155,14 +159,20 @@ class GenAssemblyLPPipeline:
             self.product,
             assembly=self.assembly,
             use_source_bundle=True,
-            image_components=set(self._component_to_distgit_key or {}),
+            image_components={
+                component
+                for component, key in (self._component_to_distgit_key or {}).items()
+                if key not in self._non_release_image_keys
+            },
             image_overrides={parse_nvr(nvr)['name']: nvr for nvr in overrides.values()},
         )
 
         all_related_nvrs = sorted(set(all_related_nvrs))
         categorized = self._categorize_nvrs(all_related_nvrs)
 
-        image_nvrs = categorized["image"]
+        image_nvrs = [
+            nvr for nvr in categorized["image"] if self._distgit_key_for_nvr(nvr) not in self._non_release_image_keys
+        ]
         if categorized["bundle"]:
             self._logger.info(
                 "Filtered %d bundle/metadata NVRs (rebuilt by prepare-release-lp): %s",
@@ -439,6 +449,8 @@ class GenAssemblyLPPipeline:
 
         operand_map = self._apply_includes(operand_map)
         operand_map = self._apply_extra_image_nvrs(operand_map)
+        for key in self._non_release_image_keys.intersection(operand_map):
+            self._logger.info("Skipping non-release image %s: %s", key, operand_map.pop(key))
 
         self._logger.info("Final operand set: %d images", len(operand_map))
         for key, nvr in sorted(operand_map.items()):

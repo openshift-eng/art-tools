@@ -714,7 +714,13 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
                         "uid": "secret-uid",
                         "status": "Running",
                         "started": "2026-12-10T02:00:00Z",
-                    }
+                        "architectures": ["x86_64", "s390x"] if namespace == "art-acm-tenant" else ["x86_64"],
+                    },
+                    *[
+                        {"name": str(index), "status": state, "architectures": []}
+                        for state, size in (("Running", running - 1), ("Pending", pending))
+                        for index in range(size)
+                    ],
                 ],
             }
 
@@ -744,7 +750,17 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 activity.konflux_capacity,
                 "read_capacity",
-                new=AsyncMock(return_value={"available": True, "minimum": 104, "byArchitecture": []}),
+                new=AsyncMock(
+                    return_value={
+                        "available": True,
+                        "minimum": 40,
+                        "byArchitecture": [
+                            {"architecture": "x86_64", "slots": 40},
+                            {"architecture": "ppc64le", "slots": 104},
+                            {"architecture": "s390x", "slots": 120},
+                        ],
+                    }
+                ),
             ),
         ):
             shared = await activity.shared_load(gateway, "art-acm-tenant", names)
@@ -754,7 +770,15 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(shared["workerUsage"]["localAssigned"], 10)
             self.assertEqual(shared["coverage"], {"configured": 2, "available": 2, "complete": True})
             self.assertEqual(shared["scope"], "tracked-art-tenants")
-            self.assertEqual(shared["capacity"], {"available": True, "minimum": 104})
+            self.assertEqual(shared["capacity"], {"available": True, "minimum": 40, "ibmMinimum": 104})
+            self.assertEqual(
+                shared["summary"]["byBuildType"],
+                {
+                    "multiArch": {"Running": 1, "Pending": 0, "Cancelling": 0},
+                    "singleArch": {"Running": 1, "Pending": 0, "Cancelling": 0},
+                    "unreported": {"Running": 4, "Pending": 30, "Cancelling": 0},
+                },
+            )
             self.assertNotIn("tenants", shared)
             raw = json.dumps(shared)
             for private in (
@@ -790,6 +814,88 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("art-acm-tenant", json.dumps(result))
         self.assertNotIn("secret-tenant-name", json.dumps(result))
         self.assertIsNone(result["summary"]["active"])
+        for counts in result["summary"]["byBuildType"].values():
+            self.assertEqual(counts, dict.fromkeys(("Running", "Pending", "Cancelling")))
+
+    async def test_architecture_split_uses_deduplicated_runs_and_excludes_unavailable_tenants(self):
+        candidates = [
+            run(
+                "multi",
+                "Unknown",
+                started="2026-12-10T02:45:00Z",
+                spec={"params": [{"name": "build-platforms", "value": ["linux/amd64", "linux/s390x"]}]},
+            ),
+            run(
+                "single",
+                "Unknown",
+                spec={"params": [{"name": "build-platforms", "value": ["linux/amd64", "linux/x86_64"]}]},
+            ),
+            run(
+                "ibm-single",
+                "Unknown",
+                started="2026-12-10T02:45:00Z",
+                spec={"params": [{"name": "build-platforms", "value": ["linux/ppc64le"]}]},
+            ),
+            run(
+                "cancel",
+                "Unknown",
+                spec={
+                    "status": "Cancelled",
+                    "params": [{"name": "build-platforms", "value": ["linux/arm64", "linux/s390x"]}],
+                },
+            ),
+            run("unreported", "Unknown"),
+        ]
+        client = MagicMock(
+            get=AsyncMock(
+                side_effect=[
+                    httpx.Response(200, json={"items": candidates[:2], "metadata": {"continue": "next"}}),
+                    httpx.Response(200, json={"items": candidates + [run("done", "True")], "metadata": {}}),
+                ]
+            )
+        )
+
+        @asynccontextmanager
+        async def connection(namespace):
+            if namespace != "art-acm-tenant":
+                raise UpstreamError(503, "Unavailable")
+            yield client
+
+        with (
+            patch.object(activity, "konflux_client", connection),
+            patch.object(
+                activity.konflux_workers,
+                "read_tenant",
+                new=AsyncMock(return_value={"available": True, "byPlatform": []}),
+            ),
+            patch.object(
+                activity.konflux_capacity,
+                "read_capacity",
+                new=AsyncMock(
+                    return_value={
+                        "available": True,
+                        "minimum": 104,
+                        "byArchitecture": [{"architecture": "ppc64le", "slots": 104}],
+                    }
+                ),
+            ),
+        ):
+            result = await activity.shared_load(
+                MagicMock(kube_json=AsyncMock(return_value={"items": []})),
+                "art-acm-tenant",
+                ["art-acm-tenant", "art-openshift-tenant"],
+            )
+        self.assertEqual(result["coverage"]["available"], 1)
+        self.assertEqual(
+            result["summary"]["byBuildType"],
+            {
+                "multiArch": {"Running": 1, "Pending": 0, "Cancelling": 1},
+                "singleArch": {"Running": 1, "Pending": 1, "Cancelling": 0},
+                "unreported": {"Running": 0, "Pending": 1, "Cancelling": 0},
+            },
+        )
+        self.assertEqual(result["summary"]["counts"], {"Running": 2, "Pending": 2, "Cancelling": 1})
+        self.assertIsNone(result["capacity"]["ibmMinimum"])
 
     async def test_aggregate_service_reads_require_successful_tenant_authorization(self):
         for denied in (
@@ -857,6 +963,75 @@ class SharedLoadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CredentialsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unmapped_names_cannot_reach_the_filesystem_or_fallback(self):
+        for namespace in (
+            "../config",
+            "/etc/passwd",
+            "art-acm-tenant/../../config",
+            "..\\config",
+            "%2e%2e%2fconfig",
+            "art-acm-tenant%2f..%2fconfig",
+            "art-acm-tenant\x00",
+            "unknown-tenant",
+            "art-openshift-tenant",
+            "",
+        ):
+            with (
+                self.subTest(namespace=namespace),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "KONFLUX_ACTIVITY_KUBECONFIG_DIR": "/credentials",
+                        "KONFLUX_ACTIVITY_KUBECONFIG": "/fallback/config",
+                    },
+                ),
+                patch.object(activity, "Path") as path,
+                patch.object(activity.httpx, "AsyncClient") as client,
+            ):
+                with self.assertRaises(UpstreamError) as error:
+                    async with activity.konflux_client(namespace):
+                        self.fail("An unmapped namespace was accepted")
+                self.assertEqual(error.exception.status, 503)
+                path.assert_not_called()
+                client.assert_not_called()
+
+    async def test_unsafe_mapped_filenames_are_rejected_before_filesystem_access(self):
+        for filename in ("../config", "/etc/passwd", "tenant/config", "tenant\\config", "..", "tenant\n", "a" * 64):
+            with (
+                self.subTest(filename=filename),
+                patch.dict("os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG_DIR": "/credentials"}),
+                patch.object(activity, "TENANTS", {"art-test-tenant": (filename, "Test")}),
+                patch.object(activity, "Path") as path,
+                patch.object(activity.httpx, "AsyncClient") as client,
+            ):
+                with self.assertRaises(UpstreamError) as error:
+                    async with activity.konflux_client(filename):
+                        self.fail("An unsafe credential filename was accepted")
+                self.assertEqual(error.exception.status, 503)
+                path.assert_not_called()
+                client.assert_not_called()
+
+    async def test_mapped_tenants_load_their_directory_credentials(self):
+        config = yaml.safe_dump(
+            {
+                "current-context": "monitor",
+                "contexts": [{"name": "monitor", "context": {"cluster": "konflux", "user": "reader"}}],
+                "clusters": [{"name": "konflux", "cluster": {"server": activity.API_URL}}],
+                "users": [{"name": "reader", "user": {"token": "test-secret"}}],
+            }
+        )
+        with TemporaryDirectory() as directory:
+            for namespace, _name in activity.TENANTS.values():
+                with self.subTest(namespace=namespace):
+                    (Path(directory) / namespace).write_text(config)
+                    with (
+                        patch.dict("os.environ", {"KONFLUX_ACTIVITY_KUBECONFIG_DIR": directory}),
+                        patch.object(activity.httpx, "AsyncClient") as client,
+                    ):
+                        async with activity.konflux_client(namespace):
+                            pass
+                        self.assertEqual(client.call_args.kwargs["headers"]["Authorization"], "Bearer test-secret")
+
     async def test_explicit_kubeconfig_ca_is_a_verified_trust_anchor(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "config"

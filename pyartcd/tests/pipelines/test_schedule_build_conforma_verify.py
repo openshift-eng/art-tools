@@ -146,11 +146,11 @@ class TestRunFor(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    async def test_mta_uses_generic_fbc_stage_policy(self):
+    async def test_mta_uses_dedicated_fbc_art_mta_stage_policy(self):
         _, _, start_build = await self._run("mta-8.2", {"product": "mta"})
 
         self.assertEqual(start_build.call_args.kwargs["ec_policy"], "rhtap-releng-tenant/registry-art-mta-stage")
-        self.assertEqual(start_build.call_args.kwargs["fbc_ec_policy"], "rhtap-releng-tenant/fbc-stage")
+        self.assertEqual(start_build.call_args.kwargs["fbc_ec_policy"], "rhtap-releng-tenant/fbc-art-mta-stage")
 
     async def test_logging_uses_stage_fbc_policy(self):
         _, _, start_build = await self._run("logging-6.2", {"product": "openshift-logging"})

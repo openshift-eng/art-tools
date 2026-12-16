@@ -49,6 +49,7 @@ from .releases import (
     release_detail,
     scoped_releases,
 )
+from .run_cache import RUN_FIELDS, TENANT_CONCURRENCY, TENANT_TIMEOUT, SharedRunCache
 
 NAMESPACES = tuple(
     namespace.strip() for namespace in os.getenv("PIPELINE_NAMESPACES", "").split(",") if namespace.strip()
@@ -92,13 +93,42 @@ async def collect_health(namespaces):
         return dict(task.result() for task in collected)
 
 
+async def collect_runs(namespaces):
+    token = Path(os.environ["HEALTH_CACHE_TOKEN_FILE"]).read_text().strip()
+    if not token:
+        raise RuntimeError("The run collector token is empty")
+    semaphore = asyncio.Semaphore(TENANT_CONCURRENCY)
+    async with Gateway(token) as gateway:
+
+        async def collect_namespace(namespace):
+            errors = []
+            try:
+                async with semaphore, asyncio.timeout(TENANT_TIMEOUT):
+                    items = await read_run_summaries(gateway, namespace, errors, True, fields=RUN_FIELDS)
+            except (httpx.RequestError, TimeoutError):
+                logger.warning("PipelineRun collection unavailable for %s", namespace)
+                items = []
+                errors.append(
+                    {
+                        "namespace": namespace,
+                        "source": "collector",
+                        "status": 502,
+                        "message": "PipelineRun history is temporarily unavailable",
+                    }
+                )
+            return namespace, {"items": items, "errors": errors}
+
+        return dict(await asyncio.gather(*(collect_namespace(namespace) for namespace in namespaces)))
+
+
 @asynccontextmanager
 async def lifespan(application):
-    cache = release_cache = query_cache = None
+    cache = release_cache = query_cache = run_cache = None
     dsn = os.getenv("HEALTH_CACHE_DATABASE_URL", "")
     try:
         if dsn:
             cache = await SharedHealthCache.connect(NAMESPACES, dsn)
+            run_cache = SharedRunCache(NAMESPACES, cache.pool)
             query_cache = BuildQueryCache(cache.pool)
             await query_cache.initialize()
             if os.getenv("RELEASE_HEALTH_CACHE_ENABLED") == "true":
@@ -109,6 +139,7 @@ async def lifespan(application):
         application.state.health_cache = cache
         application.state.release_cache = release_cache
         application.state.build_query_cache = query_cache
+        application.state.run_cache = run_cache
         yield
     finally:
         if release_cache:
@@ -118,6 +149,7 @@ async def lifespan(application):
         application.state.health_cache = None
         application.state.release_cache = None
         application.state.build_query_cache = None
+        application.state.run_cache = None
 
 
 app = FastAPI(title="ART Pipelines UI", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -395,11 +427,13 @@ def event_summary(event: dict) -> dict:
 
 
 async def read_run_summaries(
-    gateway: Gateway, namespace: str, errors: list, selected: bool, *, include_health: bool = False
+    gateway: Gateway, namespace: str, errors: list, selected: bool, *, include_health: bool = False, fields=None
 ) -> list[dict]:
     items = {}
     try:
-        async for _record, run in gateway.list_records(namespace, filter_text="data_type == PIPELINE_RUN"):
+        async for _record, run in gateway.list_records(
+            namespace, filter_text="data_type == PIPELINE_RUN", **({"fields": fields} if fields else {})
+        ):
             summary = run_summary(run, "archive")
             if include_health:
                 summary = health_run(run, summary)
@@ -462,6 +496,52 @@ async def can_read_cached_runs(gateway, namespace):
         if error.status != 403:
             raise
         return False
+
+
+async def run_list_data(request, namespace, refresh):
+    names = selected_namespaces(namespace)
+    errors = []
+    store = getattr(request.app.state, "run_cache", None)
+    async with request_gateway(request) as gateway:
+        if store is None:
+            groups = await asyncio.gather(
+                *(read_run_summaries(gateway, name, errors, namespace is not None) for name in names)
+            )
+            return groups, errors, None
+        permissions = await asyncio.gather(*(can_read_cached_runs(gateway, name) for name in names))
+        cached_names = tuple(name for name, allowed in zip(names, permissions) if allowed)
+        try:
+            cache = await store.read(cached_names) if cached_names else None
+        except Exception:
+            logger.exception("Shared PipelineRun cache read failed")
+            raise HTTPException(status_code=503, detail="PipelineRun cache is temporarily unavailable") from None
+
+        async def read(name, allowed):
+            if not allowed:
+                # Preserve partial live/archive access without exposing the collector's broader view.
+                return await read_run_summaries(gateway, name, errors, namespace is not None)
+            if name in cache.failures:
+                errors.append(
+                    {
+                        "namespace": name,
+                        "source": "cache",
+                        "status": 502,
+                        "message": "PipelineRun refresh failed; showing the last available snapshot",
+                    }
+                )
+            return cache.entries.get(name, {}).get("items", [])
+
+        groups = await asyncio.gather(*(read(name, allowed) for name, allowed in zip(names, permissions)))
+        if cache is None:
+            return groups, errors, None
+        try:
+            await store.track_demand(cache, cached_names, force=refresh)
+        except Exception:
+            logger.exception("Could not request PipelineRun refresh")
+            cache.failures.update(cached_names)
+        metadata = cache.metadata(cached_names)
+        metadata["generations"] = {name: entry["generation"] for name, entry in cache.entries.items()}
+        return groups, errors, metadata
 
 
 async def cached_pipeline_health(gateway, cache, names, *, selected, refresh):
@@ -1208,13 +1288,13 @@ async def cronjob_detail(request: Request, response: Response, namespace: str, n
 
 
 @app.get("/api/pipelines/latest-runs")
-async def latest_pipeline_runs(request: Request, namespace: str | None = None):
-    names = selected_namespaces(namespace)
-    errors = []
-    async with request_gateway(request) as gateway:
-        groups = await asyncio.gather(
-            *(read_run_summaries(gateway, name, errors, namespace is not None) for name in names)
-        )
+async def latest_pipeline_runs(
+    request: Request, response: Response, namespace: str | None = None, refresh: bool = False
+):
+    response.headers["Cache-Control"] = "no-store"
+    groups, errors, metadata = await run_list_data(request, namespace, refresh)
+    if metadata and metadata["warming"]:
+        response.status_code = 202
     latest = {}
     for group in groups:
         for run in group:
@@ -1227,7 +1307,7 @@ async def latest_pipeline_runs(request: Request, namespace: str | None = None):
                 previous["source"] == "live",
             ):
                 latest[key] = run
-    return {"items": list(latest.values()), "errors": errors}
+    return {"items": list(latest.values()), "errors": errors, **({"cache": metadata} if metadata else {})}
 
 
 @app.get("/api/pipelines/{namespace}/{name}")
@@ -1262,6 +1342,8 @@ async def run_form(
 @app.get("/api/runs")
 async def runs(
     request: Request,
+    response: Response,
+    refresh: bool = False,
     namespace: str | None = None,
     pipeline: str = "",
     q: str = "",
@@ -1271,12 +1353,10 @@ async def runs(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
 ):
-    names = selected_namespaces(namespace)
-    errors = []
-    async with request_gateway(request) as gateway:
-        groups = await asyncio.gather(
-            *(read_run_summaries(gateway, name, errors, namespace is not None) for name in names)
-        )
+    response.headers["Cache-Control"] = "no-store"
+    groups, errors, metadata = await run_list_data(request, namespace, refresh)
+    if metadata and metadata["warming"]:
+        response.status_code = 202
     items = [item for group in groups for item in group]
     if pipeline:
         items = [item for item in items if item["pipeline"] == pipeline]
@@ -1294,7 +1374,13 @@ async def runs(
         items = [item for item in items if (item["created"] or "") <= until]
     items.sort(key=lambda item: item["created"] or "", reverse=True)
     start = (page - 1) * page_size
-    return {"items": items[start : start + page_size], "total": len(items), "page": page, "errors": errors}
+    return {
+        "items": items[start : start + page_size],
+        "total": len(items),
+        "page": page,
+        "errors": errors,
+        **({"cache": metadata} if metadata else {}),
+    }
 
 
 @app.get("/api/runs/{namespace}/{name}")

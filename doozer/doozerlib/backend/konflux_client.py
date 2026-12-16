@@ -28,6 +28,7 @@ from artcommonlib.constants import KONFLUX_DEFAULT_NAMESPACE
 from artcommonlib.github_auth import get_github_app_token_for_org
 from async_lru import alru_cache
 from doozerlib import constants
+from doozerlib.backend.konflux_taskruns import collect_its_pipeline_run
 from doozerlib.backend.konflux_watcher import KonfluxWatcher
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from kubernetes import config, watch
@@ -118,6 +119,7 @@ class ECVerificationResult:
 
     ec_pipeline_url: str
     ec_failed: bool
+    pipeline_runs: List[PipelineRunInfo] = field(default_factory=list)
 
 
 @dataclass
@@ -127,6 +129,7 @@ class CustomIntegrationTestResult:
     blocking_failed: bool
     blocking_failed_pipeline_url: str
     pipeline_urls: List[str]
+    pipeline_runs: List[PipelineRunInfo] = field(default_factory=list)
 
 
 class GitHubApiUrlInfo(NamedTuple):
@@ -1522,16 +1525,18 @@ class KonfluxClient:
     ) -> CustomIntegrationTestResult:
         """Create a Snapshot, explicitly trigger configured scenarios, and wait for completion."""
         namespace = namespace or self.default_namespace
+        pipeline_runs = []
+        pipeline_run_names = set()
         scenario_names = tuple(dict.fromkeys(scenario_names))
         blocking_scenario_names = set(blocking_scenario_names or ()).intersection(scenario_names)
         if not scenario_names:
-            return CustomIntegrationTestResult(False, "", [])
+            return CustomIntegrationTestResult(False, "", [], pipeline_runs=pipeline_runs)
         if self.dry_run:
             self._logger.warning(
                 "[DRY RUN] Would have created a Snapshot and triggered custom IntegrationTestScenarios: %s",
                 ", ".join(scenario_names),
             )
-            return CustomIntegrationTestResult(False, "", [])
+            return CustomIntegrationTestResult(False, "", [], pipeline_runs=pipeline_runs)
         statuses_by_scenario: Dict[str, dict] = {}
         trigger_failed_scenarios = set()
         trigger_errors = {}
@@ -1539,6 +1544,11 @@ class KonfluxClient:
         failure_reason = ''
 
         async def publish_checks(*, final=False):
+            pipeline_run_names.update(
+                entry["testPipelineRunName"]
+                for name, entry in statuses_by_scenario.items()
+                if name in scenario_names and entry.get("testPipelineRunName")
+            )
             if on_check_update is None:
                 return
             for name in scenario_names:
@@ -1616,7 +1626,7 @@ class KonfluxClient:
                             for entry in statuses_by_scenario.values()
                             if entry.get("testPipelineRunName")
                         ]
-                        return CustomIntegrationTestResult(True, "", pipeline_urls)
+                        return CustomIntegrationTestResult(True, "", pipeline_urls, pipeline_runs=pipeline_runs)
                     self._logger.warning(
                         "Failed to trigger optional custom IntegrationTestScenario %s; continuing the build",
                         scenario_name,
@@ -1628,7 +1638,7 @@ class KonfluxClient:
 
             monitored_scenario_names = tuple(name for name in scenario_names if name not in trigger_failed_scenarios)
             if not monitored_scenario_names:
-                return CustomIntegrationTestResult(False, "", [])
+                return CustomIntegrationTestResult(False, "", [], pipeline_runs=pipeline_runs)
 
             completion_deadline = time.monotonic() + completion_timeout_seconds
             reported_failures = set()
@@ -1679,6 +1689,7 @@ class KonfluxClient:
                             failed_entry.get("testPipelineRunName", ""),
                         ),
                         pipeline_urls,
+                        pipeline_runs=pipeline_runs,
                     )
 
                 pending_scenario_names = [
@@ -1694,7 +1705,7 @@ class KonfluxClient:
                                 name,
                                 statuses_by_scenario[name].get("status"),
                             )
-                    return CustomIntegrationTestResult(False, "", pipeline_urls)
+                    return CustomIntegrationTestResult(False, "", pipeline_urls, pipeline_runs=pipeline_runs)
                 if time.monotonic() >= completion_deadline:
                     timed_out_scenarios.update(pending_scenario_names)
                     blocking_pending_name = next(
@@ -1719,6 +1730,7 @@ class KonfluxClient:
                         if blocking_pending_name
                         else "",
                         pipeline_urls,
+                        pipeline_runs=pipeline_runs,
                     )
 
                 await asyncio.sleep(poll_interval_seconds)
@@ -1765,9 +1777,16 @@ class KonfluxClient:
                 ),
                 "",
             )
-            return CustomIntegrationTestResult(blocking_failed, blocking_pipeline_url, pipeline_urls)
+            return CustomIntegrationTestResult(
+                blocking_failed, blocking_pipeline_url, pipeline_urls, pipeline_runs=pipeline_runs
+            )
         finally:
             await publish_checks(final=True)
+            for name in sorted(pipeline_run_names):
+                try:
+                    pipeline_runs.append(await collect_its_pipeline_run(self, name, namespace))
+                except Exception:
+                    self._logger.exception('Failed collecting ITS logs for %s/%s', namespace, name)
 
     @staticmethod
     def _new_ec_pipelinerun(
@@ -1939,6 +1958,8 @@ class KonfluxClient:
         ec_pipeline_url = ''
         check_pipeline_url = ''
         ec_failed = False
+        ec_plr_info = None
+        pipeline_runs = []
 
         await _report_check(on_check_update, 'Conforma', 'Running')
         try:
@@ -2000,7 +2021,16 @@ class KonfluxClient:
             ec_failed = True
             await _report_check(on_check_update, 'Conforma', 'Failed', url=check_pipeline_url, reason=str(exc))
 
-        return ECVerificationResult(ec_pipeline_url=ec_pipeline_url, ec_failed=ec_failed)
+        finally:
+            if ec_plr_info is not None and not self.dry_run:
+                try:
+                    pipeline_runs.append(
+                        await collect_its_pipeline_run(self, ec_plr_info.name, namespace, fallback=ec_plr_info)
+                    )
+                except Exception:
+                    logger.exception('Failed collecting EC logs for %s', ec_plr_info.name)
+
+        return ECVerificationResult(ec_pipeline_url=ec_pipeline_url, ec_failed=ec_failed, pipeline_runs=pipeline_runs)
 
     @staticmethod
     @alru_cache

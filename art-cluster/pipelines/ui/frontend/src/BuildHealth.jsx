@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Spinner } from '@patternfly/react-core';
+import { Button, Spinner } from '@patternfly/react-core';
+import Alert from './CompactAlert';
 import { viewHref } from './navigation';
 import { series, outcomeFilters, buildTypes, readFilters, readRange, viewSearch, queryParams, duration, count, stamp, bucketRange, areaGeometry } from './buildHealthUtils';
 import BuildHealthComponents from './BuildHealthComponents';
@@ -44,7 +45,7 @@ export function OutcomeChart({ data, activeOutcome = '', onOutcome = () => {}, o
 
 export function BuildTable({ data, namespace, label, loading, error, onPage, outcome = '', onOutcome = () => {} }) {
   return <section className="bh-build-list" aria-label="Matching builds"><div className="bh-list-heading"><h2>Matching builds</h2><span>{label} · <TimezoneLabel /></span><small>{data ? `${count(data.summary.total)} builds` : ''}</small><label className="bh-table-outcome">Outcome<select value={outcome} onChange={(event) => onOutcome(event.target.value)}><option value="">All outcomes</option>{outcomeFilters.map(([key, name]) => <option key={key} value={key}>{name}</option>)}</select></label></div>
-    {error ? <Alert isInline variant="danger" title={error} /> : loading || !data ? <div className="bh-table-loading"><Spinner aria-label="Loading matching builds" /></div> : !data.builds?.length ? <div className="bh-table-empty">No builds match this interval.</div> : <><div className="bh-table-scroll"><table className="data-table"><thead><tr><th>Started · <TimezoneLabel /></th><th>Component / group</th><th>Type</th><th>Outcome</th><th>Duration</th><th /></tr></thead><tbody>{data.builds.map((build) => {
+    {error ? <Alert variant="danger" title={error} /> : loading || !data ? <div className="bh-table-loading"><Spinner aria-label="Loading matching builds" /></div> : !data.builds?.length ? <div className="bh-table-empty">No builds match this interval.</div> : <><div className="bh-table-scroll"><table className="data-table"><thead><tr><th>Started · <TimezoneLabel /></th><th>Component / group</th><th>Type</th><th>Outcome</th><th>Duration</th><th /></tr></thead><tbody>{data.builds.map((build) => {
       const href = viewHref({ kind: 'build-history', filterNamespace: namespace, recordId: build.record_id, buildType: build.type });
       const key = outcomeKey(build.outcome);
       return <tr key={`${build.type}/${build.record_id}`}><td><TimeDisplay value={build.start_time} /></td><td><a href={href}>{build.name}</a><small>{build.group}{build.nvr && ` · ${build.nvr}`}</small></td><td>{build.type === 'fbc' ? 'FBC' : build.type}</td><td><span className={`bh-build-status bh-${key}`}><i />{pretty(key)}</span></td><td>{duration(build.end_time && build.start_time ? Math.max(0, (new Date(build.end_time) - new Date(build.start_time)) / 1000) : null)}</td><td><a href={href}>View build ↗</a></td></tr>;

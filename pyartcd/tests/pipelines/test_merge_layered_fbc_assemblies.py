@@ -258,7 +258,8 @@ def test_successful_record_preflight_finishes_for_all_targets_before_building(tm
     build.assert_not_called()
 
 
-def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(tmp_path, sources):
+@pytest.mark.parametrize('force_rebuild', [False, True])
+def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(tmp_path, sources, force_rebuild):
     observed = []
 
     async def resolve(worker):
@@ -277,7 +278,7 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
     async def locked(**kwargs):
         return await kwargs['coro']
 
-    p = pipeline(tmp_path)
+    p = pipeline(tmp_path, force_rebuild=force_rebuild)
     p.runtime.dry_run = False
     with (
         patch.object(MergeLayeredFbcPipeline, '_resolve_groups', resolve),
@@ -299,19 +300,21 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
         from pathlib import Path
 
         selections = json.loads(Path(filename).read_text())
+        assert ('--force-rebuild' in args) == force_rebuild
+        assert '--skip-checks' not in args
         assert next(a for a in args if a.startswith('--group=')).split('@')[1] in sources.revisions.values()
         assert all(record['group_revision'] == sources.revisions[record['group']] for record in selections.values())
     assert json.loads(p.output_file.read_text()) == result
 
 
-@pytest.mark.parametrize('concurrency,expected_peak', [(None, 4), (1, 1), (2, 2)])
+@pytest.mark.parametrize('concurrency,expected_peak', [(None, 8), (1, 1), (2, 2), (4, 4)])
 def test_failure_preserves_successes_waits_for_remaining_targets_and_limits_concurrency(
     tmp_path, source_factory, concurrency, expected_peak
 ):
     source_factory(
         targets={
-            'quay-3.18': ['4.22', '4.21', '4.20'],
-            'quay-3.17': ['4.20', '4.19', '4.18'],
+            'quay-3.18': ['4.22', '4.21', '4.20', '4.19', '4.18', '4.17', '4.16'],
+            'quay-3.17': ['4.20', '4.19', '4.18', '4.15', '4.14'],
         }
     )
     active = 0
@@ -342,7 +345,7 @@ def test_failure_preserves_successes_waits_for_remaining_targets_and_limits_conc
             asyncio.run(p.run())
     locks.assert_not_called()
     assert peak == expected_peak
-    assert set(completed) == {'4.18', '4.19', '4.20', '4.21', '4.22'}
+    assert set(completed) == {f'4.{minor}' for minor in range(14, 23)}
     result = json.loads(p.output_file.read_text())
     assert result['failed_targets'] == ['4.21']
     assert result['results']['4.20']['status'] == 'Succeeded'
@@ -376,13 +379,17 @@ def test_rejects_invalid_target_concurrency(tmp_path, value):
         pipeline(tmp_path, max_concurrent_targets=value)
 
 
-def test_cli_target_concurrency_defaults_to_four_and_rejects_zero():
+def test_cli_target_concurrency_defaults_to_eight_and_rejects_zero():
     from click import BadParameter
     from pyartcd.cli import cli
 
     command = cli.commands['lp-unified-fbc']
     with command.make_context('lp-unified-fbc', []) as context:
-        assert context.params['max_concurrent_targets'] == 4
+        assert context.params['max_concurrent_targets'] == 8
+        assert context.params['force_rebuild'] is False
+    with command.make_context('lp-unified-fbc', ['--force-rebuild']) as context:
+        assert context.params['force_rebuild'] is True
+        assert context.params['skip_checks'] is False
     with command.make_context('lp-unified-fbc', ['--max-concurrent-targets=2']) as context:
         assert context.params['max_concurrent_targets'] == 2
     with pytest.raises(BadParameter):

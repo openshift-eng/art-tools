@@ -29,7 +29,7 @@ export default function useKonfluxActivity(request, enabled, { includeWorkerUsag
     };
     const onVisible = () => { if (!document.hidden) refresh(); };
     refresh();
-    const timer = window.setInterval(refresh, 30000);
+    const timer = window.setInterval(refresh, 60000);
     document.addEventListener('visibilitychange', onVisible);
     return () => { controller.abort(); window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, [request, enabled, includeWorkerUsage, workerNamespace, namespace, sharedLoad, scope]);

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { saveDefaultTenant } from './preferences.js';
 import AccountDialog from './AccountDialog';
+import Alert from './CompactAlert';
 import TimeDisplay, { useTimePreferences } from './TimeDisplay';
 
 export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, onSave, onClose, loading = false }) {
@@ -47,7 +48,7 @@ export function PreferencesDialog({ user, cluster, namespaces, defaultTenant, on
           <span className="field-hint">Applies to all pages. Timestamps include relative ages.</span>
           <span className="time-preference-preview">Preview <TimeDisplay value={now - 7200000} displayTimezone={timezone} /></span>
         </label>
-        {error && <p className="preferences-error" role="alert">{error}</p>}
+        {error && <Alert variant="danger" title={error} />}
       </div>
       <div className="modal-footer"><button type="button" className="pf-v6-c-button pf-m-secondary" onClick={onClose}>Cancel</button><button type="submit" className="pf-v6-c-button pf-m-primary" disabled={namespaces.length === 0}>Save preferences</button></div>
     </form>

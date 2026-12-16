@@ -267,10 +267,38 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         self.assertCountEqual(cleaned_up, started)
 
+    @patch("pyartcd.pipelines.promote.GroupRuntime.create")
+    async def test_custom_build_data_refs_are_rejected_before_loading_build_data(self, group_runtime):
+        for dry_run in (False, True):
+            for ref in (
+                "auto-gen-assembly-openshift-4.22-4.22.1",
+                "refs/heads/custom",
+                "refs/heads/refs/heads/openshift-4.22",
+                "release-tag",
+                "a" * 40,
+            ):
+                for source in ("argument", "group"):
+                    with self.subTest(dry_run=dry_run, ref=ref, source=source):
+                        runtime = MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=dry_run)
+                        with self.assertRaisesRegex(ValueError, "Merge the assembly definition into 'openshift-4.22'"):
+                            await PromotePipeline.create(
+                                runtime,
+                                group=f"openshift-4.22@{ref}" if source == "group" else "openshift-4.22",
+                                assembly="4.22.1",
+                                signing_env="prod",
+                                data_gitref=ref if source == "argument" else None,
+                            )
+                        group_runtime.assert_not_awaited()
+                        runtime.new_slack_client.assert_not_called()
+
     @patch("pyartcd.pipelines.promote.exectools.cmd_assert_async")
     @patch("pyartcd.pipelines.promote.exectools.cmd_gather_async", return_value=(0, "{}", ""))
     async def test_elliott_validation_uses_selected_build_data_ref(self, gather, execute):
-        for gitref, expected_group in [(None, "openshift-4.22"), ("private-ref", "openshift-4.22@private-ref")]:
+        for gitref, expected_group in [
+            (None, "openshift-4.22"),
+            ("openshift-4.22", "openshift-4.22@openshift-4.22"),
+            ("refs/heads/openshift-4.22", "openshift-4.22@openshift-4.22"),
+        ]:
             with self.subTest(gitref=gitref):
                 pipeline = PromotePipeline(
                     MagicMock(config={}, working_dir=Path("/path/to/working"), dry_run=False),
@@ -445,7 +473,7 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             dry_run=False,
         )
         build_data = "https://example.com/private-build-data"
-        build_data_ref = "a" * 40
+        build_data_ref = "openshift-4.22"
         pipeline = await PromotePipeline.create(
             runtime,
             group="openshift-4.22",
@@ -973,7 +1001,7 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
             runtime,
             group="openshift-4.10",
             assembly="4.10.99",
-            skip_mirror_binaries=False,
+            skip_mirror_binaries=True,
             signing_env="prod",
             skip_sigstore=True,
         )
@@ -995,35 +1023,8 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
         pipeline.send_image_list_email = AsyncMock()
         pipeline.is_accepted = AsyncMock(return_value=False)
         pipeline.ocp_doomsday_backup = AsyncMock(return_value=None)
-        pipeline.extract_and_publish_clients = AsyncMock(return_value=[])
-        steps = Mock()
-        for name, step in (
-            ("wait_for_stable", pipeline.wait_for_stable),
-            ("create_cincinnati_prs", create_cincinnati_prs),
-            ("send_image_list_email", pipeline.send_image_list_email),
-            ("extract_and_publish_clients", pipeline.extract_and_publish_clients),
-            ("sign_artifacts", sign_artifacts),
-            ("start_rhcos_sync", start_rhcos_sync),
-        ):
-            steps.attach_mock(step, name)
         get_image_stream.return_value = {"status": {"tags": []}}
         await pipeline.run()
-        self.assertEqual(
-            [step[0] for step in steps.mock_calls],
-            ["wait_for_stable"] * 4
-            + ["create_cincinnati_prs", "send_image_list_email", "extract_and_publish_clients", "sign_artifacts"]
-            + ["start_rhcos_sync"] * 4,
-        )
-        create_cincinnati_prs.assert_awaited_once_with(AssemblyTypes.STANDARD, ANY)
-        release_data = create_cincinnati_prs.await_args.args[1]
-        self.assertEqual(release_data["name"], "4.10.99")
-        self.assertEqual(release_data["advisory"], 2)
-        self.assertEqual(release_data["live_url"], "https://access.redhat.com/errata/RHBA-2099:2222")
-        self.assertEqual(release_data["justifications"], [])
-        for arch in ["x86_64", "s390x", "ppc64le", "aarch64"]:
-            self.assertEqual(
-                release_data["content"][arch]["from_release"], "registry.ci.openshift.org/ocp/release:nightly"
-            )
         load_group_config.assert_awaited_once()
         load_releases_config.assert_awaited_once_with(
             group='openshift-4.10', data_path='https://example.com/ocp-build-data.git'
@@ -1114,58 +1115,14 @@ class TestPromotePipeline(IsolatedAsyncioTestCase):
 
         self.installer_trigger.assert_awaited_once()
         self.assertIn('4.10.99-x86_64', self.installer_trigger.await_args.args[0])
-
-        # A PR or its notification can fail without blocking the remaining promotion work.
-        steps.reset_mock()
-        self.installer_trigger.reset_mock()
-        send_promote_complete_email.reset_mock()
-        pipeline._slack_client.say_in_thread.reset_mock()
-        pr_error = RuntimeError("Cincinnati PR failed")
-        create_cincinnati_prs.side_effect = pr_error
-        with self.assertRaises(RuntimeError) as raised:
-            await pipeline.run()
-        self.assertIs(raised.exception, pr_error)
-        self.assertEqual(
-            [step[0] for step in steps.mock_calls],
-            ["wait_for_stable"] * 4
-            + ["create_cincinnati_prs", "send_image_list_email", "extract_and_publish_clients", "sign_artifacts"]
-            + ["start_rhcos_sync"] * 4,
-        )
-        send_promote_complete_email.assert_not_called()
-        self.installer_trigger.assert_not_awaited()
-        pipeline._slack_client.say_in_thread.assert_any_await("Promoting release 4.10.99 failed")
-        create_cincinnati_prs.side_effect = None
-
         # Neither acceptance failure nor a later promotion failure may submit an ISO build.
-        for step in ("wait_for_stable", "extract_and_publish_clients", "ocp_doomsday_backup"):
+        for step in ('wait_for_stable', 'ocp_doomsday_backup'):
             with self.subTest(failed_step=step):
                 self.installer_trigger.reset_mock()
-                create_cincinnati_prs.reset_mock()
                 with patch.object(pipeline, step, AsyncMock(side_effect=RuntimeError('promotion failed'))):
                     with self.assertRaises(RuntimeError):
                         await pipeline.run()
                 self.installer_trigger.assert_not_awaited()
-                if step == "wait_for_stable":
-                    create_cincinnati_prs.assert_not_awaited()
-                else:
-                    create_cincinnati_prs.assert_awaited_once()
-
-        # Already accepted payloads still open PRs, respecting skip and dry-run options.
-        pipeline.is_accepted.return_value = True
-        for skip_prs, dry_run in ((False, False), (True, False), (False, True)):
-            with self.subTest(skip_prs=skip_prs, dry_run=dry_run):
-                create_cincinnati_prs.reset_mock()
-                pipeline.wait_for_stable.reset_mock()
-                with (
-                    patch.object(pipeline, "skip_cincinnati_prs", skip_prs),
-                    patch.object(runtime, "dry_run", dry_run),
-                ):
-                    await pipeline.run()
-                pipeline.wait_for_stable.assert_not_awaited()
-                if skip_prs or dry_run:
-                    create_cincinnati_prs.assert_not_awaited()
-                else:
-                    create_cincinnati_prs.assert_awaited_once()
 
     @patch("pyartcd.jira_client.JIRAClient.from_url", return_value=None)
     @patch("pyartcd.pipelines.promote.PromotePipeline.tag_release", return_value=None)

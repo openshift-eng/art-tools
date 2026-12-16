@@ -206,6 +206,11 @@ async def resolve_rendered_packages(
 
             stage_result = result.setdefault(stage, DynamicPackageSet(common=[], arch_specific={}))
             stage_result.common = sorted(set(stage_result.common) | set(read_packages(templates)))
+            # Temporary Ironic workaround until rpm-lockfile-prototype#204 is available.
+            if prefix and 'dnf install -y "${PYTHON_PACKAGE_PREFIX}-pip" patch' in script_text:
+                stage_result.common = sorted(set(stage_result.common) | {f"{prefix}-pip", "patch"})
+            if "x86_64" in (arches or []) and "dnf install -y syslinux-nonlinux" in script_text:
+                stage_result.arch_specific.setdefault("x86_64", []).append("syslinux-nonlinux")
             for arch, paths in arch_templates.items():
                 stage_result.arch_specific[arch] = sorted(
                     set(stage_result.arch_specific.get(arch, [])) | set(read_packages(paths))

@@ -54,12 +54,16 @@ class VerifyCdnPushPipeline:
             f"--data-path={self.data_path}",
             f"--working-dir={self.working_dir / 'elliott-working'}",
             "verify-cdn-push",
-            "--push",
+            "--no-push" if self.runtime.dry_run else "--push",
             "-o",
             "json",
         ]
 
     async def run(self) -> dict:
+        if self.runtime.dry_run:
+            LOGGER.info("[DRY-RUN] Checking CDN staging push status once")
+            return await self._run_elliott()
+
         elapsed = 0
 
         while True:
@@ -147,6 +151,10 @@ async def verify_cdn_push_cli(
     Wraps `elliott verify-cdn-push --push` in a polling loop. Triggers CDN
     staging push for release advisories (rpm, rhcos types) and waits until
     all push jobs reach COMPLETE status or the timeout is reached.
+
+    With the global --dry-run option, checks existing CDN staging push status
+    once using Elliott's --no-push. The exit status still reflects whether the
+    pushes are complete.
 
     Handles blocking/dependency advisories automatically — advisories that
     depend on others being pushed first are retried on each poll iteration.

@@ -4940,6 +4940,25 @@ class TestKonfluxFbcBuilder(unittest.IsolatedAsyncioTestCase):
 
 
 class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
+    async def test_stores_its_logs_with_final_record_for_success_and_failure(self):
+        captured = PipelineRunInfo({'metadata': {'name': 'fbc-ec-run'}}, {})
+        for failed in (False, True):
+            with self.subTest(failed=failed):
+                self.client.verify_enterprise_contract.return_value = ECVerificationResult(
+                    'https://example.com/ec', failed, pipeline_runs=[captured]
+                )
+                with patch('doozerlib.backend.konflux_fbc.record_its_taskruns', new_callable=AsyncMock) as store:
+                    if failed:
+                        with self.assertRaises(KonfluxFbcBuildError):
+                            await self.builder.build(self.metadata)
+                    else:
+                        await self.builder.build(self.metadata)
+                final_record = self.db.add_build.call_args.args[0]
+                self.assertEqual(store.await_args.args[:2], ([captured], final_record))
+                self.assertEqual(
+                    final_record.outcome, KonfluxBuildOutcome.ITS_ERROR if failed else KonfluxBuildOutcome.SUCCESS
+                )
+
     async def test_private_fbc_verifies_with_its_private_application_and_component(self):
         from artcommonlib.constants import KONFLUX_PRIVATE_FBC_REPO
 
@@ -5038,7 +5057,7 @@ class TestKonfluxFbcBuildConforma(unittest.IsolatedAsyncioTestCase):
                 ('ocp', 'openshift-4.22', 'ocp-art-tenant', 'fbc-ocp-art-stage'),
                 ('rhacm2', 'acm-2.17', 'art-acm-tenant', 'fbc-art-acm-stage'),
                 ('oadp', 'oadp-1.5', 'art-oadp-tenant', 'fbc-art-oadp-stage'),
-                ('mta', 'mta-8.3', 'art-mta-tenant', 'fbc-stage'),
+                ('mta', 'mta-8.3', 'art-mta-tenant', 'fbc-art-mta-stage'),
             ):
                 with self.subTest(assembly=assembly, product=product):
                     self.builder.assembly = assembly
