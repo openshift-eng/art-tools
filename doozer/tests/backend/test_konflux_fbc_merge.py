@@ -615,6 +615,39 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.merger._get_bundle_nvrs(), [])
                 self.assertEqual(result['provenance'], provenance)
 
+    async def test_requested_priority_reaches_build_submission(self):
+        for options, expected in (({}, '7'), ({'build_priority': '2'}, '2')):
+            with self.subTest(priority=expected):
+                with (
+                    patch('doozerlib.backend.konflux_fbc_merge.KonfluxDb'),
+                    patch('doozerlib.backend.konflux_fbc.KonfluxClient.from_kubeconfig') as client_factory,
+                ):
+                    merger = LayeredFbcMerger(
+                        runtime=self.runtime,
+                        target_version='4.20',
+                        registry_auth=None,
+                        konflux_namespace='art-quay-tenant',
+                        konflux_kubeconfig=None,
+                        dry_run=True,
+                        **options,
+                    )
+                merger.inputs = self.merger.inputs
+                merger._set_product_identity()
+                merger._build_arches = ['x86_64']
+                client = client_factory.return_value
+                client.ensure_application = AsyncMock()
+                client.get_component = AsyncMock(return_value=None)
+                client.ensure_component = AsyncMock()
+                client.start_pipeline_run_for_image_build = AsyncMock()
+                repo = SimpleNamespace(
+                    https_url='https://github.com/openshift-priv/art-fbc',
+                    commit_hash='a' * 40,
+                    branch=merger.fbc_git_branch,
+                )
+                await merger._start_build(repo, f'quay.io/test/fbc:{merger.nvr}')
+                submitted = client.start_pipeline_run_for_image_build.await_args.kwargs
+                self.assertEqual(submitted['build_params'].build_priority, expected)
+
     async def test_custom_branch_submission_uses_fetched_commit(self):
         self.merger.fbc_branch = 'codex/production-snapshot'
         self.merger._set_product_identity()

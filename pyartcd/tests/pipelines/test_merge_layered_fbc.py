@@ -55,6 +55,7 @@ class TestMergeLayeredFbcPipeline(unittest.IsolatedAsyncioTestCase):
         cmd = command.await_args.args[0]
         self.assertIn('--group=quay-3.18', cmd)
         self.assertIn('--major-minor=5.0', cmd)
+        self.assertIn('--build-priority=2', cmd)
         self.assertEqual(cmd.count('--fbc-build'), 4)
         self.assertEqual(
             tuple(cmd[i + 1] for i, value in enumerate(cmd) if value == '--fbc-build'), self.pipeline.builds

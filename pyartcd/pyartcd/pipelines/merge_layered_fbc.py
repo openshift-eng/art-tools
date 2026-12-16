@@ -10,6 +10,7 @@ from pathlib import Path
 
 import click
 from artcommonlib import exectools
+from artcommonlib.constants import KONFLUX_RELEASE_BUILD_PRIORITY
 from artcommonlib.git_helper import validate_git_branch, validate_git_group_name, validate_git_remote_url
 from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxFbcBuildRecord
@@ -362,6 +363,7 @@ class MergeLayeredFbcPipeline:
             f'--group={group_ref}',
             '--assembly=stream',
             'beta:fbc:merge-layered',
+            f'--build-priority={KONFLUX_RELEASE_BUILD_PRIORITY}',
             f'--major-minor={self.target}',
             f'--output-file={self.output_file}',
         ]
