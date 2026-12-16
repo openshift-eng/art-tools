@@ -659,6 +659,27 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
 
         self.assertEqual(result, ['img-a'])
 
+    async def test_build_preserves_failed_rebase_exclusions(self):
+        for strategy, images in ((BuildStrategy.ONLY, 'quay-quay'), (BuildStrategy.ALL, None)):
+            with (
+                self.subTest(strategy=strategy),
+                patch(
+                    'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async',
+                    new_callable=AsyncMock,
+                ) as command,
+                patch(
+                    'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                    return_value='/path/to/kubeconfig',
+                ),
+            ):
+                await self.pipeline._build(
+                    strategy, images, ['quay-operator'], 'quay', KONFLUX_DEFAULT_IMAGE_REPO, BuildVariant.QUAY
+                )
+
+                args = command.call_args.args[0]
+                self.assertIn('--exclude=quay-operator', args)
+                self.assertIn(f'--images={images or ""}', args)
+
     async def test_build_all_strategy_no_exclusions(self):
         """When strategy is all with no exclusions, build command has no --images= flag."""
         with (

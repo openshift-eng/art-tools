@@ -26,6 +26,38 @@ class TestRuntime(unittest.TestCase):
     def _entry(key, data):
         return SimpleNamespace(key=key, data=Model(dict_to_model=data))
 
+    def test_late_resolve_excluded_dependent_is_not_added(self):
+        rt = stub_runtime()
+        rt.exclude = ['other-image', 'quay-operator']
+        rt.gitdata = mock.Mock()
+
+        self.assertIsNone(rt.late_resolve_image('quay-operator', add=True, required=False))
+
+        self.assertNotIn('quay-operator', rt.image_map)
+        rt.gitdata.load_data.assert_not_called()
+
+    def test_late_resolve_required_excluded_image_fails(self):
+        rt = stub_runtime()
+        rt.exclude = ['quay-operator']
+
+        with self.assertRaisesRegex(runtime.DoozerFatalError, 'excluded image quay-operator'):
+            rt.late_resolve_image('quay-operator', add=True)
+
+    def test_late_resolve_excluded_image_can_be_queried(self):
+        rt = stub_runtime()
+        rt.exclude = ['quay-operator']
+        rt.gitdata = mock.Mock()
+        rt.gitdata.load_data.return_value = self._entry('quay-operator', {})
+        rt.get_replace_vars = mock.Mock(return_value={})
+        rt.upstream_commitish_overrides = {}
+
+        with mock.patch.object(runtime, 'ImageMetadata') as constructor:
+            meta = constructor.return_value
+            self.assertIs(rt.late_resolve_image('quay-operator', add=False), meta)
+            self.assertFalse(constructor.call_args.kwargs['process_dependents'])
+
+        self.assertNotIn('quay-operator', rt.image_map)
+
     def test_okd_group_config_overrides_product(self):
         group_config = {"product": "ocp", "okd": {"product": "okd"}}
         for variant, expected in ((BuildVariant.OCP, "ocp"), (BuildVariant.OKD, "okd")):
