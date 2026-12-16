@@ -518,7 +518,14 @@ def get_konflux_build_priority(metadata, group, policy: BuildPriorityPolicy | No
             return higher_by(3)
         return higher_by(2)
 
-    # 5. Non-leaf images get a priority bump since they block dependent builds.
+    # 5. Keep all extended-support OCP images below release images.
+    if group.startswith("openshift-") and metadata.runtime.product == "ocp":
+        if phase == "release":
+            return higher_by(2 if metadata.children else 1)
+        if phase == "extended-support":
+            return higher_by(0)
+
+    # 6. Non-leaf images get a priority bump since they block dependent builds.
     if metadata.children:
         return higher_by(1)
 

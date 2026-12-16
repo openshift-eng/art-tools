@@ -535,20 +535,25 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
     is_leaf = []
     is_parent = [MagicMock()]
 
-    def _make_metadata(self, children, phase="release", image_config_priority=None, group_config_priority=None):
+    def _make_metadata(
+        self, children, phase="release", image_config_priority=None, group_config_priority=None, product="ocp"
+    ):
         metadata = MagicMock()
         metadata.distgit_key = "test-image"
+        metadata.runtime.product = product
         metadata.children = children
         metadata.config.konflux.get.return_value = image_config_priority
         metadata.runtime.group_config.konflux.get.return_value = group_config_priority
         metadata.runtime.group_config.software_lifecycle.phase = phase
         return metadata
 
-    def test_parent_images_get_higher_priority_than_leaf_images(self):
+    def test_lifecycle_and_dependency_priorities(self):
         cases = [
             # (group, phase, children, expected, description)
-            ("openshift-4.19", "release", self.is_leaf, "6", "leaf default"),
-            ("openshift-4.19", "release", self.is_parent, "5", "parent default"),
+            ("openshift-4.19", "release", self.is_leaf, "5", "leaf release"),
+            ("openshift-4.19", "release", self.is_parent, "4", "parent release"),
+            ("openshift-4.12", "extended-support", self.is_leaf, "6", "leaf extended support"),
+            ("openshift-4.12", "extended-support", self.is_parent, "6", "parent extended support"),
             ("openshift-4.19", "pre-release", self.is_leaf, "4", "leaf pre-release"),
             ("openshift-4.19", "pre-release", self.is_parent, "3", "parent pre-release"),
             ("openshift-4.19", "signing", self.is_leaf, "4", "leaf signing"),
@@ -560,6 +565,43 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
             with self.subTest(desc):
                 metadata = self._make_metadata(children=children, phase=phase)
                 self.assertEqual(util.get_konflux_build_priority(metadata, group), expected)
+
+    def test_all_extended_support_images_rank_below_release_images(self):
+        for minor in range(12, 24):
+            group = f"openshift-4.{minor}"
+            for release_children in (self.is_leaf, self.is_parent):
+                release = self._make_metadata(children=release_children)
+                release_priority = int(util.get_konflux_build_priority(release, group))
+                for extended_children in (self.is_leaf, self.is_parent):
+                    with self.subTest(group=group, release=bool(release_children), extended=bool(extended_children)):
+                        extended = self._make_metadata(children=extended_children, phase="extended-support")
+                        self.assertGreater(int(util.get_konflux_build_priority(extended, group)), release_priority)
+
+    def test_other_products_and_phases_retain_dependency_defaults(self):
+        for group, product in (("oadp-1.5", "oadp"), ("okd-5.0", "okd"), ("openshift-4.18", "okd")):
+            for phase in ("release", "extended-support", "eol", "unknown", None):
+                for children, expected in ((self.is_leaf, "6"), (self.is_parent, "5")):
+                    with self.subTest(group=group, product=product, phase=phase, parent=bool(children)):
+                        metadata = self._make_metadata(children=children, phase=phase, product=product)
+                        self.assertEqual(util.get_konflux_build_priority(metadata, group), expected)
+        for phase in ("eol", "unknown", None):
+            for children, expected in ((self.is_leaf, "6"), (self.is_parent, "5")):
+                metadata = self._make_metadata(children=children, phase=phase)
+                self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18"), expected)
+
+    def test_overrides_still_precede_lifecycle_defaults(self):
+        for phase in ("pre-release", "signing", "release", "extended-support"):
+            for children in (self.is_leaf, self.is_parent):
+                metadata = self._make_metadata(
+                    children=children, phase=phase, image_config_priority=4, group_config_priority=5
+                )
+                policy = BuildPriorityPolicy(enabled=True, default_priority=6)
+                with self.subTest(phase=phase, parent=bool(children)):
+                    self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18", policy), "6")
+                    policy.enabled = False
+                    self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18", policy), "4")
+                    metadata.config.konflux.get.return_value = None
+                    self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18", policy), "5")
 
     def test_explicit_overrides_ignore_parent_status(self):
         cases = [
