@@ -1883,7 +1883,7 @@ class GenPayloadCli:
 
                 if not payload_entry.image_inspector:
                     if payload_entry.rhcos_build and mirror_rhcos:
-                        # Mirror RHCOS images from the Konflux tenant registry to openshift-release-dev
+                        # Mirror RHCOS images from their source registry to openshift-release-dev
                         src = payload_entry.dest_pullspec
                         sha256 = src.split('@')[-1]
                         mirror_dest = PayloadGenerator.get_mirroring_destination(sha256, dest_repo)

@@ -24,6 +24,16 @@ class RhcosMissingContainerException(Exception):
     pass
 
 
+def is_rhcos_from_art(group_config: Model | dict) -> bool:
+    """
+    Return whether RHCOS builds come from ART rather than the RHCOS team.
+
+    This source flag is independent of rhcos.mirror_to_release_dev, which controls
+    payload mirroring. Existing groups default to the RHCOS team's release flow.
+    """
+    return group_config.get('rhcos', {}).get('from_art', False)
+
+
 def get_container_configs(runtime: GroupRuntime):
     """
     look up the group.yml configuration for RHCOS container(s) for this group, or create if missing.
