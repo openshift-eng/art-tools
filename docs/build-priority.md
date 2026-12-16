@@ -118,6 +118,9 @@ All release preparation paths request priority 2, including
 handling, not the priority of artifacts built by a release preparation job.
 Background stream/test bundle and FBC jobs remain at priority 7.
 
+`lp-unified-fbc` explicitly requests priority 2 for every OpenShift target,
+including build-only runs without shipment MR creation.
+
 `binary-release-konflux --aggregate` explicitly requests priority 2 for its
 binary transport image, including `--build-only` invocations. Binary builds
 can explicitly select the release tier; regular image builds still bound 2

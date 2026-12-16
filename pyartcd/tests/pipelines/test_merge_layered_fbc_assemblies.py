@@ -301,6 +301,7 @@ def test_workers_have_isolated_files_pinned_configuration_and_per_target_locks(t
 
         selections = json.loads(Path(filename).read_text())
         assert ('--force-rebuild' in args) == force_rebuild
+        assert '--build-priority=2' in args
         assert '--skip-checks' not in args
         assert next(a for a in args if a.startswith('--group=')).split('@')[1] in sources.revisions.values()
         assert all(record['group_revision'] == sources.revisions[record['group']] for record in selections.values())
