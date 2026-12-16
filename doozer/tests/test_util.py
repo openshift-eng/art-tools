@@ -566,6 +566,13 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
                 metadata = self._make_metadata(children=children, phase=phase)
                 self.assertEqual(util.get_konflux_build_priority(metadata, group), expected)
 
+    def test_extended_support_spellings_share_priority(self):
+        for phase in ("extended-support", "extended_support", "EXTENDED-SUPPORT", "EXTENDED_SUPPORT"):
+            for children in (self.is_leaf, self.is_parent):
+                with self.subTest(phase=phase, parent=bool(children)):
+                    metadata = self._make_metadata(children=children, phase=phase)
+                    self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18"), "6")
+
     def test_all_extended_support_images_rank_below_release_images(self):
         for minor in range(12, 24):
             group = f"openshift-4.{minor}"
@@ -579,7 +586,7 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
 
     def test_other_products_and_phases_retain_dependency_defaults(self):
         for group, product in (("oadp-1.5", "oadp"), ("okd-5.0", "okd"), ("openshift-4.18", "okd")):
-            for phase in ("release", "extended-support", "eol", "unknown", None):
+            for phase in ("release", "extended-support", "extended_support", "eol", "unknown", None):
                 for children, expected in ((self.is_leaf, "6"), (self.is_parent, "5")):
                     with self.subTest(group=group, product=product, phase=phase, parent=bool(children)):
                         metadata = self._make_metadata(children=children, phase=phase, product=product)
@@ -590,7 +597,7 @@ class TestGetKonfluxBuildPriority(unittest.TestCase):
                 self.assertEqual(util.get_konflux_build_priority(metadata, "openshift-4.18"), expected)
 
     def test_overrides_still_precede_lifecycle_defaults(self):
-        for phase in ("pre-release", "signing", "release", "extended-support"):
+        for phase in ("pre-release", "signing", "release", "extended-support", "extended_support"):
             for children in (self.is_leaf, self.is_parent):
                 metadata = self._make_metadata(
                     children=children, phase=phase, image_config_priority=4, group_config_priority=5

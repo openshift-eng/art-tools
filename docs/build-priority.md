@@ -85,7 +85,9 @@ Lower numbers have higher priority. Every extended-support image therefore has
 lower queue priority than every release image. Extended-support parents and leaves
 share priority 6 to stay within the image tier; children still wait for their
 parents to build successfully. These defaults follow lifecycle configuration,
-not hard-coded version ranges or a release calendar.
+not hard-coded version ranges or a release calendar. The OCP release and extended-support
+comparisons are case-insensitive and accept both `extended-support` and
+`extended_support`, matching `SoftwareLifecyclePhase.from_name`.
 
 Other lifecycle phases retain the default parent/leaf priorities of 5/6.
 Other products retain their existing priorities, including OKD overrides.

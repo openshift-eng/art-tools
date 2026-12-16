@@ -415,6 +415,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
             {"4.18": operator_nvrs, "4.19": operator_nvrs, "4.20": operator_nvrs},
         )
         self.assertEqual(kwargs["build_priority"], "2")
+        self.assertEqual(kwargs["max_concurrent_targets"], 10)
         self.assertFalse(kwargs["force"])
         self.assertTrue(kwargs["reset_to_prod"])
         self.assertFalse(kwargs["allow_partial"])
@@ -436,6 +437,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
         self.assertEqual(len(pullspecs), 1)
         self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["operator_nvrs_by_target"], {None: operator_nvrs})
         self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["build_priority"], "2")
+        self.assertEqual(mock_build_fbc_catalogs.await_args.kwargs["max_concurrent_targets"], 10)
 
     @patch.object(PrepareReleaseLPPipeline, '_load_ocp_target_versions', new_callable=AsyncMock)
     @patch('pyartcd.pipelines.prepare_release_lp.build_fbc_catalogs', new_callable=AsyncMock)
@@ -446,6 +448,7 @@ class TestPrepareReleaseLPMultiFBC(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "operator-b failed"):
             asyncio.run(pipeline._trigger_fbc_build(["operator-a-container-1", "operator-b-container-1"]))
         self.assertFalse(mock_build.await_args.kwargs["allow_partial"])
+        self.assertEqual(mock_build.await_args.kwargs["max_concurrent_targets"], 10)
 
     @patch.object(PrepareReleaseLPPipeline, '_load_ocp_target_versions', new_callable=AsyncMock)
     def test_trigger_fbc_build_dry_run_with_target_versions(self, mock_target_versions):
@@ -1576,6 +1579,103 @@ class TestPinnedReleasePreparation(unittest.IsolatedAsyncioTestCase):
                             await self.pipeline._validate_fbc_pins(['fbc'], ['bundle'], [operator, self.pin])
                     else:
                         await self.pipeline._validate_fbc_pins(['fbc'], ['bundle'], [operator, self.pin])
+
+
+class TestNonReleaseShipmentImages(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import tempfile
+        from pathlib import Path
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        runtime = MagicMock(dry_run=True, config={})
+        runtime.working_dir = self.root
+        self.pipeline = PrepareReleaseLPPipeline(runtime, 'quay-3.18', '3.18.5')
+        self.base = 'base-rhel9-container-3.18.0-1'
+        self.helper = 'custom-helper-component-3.18.0-1'
+        self.quay = 'quay-quay-container-3.18.0-1'
+        self.default_image = 'default-name-container-3.18.0-1'
+        self.configs = {
+            'images': {
+                'base-rhel9': {'base_only': True, 'for_release': False},
+                'helper': {'for_release': False, 'distgit': {'component': 'custom-helper-component'}},
+                'quay-quay': {'for_release': True},
+                'default-name': {},
+            }
+        }
+
+    async def test_metadata_filter_respects_flags_and_component_overrides(self):
+        for base_config in ({'base_only': True}, {'for_release': False}):
+            with self.subTest(base_config=base_config):
+                self.configs['images']['base-rhel9'] = base_config
+                with patch(
+                    'pyartcd.pipelines.prepare_release_lp.exectools.cmd_gather_async', new_callable=AsyncMock
+                ) as cmd:
+                    cmd.return_value = (0, json.dumps(self.configs), '')
+                    excluded = await self.pipeline._load_non_release_image_components()
+                self.assertEqual(excluded, {'base-rhel9-container', 'custom-helper-component'})
+                self.assertIn('--group=quay-3.18', cmd.await_args.args[0])
+                self.assertIn('--assembly=3.18.5', cmd.await_args.args[0])
+                self.assertIn('--load-disabled', cmd.await_args.args[0])
+                self.assertIn(f'--data-path={self.pipeline.build_data_repo_url}', cmd.await_args.args[0])
+
+    async def test_missing_metadata_aborts_instead_of_disabling_filter(self):
+        import click
+
+        for output in ('', '{}', 'images: {}'):
+            with self.subTest(output=output):
+                with patch(
+                    'pyartcd.pipelines.prepare_release_lp.exectools.cmd_gather_async', new_callable=AsyncMock
+                ) as cmd:
+                    cmd.return_value = (0, output, '')
+                    with self.assertRaisesRegex(click.ClickException, 'no image configurations'):
+                        await self.pipeline._load_non_release_image_components()
+
+    async def test_non_release_inherited_pins_are_preserved_for_builds_but_omitted_from_shipment(self):
+        from yaml import safe_dump
+
+        pipeline = self.pipeline
+        data_path = self.root / 'ocp-build-data-read'
+        data_path.mkdir()
+        members = [
+            {'distgit_key': key, 'metadata': {'is': {'nvr': nvr}}}
+            for key, nvr in (
+                ('base-rhel9', self.base),
+                ('helper', self.helper),
+                ('quay-quay', self.quay),
+                ('default-name', self.default_image),
+            )
+        ]
+        (data_path / 'releases.yml').write_text(
+            safe_dump(
+                {
+                    'releases': {
+                        '3.18.4': {'assembly': {'members': {'images': members}}},
+                        '3.18.5': {'assembly': {'basis': {'assembly': '3.18.4'}}},
+                    }
+                }
+            )
+        )
+        bundle = 'quay-operator-metadata-container-3.18.0-1'
+        pipeline._load_product_from_group_config = AsyncMock(return_value='quay')
+        pipeline._trigger_bundle_build = AsyncMock(return_value=([bundle], []))
+        pipeline._trigger_fbc_build = AsyncMock(return_value=([], []))
+        pipeline._validate_fbc_pins = AsyncMock()
+        pipeline._load_release_notes_template = MagicMock(return_value=None)
+        pipeline._create_snapshot = AsyncMock(return_value=[])
+        with (
+            patch('pyartcd.pipelines.prepare_release_lp.GitRepository') as repo,
+            patch('pyartcd.pipelines.prepare_release_lp.exectools.cmd_gather_async', new_callable=AsyncMock) as cmd,
+        ):
+            repo.return_value.setup = AsyncMock()
+            repo.return_value.fetch_switch_branch = AsyncMock()
+            cmd.return_value = (0, json.dumps(self.configs), '')
+            await pipeline.run()
+        all_pins = [self.base, self.helper, self.quay, self.default_image]
+        pipeline._trigger_bundle_build.assert_awaited_once_with(all_pins)
+        pipeline._validate_fbc_pins.assert_awaited_once_with([], [bundle], all_pins)
+        pipeline._create_snapshot.assert_awaited_once_with([self.quay, self.default_image, bundle])
 
 
 if __name__ == '__main__':
