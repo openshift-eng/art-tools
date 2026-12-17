@@ -31,6 +31,7 @@ from pyartcd import constants, jenkins, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
 from pyartcd.lp_recovery import RecoveryPlanner
+from pyartcd.lp_tracing import trace_pipeline, trace_stage
 from pyartcd.runtime import Runtime
 from pyartcd.stage_registry import check_bundle_in_stage_registry, resolve_stage_release_plan
 from pyartcd.util import load_group_config, private_fixes_git_repo, resolve_build_version
@@ -109,13 +110,16 @@ class LayeredProductsScanPipeline:
         self.check_params()
 
         # Scan for changes (layered products only have images/RPMs, no RHCOS)
-        await self.get_changes()
+        with trace_stage("scan-sources"):
+            await self.get_changes()
 
         # Handle image source changes
-        self.handle_source_changes()
+        with trace_stage("handle-source-changes"):
+            self.handle_source_changes()
 
         # Check for operators with missing bundle/FBC builds
-        await self.scan_for_missing_bundles_fbcs()
+        with trace_stage("check-bundles-and-fbcs"):
+            await self.scan_for_missing_bundles_fbcs()
 
     def check_params(self):
         """
@@ -1035,6 +1039,7 @@ class LayeredProductsScanPipeline:
 @click.option('--image-list', required=False, help='Comma/space-separated list to of images to scan, empty to scan all')
 @click.option('--rebuild-before', help='Override the build invalidation cutoff used by Doozer scan-sources')
 @pass_runtime
+@trace_pipeline("layered-products-scan")
 @click_coroutine
 async def layered_products_scan(
     runtime: Runtime, group: str, assembly: str, data_path: str, data_gitref, image_list: str, rebuild_before: str
@@ -1081,6 +1086,7 @@ async def layered_products_scan(
                 lock_name=build_lock_name,
                 lock_id=lock_identifier,
                 skip_if_locked=True,
+                acquire_context=trace_stage("wait-for-build-lock"),
             )
 
         await locks.run_with_lock(
@@ -1089,6 +1095,7 @@ async def layered_products_scan(
             lock_name=lock_name,
             lock_id=lock_identifier,
             skip_if_locked=True,
+            acquire_context=trace_stage("wait-for-scan-lock"),
         )
 
     if pipeline.skipped and not tekton.is_tekton_context():
