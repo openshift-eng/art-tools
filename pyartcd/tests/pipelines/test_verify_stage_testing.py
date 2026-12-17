@@ -1,13 +1,18 @@
+import asyncio
 import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pyartcd.pipelines.verify_stage_testing import StageTestingPipeline
+from click.testing import CliRunner
+from pyartcd.pipelines.verify_stage_testing import StageTestingPipeline, verify_stage_testing_cli
+from pyartcd.runtime import Runtime
 
 
 class TestStageTestingPipeline(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.runtime = MagicMock()
+        self.runtime = MagicMock(dry_run=False)
         self.runtime.working_dir = MagicMock()
         self.runtime.working_dir.__truediv__ = MagicMock(return_value=MagicMock(mkdir=MagicMock()))
 
@@ -245,3 +250,45 @@ class TestStageTestingPipeline(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStageTestingDryRun(unittest.TestCase):
+    def setUp(self):
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.addCleanup(asyncio.set_event_loop, None)
+        self.addCleanup(loop.close)
+        self.runtime = Runtime({}, Path(self.enterContext(TemporaryDirectory())), dry_run=True)
+
+    @patch("pyartcd.pipelines.verify_stage_testing.exectools.cmd_gather_async", new_callable=AsyncMock)
+    def test_preview_never_polls(self, gather):
+        preview = {"dry_run": True, "job_name": "test-job", "payload_url": "quay.io/example:4.22.9"}
+        for state in ("not_started", "triggered", "fail", "success"):
+            for output in ("text", "json"):
+                with self.subTest(state=state, output=output):
+                    passed = state == "success"
+                    labels = {"passed": passed, "state": state}
+                    gather.reset_mock()
+                    gather.side_effect = [(0 if passed else 1, json.dumps(labels), ""), (0, json.dumps(preview), "")]
+                    result = CliRunner().invoke(
+                        verify_stage_testing_cli,
+                        ["--version", "4.22", "--assembly", "4.22.9", "-o", output],
+                        obj=self.runtime,
+                    )
+                    self.assertEqual(result.exit_code, 0 if passed else 1, result.output)
+                    self.assertEqual(gather.await_count, 1 if passed else 2)
+                    self.assertEqual(gather.await_args_list[0].args[0][-3:], ["verify-stage-testing", "-o", "json"])
+                    if not passed:
+                        self.assertEqual(
+                            gather.await_args.args[0][-5:],
+                            ["verify-stage-testing", "--trigger", "-o", "json", "--dry-run"],
+                        )
+                    if output == "json":
+                        data = json.loads(result.stdout)
+                        self.assertEqual(data["passed"], passed)
+                        self.assertEqual(data["state"], state)
+                        if not passed:
+                            self.assertEqual(data, {**labels, **preview})
+                    else:
+                        self.assertIn("ALREADY PASSED" if passed else "Would trigger Prow job: test-job", result.stdout)
+                        self.assertNotIn("Job ID:", result.stdout)
