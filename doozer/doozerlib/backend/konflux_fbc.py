@@ -37,7 +37,7 @@ from async_lru import alru_cache
 from dockerfile_parse import DockerfileParser
 from doozerlib import constants, opm, util
 from doozerlib.backend.build_repo import BuildRepo
-from doozerlib.backend.konflux_client import ImageBuildParams, KonfluxClient
+from doozerlib.backend.konflux_client import ECVerificationResult, ImageBuildParams, KonfluxClient
 from doozerlib.backend.konflux_taskruns import record_its_taskruns
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from doozerlib.image import ImageMetadata
@@ -604,10 +604,19 @@ class KonfluxFbcFragmentMerger:
     async def _prepare_source(self, build_repo: BuildRepo):
         """Allow release mergers to add build metadata before committing."""
 
-    async def _record_build(self, build_repo: BuildRepo, plr_info, outcome: KonfluxBuildOutcome):
-        """Allow release mergers to record each build attempt."""
+    async def _verify_build(self, build_repo: BuildRepo, plr_info, report) -> ECVerificationResult | None:
+        """Allow release mergers to verify a built image before recording success."""
 
-    async def _build(self, build_repo: BuildRepo, target_index: str, git_auth_secret: Optional[str]):
+    async def _record_build(
+        self,
+        build_repo: BuildRepo,
+        plr_info,
+        outcome: KonfluxBuildOutcome,
+        ec_result: ECVerificationResult | None = None,
+    ):
+        """Allow release mergers to record each build attempt and its verification."""
+
+    async def _build(self, build_repo: BuildRepo, target_index: str, git_auth_secret: Optional[str], report=None):
         logger = self._logger
         konflux_client = self._konflux_client
         build_attempts = self.group_config.get("konflux", {}).get("build_attempts", 3)
@@ -624,6 +633,8 @@ class KonfluxFbcFragmentMerger:
             plr_name = created_plr.name
             plr_url = konflux_client.resource_url(created_plr.to_dict())
             logger.info(f"Created Pipelinerun {plr_name}: {plr_url}")
+            if report:
+                await report.observe(created_plr, konflux_client, attempt=attempt + 1)
             await self._record_build(build_repo, created_plr, KonfluxBuildOutcome.PENDING)
 
             # Wait for the Pipelinerun to complete
@@ -632,7 +643,14 @@ class KonfluxFbcFragmentMerger:
             plr = plr_info.to_dict()
             succeeded_condition = plr_info.find_condition('Succeeded')
             outcome = KonfluxBuildOutcome.extract_from_pipelinerun_succeeded_condition(succeeded_condition)
-            await self._record_build(build_repo, plr_info, outcome)
+            if report:
+                await report.observe(plr_info, konflux_client, attempt=attempt + 1)
+            ec_result = None
+            if outcome is KonfluxBuildOutcome.SUCCESS:
+                ec_result = await self._verify_build(build_repo, plr_info, report)
+                if ec_result and ec_result.ec_failed:
+                    outcome = KonfluxBuildOutcome.ITS_ERROR
+            await self._record_build(build_repo, plr_info, outcome, ec_result=ec_result)
             logger.info(
                 "Pipelinerun %s completed with outcome: %s",
                 plr_name,
@@ -644,11 +662,13 @@ class KonfluxFbcFragmentMerger:
                     plr_name,
                     plr,
                 )
+                if outcome is KonfluxBuildOutcome.ITS_ERROR:
+                    break
             else:
                 error = None
                 break
         if error:
-            logger.error("Build failed after %d attempts: %s", build_attempts, error)
+            logger.error("Build failed after %d attempts: %s", attempt + 1, error)
             raise error
         return plr_info
 

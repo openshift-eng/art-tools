@@ -34,6 +34,7 @@ class ConformaPolicies:
         pre_release_image_policy: Optional pre-release image/bundle policy.
         test_image_policy: Transitional test-assembly image/bundle policy.
         test_pre_release_image_policy: Transitional pre-release test policy.
+        unified_fbc_policy: Unified FBC stage policy, falling back to fbc_policy.
     """
 
     image_policy: str
@@ -41,6 +42,7 @@ class ConformaPolicies:
     pre_release_image_policy: str | None = None
     test_image_policy: str | None = None
     test_pre_release_image_policy: str | None = None
+    unified_fbc_policy: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

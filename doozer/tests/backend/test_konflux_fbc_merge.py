@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, patch
 
 from artcommonlib.konflux.konflux_build_record import (
     KonfluxBuildOutcome,
@@ -16,13 +16,14 @@ from artcommonlib.model import Model
 from artcommonlib.util import KubeCondition
 from dockerfile_parse import DockerfileParser
 from doozerlib import opm
-from doozerlib.backend.konflux_client import KonfluxClient
-from doozerlib.backend.konflux_fbc import get_target_fbc_arches
+from doozerlib.backend.konflux_client import ECVerificationResult, KonfluxClient
+from doozerlib.backend.konflux_fbc import KonfluxFbcBuildError, get_target_fbc_arches
 from doozerlib.backend.konflux_fbc_merge import (
     LayeredFbcInput,
     LayeredFbcMerger,
     merge_layered_catalogs,
 )
+from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from parameterized import parameterized
 
 from conftest import subprocess_calls_legit
@@ -916,10 +917,12 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.merger.db.add_build.assert_not_called()
 
     async def test_dry_run_does_not_create_auth_or_build(self):
+        self.merger._konflux_client.verify_enterprise_contract = AsyncMock()
         client = self.merger._konflux_client
         await self.merger._build(Mock(), 'quay.io/test/fbc:tag', None)
         client.ensure_git_auth_secret.assert_not_called()
         client.start_pipeline_run_for_image_build.assert_not_called()
+        client.verify_enterprise_contract.assert_not_awaited()
         self.merger.db.add_build.assert_not_called()
 
     async def test_records_pending_and_success(self):
@@ -1365,6 +1368,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         return selected, record, provenance, read, info
 
     async def test_reuses_exact_inputs_in_any_order_without_building_or_writing(self):
+        self.merger._konflux_client.verify_enterprise_contract = AsyncMock()
         _, record, provenance, _, info = await self._reuse_fixture()
         provenance['inputs'].reverse()
         for dry_run in (True, False):
@@ -1382,6 +1386,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result['reused'])
         self.merger.db.add_build.assert_not_called()
         self.merger._konflux_client.start_pipeline_run_for_image_build.assert_not_called()
+        self.merger._konflux_client.verify_enterprise_contract.assert_not_awaited()
 
     @parameterized.expand(
         [
@@ -1604,7 +1609,152 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
                 setattr(self.merger, field, original)
         read.assert_not_called()
 
+    def _build_fixture(self):
+        self.merger.dry_run = False
+        client = self.merger._konflux_client
+        client.ensure_git_auth_secret = AsyncMock(return_value='git-auth-merge')
+        client.delete_git_auth_secret = AsyncMock()
+        client.token_refresh_loop = AsyncMock()
+        client.resource_url.return_value = 'https://konflux.example/build'
+        plr = PipelineRunInfo(
+            {
+                'metadata': {'name': 'unified-build', 'namespace': 'art-quay-tenant'},
+                'status': {
+                    'conditions': [{'type': 'Succeeded', 'status': 'True'}],
+                    'results': [
+                        {'name': 'IMAGE_URL', 'value': 'registry.example.com:5000/fbc:tag'},
+                        {'name': 'IMAGE_DIGEST', 'value': 'sha256:' + 'd' * 64},
+                    ],
+                },
+            },
+            {},
+        )
+        self.merger._start_build = AsyncMock(return_value=plr)
+        client.wait_for_pipelinerun = AsyncMock(return_value=plr)
+        client.verify_enterprise_contract = AsyncMock(
+            return_value=ECVerificationResult('https://konflux.example/ec', False, [Mock()])
+        )
+        report = Mock()
+        for method in ('set_status', 'configure_checks', 'observe', 'failed', 'finish_checks'):
+            setattr(report, method, AsyncMock())
+        self.enterContext(
+            patch('doozerlib.backend.konflux_fbc_merge.get_reporter')
+        ).return_value.component.return_value = report
+        self.its_logs = self.enterContext(
+            patch('doozerlib.backend.konflux_fbc_merge.record_its_taskruns', new_callable=AsyncMock)
+        )
+        repo = SimpleNamespace(https_url='https://github.com/openshift-priv/art-fbc', commit_hash='a' * 40)
+        return repo, plr, report
+
+    @parameterized.expand(
+        [
+            ('quay', 'fbc-art-quay-stage'),
+            ('rhacm2', 'fbc-art-acm-stage'),
+            ('multicluster-engine', 'fbc-art-acm-stage'),
+            ('cluster-observability-operator', 'fbc-art-coo-stage'),
+            ('mta', 'fbc-stage'),
+            ('oadp', 'fbc-art-oadp-stage'),
+            ('ocp', 'fbc-ocp-art-stage'),
+        ]
+    )
+    async def test_build_verifies_before_recording_success(self, product, policy_name):
+        repo, _, report = self._build_fixture()
+        self.merger.product = product
+
+        async def verify(**kwargs):
+            outcomes = [call.args[0].outcome for call in self.merger.db.add_build.call_args_list]
+            self.assertEqual(outcomes, [KonfluxBuildOutcome.PENDING])
+            return ECVerificationResult('https://konflux.example/ec', False, [Mock()])
+
+        client = self.merger._konflux_client
+        client.verify_enterprise_contract.side_effect = verify
+        await self.merger._build(repo, 'quay.io/test/fbc:tag', None)
+        client.verify_enterprise_contract.assert_awaited_once_with(
+            namespace='art-quay-tenant',
+            application_name=self.merger.get_application_name(self.merger.group),
+            component_name=self.merger.identity,
+            image_pullspec='registry.example.com:5000/fbc@sha256:' + 'd' * 64,
+            source_url=repo.https_url,
+            commit_sha=repo.commit_hash,
+            ec_policy=f'rhtap-releng-tenant/{policy_name}',
+            logger=ANY,
+            on_check_update=report.check_callback.return_value,
+        )
+        record = self.merger.db.add_build.call_args.args[0]
+        self.assertEqual(record.outcome, KonfluxBuildOutcome.SUCCESS)
+        self.assertEqual(record.ec_pipeline_url, 'https://konflux.example/ec')
+        self.its_logs.assert_awaited_once_with(ANY, record, self.merger._logger)
+        self.assertEqual(report.observe.await_count, 2)
+        report.configure_checks.assert_awaited_once_with([{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}])
+        report.check_callback.assert_called_once_with('conforma')
+        report.finish_checks.assert_awaited_once()
+
+    async def test_verification_failure_preserves_image_and_does_not_rebuild(self):
+        repo, _, report = self._build_fixture()
+        client = self.merger._konflux_client
+        client.verify_enterprise_contract.return_value.ec_failed = True
+        with self.assertRaisesRegex(KonfluxFbcBuildError, 'ITS_ERROR'):
+            await self.merger._build(repo, 'quay.io/test/fbc:tag', None)
+        self.merger._start_build.assert_awaited_once()
+        records = [call.args[0] for call in self.merger.db.add_build.call_args_list]
+        self.assertEqual(
+            [record.outcome for record in records], [KonfluxBuildOutcome.PENDING, KonfluxBuildOutcome.ITS_ERROR]
+        )
+        self.assertEqual(records[-1].image_pullspec, 'registry.example.com:5000/fbc@sha256:' + 'd' * 64)
+        self.assertEqual(records[-1].ec_pipeline_url, 'https://konflux.example/ec')
+        self.its_logs.assert_awaited_once_with(
+            client.verify_enterprise_contract.return_value.pipeline_runs, records[-1], ANY
+        )
+        report.failed.assert_awaited_once()
+        report.finish_checks.assert_awaited_once()
+        client.delete_git_auth_secret.assert_awaited_once()
+
+    @parameterized.expand([('IMAGE_URL',), ('IMAGE_DIGEST',)])
+    async def test_missing_image_results_never_records_success(self, missing):
+        repo, plr, _ = self._build_fixture()
+        data = plr.to_dict()
+        data['status']['results'] = [result for result in data['status']['results'] if result['name'] != missing]
+        self.merger._konflux_client.wait_for_pipelinerun.return_value = PipelineRunInfo(data, {})
+        with self.assertRaisesRegex(ValueError, 'no image URL or digest for Conforma'):
+            await self.merger._build(repo, 'quay.io/test/fbc:tag', None)
+        self.merger._konflux_client.verify_enterprise_contract.assert_not_awaited()
+        self.assertEqual(
+            [call.args[0].outcome for call in self.merger.db.add_build.call_args_list], [KonfluxBuildOutcome.PENDING]
+        )
+
+    async def test_no_policy_skips_verification(self):
+        repo, _, report = self._build_fixture()
+        self.merger.product = 'oc-mirror'
+        await self.merger._build(repo, 'quay.io/test/fbc:tag', None)
+        self.merger._konflux_client.verify_enterprise_contract.assert_not_awaited()
+        self.assertEqual(self.merger.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.SUCCESS)
+        report.configure_checks.assert_awaited_once_with([])
+        self.its_logs.assert_not_awaited()
+
+    async def test_existing_source_build_also_verifies(self):
+        repo, _, _ = self._build_fixture()
+        self.merger.build_source = repo
+        with patch.object(self.merger, '_prepare_existing_source', new_callable=AsyncMock):
+            result = await self.merger.merge('quay.io/test/fbc', skip_rebase=True)
+        self.merger._konflux_client.verify_enterprise_contract.assert_awaited_once()
+        self.assertFalse(result['reused'])
+        self.assertEqual(self.merger.db.add_build.call_args.args[0].outcome, KonfluxBuildOutcome.SUCCESS)
+
+    async def test_build_failure_never_verifies(self):
+        repo, plr, _ = self._build_fixture()
+        data = plr.to_dict()
+        data['status']['conditions'][0]['status'] = 'False'
+        self.merger._konflux_client.wait_for_pipelinerun.return_value = PipelineRunInfo(data, {})
+        with self.assertRaises(KonfluxFbcBuildError):
+            await self.merger._build(repo, 'quay.io/test/fbc:tag', None)
+        self.assertEqual(self.merger._start_build.await_count, 2)
+        self.merger._konflux_client.verify_enterprise_contract.assert_not_awaited()
+        self.assertNotIn(
+            KonfluxBuildOutcome.SUCCESS, [call.args[0].outcome for call in self.merger.db.add_build.call_args_list]
+        )
+
     async def test_retries_and_records_failed_attempt_before_success(self):
+        self._build_fixture()
         self.merger.dry_run = False
         self.merger._konflux_client.ensure_git_auth_secret = AsyncMock(return_value='git-auth-merge')
         self.merger._konflux_client.delete_git_auth_secret = AsyncMock()

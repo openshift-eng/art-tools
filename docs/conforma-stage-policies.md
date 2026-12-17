@@ -2,8 +2,8 @@
 
 `artcommonlib.conforma.resolve_stage_policy` selects the policy from
 `ProductConfig.conforma_stage_policies` for image ITS, OCP bundle ITS, scheduled
-verification and ad-hoc `build-conforma-verify`. Policy selection does not decide
-whether verification is eligible or enabled.
+verification, unified FBC post-build ITS and ad-hoc `build-conforma-verify`.
+Policy selection does not decide whether verification is eligible or enabled.
 
 Scheduled and ad-hoc verification honor a non-empty configured group `product`,
 including catalog aliases, even for `openshift-*` groups. Only those groups fall
@@ -24,6 +24,12 @@ or kubeconfig routing.
 - OCP FBC verification uses `rhtap-releng-tenant/fbc-ocp-art-stage`, including
   pre-release and test assemblies. Layered products use their catalog image/FBC
   policies; a missing FBC policy does not fall back to an image policy.
+- Unified FBC post-build ITS uses `build_type="unified_fbc"`, preferring the
+  catalog's `unified_fbc_policy` and falling back to `fbc_policy`. These policies
+  match the unified stage RPAs in konflux-release-data: ACM/MCE use
+  `fbc-art-acm-stage`, COO uses `fbc-art-coo-stage`, MTA uses `fbc-stage`, and
+  Quay uses `fbc-art-quay-stage`, all in `rhtap-releng-tenant`. Ordinary FBC
+  verification retains its existing policy, including MTA's fragment exception.
 - FBC-specific explicit overrides precede generic explicit overrides, which
   precede defaults. Unknown products have no default policy. Image ITS keeps
   its no-policy guard; verification pipelines reject missing policies clearly.
@@ -41,4 +47,4 @@ neither product acquires an FBC policy. Catalog aliases resolve consistently.
 
 Skip flags, OKD handling, `for_release`, `konflux.its.enabled`, successful-build
 requirements and the OCP-only bundle ITS guard remain unchanged. This does not
-enable layered-product bundle ITS or add a direct FBC build-time EC call.
+enable layered-product bundle ITS or add a direct fragment FBC build-time EC call.

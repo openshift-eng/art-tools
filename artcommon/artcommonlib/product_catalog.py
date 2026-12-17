@@ -60,6 +60,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-acm-stage",
             fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
         ),
         fbc_stage_release_plans={
             (2, 11): "acm-advisory-stage-auto-2-11",
@@ -104,6 +105,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-coo-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-coo-stage",
         ),
         fbc_stage_release_plans={(1, 5): "coo-advisory-stage-auto-1-5"},
         cpe_product_name="cluster_observability_operator",
@@ -157,6 +159,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-acm-stage",
             fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
         ),
         fbc_stage_release_plans={
             (2, 6): "mce-advisory-stage-auto-2-6",
@@ -210,6 +213,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             # ring) fails fbc-fips-check-oci-ta; OCPEXCEPT-85 waives that task
             # via the dedicated fbc-art-mta-stage/prod policies (konflux-release-data !!25458).
             fbc_policy="rhtap-releng-tenant/fbc-art-mta-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-stage",
         ),
         fbc_stage_release_plans={
             (8, 0): "mta-advisory-stage-auto-8-0",
@@ -230,6 +234,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-quay-stage",
             fbc_policy="rhtap-releng-tenant/fbc-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-quay-stage",
         ),
         fbc_stage_release_plans={
             (3, 9): "quay-advisory-stage-auto-3-9",

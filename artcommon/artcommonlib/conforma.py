@@ -15,11 +15,13 @@ def resolve_stage_policy(
     *,
     lifecycle_phase: str | None = None,
     assembly: str = "stream",
-    build_type: Literal["image", "bundle", "fbc"] = "image",
+    build_type: Literal["image", "bundle", "fbc", "unified_fbc"] = "image",
     ec_policy: str | None = None,
     fbc_ec_policy: str | None = None,
 ) -> str | None:
     """Resolve an override or catalog policy for an image, bundle or FBC.
+
+    Unified FBCs prefer their stage RPA policy, falling back to the FBC policy.
 
     FBC overrides precede generic overrides. Unknown products and products without
     a policy return None unless explicitly overridden. Missing/unknown lifecycle
@@ -28,9 +30,9 @@ def resolve_stage_policy(
     OCP test assemblies retain transitional policies because their base images
     are not released and the art-images base registry rule must be excluded.
     """
-    if build_type not in ("image", "bundle", "fbc"):
+    if build_type not in ("image", "bundle", "fbc", "unified_fbc"):
         raise ValueError(f"Unsupported Conforma build type '{build_type}'")
-    if build_type == "fbc" and fbc_ec_policy:
+    if build_type in ("fbc", "unified_fbc") and fbc_ec_policy:
         return fbc_ec_policy
     if ec_policy:
         return ec_policy
@@ -38,6 +40,8 @@ def resolve_stage_policy(
     if config is None or config.conforma_stage_policies is None:
         return None
     policies = config.conforma_stage_policies
+    if build_type == "unified_fbc":
+        return policies.unified_fbc_policy or policies.fbc_policy
     if build_type == "fbc":
         return policies.fbc_policy
     try:
