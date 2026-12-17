@@ -1741,7 +1741,7 @@ class ConfigScanSources:
     async def scan_task_bundle_changes(self, image_meta: ImageMetadata):
         """
         Check if task bundles used in the build are outdated compared to current versions.
-        If any task bundle SHA doesn't match, trigger a rebuild.
+        If any task bundle SHA doesn't match, trigger a rebuild on Saturday UTC.
         """
         trace.get_current_span().set_attribute("distgit_key", image_meta.distgit_key)
         # Skip if image is not being released
@@ -1798,6 +1798,10 @@ class ConfigScanSources:
             outdated_task_bundles.append((task_name, used_sha, current_sha))
 
         if not outdated_task_bundles:
+            return
+
+        if datetime.now(timezone.utc).weekday() != 5:
+            self.logger.info('Deferring task bundle rebuild for %s until Saturday UTC', image_meta.distgit_key)
             return
 
         # Trigger rebuild for any SHA mismatch
