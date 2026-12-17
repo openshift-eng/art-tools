@@ -291,18 +291,20 @@ class RHCOSBuildInspector:
             finder = RHCOSBuildFinder(
                 runtime, self.stream_version, self.brew_arch, registry_config=self.registry_config
             )
-            self._build_meta = finder.rhcos_build_meta_layered(
-                pullspec=pullspec_for_tag.get("rhel-coreos-extensions", None), meta_type='meta'
-            )
+            self._build_meta = {}
+            if extensions_pullspec := pullspec_for_tag.get("rhel-coreos-extensions"):
+                self._build_meta = finder.rhcos_build_meta_layered(pullspec=extensions_pullspec, meta_type='meta')
             self._os_commitmeta = finder.rhcos_build_meta_layered(
                 pullspec=pullspec_for_tag.get("rhel-coreos", None), meta_type='commitmeta'
             )
             self.rhel_build_meta = finder.rhel_build_meta_layered(pullspec_for_tag.get("rhel-coreos", None))
             # if there is el10 then add it to metadata
             if pullspec_for_tag.get("rhel-coreos-10", None):
-                self._build_meta_10 = finder.rhcos_build_meta_layered(
-                    pullspec=pullspec_for_tag.get("rhel-coreos-10-extensions", None), meta_type='meta'
-                )
+                self._build_meta_10 = {}
+                if extensions_pullspec := pullspec_for_tag.get("rhel-coreos-10-extensions"):
+                    self._build_meta_10 = finder.rhcos_build_meta_layered(
+                        pullspec=extensions_pullspec, meta_type='meta'
+                    )
                 self._os_commitmeta_10 = finder.rhcos_build_meta_layered(
                     pullspec=pullspec_for_tag.get("rhel-coreos-10", None), meta_type='commitmeta'
                 )
@@ -359,7 +361,7 @@ class RHCOSBuildInspector:
             entries.append(entry + ["rhel-coreos"])
 
         # Process _os_commitmeta_10 (rhel-coreos-10)
-        if self._build_meta_10:
+        if self._os_commitmeta_10:
             commitmeta_10_entries = self._os_commitmeta_10.get('rpmostree.rpmdb.pkglist', [])
             for entry in commitmeta_10_entries:
                 entries.append(entry + ["rhel-coreos-10"])
@@ -501,6 +503,10 @@ class RHCOSBuildInspector:
         if container_config.name in self.pullspec_for_tag:
             # per note above... when given a pullspec, prefer that to the build record
             return self.pullspec_for_tag[container_config.name]
+        if self.layered:
+            raise rhcos.RhcosMissingContainerException(
+                f'RHCOS build {self.build_id} has no pullspec for {container_config.name}'
+            )
         return rhcos.get_container_pullspec(self.get_build_metadata(), container_config)
 
     def get_container_digest(self, container_config: Model = None) -> str:

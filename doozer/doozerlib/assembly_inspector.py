@@ -1,19 +1,23 @@
 import asyncio
+import json
+import re
 from typing import Any, Dict, List, Optional, cast
 
 import artcommonlib.util as artutil
 from aiohttp import ClientResponseError
-from artcommonlib.arch_util import brew_arch_for_go_arch
+from artcommonlib import exectools
+from artcommonlib.arch_util import brew_arch_for_go_arch, go_arch_for_brew_arch
 from artcommonlib.assembly import (
     AssemblyIssue,
     AssemblyIssueCode,
     AssemblyTypes,
+    assembly_basis,
     assembly_permits,
     assembly_rhcos_config,
     assembly_type,
 )
 from artcommonlib.konflux.package_rpm_finder import PackageRpmFinder
-from artcommonlib.rhcos import RhcosMissingContainerException, get_container_configs
+from artcommonlib.rhcos import RhcosMissingContainerException, get_container_configs, is_rhcos_from_art
 from artcommonlib.rpm_utils import compare_nvr, parse_nvr
 from koji import ClientSession
 from tenacity import RetryError
@@ -26,6 +30,7 @@ from doozerlib.rhcos import RHCOSBuildFinder, RHCOSBuildInspector
 from doozerlib.rpm_delivery import RPMDeliveries, RPMDelivery
 from doozerlib.rpmcfg import RPMMetadata
 from doozerlib.source_resolver import SourceResolver
+from doozerlib.util import get_nightly_pullspec
 
 
 class AssemblyInspector:
@@ -796,6 +801,76 @@ class AssemblyInspector:
                 cache[tag] = component_builds
         return cache
 
+    def _get_rhcos_sibling_pullspec(self, container, pullspec: str, brew_arch: str, registry_config: str = None) -> str:
+        """
+        Resolve another architecture from the exact RHCOS build selected by the x86_64 reference.
+        """
+        image_info = artutil.oc_image_info_for_arch(pullspec, 'amd64', registry_config=registry_config)
+        labels = image_info['config']['config'].get('Labels') or {}
+        configured_index = container.rhcos_index_tag
+        if not isinstance(configured_index, str):
+            raise ValueError(f'No rhcos_index_tag configured for {container.name}')
+        repository, separator, floating_tag = configured_index.rpartition(':')
+        if not repository or not separator or '/' in floating_tag:
+            raise ValueError(f'Invalid rhcos_index_tag for {container.name}: {configured_index}')
+        manifest_tag = labels.get('coreos.build.manifest-list-tag')
+        if not manifest_tag:
+            timestamp = re.match(r'^(\d{12})\.', labels.get('release', ''))
+            prefix, marker, extension = floating_tag.partition('-node-image')
+            if not timestamp or not marker or extension not in ('', '-extensions'):
+                raise ValueError(f'Cannot determine the timestamped RHCOS tag for {container.name}: {pullspec}')
+            manifest_tag = f'{prefix}-{timestamp[1]}{marker}{extension}'
+        index_pullspec = f'{repository}:{manifest_tag}'
+        reference_info = artutil.oc_image_info_for_arch(index_pullspec, 'amd64', registry_config=registry_config)
+        if reference_info['digest'] != pullspec.rsplit('@', 1)[-1]:
+            raise ValueError(f'RHCOS index {index_pullspec} does not match reference image {pullspec}')
+        index_digest = reference_info.get('listDigest')
+        if not index_digest:
+            raise ValueError(f'RHCOS index {index_pullspec} has no manifest list digest')
+        sibling_info = artutil.oc_image_info_for_arch(
+            f'{repository}@{index_digest}', go_arch_for_brew_arch(brew_arch), registry_config=registry_config
+        )
+        return f"{repository}@{sibling_info['digest']}"
+
+    def _get_reference_rhcos_pullspecs(self, brew_arch: str, registry_config: str = None) -> Dict[str, str]:
+        """
+        Read RHCOS images from a named assembly's reference nightly.
+
+        Read the whole release once to select all configured tags together. When
+        this architecture has no reference nightly, use the matching sibling
+        images from the x86_64 reference's timestamped builds.
+        """
+        basis = assembly_basis(self.runtime.releases_config, self.runtime.assembly)
+        nightly = basis.reference_releases[brew_arch]
+        resolve_siblings = not nightly
+        if resolve_siblings:
+            nightly = basis.reference_releases.x86_64
+        if not nightly:
+            raise ValueError(f'Assembly {self.runtime.assembly} has no reference release for {brew_arch}')
+        pullspec = get_nightly_pullspec(nightly, self.runtime.build_system)
+        self.runtime.logger.info('Reading RHCOS images from reference release %s', pullspec)
+        cmd = ['oc', 'adm', 'release', 'info', pullspec, '-o=json']
+        if registry_config:
+            cmd.append(f'--registry-config={registry_config}')
+        stdout, _ = exectools.cmd_assert(cmd)
+        release_info = json.loads(stdout)
+        container_names = {container.name for container in get_container_configs(self.runtime)}
+        pullspecs = {
+            tag['name']: tag['from']['name']
+            for tag in release_info['references']['spec']['tags']
+            if tag['name'] in container_names
+        }
+        for tag, image in pullspecs.items():
+            if '@sha256:' not in image:
+                raise ValueError(f'Reference release {nightly} has no digest pullspec for {tag}: {image}')
+        if resolve_siblings:
+            for container in get_container_configs(self.runtime):
+                if container.name in pullspecs and not self.assembly_rhcos_config[container.name].images[brew_arch]:
+                    pullspecs[container.name] = self._get_rhcos_sibling_pullspec(
+                        container, pullspecs[container.name], brew_arch, registry_config
+                    )
+        return pullspecs
+
     def get_rhcos_build(
         self, arch: str, private: bool = False, custom: bool = False, registry_config: str = None
     ) -> RHCOSBuildInspector:
@@ -804,8 +879,9 @@ class AssemblyInspector:
         :param private: If this should be a private build (NOT CURRENTLY SUPPORTED)
         :param custom: If this is a custom RHCOS build (see https://gitlab.cee.redhat.com/openshift-art/rhcos-upshift/-/blob/fdad7917ebdd9c8b47d952010e56e511394ed348/Jenkinsfile#L30).
         :return: Returns an RHCOSBuildInspector for the specified arch. For non-STREAM assemblies, this will be the RHCOS builds
-                 pinned in the assembly definition. For STREAM assemblies, it will be the latest RHCOS build in the latest
-                 in the app.ci imagestream for ART's release/arch (e.g. ocp-s390x:is/4.7-art-latest-s390x).
+                 pinned in the assembly definition. When rhcos.from_art is enabled, missing non-STREAM pins are
+                 resolved from the architecture's reference nightly. STREAM assemblies use the latest configured
+                 RHCOS source.
         """
         runtime = self.runtime
         brew_arch = brew_arch_for_go_arch(arch)
@@ -814,6 +890,7 @@ class AssemblyInspector:
 
         # See if this assembly has assembly.rhcos.*.images populated for this architecture.
         pullspec_for_tag = dict()
+        unpinned_pullspecs = None
         for container_conf in get_container_configs(runtime):
             # first we look at the assembly definition as the source of truth for RHCOS containers
             assembly_rhcos_arch_pullspec = self.assembly_rhcos_config[container_conf.name].images[brew_arch]
@@ -823,6 +900,17 @@ class AssemblyInspector:
 
             # for non-stream assemblies we expect explicit config for RHCOS
             if self.runtime.assembly_type != AssemblyTypes.STREAM:
+                if is_rhcos_from_art(runtime.group_config):
+                    if unpinned_pullspecs is None:
+                        unpinned_pullspecs = self._get_reference_rhcos_pullspecs(brew_arch, registry_config)
+                    pullspec = unpinned_pullspecs.get(container_conf.name)
+                    if pullspec:
+                        pullspec_for_tag[container_conf.name] = pullspec
+                    elif container_conf.primary:
+                        raise RhcosMissingContainerException(
+                            f'No {container_conf.name} image in the RHCOS source for assembly {runtime.assembly}, {brew_arch}'
+                        )
+                    continue
                 if container_conf.primary:
                     raise Exception(
                         f'Assembly {runtime.assembly} is not type STREAM but no assembly.rhcos.{container_conf.name} image data for {brew_arch}; all RHCOS image data must be populated for this assembly to be valid'
