@@ -5,6 +5,7 @@ import re
 import unittest
 from unittest.mock import MagicMock
 
+from pipeline_ui.cluster import UpstreamError
 from pipeline_ui.health import PIPELINES, build_health
 from pipeline_ui.health_history import HEALTH_FIELDS, load_group_health, load_namespace_health
 from tests import test_health
@@ -23,6 +24,8 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
             if 'data.metadata.name in ' in filter_text and 'data.metadata.uid in ' not in filter_text:
                 return items((None, value) for value in named_records)
             if "has(data.status.completionTime)" in filter_text:
+                raise UpstreamError(500, "argument of AND must be type boolean, not type text")
+            if "data.status.completionTime >= timestamp(" in filter_text:
                 return items((None, value) for value in late_completions)
             return items((None, value) for value in next(queued))
 
@@ -54,7 +57,7 @@ class HealthHistoryTests(unittest.IsolatedAsyncioTestCase):
             call
             for call in gateway.list_records.call_args_list
             if 'timestamp(' in call.kwargs['filter_text']
-            and "has(data.status.completionTime)" not in call.kwargs['filter_text']
+            and "data.status.completionTime >= timestamp(" not in call.kwargs['filter_text']
         ]
         self.assertEqual(len(windows), 2)
         self.assertIn('timestamp("2026-10-09T10:00:00Z")', gateway.list_records.call_args_list[0].kwargs["filter_text"])

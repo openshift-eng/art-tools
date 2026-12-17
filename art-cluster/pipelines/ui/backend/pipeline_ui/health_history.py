@@ -232,10 +232,11 @@ async def load_group_health(gateway, namespace, group, scans, live, errors, summ
             )
             if completion_floor and (checked_completions_since is None or completion_floor < checked_completions_since):
                 checked_completions_since = completion_floor
+                # Results translates has(completionTime) into a text SQL operand.
+                # The timestamp comparison already excludes missing completions.
                 await fetch(
                     group_filter
                     + f" && data.metadata.creationTimestamp < timestamp({json.dumps(cutoff)})"
-                    + " && has(data.status.completionTime)"
                     + f" && data.status.completionTime >= timestamp({json.dumps(completion_floor)})"
                 )
                 loaded.update(
