@@ -6,12 +6,30 @@ from collections import defaultdict
 from artcommonlib import logutil
 from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.util import convert_remote_git_to_https
+from doozerlib.source_resolver import SourceResolver
 
 from elliottlib.bzutil import JIRABug, JIRABugTracker
 from elliottlib.imagecfg import ImageMetadata
 
 LOGGER = logutil.get_logger(__name__)
 _PR_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?:[/?#].*)?', re.IGNORECASE)
+
+
+def _pr_target_branch(image: ImageMetadata, repo_name: str) -> str:
+    git = image.config.content.source.git
+    target = git.branch.target
+    if not target or not SourceResolver.is_branch_commit_hash(target):
+        return target
+
+    # A detached assembly pin changes the build revision, but the fix PR still
+    # targets the public upstream branch or the image's original source branch.
+    if git.url:
+        public_url, public_branch, _ = SourceResolver.get_public_upstream(
+            git.url, image.runtime.group_config.public_upstreams
+        )
+        if public_branch and public_url.lower() == f'https://github.com/{repo_name}':
+            return public_branch
+    return image.raw_config.content.source.git.branch.target
 
 
 class PayloadFixChecker:
@@ -52,7 +70,7 @@ class PayloadFixChecker:
             repo, pr = self.pulls[key]
             if pr.merged:
                 for image in images:
-                    if image.config.content.source.git.branch.target == pr.base.ref:
+                    if _pr_target_branch(image, repo_name) == pr.base.ref:
                         yield image, repo, pr.merge_commit_sha, url
 
     async def contains_fix(self, bug: JIRABug) -> bool:

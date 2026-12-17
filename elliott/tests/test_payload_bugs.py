@@ -36,6 +36,7 @@ class TestPayloadBugs(IsolatedAsyncioTestCase):
         self.runtime = SimpleNamespace(
             logger=logging.getLogger(__name__),
             group='openshift-4.22',
+            group_config=Model({}),
             build_system='konflux',
             assembly='4.22.26',
             assembly_basis_event=datetime.fromisoformat(CUTOFF),
@@ -107,6 +108,34 @@ class TestPayloadBugs(IsolatedAsyncioTestCase):
         self.assertEqual(await self.image_ids(), set())
         self.repo.compare.assert_called_once_with('4f504d2', '99ef265')
         self.db.get_latest_build.assert_not_called()
+
+    def pin_source(self, sha):
+        metadata = {
+            'is': {'nvr': 'mco-4.22-pinned'},
+            'content': {'source': {'git': {'branch': {'target': sha}}}},
+        }
+        self.assembly['members'] = {'images': [{'distgit_key': 'mco', 'metadata': metadata}]}
+        self.db.get_build_record_by_nvr = AsyncMock(return_value=SimpleNamespace(nvr='mco-4.22-pinned', commitish=sha))
+
+    async def test_sha_pin_uses_configured_public_branch_for_pr(self):
+        self.git['branch']['target'] = 'private-4.22'
+        self.runtime.group_config.public_upstreams = [
+            {'private': self.git['url'], 'public': self.git['web'], 'public_branch': 'release-4.22'}
+        ]
+        self.pin_source('a' * 40)
+        self.assertEqual(await self.image_ids(), {self.issue.key})
+        self.repo.compare.assert_called_once_with('4f504d2', 'a' * 40)
+        self.db.get_latest_build.assert_not_called()
+
+    async def test_sha_pin_uses_original_branch_and_cannot_be_masked_by_fixed_sibling(self):
+        self.pin_source('b' * 40)
+        sibling = SimpleNamespace(**{**vars(self.data), 'key': 'sibling'})
+        self.runtime.image_metas = lambda: [ImageMetadata(self.runtime, data) for data in (sibling, self.data)]
+        self.repo.compare.side_effect = [SimpleNamespace(status='ahead'), SimpleNamespace(status='behind')]
+
+        self.assertEqual(await self.image_ids(), set())
+        self.repo.compare.assert_called_with('4f504d2', 'b' * 40)
+        self.db.get_build_record_by_nvr.assert_awaited_once()
 
     async def test_descendant_in_assembly_and_shared_lookups(self):
         self.jira.search_issues.return_value.append(jira_issue('OCPBUGS-2'))
