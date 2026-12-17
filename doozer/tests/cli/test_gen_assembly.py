@@ -478,7 +478,7 @@ class TestGetRhcosContainerFallback(TestCase):
         runtime.group_config.arches = arches
         runtime.group_config.vars.RHCOS_EL_MAJOR = 9
         runtime.group_config.vars.RHCOS_EL_MINOR = 8
-        runtime.group_config.rhcos.get.return_value = layered
+        runtime.group_config.rhcos = Model({'layered_rhcos': layered})
         runtime.registry_config = '/fake/registry-config.json'
 
         gacli = GenAssemblyCli(runtime=runtime)
@@ -488,6 +488,103 @@ class TestGetRhcosContainerFallback(TestCase):
         # primary_rhcos_tag is set by _get_rhcos_container via rhcos.get_primary_container_name
         # We mock the functions that _get_rhcos_container calls
         return gacli
+
+    @patch('doozerlib.cli.release_gen_assembly.rhcos.get_primary_container_name', return_value='rhel-coreos')
+    @patch('doozerlib.cli.release_gen_assembly.rhcos.get_container_configs')
+    @patch('doozerlib.cli.release_gen_assembly.util.oc_image_info_for_arch')
+    def test_mirrored_pullspecs_follow_reference_repository(self, mock_oc_info, mock_get_configs, mock_primary):
+        source_repo = 'quay.io/redhat-user-workloads/ocp-art-tenant/art-images'
+        arches = ['x86_64', 'aarch64', 's390x', 'ppc64le']
+        for major in (4, 5):
+            reference_repo = f'quay.io/openshift-release-dev/ocp-v{major}.0-art-dev'
+            for mirror in (False, True):
+                for has_manifest_label in (False, True):
+                    with self.subTest(major=major, mirror=mirror, has_manifest_label=has_manifest_label):
+                        gacli = self._make_gacli(arches=arches)
+                        gacli.runtime.get_minor_version.return_value = f'{major}.1'
+                        gacli.runtime.group_config.rhcos = Model(
+                            {
+                                'layered_rhcos': True,
+                                'mirror_to_release_dev': mirror,
+                                'payload_tags': [
+                                    {
+                                        'name': 'rhel-coreos',
+                                        'primary': True,
+                                        'rhel_build_id_index': f'{source_repo}:{major}.1-9.8-node-image',
+                                        'rhcos_index_tag': f'{source_repo}:{major}.1-9.8-node-image',
+                                    }
+                                ],
+                            }
+                        )
+                        mock_get_configs.return_value = gacli.runtime.group_config.rhcos.payload_tags
+                        reference_pullspec = f'{reference_repo}@sha256:amd64'
+                        gacli.rhcos_by_tag = defaultdict(dict, {'rhel-coreos': {'x86_64': reference_pullspec}})
+                        manifest_tag = f'{major}.1-9.8-202612150427-node-image'
+                        labels = {'release': '202612150427.p2.g4386d4e.assembly.stream.el9'}
+                        if has_manifest_label:
+                            labels['coreos.build.manifest-list-tag'] = manifest_tag
+
+                        def image_info(pullspec, arch, registry_config):
+                            self.assertEqual(registry_config, gacli.runtime.registry_config)
+                            if pullspec == reference_pullspec:
+                                self.assertEqual(arch, 'amd64')
+                                return {'config': {'config': {'Labels': labels}}}
+                            if pullspec == f'{source_repo}:{manifest_tag}':
+                                return {'digest': f'sha256:{arch}'}
+                            self.assertTrue(mirror)
+                            self.assertEqual(pullspec, f'{reference_repo}@sha256:{arch}')
+                            return {'digest': f'sha256:{arch}'}
+
+                        mock_oc_info.reset_mock()
+                        mock_oc_info.side_effect = image_info
+
+                        gacli._get_rhcos_container()
+
+                        expected_repo = reference_repo if mirror else source_repo
+                        self.assertEqual(
+                            gacli.rhcos_by_tag['rhel-coreos'],
+                            {
+                                'x86_64': reference_pullspec,
+                                'aarch64': f'{expected_repo}@sha256:arm64',
+                                's390x': f'{expected_repo}@sha256:s390x',
+                                'ppc64le': f'{expected_repo}@sha256:ppc64le',
+                            },
+                        )
+                        self.assertEqual(mock_oc_info.call_count, 9 if mirror else 6)
+
+    @patch('doozerlib.cli.release_gen_assembly.rhcos.get_primary_container_name', return_value='rhel-coreos')
+    @patch('doozerlib.cli.release_gen_assembly.rhcos.get_container_configs')
+    @patch('doozerlib.cli.release_gen_assembly.util.oc_image_info_for_arch')
+    def test_missing_mirrored_image_is_not_recorded(self, mock_oc_info, mock_get_configs, mock_primary):
+        gacli = self._make_gacli()
+        gacli.runtime.group_config.rhcos = Model(
+            {
+                'layered_rhcos': True,
+                'mirror_to_release_dev': True,
+                'payload_tags': [
+                    {
+                        'name': 'rhel-coreos',
+                        'primary': True,
+                        'rhel_build_id_index': 'quay.io/source:node-image',
+                    }
+                ],
+            }
+        )
+        mock_get_configs.return_value = gacli.runtime.group_config.rhcos.payload_tags
+        gacli.rhcos_by_tag = defaultdict(dict, {'rhel-coreos': {'x86_64': 'quay.io/mirror@sha256:amd64'}})
+        mock_oc_info.side_effect = [
+            {'config': {'config': {'Labels': {'coreos.build.manifest-list-tag': 'manifest-tag'}}}},
+            {'digest': 'sha256:arm64'},
+            RuntimeError('manifest unknown'),
+        ]
+
+        with self.assertRaisesRegex(RuntimeError, 'manifest unknown'):
+            gacli._get_rhcos_container()
+
+        mock_oc_info.assert_called_with(
+            'quay.io/mirror@sha256:arm64', 'arm64', registry_config=gacli.runtime.registry_config
+        )
+        self.assertNotIn('aarch64', gacli.rhcos_by_tag['rhel-coreos'])
 
     @patch('doozerlib.cli.release_gen_assembly.rhcos.get_primary_container_name', return_value='rhel-coreos')
     @patch('doozerlib.cli.release_gen_assembly.rhcos.get_container_configs')

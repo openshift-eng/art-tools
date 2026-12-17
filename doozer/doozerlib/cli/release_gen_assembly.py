@@ -641,7 +641,19 @@ class GenAssemblyCli:
                             go_arch_for_brew_arch(arch),
                             registry_config=self.runtime.registry_config,
                         )
-                        self.rhcos_by_tag[tag.name][arch] = f"{art_repo}@{rhcos_info['digest']}"
+                        image_repo = art_repo
+                        if self.runtime.group_config.rhcos.get('mirror_to_release_dev', False):
+                            # Timestamped tags live in the build repository, but generated
+                            # references should use the same mirror as the reference nightly.
+                            image_repo = self.rhcos_by_tag[tag.name]['x86_64'].split('@', 1)[0]
+                        pullspec = f"{image_repo}@{rhcos_info['digest']}"
+                        if image_repo != art_repo:
+                            util.oc_image_info_for_arch(
+                                pullspec,
+                                go_arch_for_brew_arch(arch),
+                                registry_config=self.runtime.registry_config,
+                            )
+                        self.rhcos_by_tag[tag.name][arch] = pullspec
                         self.logger.info(f'Find RHCOS image {tag.name} for {arch}: {self.rhcos_by_tag[tag.name][arch]}')
                 else:
                     url_key = f"{major_minor}-{rhcos_el_major}.{rhcos_el_minor}" if rhcos_el_major > 8 else major_minor
