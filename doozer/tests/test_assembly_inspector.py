@@ -4,6 +4,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+from artcommonlib import exectools
 from artcommonlib.assembly import AssemblyIssueCode, AssemblyTypes
 from artcommonlib.config.plashet import PlashetConfig
 from artcommonlib.config.repo import ContentSet, PlashetRepo
@@ -21,6 +22,8 @@ from yarl import URL
 
 
 class TestRhcosBuildSelection(TestCase):
+    _cmd_assert = staticmethod(exectools.cmd_assert)
+
     def setUp(self):
         self.runtime = MagicMock(
             assembly='rc.2',
@@ -94,7 +97,9 @@ class TestRhcosBuildSelection(TestCase):
                         f'registry.ci.openshift.org/ocp{suffix}/release-5{suffix}:{nightly}',
                         '-o=json',
                         '--registry-config=/tmp/auth.json',
-                    ]
+                    ],
+                    retries=3,
+                    pollrate=10,
                 )
                 self.build_inspector.assert_called_with(
                     self.runtime, self.pullspecs, arch, None, registry_config='/tmp/auth.json'
@@ -115,7 +120,9 @@ class TestRhcosBuildSelection(TestCase):
         self._set_reference_images(self.pullspecs)
         self.inspector.get_rhcos_build('amd64')
         self.command.assert_called_once_with(
-            ['oc', 'adm', 'release', 'info', f'registry.ci.openshift.org/ocp/release-5:{nightly}', '-o=json']
+            ['oc', 'adm', 'release', 'info', f'registry.ci.openshift.org/ocp/release-5:{nightly}', '-o=json'],
+            retries=3,
+            pollrate=10,
         )
 
     def test_missing_reference_architecture_does_not_use_current_stream(self):
@@ -217,6 +224,35 @@ class TestRhcosBuildSelection(TestCase):
         self.assertEqual(self.command.call_count, 1)
         self.build_inspector.assert_not_called()
 
+    @patch('artcommonlib.exectools.time.sleep')
+    @patch('artcommonlib.exectools.cmd_gather')
+    def test_reference_release_retries_transient_failures(self, gather, sleep):
+        self._set_reference_images(self.pullspecs)
+        gather.side_effect = [
+            (1, '', 'Temporary registry failure'),
+            (0, *self.command.return_value),
+        ]
+        self.command.side_effect = self._cmd_assert
+
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(gather.call_count, 2)
+        sleep.assert_called_once_with(10)
+        self.build_inspector.assert_called_once_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+
+    @patch('artcommonlib.exectools.time.sleep')
+    @patch('artcommonlib.exectools.cmd_gather', return_value=(1, '', 'Release not found'))
+    def test_reference_release_retry_exhaustion_is_fatal(self, gather, sleep):
+        self.command.side_effect = self._cmd_assert
+
+        with self.assertRaises(ChildProcessError):
+            self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(gather.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.build_inspector.assert_not_called()
+        self.finder.assert_not_called()
+
     def test_reference_release_requires_digest_pullspecs(self):
         self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
             {'reference_releases': {'x86_64': '5.1.0-0.nightly-2026-12-15-080847'}}
@@ -291,7 +327,9 @@ class TestRhcosBuildSelection(TestCase):
                 'info',
                 'registry.ci.openshift.org/ocp/release-5:5.1.0-0.nightly-2026-12-15-080847',
                 '-o=json',
-            ]
+            ],
+            retries=3,
+            pollrate=10,
         )
 
 

@@ -852,7 +852,7 @@ class AssemblyInspector:
         cmd = ['oc', 'adm', 'release', 'info', pullspec, '-o=json']
         if registry_config:
             cmd.append(f'--registry-config={registry_config}')
-        stdout, _ = exectools.cmd_assert(cmd)
+        stdout, _ = exectools.cmd_assert(cmd, retries=3, pollrate=10)
         release_info = json.loads(stdout)
         container_names = {container.name for container in get_container_configs(self.runtime)}
         pullspecs = {
