@@ -402,8 +402,12 @@ class TestScanTaskBundleChanges(TestScanSourcesKonflux):
 
     @patch('doozerlib.cli.scan_sources_konflux.fetch_slsa_attestation')
     @patch.object(ConfigScanSources, 'add_image_meta_change')
-    async def test_scan_task_bundle_changes_sha_mismatch_triggers_rebuild(self, mock_add_change, mock_get_attestation):
+    @patch('doozerlib.cli.scan_sources_konflux.datetime')
+    async def test_scan_task_bundle_changes_sha_mismatch_triggers_rebuild(
+        self, mock_datetime, mock_add_change, mock_get_attestation
+    ):
         """Test that task bundles with SHA mismatch trigger rebuilds."""
+        mock_datetime.now.return_value = datetime(2026, 12, 19, tzinfo=timezone.utc)
         mock_get_attestation.return_value = self.sample_attestation
         self.scanner.current_task_bundles = self.current_task_bundles
 
@@ -417,6 +421,24 @@ class TestScanTaskBundleChanges(TestScanSourcesKonflux):
         rebuild_hint = call_args[1]
         self.assertEqual(rebuild_hint.code, RebuildHintCode.TASK_BUNDLE_OUTDATED)
         self.assertIn("task-git-clone", rebuild_hint.reason)
+
+    @patch('doozerlib.cli.scan_sources_konflux.fetch_slsa_attestation')
+    @patch.object(ConfigScanSources, 'add_image_meta_change')
+    @patch('doozerlib.cli.scan_sources_konflux.datetime')
+    async def test_scan_task_bundle_changes_defers_rebuild_on_other_days(
+        self, mock_datetime, mock_add_change, mock_get_attestation
+    ):
+        """Outdated bundles trigger rebuilds only on Saturday UTC."""
+        mock_get_attestation.return_value = self.sample_attestation
+        self.scanner.current_task_bundles = self.current_task_bundles
+
+        for day in (18, 20, 21, 22, 23, 24):
+            with self.subTest(day=day):
+                mock_datetime.now.return_value = datetime(2026, 12, day, tzinfo=timezone.utc)
+                await self.scanner.scan_task_bundle_changes(self.image_meta)
+
+        mock_add_change.assert_not_called()
+        mock_datetime.now.assert_called_with(timezone.utc)
 
     @patch('doozerlib.cli.scan_sources_konflux.fetch_slsa_attestation')
     async def test_scan_task_bundle_changes_same_sha_no_rebuild(self, mock_get_attestation):
@@ -747,8 +769,10 @@ class TestTaskBundleIntegration(TestScanSourcesKonflux):
 
     @patch('doozerlib.cli.scan_sources_konflux.fetch_slsa_attestation')
     @patch.object(ConfigScanSources, 'add_image_meta_change')
-    async def test_full_workflow_rebuild_triggered(self, mock_add_change, mock_get_attestation):
+    @patch('doozerlib.cli.scan_sources_konflux.datetime')
+    async def test_full_workflow_rebuild_triggered(self, mock_datetime, mock_add_change, mock_get_attestation):
         """Test the complete workflow when a rebuild should be triggered."""
+        mock_datetime.now.return_value = datetime(2026, 12, 19, tzinfo=timezone.utc)
         # Setup test data
         attestation = {
             "predicate": {
