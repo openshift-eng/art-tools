@@ -819,6 +819,85 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             str(context.exception),
         )
 
+    async def test_prepare_rhcos_advisory_respects_source(self):
+        for rhcos_config in ({}, {"from_art": False}, {"mirror_to_release_dev": True}, {"from_art": True}):
+            for advisory_num in (-1, 456):
+                for with_rpm in (False, True):
+                    with self.subTest(rhcos=rhcos_config, advisory=advisory_num, with_rpm=with_rpm):
+                        pipeline = PrepareReleaseKonfluxPipeline(
+                            slack_client=self.mock_slack_client,
+                            runtime=self.runtime,
+                            group=self.group,
+                            assembly=self.assembly,
+                        )
+                        advisories = {"rhcos": advisory_num}
+                        if with_rpm:
+                            advisories["rpm"] = 123
+                        pipeline.group_config = {"rhcos": rhcos_config}
+                        pipeline.releases_config = {
+                            "releases": {self.assembly: {"assembly": {"group": {"advisories": advisories}}}}
+                        }
+                        pipeline.updated_assembly_group_config = Model(pipeline.assembly_group_config.copy())
+                        pipeline.assembly_type = AssemblyTypes.STANDARD
+                        pipeline.release_date = "2026-12-17"
+                        pipeline.create_advisory = AsyncMock(return_value=789)
+                        pipeline.create_update_build_data_pr = AsyncMock()
+                        pipeline._slack_client = AsyncMock()
+                        pipeline.run_cmd_with_retry = AsyncMock()
+
+                        result = await pipeline.create_et_advisories()
+                        await pipeline.sweep_et_builds(result)
+
+                        if rhcos_config.get("from_art"):
+                            self.assertNotIn("rhcos", result)
+                            self.assertNotIn("rhcos", pipeline.updated_assembly_group_config.advisories)
+                            pipeline.create_advisory.assert_not_awaited()
+                            self.assertEqual(pipeline.run_cmd_with_retry.await_count, int(with_rpm))
+                        else:
+                            self.assertEqual(result["rhcos"], 789 if advisory_num < 0 else advisory_num)
+                            self.assertEqual(pipeline.create_advisory.await_count, int(advisory_num < 0))
+                            pipeline.run_cmd_with_retry.assert_any_await(
+                                [item for item in pipeline._elliott_base_command if item != '--build-system=konflux'],
+                                [
+                                    "find-builds",
+                                    "--kind=image",
+                                    f"--attach={result['rhcos']}",
+                                    "--clean",
+                                    "--only-rhcos",
+                                ],
+                            )
+                        pipeline.create_update_build_data_pr.assert_awaited_once()
+                        if with_rpm:
+                            self.assertEqual(result["rpm"], 123)
+
+    async def test_remove_inherited_rhcos_advisory_uses_assembly_source_override(self):
+        pipeline = PrepareReleaseKonfluxPipeline(
+            slack_client=self.mock_slack_client, runtime=self.runtime, group=self.group, assembly=self.assembly
+        )
+        pipeline.group_config = {"rhcos": {"from_art": False}}
+        parent_group = {"advisories": {"rpm": 123, "rhcos": 456}}
+        pipeline.releases_config = {
+            "releases": {
+                "parent": {"assembly": {"group": parent_group}},
+                self.assembly: {"assembly": {"basis": {"assembly": "parent"}, "group": {"rhcos": {"from_art": True}}}},
+            }
+        }
+        pipeline.updated_assembly_group_config = Model(pipeline.assembly_group_config.copy())
+        pipeline.create_advisory = AsyncMock()
+        pipeline.create_update_build_data_pr = AsyncMock()
+        pipeline.build_data_repo = AsyncMock(spec=GitRepository)
+        pipeline.build_data_repo.does_branch_exist_on_remote.return_value = False
+        pipeline.build_data_repo.commit_push.return_value = True
+
+        self.assertEqual(await pipeline.create_et_advisories(), {"rpm": 123})
+        await pipeline.update_build_data("update-assembly")
+
+        _, content = pipeline.build_data_repo.write_file.call_args.args
+        pipeline.releases_config = new_roundtrip_yaml_handler().load(content)
+        self.assertEqual(pipeline.assembly_group_config.advisories, {"rpm": 123})
+        self.assertEqual(pipeline.releases_config["releases"]["parent"]["assembly"]["group"], parent_group)
+        pipeline.create_advisory.assert_not_awaited()
+
     @patch.object(
         PrepareReleaseKonfluxPipeline,
         "assembly_group_config",
@@ -1143,9 +1222,19 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
 
         mock_init_shipment.side_effect = init_shipment
 
+        rhcos_nvrs = [
+            f"{component}-5.1.0-202612170000.p0"
+            for component in (
+                "rhcos-node-image",
+                "rhcos-node-image-rhel10",
+                "rhcos-node-extensions",
+                "rhcos-node-extensions-rhel10",
+            )
+        ]
+
         def find_builds_all():
             return {
-                "image": ["image-nvr"],
+                "image": ["image-nvr", *rhcos_nvrs],
                 "extras": ["extras-nvr"],
                 "metadata": [],
                 "olm_builds_not_found": ["extras-nvr"],
@@ -1164,7 +1253,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         mock_find_or_build_fbc_builds.side_effect = find_or_build_fbc_builds
 
         mock_find_bugs.return_value = {
-            "image": ["IMAGEBUG"],
+            "image": ["IMAGEBUG", "RHCOSBUG"],
             "extras": ["EXTRASBUG"],
             "metadata": [],
         }
@@ -1261,7 +1350,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_find_or_build_bundle_builds.call_count, 1)
         self.assertEqual(mock_find_or_build_fbc_builds.call_count, 1)
         mock_get_snapshot.assert_any_call(['extras-nvr'])
-        mock_get_snapshot.assert_any_call(['image-nvr'])
+        mock_get_snapshot.assert_any_call(['image-nvr', *rhcos_nvrs])
         mock_get_snapshot.assert_any_call(['extras-bundle-nvr'])
         mock_get_snapshot.assert_any_call(['fbc-nvr'])
         self.assertEqual(mock_get_snapshot.call_count, 4)
@@ -1279,7 +1368,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         mock_shipment_metadata_create = copy.deepcopy(mock_shipment_metadata)
         mock_shipment_fbc_create = copy.deepcopy(mock_shipment_fbc)
         mock_shipment_image_create.shipment.data.releaseNotes.live_id = mock_live_id
-        mock_shipment_image_create.shipment.snapshot.nvrs = ["image-nvr"]
+        mock_shipment_image_create.shipment.snapshot.nvrs = ["image-nvr", *rhcos_nvrs]
         mock_shipment_extras_create.shipment.data.releaseNotes.live_id = mock_live_id
         mock_shipment_extras_create.shipment.snapshot.nvrs = ["extras-nvr"]
         mock_shipment_metadata_create.shipment.data.releaseNotes.live_id = mock_live_id
@@ -1309,7 +1398,7 @@ class TestPrepareReleaseKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         mock_shipment_extras_update = copy.deepcopy(mock_shipment_extras_create)
         mock_shipment_metadata_update = copy.deepcopy(mock_shipment_metadata_create)
         mock_shipment_image_update.shipment.data.releaseNotes.issues = Issues(
-            fixed=[Issue(id="IMAGEBUG", source=JIRA_DOMAIN_NAME)]
+            fixed=[Issue(id="IMAGEBUG", source=JIRA_DOMAIN_NAME), Issue(id="RHCOSBUG", source=JIRA_DOMAIN_NAME)]
         )
         mock_shipment_extras_update.shipment.data.releaseNotes.issues = Issues(
             fixed=[Issue(id="EXTRASBUG", source=JIRA_DOMAIN_NAME)]

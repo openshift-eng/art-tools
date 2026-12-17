@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import elliottlib.cli.find_bugs_sweep_cli as sweep_cli
 from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
+from artcommonlib.model import Model
 from click.testing import CliRunner
 from elliottlib import constants, errata
 from elliottlib.bzutil import JIRABugTracker
@@ -895,6 +896,32 @@ class TestExtrasBugs(unittest.TestCase):
 
 
 class TestGetBuildsByAdvisoryKind(unittest.TestCase):
+    @patch('elliottlib.shipment_utils.get_shipment_configs_from_mr')
+    @patch('elliottlib.cli.find_bugs_sweep_cli.errata.get_advisory_nvrs_flattened', return_value=['rpm-1-1'])
+    def test_rhcos_snapshot_builds_are_exposed_under_image(self, get_et_nvrs, get_shipments):
+        runtime = Mock(assembly='5.1.0')
+        runtime.get_default_advisories.return_value = {'rpm': 123}
+        mr_url = 'https://gitlab.com/example/shipment/-/merge_requests/123'
+        runtime.get_releases_config.return_value = Model(
+            {'releases': {'5.1.0': {'assembly': {'group': {'shipment': {'url': mr_url}}}}}}
+        )
+        nvrs = [
+            f'{component}-5.1.0-202612170000.p0'
+            for component in (
+                'rhcos-node-image',
+                'rhcos-node-image-rhel10',
+                'rhcos-node-extensions',
+                'rhcos-node-extensions-rhel10',
+            )
+        ]
+        get_shipments.return_value = {'image': Mock(shipment=Mock(snapshot=Mock(nvrs=nvrs)))}
+
+        result = get_builds_by_advisory_kind(runtime)
+
+        self.assertEqual(result, {'rpm': ['rpm-1-1'], 'image': nvrs})
+        get_et_nvrs.assert_called_once_with(123)
+        get_shipments.assert_called_once_with(mr_url)
+
     @patch('elliottlib.cli.find_bugs_sweep_cli.assembly_config_struct')
     def test_get_builds_brew_only(self, mock_assembly_config):
         """Test with brew advisories and no shipment URL"""

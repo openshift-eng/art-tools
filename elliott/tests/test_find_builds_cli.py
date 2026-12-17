@@ -311,6 +311,38 @@ class TestKonfluxBuildVisibility(IsolatedAsyncioTestCase):
 
 
 class TestFindBuildsKonfluxAllTypes(IsolatedAsyncioTestCase):
+    async def test_rhcos_release_payload_images_are_included(self):
+        runtime = MagicMock(assembly="5.1.0", registry_config=None)
+        runtime.get_releases_config.return_value = None
+        images = []
+        nvrs = []
+        for component in (
+            "rhcos-node-image",
+            "rhcos-node-image-rhel10",
+            "rhcos-node-extensions",
+            "rhcos-node-extensions-rhel10",
+        ):
+            image = MagicMock(spec=ImageMetadata)
+            image.distgit_key = component
+            image.base_only = False
+            image.is_release = True
+            image.is_payload = True
+            image.is_olm_operator = False
+            nvr = f"{component}-5.1.0-202612170000.p0"
+            image.get_latest_build = AsyncMock(return_value=KonfluxBuildRecord(nvr=nvr))
+            images.append(image)
+            nvrs.append(nvr)
+        runtime.image_metas.return_value = images
+
+        result = await find_builds_konflux_all_types(runtime, include_shipped=True)
+
+        self.assertEqual(result["payload"], sorted(nvrs))
+        self.assertEqual(result["non_payload"], [])
+        for image in images:
+            image.get_latest_build.assert_awaited_once_with(
+                el_target=image.branch_el_target.return_value, exclude_large_columns=True, embargoed=False
+            )
+
     @mock.patch("elliottlib.cli.find_builds_cli.KonfluxBuildRecord")
     @mock.patch("elliottlib.cli.find_builds_cli.KonfluxBundleBuildRecord")
     async def test_find_builds_konflux_all_types(self, MockKonfluxBundleBuildRecord, MockKonfluxBuildRecord):
