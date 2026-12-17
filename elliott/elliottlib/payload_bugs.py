@@ -7,6 +7,7 @@ from artcommonlib import logutil
 from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.util import convert_remote_git_to_https
 from doozerlib.source_resolver import SourceResolver
+from github import GithubException
 
 from elliottlib.bzutil import JIRABug, JIRABugTracker
 from elliottlib.imagecfg import ImageMetadata
@@ -74,6 +75,16 @@ class PayloadFixChecker:
                         yield image, repo, pr.merge_commit_sha, url
 
     async def contains_fix(self, bug: JIRABug) -> bool:
+        """Return False for missing PRs or commits and propagate other GitHub failures."""
+        try:
+            return await self._check_matching_fixes(bug)
+        except GithubException as exc:
+            if exc.status != 404:
+                raise
+            LOGGER.warning("Excluding %s: GitHub could not resolve the PR or commit: %s", bug.id, exc)
+            return False
+
+    async def _check_matching_fixes(self, bug: JIRABug) -> bool:
         """Require at least one matching merged PR and all applicable fixes in the payload."""
         matched = False
         for image, repo, fix, url in self._matching_fixes(bug):

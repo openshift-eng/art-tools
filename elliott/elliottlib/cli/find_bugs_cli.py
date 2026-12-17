@@ -3,7 +3,6 @@ from typing import Dict, List, Set
 
 import click
 from artcommonlib import logutil
-from github import GithubException
 
 from elliottlib import Runtime
 from elliottlib.bzutil import Bug
@@ -180,13 +179,5 @@ class FindBugsCli:
         for bug in candidates:
             if bug.id in included:
                 continue
-            try:
-                if await checker.contains_fix(bug):
-                    continue
-            except GithubException as exc:
-                # Missing PRs or commits cannot establish membership. Let service
-                # failures and rate limits fail the sweep instead of dropping bugs.
-                if exc.status != 404:
-                    raise
-                LOGGER.warning("Excluding %s: GitHub could not resolve the PR or commit: %s", bug.id, exc)
-            image_bugs.remove(bug)
+            if not await checker.contains_fix(bug):
+                image_bugs.remove(bug)
