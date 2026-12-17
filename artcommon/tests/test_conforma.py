@@ -47,12 +47,37 @@ def test_layered_catalog_policies_and_aliases(config, assembly, phase):
             )
 
 
-@pytest.mark.parametrize("build_type", ["image", "bundle", "fbc"])
+@pytest.mark.parametrize("build_type", ["image", "bundle", "fbc", "unified_fbc"])
 @pytest.mark.parametrize("generic", [None, "tenant/override"])
 @pytest.mark.parametrize("fbc", [None, "tenant/fbc-override"])
 def test_override_precedence(build_type, generic, fbc):
-    expected = fbc if build_type == "fbc" and fbc else generic
+    expected = fbc if build_type in ("fbc", "unified_fbc") and fbc else generic
     assert resolve_stage_policy("unknown", build_type=build_type, ec_policy=generic, fbc_ec_policy=fbc) == expected
+
+
+@pytest.mark.parametrize(
+    "product,unified_policy,fbc_policy",
+    [
+        ("rhacm2", "fbc-art-acm-stage", "fbc-art-acm-stage"),
+        ("multicluster-engine", "fbc-art-acm-stage", "fbc-art-acm-stage"),
+        ("cluster-observability-operator", "fbc-art-coo-stage", "fbc-stage"),
+        ("mta", "fbc-stage", "fbc-art-mta-stage"),
+        ("quay", "fbc-art-quay-stage", "fbc-stage"),
+    ],
+)
+def test_unified_fbc_matches_stage_rpa_without_changing_fragment_policy(product, unified_policy, fbc_policy):
+    assert resolve_stage_policy(product, build_type="unified_fbc") == f"rhtap-releng-tenant/{unified_policy}"
+    assert resolve_stage_policy(product, build_type="fbc") == f"rhtap-releng-tenant/{fbc_policy}"
+
+
+@pytest.mark.parametrize("config", PRODUCT_CATALOG, ids=lambda config: config.product_name)
+def test_unified_fbc_fallback_and_aliases(config):
+    policies = config.conforma_stage_policies
+    if policies and policies.unified_fbc_policy:
+        return
+    expected = policies.fbc_policy if policies else None
+    for product in (config.product_name, *config.aliases):
+        assert resolve_stage_policy(product, build_type="unified_fbc") == expected
 
 
 def test_mapping_corrections():
@@ -68,6 +93,7 @@ def test_unsupported_build_type():
 
 
 @pytest.mark.parametrize("product", [None, "", "unknown"])
-def test_missing_or_unknown_product_has_no_default(product):
-    assert resolve_stage_policy(product) is None
-    assert resolve_stage_policy(product, ec_policy="tenant/override") == "tenant/override"
+@pytest.mark.parametrize("build_type", ["image", "bundle", "fbc", "unified_fbc"])
+def test_missing_or_unknown_product_has_no_default(product, build_type):
+    assert resolve_stage_policy(product, build_type=build_type) is None
+    assert resolve_stage_policy(product, build_type=build_type, ec_policy="tenant/override") == "tenant/override"

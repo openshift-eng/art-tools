@@ -740,7 +740,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         (build_repo.local_dir / 'unified-provenance.json').write_text(json.dumps(self.provenance, indent=2) + '\n')
 
     async def _verify_build(self, build_repo, plr_info, report) -> ECVerificationResult | None:
-        policy = resolve_stage_policy(self.product, build_type='fbc')
+        policy = resolve_stage_policy(self.product, build_type='unified_fbc')
         if not policy:
             self._logger.info('Skipping FBC Conforma verification: no FBC policy configured for %s', self.product)
             return None
@@ -808,7 +808,7 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             return None
         report = get_reporter().component('fbc', self.identity, display_name=self.name, dry_run=self.dry_run)
         await report.set_status('Pending')
-        policy = resolve_stage_policy(self.product, build_type='fbc')
+        policy = resolve_stage_policy(self.product, build_type='unified_fbc')
         await report.configure_checks([{'kind': 'conforma', 'name': 'Conforma', 'blocking': True}] if policy else [])
         client = self._konflux_client
         secret = await client.ensure_git_auth_secret(namespace=self.konflux_namespace)

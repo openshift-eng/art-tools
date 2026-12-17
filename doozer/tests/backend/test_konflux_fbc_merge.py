@@ -1615,9 +1615,13 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
 
     @parameterized.expand(
         [
-            ('quay', 'fbc-stage'),
+            ('quay', 'fbc-art-quay-stage'),
             ('rhacm2', 'fbc-art-acm-stage'),
+            ('multicluster-engine', 'fbc-art-acm-stage'),
+            ('cluster-observability-operator', 'fbc-art-coo-stage'),
+            ('mta', 'fbc-stage'),
             ('oadp', 'fbc-art-oadp-stage'),
+            ('ocp', 'fbc-ocp-art-stage'),
         ]
     )
     async def test_build_verifies_before_recording_success(self, product, policy_name):
