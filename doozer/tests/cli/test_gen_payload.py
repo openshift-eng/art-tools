@@ -1,6 +1,8 @@
 import asyncio
 import io
+import json
 import os
+import shlex
 from pathlib import Path
 from typing import Dict, List
 from unittest import IsolatedAsyncioTestCase
@@ -28,6 +30,171 @@ def as_multi_release_name(prefix):
 
 
 class TestGenPayloadCli(IsolatedAsyncioTestCase):
+    @patch('doozerlib.cli.release_gen_payload.exectools.cmd_gather_async')
+    @patch.object(rgp_cli.PayloadGenerator, 'find_payload_entries')
+    async def test_reference_nightly_checks_art_rhcos_and_other_images(self, find_entries, command):
+        tags = ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        nightly = '5.1.0-0.nightly-2026-12-15-080847'
+        command.return_value = (
+            0,
+            json.dumps(
+                {
+                    'references': {
+                        'spec': {
+                            'tags': [
+                                {'name': tag, 'from': {'name': f'quay.io/reference@sha256:{tag}'}}
+                                for tag in [*tags, 'cluster-version-operator']
+                            ]
+                        }
+                    }
+                }
+            ),
+            '',
+        )
+        cases = [
+            (True, None, False, False, set(tags)),
+            (False, None, False, False, set(tags)),
+            (None, None, False, False, set(tags)),
+            (True, 'rhel-coreos', False, False, set(tags)),
+            (True, None, True, False, {*tags, 'cluster-version-operator'}),
+            (True, None, False, True, set()),
+        ]
+        for from_art, pinned_tag, image_mismatch, rhcos_matches, mismatched_tags in cases:
+            with self.subTest(
+                from_art=from_art, pinned_tag=pinned_tag, image_mismatch=image_mismatch, rhcos_matches=rhcos_matches
+            ):
+                rhcos_config = {'payload_tags': [{'name': tag, 'primary': tag == 'rhel-coreos'} for tag in tags]}
+                if from_art is not None:
+                    rhcos_config['from_art'] = from_art
+                runtime = MagicMock(
+                    assembly='rc.2',
+                    build_system='konflux',
+                    registry_config=None,
+                    group_config=Model({'rhcos': rhcos_config}),
+                    releases_config=Model({'releases': {'rc.2': {'assembly': {'type': 'candidate'}}}}),
+                )
+                runtime.get_minor_version.return_value = '5.1'
+                inspector = AssemblyInspector(runtime)
+                if pinned_tag:
+                    inspector.assembly_rhcos_config = Model(
+                        {pinned_tag: {'images': {'x86_64': 'quay.io/pinned@sha256:pinned'}}}
+                    )
+                rhcos_build = MagicMock()
+                rhcos_build.get_container_digest.side_effect = lambda container: (
+                    f'sha256:{container.name}' if rhcos_matches else 'sha256:different'
+                )
+                entries = {tag: rgp_cli.PayloadEntry([], '', rhcos_build=rhcos_build) for tag in tags}
+                image = MagicMock()
+                image.get_digest.return_value = (
+                    'sha256:changed' if image_mismatch else 'sha256:cluster-version-operator'
+                )
+                entries['cluster-version-operator'] = rgp_cli.PayloadEntry([], '', image_inspector=image)
+                find_entries.return_value = entries, []
+
+                issues = await rgp_cli.PayloadGenerator()._check_nightly_consistency(inspector, nightly, 'amd64')
+
+                self.assertEqual(len(issues), len(mismatched_tags))
+                for tag in mismatched_tags:
+                    self.assertTrue(any(f'contains {tag} sha ' in issue.msg for issue in issues))
+                self.assertTrue(all(issue.code == AssemblyIssueCode.IMPERMISSIBLE for issue in issues))
+
+    @patch('doozerlib.rhcos.RHCOSBuildFinder.rhel_build_meta_layered', return_value=[])
+    @patch('artcommonlib.rhcos.oc_image_info__cached')
+    @patch('artcommonlib.exectools.cmd_assert')
+    def test_layered_art_assembly_reports_missing_containers(self, command, image_info, rhel_metadata):
+        image_info.return_value = json.dumps(
+            {'config': {'config': {'Labels': {'coreos.build.manifest-list-tag': '5.1-9.8-202612171000-node-image'}}}}
+        )
+        tags = ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        nightly = '5.1.0-0.nightly-2026-12-15-080847'
+        runtime = MagicMock(
+            assembly='rc.2',
+            assembly_type=AssemblyTypes.CANDIDATE,
+            build_system='konflux',
+            releases_config=Model(
+                {
+                    'releases': {
+                        'rc.2': {
+                            'assembly': {'type': 'candidate', 'basis': {'reference_releases': {'x86_64': nightly}}}
+                        }
+                    }
+                }
+            ),
+            group_config=Model(
+                {
+                    'rhcos': {
+                        'from_art': True,
+                        'layered_rhcos': True,
+                        'payload_tags': [{'name': tag, 'primary': tag == 'rhel-coreos'} for tag in tags],
+                    }
+                }
+            ),
+        )
+        runtime.get_minor_version.return_value = '5.1'
+        missing_cases = [
+            (),
+            ('rhel-coreos-extensions',),
+            ('rhel-coreos-10-extensions',),
+            ('rhel-coreos-extensions', 'rhel-coreos-10-extensions'),
+            ('rhel-coreos-10', 'rhel-coreos-10-extensions'),
+        ]
+        for missing in missing_cases:
+            with self.subTest(missing=missing):
+                pullspecs = {tag: f'quay.io/rhcos@sha256:{tag}' for tag in tags if tag not in missing}
+                extracted_images = []
+
+                def run_command(cmd, **kwargs):
+                    if isinstance(cmd, list):
+                        self.assertEqual(
+                            cmd,
+                            [
+                                'oc',
+                                'adm',
+                                'release',
+                                'info',
+                                f'registry.ci.openshift.org/ocp/release-5:{nightly}',
+                                '-o=json',
+                            ],
+                        )
+                        return json.dumps(
+                            {
+                                'references': {
+                                    'spec': {
+                                        'tags': [
+                                            {'name': tag, 'from': {'name': pullspec}}
+                                            for tag, pullspec in pullspecs.items()
+                                        ]
+                                    }
+                                }
+                            }
+                        ), ''
+                    args = shlex.split(cmd)
+                    self.assertEqual(args[:3], ['oc', 'image', 'extract'])
+                    pullspec = args[3].removesuffix('[-1]')
+                    self.assertIn(pullspec, pullspecs.values())
+                    extracted_images.append(pullspec)
+                    source, destination = args[args.index('--path') + 1].split(':')
+                    if source.endswith('/extensions.json'):
+                        metadata = {'qemu-img': '1.0-1.el9.x86_64'}
+                    else:
+                        metadata = {'rpmdb.pkglist': [['kernel', '0', '1.0', '1.el9', 'x86_64']]}
+                    Path(destination, Path(source).name).write_text(json.dumps(metadata))
+                    return '', ''
+
+                command.side_effect = run_command
+                entries, issues = rgp_cli.PayloadGenerator._find_rhcos_payload_entries(
+                    AssemblyInspector(runtime), 'x86_64'
+                )
+                self.assertEqual(set(entries), set(pullspecs))
+                self.assertEqual({issue.component for issue in issues}, set(missing))
+                self.assertTrue(all(issue.code == AssemblyIssueCode.MISSING_RHCOS_CONTAINER for issue in issues))
+                self.assertEqual(set(extracted_images), set(pullspecs.values()))
+                build = entries['rhel-coreos'].rhcos_build
+                self.assertIsInstance(build, rhcos.RHCOSBuildInspector)
+                rpm_streams = {rpm[-1] for rpm in build.get_os_metadata_rpm_list()}
+                self.assertIn('rhel-coreos', rpm_streams)
+                self.assertEqual('rhel-coreos-10' in rpm_streams, 'rhel-coreos-10' in pullspecs)
+
     def test_find_rhcos_payload_entries(self):
         rhcos_build = MagicMock()
         assembly_inspector = MagicMock()

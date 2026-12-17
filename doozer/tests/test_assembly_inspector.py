@@ -1,13 +1,16 @@
 import asyncio
-from unittest import IsolatedAsyncioTestCase
+import json
+from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientConnectionError, ClientResponseError, RequestInfo
+from artcommonlib import exectools
 from artcommonlib.assembly import AssemblyIssueCode, AssemblyTypes
 from artcommonlib.config.plashet import PlashetConfig
 from artcommonlib.config.repo import ContentSet, PlashetRepo
 from artcommonlib.config.repo import Repo as RepoConf
 from artcommonlib.model import Model
+from artcommonlib.rhcos import RhcosMissingContainerException
 from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.build_info import BrewBuildRecordInspector, KonfluxBuildRecordInspector
 from doozerlib.image import ImageMetadata
@@ -16,6 +19,376 @@ from doozerlib.repos import Repo
 from multidict import CIMultiDict, CIMultiDictProxy
 from tenacity import Future, RetryError
 from yarl import URL
+
+
+class TestRhcosBuildSelection(TestCase):
+    _cmd_assert = staticmethod(exectools.cmd_assert)
+
+    def setUp(self):
+        self.runtime = MagicMock(
+            assembly='rc.2',
+            assembly_type=AssemblyTypes.CANDIDATE,
+            build_system='konflux',
+            group_config=Model(
+                {
+                    'rhcos': {
+                        'from_art': True,
+                        'payload_tags': [
+                            {'name': 'rhel-coreos', 'primary': True},
+                            {'name': 'rhel-coreos-extensions'},
+                            {'name': 'rhel-coreos-10'},
+                            {'name': 'rhel-coreos-10-extensions'},
+                        ],
+                    },
+                }
+            ),
+            releases_config=Model(
+                {
+                    'releases': {
+                        'rc.2': {
+                            'assembly': {
+                                'type': 'candidate',
+                                'basis': {'reference_releases': {'x86_64': '5.1.0-0.nightly-2026-12-15-080847'}},
+                            }
+                        }
+                    }
+                }
+            ),
+        )
+        self.runtime.get_minor_version.return_value = '5.1'
+        self.inspector = AssemblyInspector(self.runtime)
+        self.pullspecs = {
+            'rhel-coreos': 'quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:node9',
+            'rhel-coreos-extensions': 'quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:extensions9',
+            'rhel-coreos-10': 'quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:node10',
+            'rhel-coreos-10-extensions': 'quay.io/openshift-release-dev/ocp-v5.0-art-dev@sha256:extensions10',
+        }
+        self.command = self.enterContext(patch('doozerlib.assembly_inspector.exectools.cmd_assert'))
+        self.build_inspector = self.enterContext(patch('doozerlib.assembly_inspector.RHCOSBuildInspector'))
+        self.finder = self.enterContext(patch('doozerlib.assembly_inspector.RHCOSBuildFinder'))
+
+    def _set_reference_images(self, pullspecs):
+        self.command.return_value = (
+            json.dumps(
+                {
+                    'references': {
+                        'spec': {'tags': [{'name': tag, 'from': {'name': image}} for tag, image in pullspecs.items()]}
+                    }
+                }
+            ),
+            '',
+        )
+
+    def test_art_assembly_uses_each_architectures_reference_nightly(self):
+        for arch, suffix in [('x86_64', ''), ('aarch64', '-arm64'), ('ppc64le', '-ppc64le'), ('s390x', '-s390x')]:
+            with self.subTest(arch=arch):
+                nightly = f'5.1.0-0.nightly{suffix}-2026-12-15-080847'
+                self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
+                    {'reference_releases': {arch: nightly}}
+                )
+                self._set_reference_images({**self.pullspecs, 'unrelated-tag': 'quay.io/other:latest'})
+                self.inspector.get_rhcos_build(arch, registry_config='/tmp/auth.json')
+                self.command.assert_called_with(
+                    [
+                        'oc',
+                        'adm',
+                        'release',
+                        'info',
+                        f'registry.ci.openshift.org/ocp{suffix}/release-5{suffix}:{nightly}',
+                        '-o=json',
+                        '--registry-config=/tmp/auth.json',
+                    ],
+                )
+                self.build_inspector.assert_called_with(
+                    self.runtime, self.pullspecs, arch, None, registry_config='/tmp/auth.json'
+                )
+        self.assertEqual(self.command.call_count, 4)
+        self.finder.assert_not_called()
+
+    def test_reference_nightly_is_inherited_from_basis_assembly(self):
+        nightly = '5.1.0-0.nightly-2026-12-15-080847'
+        self.runtime.releases_config = Model(
+            {
+                'releases': {
+                    'base': {'assembly': {'type': 'candidate', 'basis': {'reference_releases': {'x86_64': nightly}}}},
+                    'rc.2': {'assembly': {'type': 'candidate', 'basis': {'assembly': 'base'}}},
+                }
+            }
+        )
+        self._set_reference_images(self.pullspecs)
+        self.inspector.get_rhcos_build('amd64')
+        self.command.assert_called_once_with(
+            ['oc', 'adm', 'release', 'info', f'registry.ci.openshift.org/ocp/release-5:{nightly}', '-o=json'],
+        )
+
+    @patch.object(AssemblyInspector, '_get_rhcos_sibling_pullspec')
+    def test_reference_snapshot_is_shared_without_mutating_architecture_pullspecs(self, sibling):
+        self._set_reference_images(self.pullspecs)
+        sibling.side_effect = lambda container, pullspec, arch, registry_config: f'{pullspec}-{arch}'
+
+        for arch in ('x86_64', 'aarch64', 'ppc64le', 's390x'):
+            for private in (False, True):
+                self.inspector.get_rhcos_build(arch, private=private)
+                expected = {
+                    tag: image if arch == 'x86_64' else f'{image}-{arch}' for tag, image in self.pullspecs.items()
+                }
+                self.build_inspector.assert_called_with(self.runtime, expected, arch, None, registry_config=None)
+        self.inspector.get_rhcos_build('amd64')
+
+        self.build_inspector.assert_called_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+        self.command.assert_called_once()
+
+    def test_reference_cache_separates_releases_and_registry_configs(self):
+        self._set_reference_images(self.pullspecs)
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/second-auth.json')
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+        self.assertEqual(self.command.call_count, 2)
+
+        updated_pullspecs = {tag: f'{image}-updated' for tag, image in self.pullspecs.items()}
+        self._set_reference_images(updated_pullspecs)
+        self.runtime.releases_config.releases[
+            'rc.2'
+        ].assembly.basis.reference_releases.x86_64 = '5.1.0-0.nightly-2026-12-16-080847'
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+
+        self.assertEqual(self.command.call_count, 3)
+        self.build_inspector.assert_called_with(
+            self.runtime, updated_pullspecs, 'x86_64', None, registry_config='/tmp/first-auth.json'
+        )
+
+    @patch('tenacity.nap.time.sleep')
+    def test_failed_reference_lookup_is_not_cached(self, sleep):
+        self._set_reference_images(self.pullspecs)
+        self.command.side_effect = [ChildProcessError('Registry unavailable')] * 3 + [self.command.return_value]
+        with self.assertRaises(ChildProcessError):
+            self.inspector.get_rhcos_build('x86_64')
+
+        self.inspector.get_rhcos_build('x86_64')
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(self.command.call_count, 4)
+        self.assertEqual(sleep.call_count, 2)
+        self.build_inspector.assert_called_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+
+    def test_missing_reference_architecture_does_not_use_current_stream(self):
+        self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
+            {'reference_releases': {'s390x': '5.1.0-0.nightly-s390x-2026-12-15-080847'}}
+        )
+        with self.assertRaisesRegex(ValueError, 'no reference release for aarch64'):
+            self.inspector.get_rhcos_build('aarch64')
+        self.command.assert_not_called()
+
+    @patch('doozerlib.assembly_inspector.artutil.oc_image_info_for_arch')
+    def test_missing_reference_architectures_use_same_rhcos_build(self, image_info):
+        repository = 'quay.io/art-images'
+        suffixes = ['9.8-node-image', '9.8-node-image-extensions', '10.2-node-image', '10.2-node-image-extensions']
+        floating = {tag: f'5.1-{suffix}' for tag, suffix in zip(self.pullspecs, suffixes)}
+        timestamped = {tag: value.replace('-node-image', '-202612150427-node-image') for tag, value in floating.items()}
+        for container in self.runtime.group_config.rhcos.payload_tags:
+            container.rhcos_index_tag = f'{repository}:{floating[container.name]}'
+        self._set_reference_images(self.pullspecs)
+
+        for labelled in (True, False):
+            for arch, go_arch in [('aarch64', 'arm64'), ('ppc64le', 'ppc64le'), ('s390x', 's390x')]:
+                with self.subTest(labelled=labelled, arch=arch):
+
+                    def inspect_image(pullspec, requested_arch, registry_config):
+                        if pullspec in self.pullspecs.values():
+                            tag = next(tag for tag, image in self.pullspecs.items() if image == pullspec)
+                            self.assertEqual(requested_arch, 'amd64')
+                            labels = {'release': '202612150427.p2.g4386d4e.assembly.stream.el9'}
+                            if labelled:
+                                labels['coreos.build.manifest-list-tag'] = timestamped[tag]
+                            return {'config': {'config': {'Labels': labels}}}
+                        for tag, manifest_tag in timestamped.items():
+                            if pullspec == f'{repository}:{manifest_tag}':
+                                self.assertEqual(requested_arch, 'amd64')
+                                return {
+                                    'digest': self.pullspecs[tag].split('@')[1],
+                                    'listDigest': f'sha256:index-{tag}',
+                                }
+                            if pullspec == f'{repository}@sha256:index-{tag}':
+                                self.assertEqual(requested_arch, go_arch)
+                                return {'digest': f'sha256:{tag}-{go_arch}'}
+                        self.fail(f'Unexpected image lookup: {pullspec}')
+
+                    image_info.side_effect = inspect_image
+                    self.inspector.get_rhcos_build(arch, registry_config='/tmp/auth.json')
+                    expected = {tag: f'{repository}@sha256:{tag}-{go_arch}' for tag in self.pullspecs}
+                    self.build_inspector.assert_called_with(
+                        self.runtime, expected, arch, None, registry_config='/tmp/auth.json'
+                    )
+        self.finder.assert_not_called()
+
+    @patch('doozerlib.assembly_inspector.artutil.oc_image_info_for_arch')
+    def test_sibling_index_must_contain_the_reference_digest(self, image_info):
+        image_info.side_effect = [
+            {'config': {'config': {'Labels': {'coreos.build.manifest-list-tag': '5.1-9.8-202612150427-node-image'}}}},
+            {'digest': 'sha256:different', 'listDigest': 'sha256:index'},
+        ]
+        container = Model({'name': 'rhel-coreos', 'rhcos_index_tag': 'quay.io/art-images:5.1-9.8-node-image'})
+        with self.assertRaisesRegex(ValueError, 'does not match reference image'):
+            self.inspector._get_rhcos_sibling_pullspec(container, self.pullspecs['rhel-coreos'], 'aarch64')
+        self.assertEqual(image_info.call_count, 2)
+
+    @patch('doozerlib.assembly_inspector.artutil.oc_image_info_for_arch')
+    def test_missing_sibling_labels_do_not_use_floating_tags(self, image_info):
+        image_info.return_value = {'config': {'config': {'Labels': {}}}}
+        container = Model({'name': 'rhel-coreos', 'rhcos_index_tag': 'quay.io/art-images:5.1-9.8-node-image'})
+        with self.assertRaisesRegex(ValueError, 'Cannot determine the timestamped RHCOS tag'):
+            self.inspector._get_rhcos_sibling_pullspec(container, self.pullspecs['rhel-coreos'], 'aarch64')
+        image_info.assert_called_once_with(self.pullspecs['rhel-coreos'], 'amd64', registry_config=None)
+
+    @patch('doozerlib.assembly_inspector.artutil.oc_image_info_for_arch')
+    def test_unavailable_sibling_does_not_use_floating_tags(self, image_info):
+        image_info.side_effect = [
+            {'config': {'config': {'Labels': {'coreos.build.manifest-list-tag': '5.1-9.8-202612150427-node-image'}}}},
+            {'digest': 'sha256:node9', 'listDigest': 'sha256:index'},
+            ChildProcessError('No image for arm64'),
+        ]
+        container = Model({'name': 'rhel-coreos', 'rhcos_index_tag': 'quay.io/art-images:5.1-9.8-node-image'})
+        with self.assertRaisesRegex(ChildProcessError, 'No image for arm64'):
+            self.inspector._get_rhcos_sibling_pullspec(container, self.pullspecs['rhel-coreos'], 'aarch64')
+        self.assertEqual(image_info.call_count, 3)
+        image_info.assert_called_with('quay.io/art-images@sha256:index', 'arm64', registry_config=None)
+
+    def test_named_assembly_without_reference_does_not_use_current_stream(self):
+        self.runtime.releases_config.releases['rc.2'].assembly.basis = Model({})
+        with self.assertRaisesRegex(ValueError, 'Assembly rc.2 has no reference release for x86_64'):
+            self.inspector.get_rhcos_build('x86_64')
+        self.command.assert_not_called()
+        self.finder.assert_not_called()
+
+    @patch('tenacity.nap.time.sleep')
+    def test_unavailable_reference_release_does_not_use_current_stream(self, sleep):
+        self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
+            {'reference_releases': {'x86_64': '5.1.0-0.nightly-2026-12-15-080847'}}
+        )
+        self.command.side_effect = ChildProcessError('Release not found')
+        with self.assertRaisesRegex(ChildProcessError, 'Release not found'):
+            self.inspector.get_rhcos_build('x86_64')
+        self.assertEqual(self.command.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.build_inspector.assert_not_called()
+
+    @patch('tenacity.nap.time.sleep')
+    @patch('artcommonlib.exectools.cmd_gather')
+    def test_reference_release_retries_transient_failures(self, gather, sleep):
+        self._set_reference_images(self.pullspecs)
+        gather.side_effect = [
+            (1, '', 'Temporary registry failure'),
+            (0, *self.command.return_value),
+        ]
+        self.command.side_effect = self._cmd_assert
+
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(gather.call_count, 2)
+        sleep.assert_called_once_with(10)
+        self.build_inspector.assert_called_once_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+
+    @patch('tenacity.nap.time.sleep')
+    @patch('artcommonlib.exectools.cmd_gather', return_value=(1, '', 'Release not found'))
+    def test_reference_release_retry_exhaustion_is_fatal(self, gather, sleep):
+        self.command.side_effect = self._cmd_assert
+
+        with self.assertRaises(ChildProcessError):
+            self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(gather.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.build_inspector.assert_not_called()
+        self.finder.assert_not_called()
+
+    def test_invalid_reference_json_is_not_retried_or_cached(self):
+        self._set_reference_images(self.pullspecs)
+        self.command.side_effect = [('invalid JSON', ''), self.command.return_value]
+        with self.assertRaises(json.JSONDecodeError):
+            self.inspector.get_rhcos_build('x86_64')
+        self.assertEqual(self.command.call_count, 1)
+
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(self.command.call_count, 2)
+        self.build_inspector.assert_called_once_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+
+    def test_reference_release_requires_digest_pullspecs(self):
+        self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
+            {'reference_releases': {'x86_64': '5.1.0-0.nightly-2026-12-15-080847'}}
+        )
+        self._set_reference_images({'rhel-coreos': 'quay.io/rhcos:latest'})
+        with self.assertRaisesRegex(ValueError, 'no digest pullspec for rhel-coreos'):
+            self.inspector.get_rhcos_build('x86_64')
+        self.build_inspector.assert_not_called()
+
+    def test_explicit_pins_take_precedence(self):
+        self.inspector.assembly_rhcos_config = Model(
+            {tag: {'images': {'x86_64': pullspec}} for tag, pullspec in self.pullspecs.items()}
+        )
+        for from_art in [True, False]:
+            with self.subTest(from_art=from_art):
+                self.runtime.group_config.rhcos.from_art = from_art
+                self.inspector.get_rhcos_build('x86_64')
+                self.build_inspector.assert_called_with(
+                    self.runtime, self.pullspecs, 'x86_64', None, registry_config=None
+                )
+        self.command.assert_not_called()
+        self.finder.assert_not_called()
+
+    def test_missing_tags_fall_back_without_replacing_explicit_pins(self):
+        self._set_reference_images(self.pullspecs)
+        pinned = 'quay.io/pinned@sha256:node9'
+        self.inspector.assembly_rhcos_config = Model({'rhel-coreos': {'images': {'x86_64': pinned}}})
+        self.inspector.get_rhcos_build('x86_64')
+        self.build_inspector.assert_called_once_with(
+            self.runtime, {**self.pullspecs, 'rhel-coreos': pinned}, 'x86_64', None, registry_config=None
+        )
+
+    def test_legacy_assemblies_still_require_primary_pin(self):
+        for rhcos_config in [{}, {'from_art': False}]:
+            with self.subTest(config=rhcos_config):
+                self.runtime.group_config.rhcos = Model(rhcos_config)
+                with self.assertRaisesRegex(Exception, 'no assembly.rhcos.machine-os-content image data for x86_64'):
+                    self.inspector.get_rhcos_build('x86_64')
+        self.command.assert_not_called()
+        self.finder.assert_not_called()
+
+    def test_stream_assembly_keeps_configured_source_lookup(self):
+        self.runtime.assembly_type = AssemblyTypes.STREAM
+        self.finder.return_value.latest_container.side_effect = [('build-id', p) for p in self.pullspecs.values()]
+        self.inspector.get_rhcos_build('x86_64')
+        self.command.assert_not_called()
+        self.assertEqual(self.finder.return_value.latest_container.call_count, 4)
+        self.build_inspector.assert_called_once_with(
+            self.runtime, self.pullspecs, 'x86_64', 'build-id', registry_config=None
+        )
+
+    def test_missing_reference_primary_is_fatal(self):
+        self._set_reference_images({})
+        with self.assertRaisesRegex(RhcosMissingContainerException, 'No rhel-coreos image.*x86_64'):
+            self.inspector.get_rhcos_build('x86_64')
+        self.build_inspector.assert_not_called()
+
+    def test_missing_non_primary_is_left_for_payload_issue_reporting(self):
+        pullspecs = {'rhel-coreos': self.pullspecs['rhel-coreos']}
+        self._set_reference_images(pullspecs)
+        self.inspector.get_rhcos_build('x86_64')
+        self.build_inspector.assert_called_once_with(self.runtime, pullspecs, 'x86_64', None, registry_config=None)
+
+    def test_private_payload_uses_reference_nightly(self):
+        self._set_reference_images(self.pullspecs)
+        self.inspector.get_rhcos_build('x86_64', private=True)
+        self.command.assert_called_once_with(
+            [
+                'oc',
+                'adm',
+                'release',
+                'info',
+                'registry.ci.openshift.org/ocp/release-5:5.1.0-0.nightly-2026-12-15-080847',
+                '-o=json',
+            ],
+        )
 
 
 class TestAssemblyInspector(IsolatedAsyncioTestCase):
