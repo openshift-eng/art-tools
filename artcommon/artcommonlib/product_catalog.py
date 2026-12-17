@@ -43,6 +43,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             (4, 23): "ocp-art-advisory-stage-auto-4-23",
             (5, 0): "ocp-art-advisory-stage-auto-5-0",
             (5, 1): "ocp-art-advisory-stage-auto-5-1",
+            (5, 2): "ocp-art-advisory-stage-auto-5-2",
         },
     ),
     ProductConfig(product_id=ProductId.MICROSHIFT),
