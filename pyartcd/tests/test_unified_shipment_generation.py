@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pyartcd.pipelines.merge_layered_fbc import FbcTargetPlan, MergeLayeredFbcPipeline
-from pyartcd.unified_shipment import UNIFIED_LABEL, check_overlap, create_unified_shipment
+from pyartcd.unified_shipment import UNIFIED_LABEL, check_overlap, create_unified_shipment, resolve_mr_approvers
 from yaml import safe_load
 
 
@@ -135,7 +135,21 @@ def test_missing_build_metadata_prevents_mr_creation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    'failure', [None, 'provenance', 'rpa', 'overlap', 'escape', 'ready', 'ready-missing', 'trigger', 'trigger-empty']
+    'failure',
+    [
+        None,
+        'provenance',
+        'rpa',
+        'overlap',
+        'escape',
+        'approver-config',
+        'approval',
+        'no-approvers',
+        'ready',
+        'ready-missing',
+        'trigger',
+        'trigger-empty',
+    ],
 )
 def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeypatch):
     monkeypatch.setenv('GITLAB_TOKEN', 'test-token')
@@ -165,7 +179,12 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         provenance=provenance,
     )
     plan = FbcTargetPlan(
-        '4.18', {'input': dict(group='mta-8.2', assembly='8.2.3', group_revision=revision, pullspec=pullspec)}
+        '4.18',
+        {
+            'input': dict(
+                group='mta-8.2', assembly='8.2.3', group_revision=revision, pullspec=pullspec, operator='mta-operator'
+            )
+        },
     )
     runtime = Mock(working_dir=tmp_path, config={}, dry_run=False)
     pipeline = SimpleNamespace(
@@ -183,15 +202,22 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
     for name in ('setup', 'fetch_switch_branch', 'create_branch', 'commit_push'):
         setattr(repo, name, AsyncMock())
     client = Mock()
+    client.set_mr_approval_rules = AsyncMock()
     client.set_mr_ready = AsyncMock()
     client.trigger_ci_pipeline = AsyncMock()
     project = Mock(id=11)
     client.get_project.return_value = project
     build_data = Mock(html_url='https://github.com/example/ocp-build-data')
-    build_data.get_contents.return_value.decoded_content = (
+    releases_content = (
         b'releases:\n  8.2.3:\n    assembly:\n      group:\n        shipment:\n'
         b'          mr: https://gitlab.example/art/shipments/-/merge_requests/1\n'
     )
+    config_files = {
+        'releases.yml': releases_content,
+        'group.yml': b'{}' if failure == 'no-approvers' else b'mr_approvers:\n  QE: [alice]\n',
+        'images/mta-operator.yml': b'{}' if failure == 'no-approvers' else b'mr_approvers:\n  QE: [bob]\n',
+    }
+    build_data.get_contents.side_effect = lambda path, ref: SimpleNamespace(decoded_content=config_files[path])
     trace = []
 
     async def inline(fn, *args, **kwargs):
@@ -218,7 +244,7 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
 
     async def ready(url):
         assert url == 'newMR'
-        assert trace == ['locked', 'created', 'unlocked']
+        assert trace == published_trace
         trace.append('ready')
         if failure == 'ready':
             raise TimeoutError('GitLab unavailable')
@@ -239,6 +265,18 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
 
     client.set_mr_ready.side_effect = ready
     client.trigger_ci_pipeline.side_effect = trigger
+    approvers = {} if failure == 'no-approvers' else {'QE': ['alice', 'bob']}
+    published_trace = ['locked', 'created'] + (['approved'] if approvers else []) + ['unlocked']
+
+    async def approve(url, rules):
+        assert url == 'newMR'
+        assert rules == approvers
+        assert trace == ['locked', 'created']
+        if failure == 'approval':
+            raise RuntimeError('GitLab prohibited approval rules')
+        trace.append('approved')
+
+    client.set_mr_approval_rules.side_effect = approve
 
     with (
         patch('pyartcd.unified_shipment.GitRepository', return_value=repo),
@@ -259,14 +297,28 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         patch('pyartcd.unified_shipment.exectools.to_thread', side_effect=inline),
         patch('pyartcd.locks.run_with_lock', side_effect=locked),
         patch('pyartcd.unified_shipment.create_shipment_mr_with_retry', side_effect=create) as mr,
+        patch(
+            'pyartcd.unified_shipment.resolve_mr_approvers',
+            side_effect=ValueError('Invalid mr_approvers') if failure == 'approver-config' else resolve_mr_approvers,
+        ) as resolve_approvers,
         patch('pyartcd.unified_shipment.asyncio.sleep', side_effect=wait) as sleep,
     ):
         github.return_value.get_repo.return_value = build_data
-        if failure in ('provenance', 'rpa', 'overlap', 'escape'):
+        if failure in ('provenance', 'rpa', 'overlap', 'escape', 'approver-config'):
             with pytest.raises((ValueError, RuntimeError)):
                 asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
             mr.assert_not_called()
             repo.commit_push.assert_not_awaited()
+            client.set_mr_ready.assert_not_awaited()
+            sleep.assert_not_awaited()
+            client.trigger_ci_pipeline.assert_not_awaited()
+            client.set_mr_approval_rules.assert_not_awaited()
+        elif failure == 'approval':
+            with pytest.raises(RuntimeError, match='approval rules.*newMR.*GitLab prohibited'):
+                asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
+            client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers)
+            assert trace == ['locked', 'created', 'unlocked']
+            assert mr.await_args.args[1]['title'].startswith('Draft:')
             client.set_mr_ready.assert_not_awaited()
             sleep.assert_not_awaited()
             client.trigger_ci_pipeline.assert_not_awaited()
@@ -301,10 +353,15 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
                 'fbc': True,
             }
             client.set_mr_ready.assert_awaited_once_with('newMR')
+            resolve_approvers.assert_called_once_with(build_data, [plan])
+            if approvers:
+                client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers)
+            else:
+                client.set_mr_approval_rules.assert_not_awaited()
             if failure in ('ready', 'ready-missing'):
                 sleep.assert_not_awaited()
                 client.trigger_ci_pipeline.assert_not_awaited()
-                assert trace == ['locked', 'created', 'unlocked', 'ready']
+                assert trace == published_trace + ['ready']
                 if failure == 'ready':
                     runtime.logger.warning.assert_called_once()
                     message, url, error = runtime.logger.warning.call_args.args
@@ -315,7 +372,7 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
             else:
                 sleep.assert_awaited_once_with(30)
                 client.trigger_ci_pipeline.assert_awaited_once_with(ready_mr)
-                assert trace == ['locked', 'created', 'unlocked', 'ready', 'waited', 'triggered']
+                assert trace == published_trace + ['ready', 'waited', 'triggered']
                 if failure in ('trigger', 'trigger-empty'):
                     runtime.logger.warning.assert_called_once()
                     assert 'Failed to trigger CI pipeline' in runtime.logger.warning.call_args.args[0]
