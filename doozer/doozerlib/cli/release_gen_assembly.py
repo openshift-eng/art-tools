@@ -817,8 +817,9 @@ class GenAssemblyCli:
         else:  # konflux
             advisories = {
                 'rpm': -1,
-                'rhcos': -1,
             }
+            if not rhcos.is_rhcos_from_art(self.runtime.group_config):
+                advisories['rhcos'] = -1
 
         # For OCP >= 4.14, also microshift advisory placeholder must be created
         major, minor = self.runtime.get_major_minor_fields()
@@ -832,6 +833,8 @@ class GenAssemblyCli:
             if self.gen_assembly_name in self.releases_config.releases:
                 advisories = self.releases_config.releases[self.gen_assembly_name].assembly.group.advisories.primitive()
                 release_jira = self.releases_config.releases[self.gen_assembly_name].assembly.group.release_jira
+                if rhcos.is_rhcos_from_art(self.runtime.group_config):
+                    advisories.pop('rhcos', None)
             return advisories, release_jira
 
         # if this assembly is (e|r)c.X, then check if there is a previously defined (e|r)c.X-1
@@ -873,6 +876,9 @@ class GenAssemblyCli:
             advisories.pop('extras', None)
             advisories.pop('metadata', None)
 
+        if rhcos.is_rhcos_from_art(self.runtime.group_config):
+            advisories.pop('rhcos', None)
+
         return advisories, release_jira
 
     def _generate_assembly_definition(self) -> dict:
@@ -900,7 +906,7 @@ class GenAssemblyCli:
         basis_event_key = 'brew_event' if self.runtime.build_system == 'brew' else 'time'
         basis_event_value = self.basis_event if self.runtime.build_system == 'brew' else self.assembly_basis_time
 
-        return {
+        assembly_definition = {
             'releases': {
                 self.gen_assembly_name: {
                     "assembly": {
@@ -922,6 +928,11 @@ class GenAssemblyCli:
                 },
             },
         }
+
+        if rhcos.is_rhcos_from_art(self.runtime.group_config):
+            del assembly_definition['releases'][self.gen_assembly_name]['assembly']['rhcos']
+
+        return assembly_definition
 
     def _get_release_date(self):
         if self.release_date:

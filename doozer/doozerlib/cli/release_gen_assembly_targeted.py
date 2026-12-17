@@ -45,6 +45,7 @@ from artcommonlib.rhcos import (
     get_container_configs,
     get_container_pullspec,
     get_latest_layered_rhcos_build,
+    is_rhcos_from_art,
 )
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import get_inflight, new_roundtrip_yaml_handler, normalize_release_date
@@ -728,6 +729,8 @@ class GenAssemblyTargetedCli:
             "release_date": self.params.release_date or "",
             "upgrades": self.upgrades,
         }
+        if is_rhcos_from_art(self.runtime.group_config):
+            del group_config["advisories!"]["rhcos"]
 
         if self.kernel_info:
             group_config["dependencies"] = self._kernel_dependencies(why)
@@ -741,7 +744,7 @@ class GenAssemblyTargetedCli:
         if image_pins:
             members["images"] = image_pins
 
-        return {
+        assembly_definition = {
             "releases": {
                 self.params.assembly_name: {
                     "assembly": {
@@ -755,3 +758,8 @@ class GenAssemblyTargetedCli:
                 },
             },
         }
+
+        if is_rhcos_from_art(self.runtime.group_config):
+            del assembly_definition["releases"][self.params.assembly_name]["assembly"]["rhcos"]
+
+        return assembly_definition

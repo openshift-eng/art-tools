@@ -272,6 +272,7 @@ class TestGenAssemblyCli(TestCase):
 
     def test_get_advisories_release_jira_default(self):
         runtime = MagicMock(build_system='brew')
+        runtime.group_config = Model({})
         runtime.get_major_minor_fields.return_value = (4, 11)
         gacli = GenAssemblyCli(runtime=runtime, gen_assembly_name='4.11.2')
         advisories, release_jira = gacli._get_advisories_release_jira()
@@ -361,6 +362,84 @@ class TestGenAssemblyCli(TestCase):
         actual = gacli._get_advisories_release_jira()
         self.assertEqual(advisories, actual[0])
         self.assertEqual(release_jira, actual[1])
+
+    def test_rhcos_advisories_follow_build_source(self):
+        for source in (None, False, True):
+            for assembly_name, previous_assembly in (
+                ('5.1.1', None),
+                ('5.1.1', '5.1.1'),
+                ('ec.0', None),
+                ('ec.1', None),
+                ('ec.1', 'ec.0'),
+                ('rc.0', None),
+                ('rc.0', 'ec.0'),
+                ('rc.1', 'rc.0'),
+            ):
+                with self.subTest(source=source, assembly_name=assembly_name, previous_assembly=previous_assembly):
+                    runtime = MagicMock(build_system='konflux')
+                    runtime.group_config = Model(
+                        {
+                            'rhcos': {
+                                'mirror_to_release_dev': True,
+                                **({'from_art': source} if source is not None else {}),
+                            }
+                        }
+                    )
+                    runtime.get_major_minor_fields.return_value = (5, 1)
+                    previous_advisories = {'rpm': 123, 'rhcos': 456, 'microshift': 789}
+                    releases = {}
+                    if previous_assembly:
+                        releases[previous_assembly] = {
+                            'assembly': {'group': {'advisories': previous_advisories, 'release_jira': 'ART-123'}}
+                        }
+                    runtime.get_releases_config.return_value = Model({'releases': releases})
+                    cli = GenAssemblyCli(runtime=runtime, gen_assembly_name=assembly_name)
+
+                    advisories, release_jira = cli._get_advisories_release_jira()
+
+                    self.assertEqual('rhcos' in advisories, source is not True)
+                    self.assertEqual(advisories['rpm'], 123 if previous_assembly else -1)
+                    self.assertEqual(release_jira, 'ART-123' if previous_assembly else 'ART-0')
+                    if previous_assembly:
+                        self.assertEqual(advisories['microshift'], 789)
+                        self.assertEqual(previous_advisories['rhcos'], 456)
+
+    def test_assembly_rhcos_output_follows_build_source(self):
+        for build_system, assembly_name, custom in (
+            ('brew', '5.1.1', False),
+            ('konflux', '5.1.1', False),
+            ('konflux', 'rc.0', False),
+            ('konflux', 'custom', True),
+        ):
+            baseline = None
+            for source in (None, False, True):
+                with self.subTest(build_system=build_system, assembly_name=assembly_name, source=source):
+                    runtime = MagicMock(build_system=build_system)
+                    runtime.group_config = Model({'rhcos': {} if source is None else {'from_art': source}})
+                    runtime.get_major_minor_fields.return_value = (5, 1)
+                    runtime.get_releases_config.return_value = Model({'releases': {}})
+                    cli = GenAssemblyCli(runtime=runtime, gen_assembly_name=assembly_name, custom=custom)
+                    cli.primary_rhcos_tag = 'rhel-coreos'
+                    cli.rhcos_by_tag = {'rhel-coreos': {'x86_64': 'quay.io/test@sha256:abc'}}
+                    with (
+                        patch.object(cli, '_get_member_overrides', return_value=([], [])),
+                        patch.object(cli, '_get_shipment_info', return_value={'advisories': [{'kind': 'image'}]}),
+                        patch.object(cli, '_get_release_date', return_value='2026-12-20'),
+                    ):
+                        generated = cli._generate_assembly_definition()
+                    assembly = generated['releases'][assembly_name]['assembly']
+                    if source is None:
+                        baseline = generated
+                        self.assertEqual(
+                            assembly['rhcos'], {'rhel-coreos': {'images': cli.rhcos_by_tag['rhel-coreos']}}
+                        )
+                    elif source is False:
+                        self.assertEqual(generated, baseline)
+                    else:
+                        expected_assembly = baseline['releases'][assembly_name]['assembly']
+                        del expected_assembly['rhcos']
+                        expected_assembly['group'].get('advisories', {}).pop('rhcos', None)
+                        self.assertEqual(generated, baseline)
 
     def test_get_shipment_info(self):
         runtime = MagicMock(build_system='konflux')
