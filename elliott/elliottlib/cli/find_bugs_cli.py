@@ -3,6 +3,7 @@ from typing import Dict, List, Set
 
 import click
 from artcommonlib import logutil
+from github import GithubException
 
 from elliottlib import Runtime
 from elliottlib.bzutil import Bug
@@ -11,9 +12,11 @@ from elliottlib.cli.common import click_coroutine
 from elliottlib.cli.find_bugs_sweep_cli import (
     FindBugsSweep,
     categorize_bugs_by_type,
+    get_assembly_bug_ids,
     get_bugs_sweep,
     get_builds_by_advisory_kind,
 )
+from elliottlib.payload_bugs import PayloadFixChecker
 
 LOGGER = logutil.get_logger(__name__)
 type_bug_list = List[Bug]
@@ -64,7 +67,8 @@ async def find_bugs_cli(
     """Find OCP bugs for the given group and assembly, eligible for release.
 
     The --group and --assembly sets the criteria for the bugs to be found.
-    default jira search statuses: ['MODIFIED', 'ON_QA', 'VERIFIED']
+    The default search requires VERIFIED now. For Konflux payload bugs that were
+    ON_QA at the cutoff, the selected images must also contain the linked fixes.
 
     If --exclude-trackers is set, tracker bugs will be excluded from the search.
 
@@ -154,7 +158,35 @@ class FindBugsCli:
             permissive=self.permissive,
             exclude_trackers=self.exclude_trackers,
         )
+        if self.runtime.build_system == 'konflux':
+            await self._validate_late_verified_fixes(bugs_by_type['image'])
+
         for kind, kind_bugs in bugs_by_type.items():
             LOGGER.info(f'{kind} bugs: {[b.id for b in kind_bugs]}')
 
         return bugs_by_type
+
+    async def _validate_late_verified_fixes(self, image_bugs: type_bug_set) -> None:
+        # CVE trackers have separate build checks. A bug already VERIFIED at the
+        # cutoff needs no PR, build or ancestry lookups.
+        candidates = [b for b in image_bugs if b.was_on_qa_at_cutoff and not b.is_tracker_bug()]
+        if not candidates:
+            return
+
+        # Explicit includes override automatic selection, even if the Jira search
+        # also found the same bug and get_bugs_sweep deduplicated it.
+        included, _ = get_assembly_bug_ids(self.runtime, 'jira')
+        checker = PayloadFixChecker(self.runtime.image_metas(), self.bug_tracker)
+        for bug in candidates:
+            if bug.id in included:
+                continue
+            try:
+                if await checker.contains_fix(bug):
+                    continue
+            except GithubException as exc:
+                # Missing PRs or commits cannot establish membership. Let service
+                # failures and rate limits fail the sweep instead of dropping bugs.
+                if exc.status != 404:
+                    raise
+                LOGGER.warning("Excluding %s: GitHub could not resolve the PR or commit: %s", bug.id, exc)
+            image_bugs.remove(bug)
