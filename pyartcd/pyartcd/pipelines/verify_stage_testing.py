@@ -55,12 +55,15 @@ class StageTestingPipeline:
             click.echo("[verify-stage-testing] Stage testing already passed — label found on MR", err=True)
             return {"passed": True, "state": "success", "already_passed": True}
 
-        if state == "fail":
+        if not self.runtime.dry_run and state == "fail":
             click.echo("[verify-stage-testing] Previous run failed — re-triggering", err=True)
-        elif state == "triggered":
+        elif not self.runtime.dry_run and state == "triggered":
             click.echo("[verify-stage-testing] Previous trigger found but no result — re-triggering", err=True)
 
         trigger_result = await self._trigger()
+        if self.runtime.dry_run:
+            return label_result | trigger_result
+
         job_id = trigger_result["job_id"]
         click.echo(f"[verify-stage-testing] Triggered Prow job: {job_id}", err=True)
 
@@ -90,12 +93,9 @@ class StageTestingPipeline:
 
     async def _trigger(self) -> dict:
         """Call elliott verify-stage-testing --trigger to trigger the Prow job."""
-        cmd = self._elliott_base + [
-            "verify-stage-testing",
-            "--trigger",
-            "-o",
-            "json",
-        ]
+        cmd = self._elliott_base + ["verify-stage-testing", "--trigger", "-o", "json"]
+        if self.runtime.dry_run:
+            cmd.append("--dry-run")
 
         rc, stdout, stderr = await exectools.cmd_gather_async(cmd, check=False)
 
@@ -206,8 +206,11 @@ async def verify_stage_testing_cli(
     success, fail). Each label operation is an atomic swap so that
     at most one stage-testing-* label is present at a time.
 
-    Requires GANGWAY_TOKEN (Gangway) and GITLAB_TOKEN (label management)
-    to be set in the environment.
+    With global --dry-run, check the shipment MR labels and preview the
+    Prow trigger decision. Do not trigger or poll jobs, change labels, post
+    comments or notify Slack. Exit zero only if stage testing already passed.
+
+    Requires GITLAB_TOKEN to read labels and GANGWAY_TOKEN to trigger a job.
 
     \b
     Example:
@@ -239,6 +242,10 @@ async def verify_stage_testing_cli(
         state = result.get("state", "unknown").upper()
         if result.get("already_passed"):
             click.echo("Stage testing: ALREADY PASSED (label found)")
+        elif result.get("dry_run"):
+            click.echo(f"[DRY-RUN] Stage testing: {state}")
+            click.echo(f"Would trigger Prow job: {result['job_name']}")
+            click.echo(f"  Payload: {result['payload_url']}")
         else:
             job_id = result.get("job_id", "unknown")
             click.echo(f"Stage testing: {state}")

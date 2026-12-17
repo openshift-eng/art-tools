@@ -113,18 +113,24 @@ class StageTestingResult(VerifyResultBase):
 class TriggerResult(VerifyResultBase):
     job_id: str = ""
     job_name: str = ""
+    dry_run: bool = False
+    payload_url: str = ""
 
     @property
     def passed(self) -> bool:
-        return bool(self.job_id)
+        return self.dry_run or bool(self.job_id)
 
     def to_dict(self) -> dict:
+        if self.dry_run:
+            return {"dry_run": True, "job_name": self.job_name, "payload_url": self.payload_url}
         return {
             "job_id": self.job_id,
             "job_name": self.job_name,
         }
 
     def render_text(self) -> str:
+        if self.dry_run:
+            return f"[DRY-RUN] Would trigger Prow job: {self.job_name}\n  Payload: {self.payload_url}"
         return f"Stage testing: TRIGGERED\n  Job ID: {self.job_id}\n  Job name: {self.job_name}"
 
 
@@ -301,11 +307,14 @@ def get_job_status(job_id: str) -> StageTestingResult:
     "--trigger",
     is_flag=True,
     default=False,
-    help="Trigger a new stage testing Prow job via Gangway API. Requires GANGWAY_TOKEN.",
+    help="Trigger a new stage testing Prow job via Gangway API.",
+)
+@click.option(
+    "--dry-run", is_flag=True, help="Preview the trigger or check a job without submitting jobs or updating MR labels."
 )
 @verify_output_option
 @click.pass_obj
-def verify_stage_testing_cli(runtime, job_id, trigger, output):
+def verify_stage_testing_cli(runtime, job_id, trigger, dry_run, output):
     """Verify stage testing status for an assembly.
 
     Without options, checks the stage-testing label on the shipment MR
@@ -324,7 +333,9 @@ def verify_stage_testing_cli(runtime, job_id, trigger, output):
     so that at most one is present at a time.
 
     Requires GITLAB_TOKEN for MR label operations.
-    Requires GANGWAY_TOKEN for --trigger (Gangway API).
+    With --trigger --dry-run, check stage-release-success and show the job
+    and payload without calling Gangway. Only real triggers require GANGWAY_TOKEN.
+    With --job-id --dry-run, report the job status without changing MR labels.
 
     Examples:
 
@@ -346,14 +357,14 @@ def verify_stage_testing_cli(runtime, job_id, trigger, output):
     runtime.initialize(no_group=False)
 
     if trigger:
-        _handle_trigger(runtime, output)
+        _handle_trigger(runtime, output, dry_run=dry_run)
     elif job_id:
-        _handle_job_check(runtime, job_id, output)
+        _handle_job_check(runtime, job_id, output, dry_run=dry_run)
     else:
         _handle_label_check(runtime, output)
 
 
-def _handle_trigger(runtime, output):
+def _handle_trigger(runtime, output, *, dry_run=False):
     version = runtime.group.split("-")[-1]
     release_name = get_release_name(runtime.assembly_type, runtime.group, runtime.assembly)
 
@@ -365,6 +376,14 @@ def _handle_trigger(runtime, output):
             f"Cannot trigger stage testing: '{STAGE_RELEASE_LABEL}' label not found on shipment MR. "
             "Stage release (payload + FBC merge) must complete first."
         )
+
+    if dry_run:
+        preview = TriggerResult(
+            dry_run=True,
+            job_name=JOB_NAME_TEMPLATE.format(version=version),
+            payload_url=PAYLOAD_TEMPLATE.format(assembly=release_name),
+        )
+        return handle_verify_result(preview, output)
 
     try:
         job_id, job_name = trigger_prow_job(version, release_name)
@@ -383,7 +402,7 @@ def _handle_trigger(runtime, output):
     handle_verify_result(result, output)
 
 
-def _handle_job_check(runtime, job_id, output):
+def _handle_job_check(runtime, job_id, output, *, dry_run=False):
     result = get_job_status(job_id)
 
     if result.terminal:
@@ -391,13 +410,16 @@ def _handle_job_check(runtime, job_id, output):
     else:
         label = STAGE_TESTING_TRIGGERED_LABEL
 
-    try:
-        mr_url = get_assembly_shipment_url(runtime, required=True)
-        _set_mr_label(mr_url, label)
-        result.label_added = True
-    except Exception as exc:
-        result.label_error = str(exc)
-        LOGGER.error("Failed to update stage-testing label: %s", exc)
+    if dry_run:
+        LOGGER.info("[DRY-RUN] Would set label %s on the shipment MR", label)
+    else:
+        try:
+            mr_url = get_assembly_shipment_url(runtime, required=True)
+            _set_mr_label(mr_url, label)
+            result.label_added = True
+        except Exception as exc:
+            result.label_error = str(exc)
+            LOGGER.error("Failed to update stage-testing label: %s", exc)
 
     click.echo(render_verify_result(result, output))
 

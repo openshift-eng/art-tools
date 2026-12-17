@@ -1,8 +1,10 @@
+import json
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 from artcommonlib.assembly import AssemblyTypes
 from click import ClickException
+from click.testing import CliRunner
 from elliottlib.cli.verify_stage_testing_cli import (
     LabelCheckResult,
     StageTestingResult,
@@ -13,6 +15,7 @@ from elliottlib.cli.verify_stage_testing_cli import (
     _set_mr_label,
     get_job_status,
     trigger_prow_job,
+    verify_stage_testing_cli,
 )
 
 
@@ -329,6 +332,51 @@ class TestTriggerProwJob(TestCase):
 
         with self.assertRaises(ClickException):
             trigger_prow_job("4.22", "4.22.9")
+
+
+class TestStageTestingDryRun(TestCase):
+    def setUp(self):
+        self.runtime = MagicMock(group="openshift-4.22", assembly="4.22.9", assembly_type=AssemblyTypes.STANDARD)
+        module = "elliottlib.cli.verify_stage_testing_cli"
+        self.enterContext(patch(f"{module}.get_assembly_shipment_url", return_value="https://gitlab/mr/1"))
+        self.labels = self.enterContext(patch(f"{module}._get_mr_labels", return_value=["stage-release-success"]))
+        self.trigger = self.enterContext(patch(f"{module}.trigger_prow_job"))
+        self.set_label = self.enterContext(patch(f"{module}._set_mr_label"))
+
+    def invoke(self, *args):
+        result = CliRunner().invoke(verify_stage_testing_cli, [*args, "--dry-run"], obj=self.runtime)
+        self.trigger.assert_not_called()
+        self.set_label.assert_not_called()
+        return result
+
+    def test_preview_trigger(self):
+        result = self.invoke("--trigger", "-o", "json")
+        self.assertEqual(result.exit_code, 0, result.output)
+        preview = json.loads(result.stdout)
+        self.assertTrue(preview["dry_run"])
+        self.assertNotIn("job_id", preview)
+        self.assertIn("release-4.22-stage-testing", preview["job_name"])
+        self.assertEqual(preview["payload_url"], "quay.io/openshift-release-dev/ocp-release:4.22.9-x86_64")
+        text = self.invoke("--trigger")
+        self.assertIn("Would trigger Prow job", text.stdout)
+        self.assertIn(preview["payload_url"], text.stdout)
+
+    def test_preview_requires_stage_release(self):
+        self.labels.return_value = []
+        result = self.invoke("--trigger")
+        self.assertEqual(result.exit_code, 1)
+        self.assertIn("stage-release-success", result.output)
+
+    @patch("elliottlib.cli.verify_stage_testing_cli.get_job_status")
+    def test_job_check_preserves_status_without_updating_labels(self, status):
+        for state, rc in (("pending", 0), ("success", 0), ("failure", 1)):
+            with self.subTest(state=state):
+                status.return_value = StageTestingResult(job_id="job-1", state=state)
+                result = self.invoke("--job-id", "job-1", "-o", "json")
+                self.assertEqual(result.exit_code, rc, result.output)
+                data = json.loads(result.stdout)
+                self.assertEqual(data["state"], state)
+                self.assertFalse(data["label_added"])
 
 
 class TestHandleTrigger(TestCase):
