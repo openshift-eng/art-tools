@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from artcommonlib.gitlab import GitLabClient
 from pyartcd.pipelines.merge_layered_fbc import FbcTargetPlan, MergeLayeredFbcPipeline
 from pyartcd.unified_shipment import UNIFIED_LABEL, check_overlap, create_unified_shipment, resolve_mr_approvers
 from yaml import safe_load
@@ -144,6 +145,7 @@ def test_missing_build_metadata_prevents_mr_creation(tmp_path, monkeypatch):
         'escape',
         'approver-config',
         'approval',
+        'missing-approver',
         'no-approvers',
         'ready',
         'ready-missing',
@@ -201,7 +203,7 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
 
     for name in ('setup', 'fetch_switch_branch', 'create_branch', 'commit_push'):
         setattr(repo, name, AsyncMock())
-    client = Mock()
+    client = Mock(dry_run=False)
     client.set_mr_approval_rules = AsyncMock()
     client.set_mr_ready = AsyncMock()
     client.trigger_ci_pipeline = AsyncMock()
@@ -268,12 +270,17 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
     approvers = {} if failure == 'no-approvers' else {'QE': ['alice', 'bob']}
     published_trace = ['locked', 'created'] + (['approved'] if approvers else []) + ['unlocked']
 
-    async def approve(url, rules):
+    async def approve(url, rules, *, fail_on_missing_users):
         assert url == 'newMR'
         assert rules == approvers
+        assert fail_on_missing_users is True
         assert trace == ['locked', 'created']
         if failure == 'approval':
             raise RuntimeError('GitLab prohibited approval rules')
+        if failure == 'missing-approver':
+            client._client.users.list.side_effect = lambda username: [] if username == 'bob' else [Mock(id=1)]
+            client._resolve_user_ids = lambda users, **kwargs: GitLabClient._resolve_user_ids(client, users, **kwargs)
+            await GitLabClient.set_mr_approval_rules(client, url, rules, fail_on_missing_users=fail_on_missing_users)
         trace.append('approved')
 
     client.set_mr_approval_rules.side_effect = approve
@@ -313,10 +320,14 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
             sleep.assert_not_awaited()
             client.trigger_ci_pipeline.assert_not_awaited()
             client.set_mr_approval_rules.assert_not_awaited()
-        elif failure == 'approval':
-            with pytest.raises(RuntimeError, match='approval rules.*newMR.*GitLab prohibited'):
+        elif failure in ('approval', 'missing-approver'):
+            error = 'GitLab prohibited' if failure == 'approval' else 'Could not resolve GitLab username: bob'
+            with pytest.raises(RuntimeError, match=f'approval rules.*newMR.*{error}'):
                 asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
-            client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers)
+            client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers, fail_on_missing_users=True)
+            if failure == 'missing-approver':
+                client.get_mr_from_url.return_value.approval_rules.list.assert_not_called()
+                client.get_mr_from_url.return_value.approval_rules.create.assert_not_called()
             assert trace == ['locked', 'created', 'unlocked']
             assert mr.await_args.args[1]['title'].startswith('Draft:')
             client.set_mr_ready.assert_not_awaited()
@@ -355,7 +366,7 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
             client.set_mr_ready.assert_awaited_once_with('newMR')
             resolve_approvers.assert_called_once_with(build_data, [plan])
             if approvers:
-                client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers)
+                client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers, fail_on_missing_users=True)
             else:
                 client.set_mr_approval_rules.assert_not_awaited()
             if failure in ('ready', 'ready-missing'):

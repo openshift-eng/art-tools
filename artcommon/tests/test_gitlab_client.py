@@ -2,6 +2,7 @@
 Unit tests for GitLabClient.
 """
 
+import asyncio
 import json
 import unittest
 from unittest.mock import MagicMock, patch
@@ -136,6 +137,70 @@ class TestGitLabClient(unittest.TestCase):
                 self.assertTrue(request.call_args_list[-1].kwargs["url"].endswith("/notes"))
                 for call in request.call_args_list:
                     self.assertEqual(call.kwargs["timeout"], timeout)
+
+
+class TestMrApprovalUserResolution(unittest.TestCase):
+    MR_URL = "https://gitlab.example.com/group/project/-/merge_requests/10"
+
+    @patch("artcommonlib.gitlab.gitlab.Gitlab")
+    def test_any_missing_username_preserves_existing_rules(self, gitlab_class):
+        from artcommonlib.gitlab import GitLabClient
+
+        client = GitLabClient("https://gitlab.example.com", "fake-token")
+        mr = gitlab_class.return_value.projects.get.return_value.mergerequests.get.return_value
+        existing_rule = MagicMock()
+        mr.approval_rules.list.return_value = [existing_rule]
+        client._client.users.list.side_effect = lambda username: [] if username == 'missing' else [MagicMock(id=1)]
+
+        for rules in (
+            {'QE': ['missing']},
+            {'QE': ['valid', 'missing']},
+            {'Release': ['valid'], 'QE': ['missing']},
+        ):
+            with self.subTest(rules=rules):
+                with self.assertRaisesRegex(ValueError, 'Could not resolve GitLab username: missing'):
+                    asyncio.run(client.set_mr_approval_rules(self.MR_URL, rules, fail_on_missing_users=True))
+                mr.approval_rules.list.assert_not_called()
+                existing_rule.delete.assert_not_called()
+                mr.approval_rules.create.assert_not_called()
+
+    @patch("artcommonlib.gitlab.gitlab.Gitlab")
+    def test_resolves_every_rule_before_deleting_existing_rules(self, gitlab_class):
+        from artcommonlib.gitlab import GitLabClient
+
+        client = GitLabClient("https://gitlab.example.com", "fake-token")
+        mr = gitlab_class.return_value.projects.get.return_value.mergerequests.get.return_value
+        existing_rule = MagicMock()
+        mr.approval_rules.list.return_value = [existing_rule]
+        users = {'alice': MagicMock(id=1), 'bob': MagicMock(id=2)}
+
+        def resolve(username):
+            existing_rule.delete.assert_not_called()
+            return [users[username]]
+
+        client._client.users.list.side_effect = resolve
+        mr.approval_rules.create.side_effect = lambda data: MagicMock(users=[{'id': i} for i in data['user_ids']])
+        asyncio.run(
+            client.set_mr_approval_rules(
+                self.MR_URL,
+                {'QE': ['alice'], 'Release': ['bob']},
+                fail_on_missing_users=True,
+            )
+        )
+        existing_rule.delete.assert_called_once()
+        self.assertEqual(client._client.users.list.call_count, 2)
+        self.assertEqual(mr.approval_rules.create.call_count, 2)
+        mr.approval_rules.create.assert_any_call({'name': 'QE', 'approvals_required': 1, 'user_ids': [1]})
+        mr.approval_rules.create.assert_any_call({'name': 'Release', 'approvals_required': 1, 'user_ids': [2]})
+
+    @patch("artcommonlib.gitlab.gitlab.Gitlab")
+    def test_dry_run_does_not_resolve_users(self, gitlab_class):
+        from artcommonlib.gitlab import GitLabClient
+
+        client = GitLabClient("https://gitlab.example.com", "fake-token", dry_run=True)
+        asyncio.run(client.set_mr_approval_rules(self.MR_URL, {'QE': ['missing']}, fail_on_missing_users=True))
+        client._client.users.list.assert_not_called()
+        client._client.projects.get.assert_not_called()
 
 
 class TestParseMrUrl(unittest.TestCase):

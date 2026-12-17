@@ -265,6 +265,9 @@ the pinned build-data revision, including assembly overrides. Matching rule
 names share a deduplicated list of users and require one approval per rule.
 Missing `mr_approvers` entries contribute no rules. Configuration errors stop
 publication; approval-rule API failures leave the created MR draft and stop CI.
+Every configured approver username must resolve in GitLab. If any cannot be
+found, the pipeline fails before replacing existing MR rules, leaves the MR
+draft, and does not trigger CI.
 
 The snapshot uses the successful build's actual application, target component,
 immutable image digest, source repository/commit, and NVR. Its source commit

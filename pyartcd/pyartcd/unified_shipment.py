@@ -302,7 +302,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         )
         if approvers_config:
             try:
-                await client.set_mr_approval_rules(mr.web_url, approvers_config)
+                await client.set_mr_approval_rules(mr.web_url, approvers_config, fail_on_missing_users=True)
             except Exception as exc:
                 raise RuntimeError(f'Failed to set approval rules for unified shipment {mr.web_url}: {exc}') from exc
         return mr.web_url
