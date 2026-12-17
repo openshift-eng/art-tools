@@ -4,13 +4,16 @@ import asyncio
 import os
 import re
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from urllib.parse import urlparse
 
 from artcommonlib import exectools
+from artcommonlib.assembly import assembly_group_config, assembly_metadata_config
 from artcommonlib.constants import SHIPMENT_DATA_URL_TEMPLATE
 from artcommonlib.github_auth import build_git_auth_env
 from artcommonlib.gitlab import GitLabClient
+from artcommonlib.model import Model
 from artcommonlib.product_catalog import get_product_config
 from artcommonlib.util import convert_remote_git_to_https
 from elliottlib.cli.konflux_release_cli import validate_snapshot_against_rpa
@@ -22,6 +25,56 @@ from pyartcd.git import GitRepository
 from pyartcd.lp_shipment import create_shipment_mr_with_retry, resolve_shipment_release_plans
 
 UNIFIED_LABEL = 'unified-fbc'
+
+
+def resolve_mr_approvers(build_data, plans: list) -> dict[str, list[str]]:
+    """Combine group and operator approval rules at each contributor's pinned revision."""
+    approvers: dict[str, set[str]] = {}
+    contributors = {}
+    for plan in plans:
+        for record in plan.inputs.values():
+            key = (record['group'], record['assembly'], record['group_revision'])
+            operator = record.get('operator')
+            if not isinstance(operator, str) or not re.fullmatch(r'[\w.-]+', operator):
+                raise ValueError(f'{key}: missing or invalid contributing operator image key')
+            contributors.setdefault(key, set()).add(operator)
+
+    @cache
+    def read_config(path, revision):
+        try:
+            data = safe_load(build_data.get_contents(path, ref=revision).decoded_content)
+            if not isinstance(data, dict):
+                raise ValueError('expected a configuration mapping')
+            return Model(data)
+        except Exception as exc:
+            raise RuntimeError(f'Failed to read unified MR approvers from {path} at {revision}: {exc}') from exc
+
+    def collect(config, context):
+        rules = config.primitive().get('mr_approvers', {})
+        if not isinstance(rules, dict):
+            raise ValueError(f'{context}: mr_approvers must be a mapping')
+        for name, usernames in rules.items():
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or not isinstance(usernames, list)
+                or not usernames
+                or any(not isinstance(user, str) or not user.strip() for user in usernames)
+            ):
+                raise ValueError(f'{context}: invalid mr_approvers rule {name!r}')
+            approvers.setdefault(name, set()).update(usernames)
+
+    for (group, assembly, revision), operators in sorted(contributors.items()):
+        context = f'{group}@{revision} assembly {assembly}'
+        releases = read_config('releases.yml', revision)
+        config = assembly_group_config(releases, assembly, read_config('group.yml', revision))
+        collect(config, context)
+        for operator in sorted(operators):
+            config = assembly_metadata_config(
+                releases, assembly, 'image', operator, read_config(f'images/{operator}.yml', revision)
+            )
+            collect(config, f'{context} image {operator}')
+    return {name: sorted(users) for name, users in sorted(approvers.items())}
 
 
 def branch_prefix(product: str) -> str:
@@ -196,6 +249,8 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         )
         configs.append((plan.target, config))
 
+    approvers_config = await exectools.to_thread(resolve_mr_approvers, build_data, plans)
+
     async def publish():
         await exectools.to_thread(check_overlap, client, project, pipeline.product, {p.target for p in plans})
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')
@@ -245,6 +300,11 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
             },
             runtime.logger,
         )
+        if approvers_config:
+            try:
+                await client.set_mr_approval_rules(mr.web_url, approvers_config)
+            except Exception as exc:
+                raise RuntimeError(f'Failed to set approval rules for unified shipment {mr.web_url}: {exc}') from exc
         return mr.web_url
 
     from pyartcd import locks

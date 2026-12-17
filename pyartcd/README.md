@@ -259,6 +259,13 @@ inputs require `--no-create-mr` and remain build-only; shipment generation
 requires assemblies and normal rebase. `--dry-run` does not create an MR or trigger shipment CI.
 Production remains a manual `prod-pipeline` action.
 
+Before marking the MR ready, unified shipment generation combines `mr_approvers`
+from every contributing group's `group.yml` and operator image configuration at
+the pinned build-data revision, including assembly overrides. Matching rule
+names share a deduplicated list of users and require one approval per rule.
+Missing `mr_approvers` entries contribute no rules. Configuration errors stop
+publication; approval-rule API failures leave the created MR draft and stop CI.
+
 The snapshot uses the successful build's actual application, target component,
 immutable image digest, source repository/commit, and NVR. Its source commit
 contains `unified-provenance.json` at the standard path. The shipment has
