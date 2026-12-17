@@ -492,6 +492,9 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
             return 'source bundle selection changed'
         for key, expected in self.provenance.items():
             actual = provenance.get(key)
+            if key == 'production_index' and isinstance(actual, str) and actual:
+                # Keep the original baseline in provenance without requiring the latest index.
+                continue
             if key == 'inputs' and isinstance(actual, list):
                 actual = sorted(actual, key=lambda item: item['nvr'])
             if actual != expected:
@@ -508,11 +511,13 @@ class LayeredFbcMerger(KonfluxFbcFragmentMerger):
         return json.loads(stdout)
 
     async def _find_reusable_build(self, image_repo: str) -> dict | None:
-        """Reuse only a successful output with the complete current input provenance.
+        """Reuse a successful output with matching release inputs and its original baseline.
 
         ARTCD calls this inside its product/target lock. A missing, invalid or
         unavailable cache entry falls back to building a new catalog. Native
         PipelineRuns may be pruned; the successful DB record is authoritative.
+        Production index changes alone do not require rebuilding; use
+        force-rebuild to refresh an otherwise matching catalog.
         """
         if self.force_rebuild:
             self.reuse_reason = 'force-rebuild requested'

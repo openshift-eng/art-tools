@@ -1388,6 +1388,27 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
         self.merger._konflux_client.start_pipeline_run_for_image_build.assert_not_called()
         self.merger._konflux_client.verify_enterprise_contract.assert_not_awaited()
 
+    async def test_reuses_build_after_production_index_changes(self):
+        _, record, provenance, _, info = await self._reuse_fixture()
+        previous_baseline = 'registry.redhat.io/redhat/redhat-operator-index@sha256:' + 'a' * 64
+        provenance['production_index'] = previous_baseline
+        self.merger.provenance['production_index'] = (
+            'registry.redhat.io/redhat/redhat-operator-index@sha256:' + 'b' * 64
+        )
+
+        with patch.object(self.merger, '_inspect_reuse_output', info):
+            self.merger.reused_build = await self.merger._find_reusable_build('quay.io/test/fbc')
+        self.assertIsNotNone(self.merger.reused_build)
+        with patch.object(self.merger, 'run', new_callable=AsyncMock) as build:
+            result = await self.merger.merge('quay.io/test/fbc')
+
+        build.assert_not_awaited()
+        self.assertTrue(result['reused'])
+        self.assertEqual(result['nvr'], record.nvr)
+        self.assertEqual(result['pullspec'], record.image_pullspec)
+        self.assertEqual(result['provenance']['production_index'], previous_baseline)
+        info.assert_awaited_once_with(record.image_pullspec, go_arch='amd64')
+
     @parameterized.expand(
         [
             ('https', 'https://github.com/openshift-priv/art-fbc', True),
@@ -1456,7 +1477,9 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             ('missing_fbc', 'inputs', 'remove'),
             ('additional_fbc', 'inputs', 'add'),
             ('different_fbc', 'inputs', 'digest'),
-            ('different_baseline', 'production_index', 'changed'),
+            ('missing_baseline', 'production_index', None),
+            ('empty_baseline', 'production_index', ''),
+            ('invalid_baseline', 'production_index', 123),
             ('different_product', 'product', 'changed'),
             ('different_target', 'ocp_target_version', 'changed'),
             ('different_build_data', 'build_data_repo', 'changed'),
