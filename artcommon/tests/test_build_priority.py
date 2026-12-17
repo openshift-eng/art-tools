@@ -7,6 +7,7 @@ from artcommonlib.build_priority import (
     BUILD_PRIORITY_POLICY_URL,
     BuildPriorityPolicy,
     load_build_priority_policy,
+    resolve_bundle_build_priority,
     resolve_image_build_priority,
 )
 from pydantic import ValidationError
@@ -139,3 +140,27 @@ def test_normal_image_priorities_stay_between_release_and_background(priority, e
 @pytest.mark.parametrize('priority,expected', [(1, '1'), (2, '3'), (6, '6'), (10, '6')])
 def test_only_explicit_emergency_override_can_use_priority_one(priority, expected):
     assert resolve_image_build_priority(priority, emergency_override=True) == expected
+
+
+@pytest.mark.parametrize(
+    'product,assembly,expected',
+    [
+        ('rhacm2', 'stream', '3'),
+        ('multicluster-engine', 'stream', '3'),
+        ('openshift-logging', 'stream', '3'),
+        ('ocp', 'stream', '7'),
+        ('okd', 'stream', '7'),
+        ('rhacm2', 'test', '7'),
+        ('rhacm2', '2.17.1', '7'),
+        ('ocp', 'test', '7'),
+    ],
+)
+def test_bundle_and_fbc_defaults_prioritize_only_layered_product_streams(product, assembly, expected):
+    assert resolve_bundle_build_priority(product, assembly) == expected
+
+
+@pytest.mark.parametrize('product', ['rhacm2', 'ocp'])
+@pytest.mark.parametrize('assembly', ['stream', 'test'])
+@pytest.mark.parametrize('priority', ['1', '2', '7'])
+def test_explicit_bundle_and_fbc_priorities_override_stream_defaults(product, assembly, priority):
+    assert resolve_bundle_build_priority(product, assembly, priority) == priority

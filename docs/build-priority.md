@@ -103,20 +103,24 @@ Lower numbers have higher priority. Normal workflows use these tiers:
 | --- | --- |
 | 1 | Explicit emergency override only |
 | 2 | Release preparation bundles, FBCs, and binary aggregation builds |
+| 3 | Layered product stream bundles and FBC segments |
 | 3-6 | Images, including Golang and layered products |
-| 7 | Other bundles and FBCs, including stream/test and stage catalog merges |
+| 7 | Other bundles and FBCs, including OCP stream/test and stage catalog merges |
 
-Bundle and FBC commands (including `beta:fbc:merge`) default to priority 7 and
-accept a numeric `--build-priority` override. Release preparation explicitly
-passes `--build-priority=2`, including layered product FBC refreshes and every
-OCP target in a multi-target build. Priority follows the caller's intent, not
-the assembly name. Reused completed builds are not rebuilt just to change
-priority. Already submitted PipelineRuns keep their priority.
+Bundle and FBC segment commands default to priority 3 for layered product
+`stream` assemblies, matching their default image priority. OCP and OKD stream
+builds, non-stream assemblies, and catalog merges (including `beta:fbc:merge`)
+default to priority 7. All accept a numeric `--build-priority` override.
+Release preparation explicitly passes `--build-priority=2`, including layered
+product FBC refreshes and every OCP target in a multi-target build, overriding
+the stream default.
+Reused completed builds are not rebuilt just to change priority. Already
+submitted PipelineRuns keep their priority.
 
 All release preparation paths request priority 2, including
 `release-from-fbc --test --create-mr --refresh-fbcs`. Test mode changes shipment
 handling, not the priority of artifacts built by a release preparation job.
-Background stream/test bundle and FBC jobs remain at priority 7.
+Background OCP stream/test bundle and FBC jobs remain at priority 7.
 
 `lp-unified-fbc` explicitly requests priority 2 for every OpenShift target,
 including build-only runs without shipment MR creation.

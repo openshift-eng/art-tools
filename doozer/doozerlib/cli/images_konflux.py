@@ -10,7 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
-from artcommonlib.build_priority import load_build_priority_policy
+from artcommonlib.build_priority import load_build_priority_policy, resolve_bundle_build_priority
 from artcommonlib.build_visibility import (
     KONFLUX_PUBLIC_IMAGE_PATTERNS,
     BuildVisibility,
@@ -54,7 +54,6 @@ from doozerlib.backend.konflux_client import (
 from doozerlib.backend.konflux_fbc import get_referenced_images, load_csv_from_bundle
 from doozerlib.backend.konflux_image_builder import KonfluxImageBuilder, KonfluxImageBuilderConfig
 from doozerlib.backend.konflux_olm_bundler import (
-    BUNDLE_BUILD_PRIORITY,
     KonfluxOlmBundleBuilder,
     KonfluxOlmBundleRebaser,
     NoPrivateFixes,
@@ -830,13 +829,14 @@ class KonfluxBundleCli:
         stream_visibility: BuildVisibility | None = None,
         private_source_repo: str | None = None,
         public_operator_fallback: bool = False,
-        build_priority: str = BUNDLE_BUILD_PRIORITY,
+        build_priority: str | None = None,
     ):
         self.runtime = runtime
         self.stream_visibility = stream_visibility
         self.private_source_repo = private_source_repo
         self.public_operator_fallback = public_operator_fallback
-        validate_build_priority(build_priority)
+        if build_priority is not None:
+            validate_build_priority(build_priority)
         if build_priority == "auto":
             raise ValueError("Bundle build priority must be numeric")
         self.build_priority = build_priority
@@ -1155,7 +1155,7 @@ class KonfluxBundleCli:
             assembly_type=runtime.assembly_type,
             record_logger=runtime.record_logger,
             private_source_repo=self.private_source_repo,
-            build_priority=self.build_priority,
+            build_priority=resolve_bundle_build_priority(runtime.product, assembly, self.build_priority),
         )
 
         # Mint a per-invocation GitHub App token for git-clone auth
@@ -1269,9 +1269,8 @@ class KonfluxBundleCli:
 @click.option(
     '--build-priority',
     type=click.Choice([str(priority) for priority in range(1, 11)]),
-    default=BUNDLE_BUILD_PRIORITY,
-    show_default=True,
-    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
+    default=None,
+    help='Kueue priority: defaults to 3 for LP stream bundles, otherwise 7; release preparation requests 2.',
 )
 @click.option("--release", metavar='RELEASE', help="Release string to populate in bundle's Dockerfiles.")
 @click.option(
@@ -1315,7 +1314,7 @@ async def images_konflux_bundle(
     stream_visibility: str | None,
     private_source_repo: str | None,
     public_operator_fallback: bool = False,
-    build_priority: str = BUNDLE_BUILD_PRIORITY,
+    build_priority: str | None = None,
 ):
     cli = KonfluxBundleCli(
         runtime=runtime,
