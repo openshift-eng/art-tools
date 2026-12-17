@@ -17,6 +17,7 @@ from doozerlib.cli.fbc import FbcImportCli, FbcMergeCli, FbcRebaseAndBuildCli, f
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.runtime import Runtime
 from doozerlib.source_resolver import SourceResolver
+from parameterized import parameterized
 
 
 class TestFbcImportCli(unittest.IsolatedAsyncioTestCase):
@@ -135,16 +136,31 @@ class TestFbcRebaseAndBuildCli(unittest.IsolatedAsyncioTestCase):
         build.name = name
         build.nvr = nvr
         build.operator_nvr = operator_nvr
+        build.operand_nvrs = []
         build.image_pullspec = f"quay.io/example/bundles:{nvr}"
         return build
 
+    @parameterized.expand(
+        [
+            ("ocp", "stream", None, "7"),
+            ("rhacm2", "stream", None, "3"),
+            ("rhacm2", "test-assembly", None, "7"),
+            ("rhacm2", "stream", "2", "2"),
+            ("rhacm2", "stream", "7", "7"),
+        ]
+    )
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcImporter")
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcBuilder")
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcRebaser")
-    async def test_run_with_operator_nvrs(self, mock_rebaser_class, mock_builder_class, mock_importer_class):
-        operator_build = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1")
+    async def test_run_with_operator_nvrs(
+        self, product, assembly, priority, expected, mock_rebaser_class, mock_builder_class, mock_importer_class
+    ):
+        self.runtime.product = product
+        self.runtime.assembly = assembly
+        self.fbc_cli.build_priority = priority
+        operator_build = self._create_mock_operator_build("test-operator", "test-operator-1.0.0-1.p2")
         bundle_build = self._create_mock_bundle_build(
-            "test-operator-bundle", "test-operator-bundle-1.0.0-1", "test-operator-1.0.0-1"
+            "test-operator-bundle", "test-operator-bundle-1.0.0-1.p2", operator_build.nvr
         )
 
         self.runtime.konflux_db.get_build_records_by_nvrs.return_value = [operator_build]
@@ -174,13 +190,13 @@ class TestFbcRebaseAndBuildCli(unittest.IsolatedAsyncioTestCase):
         mock_importer = mock.AsyncMock()
         mock_importer_class.return_value = mock_importer
 
-        self.fbc_cli.operator_nvrs = ("test-operator-1.0.0-1",)
+        self.fbc_cli.operator_nvrs = (operator_build.nvr,)
 
         await self.fbc_cli.run()
 
         mock_rebaser.rebase.assert_called_once()
         mock_builder.build.assert_called_once()
-        self.assertEqual(mock_builder_class.call_args.kwargs["build_priority"], "7")
+        self.assertEqual(mock_builder_class.call_args.kwargs["build_priority"], expected)
 
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcImporter")
     @mock.patch("doozerlib.cli.fbc.KonfluxFbcBuilder")
@@ -672,7 +688,8 @@ class TestFbcPriorityOptions(unittest.TestCase):
             (fbc_rebase_and_build, ["--version=4.18.0", "--release=1", "--message=test"]),
         )
         for command, args in commands:
-            for extra_args, expected in (([], "7"), (["--build-priority=2"], "2"), (["--build-priority=1"], "1")):
+            default = "7" if command is fbc_merge else None
+            for extra_args, expected in (([], default), (["--build-priority=2"], "2"), (["--build-priority=1"], "1")):
                 with self.subTest(command=command.name, expected=expected):
                     with command.make_context(command.name, args + extra_args, obj=mock.Mock(local=False)) as context:
                         self.assertEqual(context.params["build_priority"], expected)

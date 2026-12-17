@@ -245,6 +245,7 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         self.runtime = mock.Mock(spec=Runtime)
         self.runtime.working_dir = "/tmp"
         self.runtime.group = "test-group"
+        self.runtime.product = "ocp"
         self.runtime.assembly = "test-assembly"
         self.runtime.images = []
         self.runtime.upcycle = False
@@ -292,8 +293,16 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
         builder._konflux_client.token_refresh_loop = mock.AsyncMock()
         builder._konflux_client.delete_git_auth_secret = mock.AsyncMock()
         builder._konflux_client.cleanup_stale_git_auth_secrets = mock.AsyncMock()
-        for visibility, priority in ((BuildVisibility.PUBLIC, "7"), (BuildVisibility.PRIVATE, "2")):
-            with self.subTest(visibility=visibility, priority=priority):
+        for product, visibility, priority, expected in (
+            ("ocp", None, None, "7"),
+            ("rhacm2", None, None, "3"),
+            ("rhacm2", BuildVisibility.PUBLIC, None, "3"),
+            ("rhacm2", BuildVisibility.PRIVATE, None, "3"),
+            ("rhacm2", BuildVisibility.PUBLIC, "7", "7"),
+            ("rhacm2", BuildVisibility.PRIVATE, "2", "2"),
+        ):
+            with self.subTest(product=product, visibility=visibility, priority=priority):
+                self.runtime.product = product
                 self.bundle_cli.build_priority = priority
                 self.bundle_cli.stream_visibility = visibility
                 self.bundle_cli.private_source_repo = (
@@ -301,7 +310,7 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
                 )
                 await self.bundle_cli.run()
                 self.assertEqual(builder_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
-                self.assertEqual(builder_class.call_args.kwargs["build_priority"], priority)
+                self.assertEqual(builder_class.call_args.kwargs["build_priority"], expected)
                 self.assertEqual(rebaser_class.call_args.kwargs["image_repo"], KONFLUX_DEFAULT_IMAGE_REPO)
 
     async def test_stream_reuses_matching_visibility_bundle_in_art_images(self):
@@ -1750,7 +1759,7 @@ class TestKonfluxBuildCliBuildArgs(unittest.TestCase):
 
 class TestBundlePriorityOptions(unittest.TestCase):
     def test_background_release_and_emergency_priorities(self):
-        for options, expected in (([], '7'), (['--build-priority=2'], '2'), (['--build-priority=1'], '1')):
+        for options, expected in (([], None), (['--build-priority=2'], '2'), (['--build-priority=1'], '1')):
             with self.subTest(expected=expected):
                 with images_konflux_bundle.make_context('bundle', options, obj=mock.Mock(local=False)) as context:
                     self.assertEqual(context.params['build_priority'], expected)

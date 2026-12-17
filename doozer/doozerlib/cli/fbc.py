@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 from artcommonlib import exectools
+from artcommonlib.build_priority import resolve_bundle_build_priority
 from artcommonlib.build_visibility import (
     BuildVisibility,
     bundle_matches_stream_visibility,
@@ -520,7 +521,7 @@ class FbcRebaseAndBuildCli:
         major_minor: Optional[str] = None,
         insert_missing_entry: bool = False,
         skip_tasks: tuple[str, ...] = (),
-        build_priority: str = FBC_BUILD_PRIORITY,
+        build_priority: str | None = None,
         skip_rebase: bool = False,
         bundle_nvrs: tuple[str, ...] = (),
         private_fixes: bool = False,
@@ -915,7 +916,7 @@ class FbcRebaseAndBuildCli:
             image_repo=self.image_repo,
             skip_checks=self.skip_checks,
             skip_tasks=self.skip_tasks,
-            build_priority=self.build_priority,
+            build_priority=resolve_bundle_build_priority(runtime.product, assembly, self.build_priority),
             pipelinerun_template_url=self.plr_template,
             dry_run=self.dry_run,
             major_minor_override=ocp_version if self.major_minor else None,
@@ -1087,9 +1088,8 @@ class FbcRebaseAndBuildCli:
 @click.option(
     '--build-priority',
     type=click.Choice([str(priority) for priority in range(1, 11)]),
-    default=FBC_BUILD_PRIORITY,
-    show_default=True,
-    help='Kueue priority: 2 for release preparation, 7 for background builds; 1 is reserved for emergencies.',
+    default=None,
+    help='Kueue priority: defaults to 3 for LP stream FBCs, otherwise 7; release preparation requests 2.',
 )
 @click.argument('operator_nvrs', nargs=-1, required=False)
 @click.option(
@@ -1121,7 +1121,7 @@ async def fbc_rebase_and_build(
     major_minor: Optional[str],
     insert_missing_entry: bool,
     operator_nvrs: Tuple[str, ...],
-    build_priority: str,
+    build_priority: str | None,
     skip_rebase: bool,
     bundle_nvrs: tuple[str, ...] = (),
     private_fixes: bool = False,

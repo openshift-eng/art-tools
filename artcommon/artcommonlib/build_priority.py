@@ -1,4 +1,4 @@
-"""Optional central policy for Konflux image build priorities."""
+"""Konflux build priority defaults and optional central image policy."""
 
 import hashlib
 import logging
@@ -6,6 +6,7 @@ from typing import Annotated
 
 import aiohttp
 import yaml
+from artcommonlib.constants import KONFLUX_BACKGROUND_BUILD_PRIORITY
 from artcommonlib.product_catalog import get_product_id_for_product
 from artcommonlib.product_ids import ProductId
 from artcommonlib.util import product_version_from_group_name
@@ -17,6 +18,15 @@ BUILD_PRIORITY_POLICY_URL = (
 )
 Priority = Annotated[int, Field(strict=True, ge=2, le=10)]
 ProductVersion = Annotated[str, StringConstraints(pattern=r'^\d+\.\d+$')]
+
+
+def resolve_bundle_build_priority(product: str, assembly: str, priority: str | None = None) -> str:
+    """Prioritize LP stream bundles and FBCs while retaining explicit caller priorities."""
+    if priority is not None:
+        return priority
+    if assembly == 'stream' and product not in ('ocp', 'okd'):
+        return '3'
+    return str(KONFLUX_BACKGROUND_BUILD_PRIORITY)
 
 
 def resolve_image_build_priority(priority: str | int, *, emergency_override: bool = False) -> str:
