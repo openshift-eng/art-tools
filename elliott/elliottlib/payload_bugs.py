@@ -16,7 +16,7 @@ LOGGER = logutil.get_logger(__name__)
 _PR_URL = re.compile(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)(?:[/?#].*)?', re.IGNORECASE)
 
 
-def _pr_target_branch(image: ImageMetadata, repo_name: str) -> str:
+def _resolve_source_branch(image: ImageMetadata, repo_name: str) -> str:
     git = image.config.content.source.git
     target = git.branch.target
     if not target or not SourceResolver.is_branch_commit_hash(target):
@@ -71,7 +71,7 @@ class PayloadFixChecker:
             repo, pr = self.pulls[key]
             if pr.merged:
                 for image in images:
-                    if _pr_target_branch(image, repo_name) == pr.base.ref:
+                    if _resolve_source_branch(image, repo_name) == pr.base.ref:
                         yield image, repo, pr.merge_commit_sha, url
 
     async def contains_fix(self, bug: JIRABug) -> bool:
