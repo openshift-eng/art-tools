@@ -98,8 +98,6 @@ class TestRhcosBuildSelection(TestCase):
                         '-o=json',
                         '--registry-config=/tmp/auth.json',
                     ],
-                    retries=3,
-                    pollrate=10,
                 )
                 self.build_inspector.assert_called_with(
                     self.runtime, self.pullspecs, arch, None, registry_config='/tmp/auth.json'
@@ -121,9 +119,57 @@ class TestRhcosBuildSelection(TestCase):
         self.inspector.get_rhcos_build('amd64')
         self.command.assert_called_once_with(
             ['oc', 'adm', 'release', 'info', f'registry.ci.openshift.org/ocp/release-5:{nightly}', '-o=json'],
-            retries=3,
-            pollrate=10,
         )
+
+    @patch.object(AssemblyInspector, '_get_rhcos_sibling_pullspec')
+    def test_reference_snapshot_is_shared_without_mutating_architecture_pullspecs(self, sibling):
+        self._set_reference_images(self.pullspecs)
+        sibling.side_effect = lambda container, pullspec, arch, registry_config: f'{pullspec}-{arch}'
+
+        for arch in ('x86_64', 'aarch64', 'ppc64le', 's390x'):
+            for private in (False, True):
+                self.inspector.get_rhcos_build(arch, private=private)
+                expected = {
+                    tag: image if arch == 'x86_64' else f'{image}-{arch}' for tag, image in self.pullspecs.items()
+                }
+                self.build_inspector.assert_called_with(self.runtime, expected, arch, None, registry_config=None)
+        self.inspector.get_rhcos_build('amd64')
+
+        self.build_inspector.assert_called_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
+        self.command.assert_called_once()
+
+    def test_reference_cache_separates_releases_and_registry_configs(self):
+        self._set_reference_images(self.pullspecs)
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/second-auth.json')
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+        self.assertEqual(self.command.call_count, 2)
+
+        updated_pullspecs = {tag: f'{image}-updated' for tag, image in self.pullspecs.items()}
+        self._set_reference_images(updated_pullspecs)
+        self.runtime.releases_config.releases[
+            'rc.2'
+        ].assembly.basis.reference_releases.x86_64 = '5.1.0-0.nightly-2026-12-16-080847'
+        self.inspector.get_rhcos_build('x86_64', registry_config='/tmp/first-auth.json')
+
+        self.assertEqual(self.command.call_count, 3)
+        self.build_inspector.assert_called_with(
+            self.runtime, updated_pullspecs, 'x86_64', None, registry_config='/tmp/first-auth.json'
+        )
+
+    @patch('tenacity.nap.time.sleep')
+    def test_failed_reference_lookup_is_not_cached(self, sleep):
+        self._set_reference_images(self.pullspecs)
+        self.command.side_effect = [ChildProcessError('Registry unavailable')] * 3 + [self.command.return_value]
+        with self.assertRaises(ChildProcessError):
+            self.inspector.get_rhcos_build('x86_64')
+
+        self.inspector.get_rhcos_build('x86_64')
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(self.command.call_count, 4)
+        self.assertEqual(sleep.call_count, 2)
+        self.build_inspector.assert_called_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
 
     def test_missing_reference_architecture_does_not_use_current_stream(self):
         self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
@@ -214,17 +260,19 @@ class TestRhcosBuildSelection(TestCase):
         self.command.assert_not_called()
         self.finder.assert_not_called()
 
-    def test_unavailable_reference_release_does_not_use_current_stream(self):
+    @patch('tenacity.nap.time.sleep')
+    def test_unavailable_reference_release_does_not_use_current_stream(self, sleep):
         self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
             {'reference_releases': {'x86_64': '5.1.0-0.nightly-2026-12-15-080847'}}
         )
         self.command.side_effect = ChildProcessError('Release not found')
         with self.assertRaisesRegex(ChildProcessError, 'Release not found'):
             self.inspector.get_rhcos_build('x86_64')
-        self.assertEqual(self.command.call_count, 1)
+        self.assertEqual(self.command.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
         self.build_inspector.assert_not_called()
 
-    @patch('artcommonlib.exectools.time.sleep')
+    @patch('tenacity.nap.time.sleep')
     @patch('artcommonlib.exectools.cmd_gather')
     def test_reference_release_retries_transient_failures(self, gather, sleep):
         self._set_reference_images(self.pullspecs)
@@ -240,7 +288,7 @@ class TestRhcosBuildSelection(TestCase):
         sleep.assert_called_once_with(10)
         self.build_inspector.assert_called_once_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
 
-    @patch('artcommonlib.exectools.time.sleep')
+    @patch('tenacity.nap.time.sleep')
     @patch('artcommonlib.exectools.cmd_gather', return_value=(1, '', 'Release not found'))
     def test_reference_release_retry_exhaustion_is_fatal(self, gather, sleep):
         self.command.side_effect = self._cmd_assert
@@ -252,6 +300,18 @@ class TestRhcosBuildSelection(TestCase):
         self.assertEqual(sleep.call_count, 2)
         self.build_inspector.assert_not_called()
         self.finder.assert_not_called()
+
+    def test_invalid_reference_json_is_not_retried_or_cached(self):
+        self._set_reference_images(self.pullspecs)
+        self.command.side_effect = [('invalid JSON', ''), self.command.return_value]
+        with self.assertRaises(json.JSONDecodeError):
+            self.inspector.get_rhcos_build('x86_64')
+        self.assertEqual(self.command.call_count, 1)
+
+        self.inspector.get_rhcos_build('x86_64')
+
+        self.assertEqual(self.command.call_count, 2)
+        self.build_inspector.assert_called_once_with(self.runtime, self.pullspecs, 'x86_64', None, registry_config=None)
 
     def test_reference_release_requires_digest_pullspecs(self):
         self.runtime.releases_config.releases['rc.2'].assembly.basis = Model(
@@ -328,8 +388,6 @@ class TestRhcosBuildSelection(TestCase):
                 'registry.ci.openshift.org/ocp/release-5:5.1.0-0.nightly-2026-12-15-080847',
                 '-o=json',
             ],
-            retries=3,
-            pollrate=10,
         )
 
 

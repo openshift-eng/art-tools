@@ -20,7 +20,7 @@ from artcommonlib.konflux.package_rpm_finder import PackageRpmFinder
 from artcommonlib.rhcos import RhcosMissingContainerException, get_container_configs, is_rhcos_from_art
 from artcommonlib.rpm_utils import compare_nvr, parse_nvr
 from koji import ClientSession
-from tenacity import RetryError
+from tenacity import RetryError, retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from doozerlib import Runtime, brew
 from doozerlib.build_info import BrewBuildRecordInspector, BuildRecordInspector, KonfluxBuildRecordInspector
@@ -52,6 +52,7 @@ class AssemblyInspector:
         self._external_rpm_build_cache: Dict[
             str, Dict[str, Optional[Dict]]
         ] = {}  # Dict[tag] -> Dict[distgit_key] -> Optional[BuildDict]
+        self._reference_release_cache: Dict[tuple[str, Optional[str]], Dict[str, Any]] = {}
         self._permits = assembly_permits(self.runtime.releases_config, self.runtime.group_config, self.runtime.assembly)
         self._rpm_deliveries: Dict[str, List[RPMDelivery]] = {}  # Dict[package_name] => list of RpmDelivery configs
         self._delivery_brew_tags: Dict[str, set[str]] = {}
@@ -836,9 +837,10 @@ class AssemblyInspector:
         """
         Read RHCOS images from a named assembly's reference nightly.
 
-        Read the whole release once to select all configured tags together. When
-        this architecture has no reference nightly, use the matching sibling
-        images from the x86_64 reference's timestamped builds.
+        Cache the whole release per pullspec and registry configuration to select
+        all configured tags from the same snapshot across lookups. When this
+        architecture has no reference nightly, use the matching sibling images
+        from the x86_64 reference's timestamped builds.
         """
         basis = assembly_basis(self.runtime.releases_config, self.runtime.assembly)
         nightly = basis.reference_releases[brew_arch]
@@ -848,12 +850,25 @@ class AssemblyInspector:
         if not nightly:
             raise ValueError(f'Assembly {self.runtime.assembly} has no reference release for {brew_arch}')
         pullspec = get_nightly_pullspec(nightly, self.runtime.build_system)
-        self.runtime.logger.info('Reading RHCOS images from reference release %s', pullspec)
-        cmd = ['oc', 'adm', 'release', 'info', pullspec, '-o=json']
-        if registry_config:
-            cmd.append(f'--registry-config={registry_config}')
-        stdout, _ = exectools.cmd_assert(cmd, retries=3, pollrate=10)
-        release_info = json.loads(stdout)
+        cache_key = (pullspec, registry_config)
+        if cache_key not in self._reference_release_cache:
+            self.runtime.logger.info('Reading RHCOS images from reference release %s', pullspec)
+            cmd = ['oc', 'adm', 'release', 'info', pullspec, '-o=json']
+            if registry_config:
+                cmd.append(f'--registry-config={registry_config}')
+
+            @retry(
+                reraise=True,
+                retry=retry_if_exception_type(ChildProcessError),
+                stop=stop_after_attempt(3),
+                wait=wait_fixed(10),
+            )
+            def _read_release_info() -> Dict[str, Any]:
+                stdout, _ = exectools.cmd_assert(cmd)
+                return json.loads(stdout)
+
+            self._reference_release_cache[cache_key] = _read_release_info()
+        release_info = self._reference_release_cache[cache_key]
         container_names = {container.name for container in get_container_configs(self.runtime)}
         pullspecs = {
             tag['name']: tag['from']['name']
