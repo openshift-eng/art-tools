@@ -124,6 +124,22 @@ class TestBuildSync(IsolatedAsyncioTestCase):
             with self.subTest(option=option), self.assertRaisesRegex(ValueError, "visibility: private is incompatible"):
                 await BuildSyncPipeline.create(**self.pipeline_args(assembly='art1', **{option: True}))
 
+    @patch('pyartcd.pipelines.build_sync.jenkins.update_title')
+    @patch('pyartcd.pipelines.build_sync.branch_arches', return_value=['x86_64'])
+    async def test_only_stream_assembly_backs_up_imagestreams_before_sync(self, _branch_arches, _update_title):
+        for assembly in ('stream', 'rc.2', 'test'):
+            with self.subTest(assembly=assembly):
+                pipeline = BuildSyncPipeline(**self.pipeline_args(assembly=assembly))
+                pipeline.comment_on_assembly_pr = AsyncMock()
+                operations = MagicMock(backup=AsyncMock(), sync=AsyncMock())
+                pipeline._backup_all_imagestreams = operations.backup
+                pipeline._sync_assembly_imagestreams = operations.sync
+
+                await pipeline._run_pipeline()
+
+                expected = [call.backup(), call.sync()] if assembly == 'stream' else [call.sync()]
+                self.assertEqual(operations.mock_calls, expected)
+
     async def test_compresses_backups_concurrently_before_archiving(self):
         pipeline = BuildSyncPipeline(**self.pipeline_args())
         backup_files = [f'namespace-{i}.backup.yaml' for i in range(5)]

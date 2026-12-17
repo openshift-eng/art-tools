@@ -234,8 +234,9 @@ class BuildSyncPipeline:
             await self._retrigger_current_nightlies()
             return
 
-        self.logger.info('Backup all imagestreams...')
-        await self._backup_all_imagestreams()
+        if self.assembly == 'stream':
+            self.logger.info('Backup all imagestreams...')
+            await self._backup_all_imagestreams()
 
         self.logger.info('Sync assembly imagestreams...')
         await self._sync_assembly_imagestreams()
