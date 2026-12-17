@@ -183,12 +183,13 @@ class GitLabClient:
             logger.info("MR is already ready (no draft prefix found)")
             return mr
 
-    def _resolve_user_ids(self, usernames: list[str]) -> list[int]:
+    def _resolve_user_ids(self, usernames: list[str], *, fail_on_missing_users: bool = False) -> list[int]:
         """
         Resolve GitLab usernames to user IDs.
 
         Arg(s):
             usernames: List of GitLab usernames
+            fail_on_missing_users: Raise if any configured username cannot be resolved.
         Return Value(s):
             List of resolved user IDs (skips unresolved usernames with a warning)
         """
@@ -198,10 +199,14 @@ class GitLabClient:
             if users:
                 user_ids.append(users[0].id)
             else:
+                if fail_on_missing_users:
+                    raise ValueError(f"Could not resolve GitLab username: {username}")
                 logger.warning(f"Could not resolve GitLab username: {username}")
         return user_ids
 
-    async def set_mr_approval_rules(self, mr_url: str, approvers_config: dict[str, list[str]]):
+    async def set_mr_approval_rules(
+        self, mr_url: str, approvers_config: dict[str, list[str]], *, fail_on_missing_users: bool = False
+    ):
         """
         Configure MR-level approval rules based on group.yml mr_approvers config.
         Removes all inherited rules and creates new rules from approvers_config.
@@ -210,6 +215,8 @@ class GitLabClient:
             mr_url: Full URL to the merge request
             approvers_config: Dict mapping approval group names to lists of GitLab usernames,
                               e.g. {"QE": ["user1", "user2"]}
+            fail_on_missing_users: Resolve every username before replacing rules and
+                                   raise if any username cannot be found.
         """
         if not mr_url or not approvers_config:
             return
@@ -224,6 +231,13 @@ class GitLabClient:
             logger.error(f"Could not retrieve MR from URL: {mr_url}")
             return
 
+        resolved_rules = {}
+        if fail_on_missing_users:
+            resolved_rules = {
+                name: self._resolve_user_ids(usernames, fail_on_missing_users=True)
+                for name, usernames in approvers_config.items()
+            }
+
         existing_rules = mr.approval_rules.list()
 
         for rule in existing_rules:
@@ -231,7 +245,7 @@ class GitLabClient:
             rule.delete()
 
         for name, usernames in approvers_config.items():
-            user_ids = self._resolve_user_ids(usernames)
+            user_ids = resolved_rules[name] if fail_on_missing_users else self._resolve_user_ids(usernames)
             if not user_ids:
                 logger.warning(f"No valid user IDs resolved for approval rule '{name}', skipping")
                 continue
