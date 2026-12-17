@@ -25,6 +25,7 @@ from elliottlib.cli.find_builds_cli import (
 )
 from elliottlib.exceptions import ElliottFatalError
 from elliottlib.imagecfg import ImageMetadata
+from elliottlib.rpmcfg import RPMMetadata
 from flexmock import flexmock
 
 
@@ -712,6 +713,60 @@ class TestFindBuildsKonfluxShippedFiltering(IsolatedAsyncioTestCase):
 
 
 class TestFetchBuildsByKindRpm(IsolatedAsyncioTestCase):
+    async def test_member_only_uses_brew_target_destination_for_pinned_rpm(self):
+        assembly = "4.21.44"
+        target = "rhaos-4.21-rhel-9-golang-1.25"
+        destination = "rhaos-4.21-rhel-9-candidate"
+        product_version = "OSE-4.21-RHEL-9"
+        release = "202611301554.p0.gb4e15d0.assembly.4.21.44.el9"
+        nvr = f"microshift-{assembly}-{release}"
+        releases = Model(
+            {
+                "releases": {
+                    assembly: {
+                        "assembly": {
+                            "basis": {"brew_event": 42},
+                            "members": {"rpms": [{"distgit_key": "microshift", "metadata": {"is": {"el9": nvr}}}]},
+                        }
+                    }
+                }
+            }
+        )
+        runtime = Runtime(assembly=assembly, releases_config=releases, build_system="brew", _logger=logging.getLogger())
+        runtime.assembly_basis_event = assembly_basis_event(releases, assembly)
+        metadata = DataObj(
+            "microshift",
+            "rpms/microshift.yml",
+            {"name": "microshift", "distgit": {"branch": "rhaos-4.21-rhel-9"}, "targets": [target]},
+        )
+        runtime.rpm_map["microshift"] = RPMMetadata(runtime, metadata)
+        runtime.group_config = Model({})
+        runtime.rpm_map["rpm-without-target"] = RPMMetadata(
+            runtime, DataObj("rpm-without-target", "rpms/rpm-without-target.yml", {"name": "rpm-without-target"})
+        )
+
+        brew_session = MagicMock()
+        multicall = brew_session.multicall.return_value.__enter__.return_value
+        multicall.getBuildTarget.return_value.result = {"dest_tag_name": destination}
+        multicall.listTags.return_value.result = [{"name": destination}]
+        brew_session.getPackage.return_value = {"id": 123}
+        brew_session.getBuild.return_value = {
+            "build_id": 4174428,
+            "name": "microshift",
+            "version": assembly,
+            "release": release,
+            "nvr": nvr,
+        }
+
+        with patch.object(runtime, "build_retrying_koji_client", return_value=brew_session):
+            nvrps = await _fetch_builds_by_kind_rpm(
+                runtime, {destination: product_version}, brew_session, include_shipped=False, member_only=True
+            )
+
+        self.assertEqual(nvrps, [("microshift", assembly, release, product_version)])
+        multicall.getBuildTarget.assert_called_once_with(target, event=None)
+        brew_session.getBuild.assert_called_once_with(nvr, strict=True)
+
     @mock.patch("elliottlib.cli.find_builds_cli.assembly_excluded_components", return_value={"rpm-b"})
     @mock.patch("elliottlib.cli.find_builds_cli._find_shipped_builds", return_value=set())
     @mock.patch("elliottlib.cli.find_builds_cli._ensure_accepted_tags")
@@ -741,8 +796,10 @@ class TestFetchBuildsByKindRpm(IsolatedAsyncioTestCase):
 
         mock_ensure_tags.side_effect = fake_ensure_tags
 
+        brew_session = MagicMock()
+        brew_session.multicall.return_value.__enter__.return_value.getBuildTarget.return_value.result = None
         nvrps = await _fetch_builds_by_kind_rpm(
-            runtime, tag_pv_map, brew_session=MagicMock(), include_shipped=False, member_only=True
+            runtime, tag_pv_map, brew_session, include_shipped=False, member_only=True
         )
 
         rpm_a.get_latest_build.assert_called_once()

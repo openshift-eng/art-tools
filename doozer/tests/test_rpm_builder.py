@@ -195,14 +195,17 @@ class TestRPMBuilder(IsolatedAsyncioTestCase):
         runtime = self._make_runtime()
         runtime.hotfix = True
         rpm = self._make_rpm_meta(runtime, source_sha, distgit_sha)
+        el8_target = "rhaos-4.4-rhel-8-golang-1.25"
+        el7_target = "rhaos-4.4-rhel-7-candidate"
+        rpm.targets = [el8_target, el7_target]
         rpm.assert_golang_versions = mock.MagicMock()
         dg = rpm.distgit_repo()
         builder = RPMBuilder(runtime, scratch=False, dry_run=False)
         builder._golang_required = mock.AsyncMock(return_value=True)
         builder._build_target_async = mock.AsyncMock(
             side_effect=lambda _, target: {
-                "rhaos-4.4-rhel-8-candidate": (10001, "https://brewweb.example.com/brew/taskinfo?taskID=10001"),
-                "rhaos-4.4-rhel-7-candidate": (10002, "https://brewweb.example.com/brew/taskinfo?taskID=10002"),
+                el8_target: (10001, "https://brewweb.example.com/brew/taskinfo?taskID=10001"),
+                el7_target: (10002, "https://brewweb.example.com/brew/taskinfo?taskID=10002"),
             }[target]
         )
         builder._watch_tasks_async = mock.AsyncMock(
@@ -213,10 +216,15 @@ class TestRPMBuilder(IsolatedAsyncioTestCase):
             return_value=(dg.dg_path / "foo.spec", ("foo", "1.2.3", "1"), source_sha)
         )
         koji_api = runtime.shared_koji_client_session.return_value.__enter__.return_value
-        koji_api.multicall.return_value.__enter__.return_value.listBuilds.side_effect = lambda taskID, completeBefore: {
+        multicall = koji_api.multicall.return_value.__enter__.return_value
+        multicall.listBuilds.side_effect = lambda taskID, completeBefore: {
             10001: mock.MagicMock(result=[{"nvr": "foo-1.2.3-1.el8"}]),
             10002: mock.MagicMock(result=[{"nvr": "foo-1.2.3-1.el7"}]),
         }[taskID]
+        destination_tags = {el8_target: "rhaos-4.4-rhel-8-candidate", el7_target: el7_target}
+        multicall.getBuildTarget.side_effect = lambda target, **_: mock.Mock(
+            result={"dest_tag_name": destination_tags[target]}
+        )
 
         actual = await builder.build(rpm)
         expected = (
@@ -231,8 +239,19 @@ class TestRPMBuilder(IsolatedAsyncioTestCase):
         self.assertTrue(rpm.build_status)
         builder._golang_required.assert_called_once_with(rpm.specfile)
         rpm.assert_golang_versions.assert_called_once()
-        builder._build_target_async.assert_any_call(rpm, "rhaos-4.4-rhel-8-candidate")
-        builder._build_target_async.assert_any_call(rpm, "rhaos-4.4-rhel-7-candidate")
+        builder._build_target_async.assert_any_call(rpm, el8_target)
+        builder._build_target_async.assert_any_call(rpm, el7_target)
+        self.assertEqual(
+            multicall.getBuildTarget.call_args_list,
+            [mock.call(el8_target, event=None, strict=True), mock.call(el7_target, event=None, strict=True)],
+        )
+        self.assertEqual(
+            multicall.tagBuild.call_args_list,
+            [
+                mock.call("rhaos-4.4-rhel-8-hotfix", "foo-1.2.3-1.el8"),
+                mock.call("rhaos-4.4-rhel-7-hotfix", "foo-1.2.3-1.el7"),
+            ],
+        )
         builder._watch_tasks_async.assert_called_once_with([10001, 10002], mock.ANY)
         mocked_cmd_gather_async.assert_any_call(
             ["brew", "download-logs", "--recurse", "-d", mock.ANY, "10001"], check=False

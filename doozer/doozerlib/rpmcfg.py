@@ -287,11 +287,10 @@ class RPMMetadata(Metadata):
         return self.targets.copy()
 
     def hotfix_brew_tags(self):
-        hotfix_tags = []
-        for target in self.targets:
-            base_tag = target[: -len("-candidate")] if target.endswith("-candidate") else target
-            hotfix_tags.append(f"{base_tag}-hotfix")
-        return hotfix_tags
+        # Resolve current target routing for new builds, regardless of the assembly's Brew basis event.
+        with self.runtime.shared_koji_client_session() as koji_api, koji_api.multicall(strict=True) as m:
+            target_tasks = [m.getBuildTarget(target, event=None, strict=True) for target in self.targets]
+        return [f"{task.result['dest_tag_name'].removesuffix('-candidate')}-hotfix" for task in target_tasks]
 
     def _default_brew_target(self):
         """Returns derived brew target name from the distgit branch name"""
