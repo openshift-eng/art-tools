@@ -331,7 +331,10 @@ class GenAssemblyPipeline:
         Arg(s):
             assembly_definition: the assembly definition to be added to releases.yml
         """
-        title = f"Add assembly {self.assembly}"
+        assembly_name = self.assembly
+        if assembly_name.startswith(('rc.', 'ec.')):
+            assembly_name = f"{self.group.removeprefix('openshift-')}-{assembly_name}"
+        title = f"Add assembly {assembly_name}"
         body = f"Created by job run {jenkins.get_build_url()}"
 
         return await create_or_update_assembly_pr(
