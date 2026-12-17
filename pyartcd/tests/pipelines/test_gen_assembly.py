@@ -5,6 +5,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import click
+from parameterized import parameterized
 from pyartcd.click_validators import validate_release_date
 from pyartcd.pipelines.gen_assembly import GenAssemblyPipeline
 
@@ -150,12 +151,28 @@ releases:
         actual = asyncio.run(pipeline._gen_assembly_from_releases(candidate_nightlies))
         self.assertIn("4.12.99", actual["releases"])
 
+    @parameterized.expand(
+        [
+            ("openshift-4.12", "4.12.99", "4.12.99"),
+            ("openshift-4.23", "rc.2", "4.23-rc.2"),
+            ("openshift-5.1", "rc.2", "5.1-rc.2"),
+            ("openshift-4.23", "ec.2", "4.23-ec.2"),
+            ("openshift-5.1", "ec.2", "5.1-ec.2"),
+        ]
+    )
     @patch("pathlib.Path.exists", autospec=True, return_value=True)
     @patch("pyartcd.util.get_github_client_for_org")
     @patch("pyartcd.util.new_roundtrip_yaml_handler")
     @patch("pyartcd.util.GitRepository", autospec=True)
     def test_create_or_update_pull_request(
-        self, git_repo: MagicMock, mock_yaml_handler: MagicMock, mock_get_client: MagicMock, *_
+        self,
+        group: str,
+        assembly: str,
+        title_assembly: str,
+        git_repo: MagicMock,
+        mock_yaml_handler: MagicMock,
+        mock_get_client: MagicMock,
+        *_,
     ):
         yaml = mock_yaml_handler.return_value
         runtime = MagicMock(
@@ -168,8 +185,8 @@ releases:
         )
         pipeline = GenAssemblyPipeline(
             runtime,
-            "openshift-4.12",
-            "4.12.99",
+            group,
+            assembly,
             "brew",
             constants.OCP_BUILD_DATA_URL,
             nightlies=(),
@@ -205,7 +222,7 @@ releases:
                         "releases",
                         OrderedDict(
                             [
-                                ("4.12.99", OrderedDict()),
+                                (assembly, OrderedDict()),
                                 ("4.12.98", OrderedDict()),
                                 ("4.12.97", OrderedDict()),
                             ]
@@ -224,14 +241,14 @@ releases:
         self.assertEqual(actual.number, 1234)
         git_repo.return_value.setup.assert_awaited_once_with("git@github.com:someone/ocp-build-data.git")
         git_repo.return_value.fetch_switch_branch.assert_awaited_once_with(
-            'auto-gen-assembly-openshift-4.12-4.12.99', 'openshift-4.12'
+            f'auto-gen-assembly-{group}-{assembly}', group
         )
         yaml.load.assert_called_once_with(pipeline._working_dir / 'ocp-build-data-push/releases.yml')
         git_repo.return_value.commit_push.assert_awaited_once_with(ANY)
         gh_repo.create_pull.assert_called_once_with(
-            head='someone:auto-gen-assembly-openshift-4.12-4.12.99',
-            base='openshift-4.12',
-            title='Add assembly 4.12.99',
+            head=f'someone:auto-gen-assembly-{group}-{assembly}',
+            base=group,
+            title=f'Add assembly {title_assembly}',
             body=ANY,
             maintainer_can_modify=True,
         )
