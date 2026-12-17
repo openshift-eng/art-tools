@@ -42,6 +42,14 @@ def _extract_cve_id_from_labels(labels: List[str]) -> Optional[str]:
     return None
 
 
+def _extract_rustsec_id_from_labels(labels: List[str]) -> Optional[str]:
+    """Extract a complete RustSec advisory ID (e.g., 'RUSTSEC-2026-0404')."""
+    for label in labels:
+        if re.fullmatch(r'RUSTSEC-[0-9]{4}-[0-9]{4}', label):
+            return label
+    return None
+
+
 def _extract_flaw_bug_ids_from_labels(labels: List[str]) -> List[int]:
     """Extract Bugzilla flaw bug IDs from JIRA labels (e.g., 'flaw:bz#12345')."""
     flaw_ids = []
@@ -76,17 +84,20 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
     For each JIRA:
       - If it is a Vulnerability type, extract CVE ID, flaw bug IDs, and pscomponent
         from labels to produce CveAssociation entries and flaw bug references.
+      - RustSec vulnerabilities without a CVE retain their JIRA and flaw references
+        without producing a CveAssociation.
       - All JIRAs are added to the fixed issues list.
 
     CVE data is extracted from JIRA labels (not custom fields) because non-OpenShift
     products store this information in labels like 'CVE-xxxx', 'flaw:bz#xxxxx',
     and 'pscomponent:xxx'.
 
-    The advisory type is RHSA if any CVE is found, RHBA otherwise.
+    The advisory type is RHSA if any CVE or RustSec advisory is found, RHBA otherwise.
     """
     bug_tracker: JIRABugTracker = _create_jira_tracker()
 
     cve_associations: list[CveAssociation] = []
+    rustsec_ids: list[str] = []
     flaw_bug_ids: list[int] = []
     all_jira_ids: list[str] = []
     cve_mapping_errors: list[str] = []
@@ -108,9 +119,25 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
         labels = getattr(jira_bug.bug.fields, 'labels', []) or []
         logger.info("JIRA %s labels: %s", jira_id, labels)
 
+        bug_flaw_ids = _extract_flaw_bug_ids_from_labels(labels)
+        if bug_flaw_ids:
+            logger.info("JIRA %s: found flaw bug IDs %s", jira_id, bug_flaw_ids)
+            flaw_bug_ids.extend(bug_flaw_ids)
+        else:
+            logger.warning("JIRA %s has no flaw:bz# labels", jira_id)
+
         cve_id = _extract_cve_id_from_labels(labels)
         if not cve_id:
-            msg = f"JIRA {jira_id} is Vulnerability but has no CVE label"
+            rustsec_id = _extract_rustsec_id_from_labels(labels)
+            if rustsec_id:
+                logger.info(
+                    "JIRA %s: RustSec advisory %s has no CVE; retaining JIRA and flaw references",
+                    jira_id,
+                    rustsec_id,
+                )
+                rustsec_ids.append(rustsec_id)
+                continue
+            msg = f"JIRA {jira_id} is Vulnerability but has no CVE label or valid RUSTSEC-YYYY-NNNN label"
             logger.error(msg)
             cve_mapping_errors.append(msg)
             continue
@@ -146,12 +173,6 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
                 cve_mapping_errors.append(msg)
                 continue
 
-            bug_flaw_ids = _extract_flaw_bug_ids_from_labels(labels)
-            if bug_flaw_ids:
-                logger.info("JIRA %s: found flaw bug IDs %s", jira_id, bug_flaw_ids)
-                flaw_bug_ids.extend(bug_flaw_ids)
-            else:
-                logger.warning("JIRA %s (CVE %s) has no flaw:bz# labels", jira_id, cve_id)
             continue
 
         konflux_component = get_konflux_component_by_component(runtime, distgit_component)
@@ -174,21 +195,19 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
         )
         cve_associations.append(CveAssociation(key=cve_id, component=konflux_component))
 
-        bug_flaw_ids = _extract_flaw_bug_ids_from_labels(labels)
-        if bug_flaw_ids:
-            logger.info("JIRA %s: found flaw bug IDs %s", jira_id, bug_flaw_ids)
-            flaw_bug_ids.extend(bug_flaw_ids)
-        else:
-            logger.warning("JIRA %s (CVE %s) has no flaw:bz# labels", jira_id, cve_id)
-
     if cve_mapping_errors:
         raise RuntimeError(
             f"Failed to map {len(cve_mapping_errors)} CVE(s) to components:\n"
             + "\n".join(f"  - {e}" for e in cve_mapping_errors)
         )
 
-    advisory_type = "RHSA" if cve_associations else "RHBA"
-    logger.info("Advisory type determined: %s (CVEs found: %d)", advisory_type, len(cve_associations))
+    advisory_type = "RHSA" if cve_associations or rustsec_ids else "RHBA"
+    logger.info(
+        "Advisory type determined: %s (CVE associations: %d, RustSec trackers without CVEs: %d)",
+        advisory_type,
+        len(cve_associations),
+        len(rustsec_ids),
+    )
 
     release_notes = ReleaseNotes(type=advisory_type)
 
@@ -216,9 +235,10 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
 async def process_release_from_fbc_bugs_cli(runtime: Runtime, jira_bugs: str):
     """Process JIRA bugs for a release-from-fbc advisory and output ReleaseNotes YAML.
 
-    This command fetches each JIRA issue, detects CVEs (Vulnerability type issues),
-    extracts flaw bug IDs and pscomponent for component mapping, and determines
-    the advisory type (RHSA if CVEs present, RHBA otherwise).
+    This command fetches each JIRA issue, detects CVE and RustSec vulnerabilities,
+    extracts flaw bug IDs and pscomponent for CVE component mapping, and determines
+    the advisory type (RHSA if CVE or RustSec advisories are present, RHBA otherwise).
+    RustSec trackers without a CVE retain their JIRA and flaw references only.
 
     The JIRA list is treated as source of truth -- no verification is performed.
 

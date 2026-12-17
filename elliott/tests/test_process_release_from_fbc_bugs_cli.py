@@ -7,6 +7,7 @@ from elliottlib.cli.process_release_from_fbc_bugs_cli import (
     _extract_cve_id_from_labels,
     _extract_flaw_bug_ids_from_labels,
     _extract_pscomponent_from_labels,
+    _extract_rustsec_id_from_labels,
     process_bugs,
 )
 
@@ -26,6 +27,16 @@ class TestLabelExtraction(unittest.TestCase):
     def test_extract_cve_id_not_found(self):
         labels = ["SecurityTracking", "pscomponent:oadp/oadp-velero-rhel9"]
         self.assertIsNone(_extract_cve_id_from_labels(labels))
+
+    def test_extract_rustsec_id(self):
+        labels = ["SecurityTracking", "RUSTSEC-2026-0404", "flaw:bz#2560751"]
+        self.assertEqual(_extract_rustsec_id_from_labels(labels), "RUSTSEC-2026-0404")
+
+    def test_extract_rustsec_id_requires_complete_advisory_id(self):
+        for label in ["RustSec", "RUSTSEC", "RUSTSEC-2026-404", "RUSTSEC-2026-0404-extra", "CWE-416"]:
+            with self.subTest(label=label):
+                self.assertIsNone(_extract_rustsec_id_from_labels([label]))
+        self.assertIsNone(_extract_rustsec_id_from_labels([]))
 
     def test_extract_flaw_bug_ids(self):
         labels = ["flaw:bz#98765", "CVE-2025-12345", "flaw:bz#11111"]
@@ -144,6 +155,95 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         self.assertIn("OADP-7223", fixed_ids)
         self.assertIn("OADP-6707", fixed_ids)
         self.assertIn("98765", fixed_ids)
+
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_rustsec_without_cve_retains_security_and_flaw_references(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        bug = self._make_jira_bug(
+            "MTA-8698",
+            is_vulnerability=True,
+            labels=["RUSTSEC-2026-0404", "SecurityTracking", "flaw:bz#2560751"],
+        )
+        mock_create_tracker.return_value.get_bug.return_value = bug
+
+        result = await process_bugs(self.mock_runtime, ["MTA-8698"])
+
+        self.assertEqual(result.type, "RHSA")
+        self.assertIsNone(result.cves)
+        self.assertNotIn("cves", result.model_dump(exclude_unset=True, exclude_none=True))
+        self.assertEqual(
+            {(i.id, i.source) for i in result.issues.fixed},
+            {("MTA-8698", JIRA_DOMAIN_NAME), ("2560751", "bugzilla.redhat.com")},
+        )
+        mock_get_delivery.assert_not_called()
+        mock_get_konflux.assert_not_called()
+
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_mixed_rustsec_cve_and_regular_bugs(self, mock_create_tracker, mock_get_delivery, mock_get_konflux):
+        mock_get_delivery.return_value = "mta-agent-base-container"
+        mock_get_konflux.return_value = "mta-8-3-mta-agent-base"
+        bugs = {
+            "MTA-8698": self._make_jira_bug(
+                "MTA-8698", is_vulnerability=True, labels=["RUSTSEC-2026-0404", "flaw:bz#2560751"]
+            ),
+            "MTA-9998": self._make_jira_bug(
+                "MTA-9998",
+                is_vulnerability=True,
+                labels=[
+                    "RUSTSEC-2026-0402",
+                    "CVE-2026-12345",
+                    "pscomponent:mta/mta-agent-base-rhel9",
+                    "flaw:bz#12345",
+                ],
+            ),
+            "MTA-9999": self._make_jira_bug("MTA-9999"),
+        }
+        mock_create_tracker.return_value.get_bug.side_effect = bugs.__getitem__
+
+        result = await process_bugs(self.mock_runtime, list(bugs))
+
+        self.assertEqual(result.type, "RHSA")
+        self.assertEqual([(c.key, c.component) for c in result.cves], [("CVE-2026-12345", "mta-8-3-mta-agent-base")])
+        self.assertEqual({i.id for i in result.issues.fixed}, {*bugs, "2560751", "12345"})
+        mock_get_delivery.assert_called_once_with(self.mock_runtime, "mta/mta-agent-base-rhel9")
+        mock_get_konflux.assert_called_once_with(self.mock_runtime, "mta-agent-base-container")
+
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_rustsec_label_does_not_bypass_cve_validation(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        mock_get_delivery.return_value = None
+        for component_labels, expected_error in [
+            ([], "no pscomponent label"),
+            (["pscomponent:unknown/repo"], "not found in delivery_repo_names"),
+        ]:
+            with self.subTest(component_labels=component_labels):
+                bug = self._make_jira_bug(
+                    "MTA-9998",
+                    is_vulnerability=True,
+                    labels=["RUSTSEC-2026-0402", "CVE-2026-12345", *component_labels],
+                )
+                mock_create_tracker.return_value.get_bug.return_value = bug
+                with self.assertRaisesRegex(RuntimeError, expected_error):
+                    await process_bugs(self.mock_runtime, ["MTA-9998"])
+        mock_get_konflux.assert_not_called()
+
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_generic_or_malformed_rustsec_label_does_not_bypass_missing_cve(self, mock_create_tracker):
+        for label in ["RustSec", "RUSTSEC-2026-404", "RUSTSEC-2026-0404-extra", "CWE-416"]:
+            with self.subTest(label=label):
+                mock_create_tracker.return_value.get_bug.return_value = self._make_jira_bug(
+                    "MTA-8698", is_vulnerability=True, labels=[label, "SecurityTracking", "flaw:bz#2560751"]
+                )
+                with self.assertRaisesRegex(RuntimeError, "no CVE label or valid RUSTSEC"):
+                    await process_bugs(self.mock_runtime, ["MTA-8698"])
 
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
