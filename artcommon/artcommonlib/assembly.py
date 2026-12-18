@@ -4,6 +4,7 @@ import typing
 from datetime import datetime, timezone
 from enum import Enum
 
+from artcommonlib.constants import RHCOS_ART_IMAGE_KEYS
 from artcommonlib.model import ListModel, Missing, Model
 from artcommonlib.rpm_utils import parse_nvr
 
@@ -265,17 +266,23 @@ def assembly_permits(releases_config: Model, group_config: Model, assembly: typi
     else:
         defined_permits = assembly_config_struct(releases_config, assembly, 'permits', [])
 
+    guarded_rhcos_components = (
+        RHCOS_ART_IMAGE_KEYS if group_config.get('rhcos', {}).get('from_art', False) else {'rhcos'}
+    )
     for permit in defined_permits:
         if permit.code == AssemblyIssueCode.IMPERMISSIBLE.name:
             raise ValueError(f'IMPERMISSIBLE cannot be permitted in any assembly (assembly: {assembly})')
         if permit.code not in ['*', *[aic.name for aic in AssemblyIssueCode]]:
             raise ValueError(f'Undefined permit code in assembly {assembly}: {permit.code}')
-        if permit.code == AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY.name and permit.component == 'rhcos':
+        if (
+            permit.code == AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY.name
+            and permit.component in guarded_rhcos_components
+        ):
             raise ValueError(
-                f'CONFLICTING_INHERITED_DEPENDENCY cannot be permitted for rhcos component '
+                f'CONFLICTING_INHERITED_DEPENDENCY cannot be permitted for {permit.component} component '
                 f'(assembly: {assembly}). RHCOS content defines what is delivered to nodes, '
                 f'and permitting conflicts causes RPM advisories to claim newer versions than '
-                f'what actually shipped in RHCOS.'
+                f'what actually shipped in RHCOS. Choose a matching nightly to resolve the conflict.'
             )
     return defined_permits
 

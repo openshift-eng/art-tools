@@ -20,6 +20,7 @@ from artcommonlib.constants import (
     REGISTRY_QUAY_OCP_RELEASE_DEV,
     REGISTRY_QUAY_OPENSHIFT,
     REGISTRY_REDHAT_IO,
+    RHCOS_ART_IMAGE_KEYS,
     RHCOS_IMAGE_REPO,
 )
 from artcommonlib.registry_config import RegistryConfig, RegistryCredential
@@ -51,17 +52,6 @@ from pyartcd.util import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
-# ART-built RHCOS images that require integration testing after rebuild.
-# Covers both RHEL 9 (default) and RHEL 10 variants of node image and extensions.
-RHCOS_ART_IMAGE_KEYS = frozenset(
-    {
-        'rhcos-node-image',
-        'rhcos-node-extensions',
-        'rhcos-node-image-rhel10',
-        'rhcos-node-extensions-rhel10',
-    }
-)
 
 
 class BuildPlan:
