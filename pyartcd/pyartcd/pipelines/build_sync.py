@@ -7,7 +7,7 @@ import re
 import click
 import yaml
 from artcommonlib import exectools, redis, rhcos
-from artcommonlib.arch_util import go_arch_for_brew_arch, go_suffix_for_arch
+from artcommonlib.arch_util import go_suffix_for_arch
 from artcommonlib.assembly import assembly_is_private
 from artcommonlib.constants import (
     KONFLUX_DEFAULT_IMAGE_REPO,
@@ -234,10 +234,6 @@ class BuildSyncPipeline:
             await self._retrigger_current_nightlies()
             return
 
-        if self.assembly == 'stream':
-            self.logger.info('Backup all imagestreams...')
-            await self._backup_all_imagestreams()
-
         self.logger.info('Sync assembly imagestreams...')
         await self._sync_assembly_imagestreams()
 
@@ -323,73 +319,6 @@ class BuildSyncPipeline:
             self.logger.info('oc output: %s', out)
 
         await asyncio.gather(*(_retrigger_arch(arch) for arch in arches))
-
-    @start_as_current_span_async(TRACER, "build-sync.backup-all-imagestreams")
-    async def _backup_all_imagestreams(self):
-        """
-        An incident where a bug in oc destroyed the content of a critical imagestream ocp:is/release uncovered the fact
-        that this vital data was not being backed up by any process. DPTP will be asked to backup etcd on this cluster,
-        but ART should also begin backing up these imagestreams during normal operations as a first line of defense.
-        In the build-sync job, prior to updating the 4.x-art-latest imagestreams, a copy of all imagestreams in the
-        various release controller namespaces should be performed.
-        """
-        current_span = trace.get_current_span()
-        current_span.set_attribute("build-sync.supported_arches_count", len(self.supported_arches))
-
-        if self.runtime.dry_run:
-            self.logger.info('Would have backed up all imagestreams.')
-            return
-
-        @limit_concurrency(500)
-        async def backup_namespace(ns):
-            self.logger.info('Running backup for namespace %s', ns)
-
-            # Backup the imagestream
-            _, stdout, _ = await exectools.cmd_gather_async(
-                f'oc --kubeconfig {os.environ["KUBECONFIG"]} get is -n {ns} -o yaml'
-            )
-            with open(f'{ns}.backup.yaml', 'w') as f:
-                f.write(stdout)
-
-            # Backup the upgrade graph for the releases
-            _, stdout, _ = await exectools.cmd_gather_async(
-                f'oc --kubeconfig {os.environ["KUBECONFIG"]} get secret/release-upgrade-graph -n {ns} -o yaml'
-            )
-            with open(f'{ns}.release-upgrade-graph.backup.yaml', 'w') as f:
-                f.write(stdout)
-
-            self.logger.info('Backup completed for namespace %s', ns)
-
-        namespaces = []
-        for arch in self.supported_arches:
-            namespaces.append(f'ocp{go_suffix_for_arch(go_arch_for_brew_arch(arch))}')
-            namespaces.append(f'ocp{go_suffix_for_arch(go_arch_for_brew_arch(arch))}-priv')
-
-        tasks = []
-        for namespace in namespaces:
-            tasks.append(backup_namespace(namespace))
-        await asyncio.gather(*tasks)
-
-        await self._create_backup_archive()
-
-    async def _create_backup_archive(self):
-        self.logger.info('Creating backup archives')
-        backup_files = sorted(glob.glob('*.backup.yaml'), key=os.path.getsize, reverse=True)
-        if not backup_files:
-            raise RuntimeError('No imagestream backup YAML files found')
-
-        @limit_concurrency(4)
-        async def compress_backup(path):
-            await exectools.cmd_assert_async(['lzma', '-6', path])
-
-        await asyncio.gather(*(compress_backup(path) for path in backup_files))
-
-        compressed_files = [f'{path}.lzma' for path in backup_files]
-        # Keep the Jenkins artifact name while using its .tgz gzip format.
-        await exectools.cmd_assert_async(['tar', 'cvf', 'app.ci-backup.tgz', '--gzip', *compressed_files])
-
-        self.logger.debug('Removing compressed backup files')
-        await exectools.cmd_assert_async(['rm', *compressed_files])
 
     @start_as_current_span_async(TRACER, "build-sync.tag-into-ci-imagestream")
     @limit_concurrency(500)
