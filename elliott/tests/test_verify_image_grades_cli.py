@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
 from aiohttp import ClientSession
+from artcommonlib.assembly import AssemblyTypes
+from click.testing import CliRunner
 from elliottlib.cli.verify_image_grades_cli import (
     ImageGradeResult,
     PyxisServerError,
@@ -18,6 +20,7 @@ from elliottlib.cli.verify_image_grades_cli import (
     query_freshness_grades,
     render_result,
     verify_image_grades,
+    verify_image_grades_cli,
 )
 from elliottlib.verify_common import get_assembly_shipment_url
 from gitlab.exceptions import GitlabGetError
@@ -174,7 +177,6 @@ class TestAdvisoryAccess(unittest.TestCase):
     def test_partial_advisory_failure_rejects_incomplete_scan(self, client_cls):
         client_cls.from_url.return_value = self.gl
         mr = self.gl.get_mr_from_url.return_value
-        mr.title = "Shipment for 4.12.103"
         mr.state = "opened"
         mr.diffs.list.return_value = [MagicMock(id=1)]
         mr.diffs.get.return_value.diffs = [{"new_path": "image.yaml"}, {"new_path": "extras.yaml"}]
@@ -410,8 +412,7 @@ shipment:
         mock_diff = MagicMock()
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
-        mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
+        mock_mr = MagicMock(spec=["state", "source_branch", "source_project_id", "diffs"])
         mock_mr.state = "opened"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
@@ -446,9 +447,8 @@ shipment:
         mock_resp.raise_for_status = MagicMock()
         mock_requests.get.return_value = mock_resp
 
-        components, version = fetch_shipment_components("https://gitlab.example.com/mr/1")
+        components = fetch_shipment_components("https://gitlab.example.com/mr/1")
 
-        self.assertEqual(version, "4.18.51")
         self.assertEqual(len(components), 2)
         self.assertEqual(components[0][0], "ose-cli")
         self.assertIn("sha256:abc", components[0][1])
@@ -477,7 +477,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.state = "merged"
         mock_mr.merge_commit_sha = "merge-sha"
         mock_mr.target_project_id = 456
@@ -507,7 +506,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.fbc.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
         mock_mr.diffs.list.return_value = [MagicMock(id=1)]
@@ -518,7 +516,7 @@ shipment:
         mock_gl.get_project.return_value = MagicMock()
         mock_gl_cls.from_url.return_value = mock_gl
 
-        components, _ = fetch_shipment_components("https://gitlab.example.com/mr/1")
+        components = fetch_shipment_components("https://gitlab.example.com/mr/1")
 
         self.assertEqual(len(components), 0)
         mock_requests.get.assert_not_called()
@@ -544,7 +542,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
         mock_mr.diffs.list.return_value = [MagicMock(id=1)]
@@ -555,7 +552,7 @@ shipment:
         mock_gl.get_project.return_value = mock_project
         mock_gl_cls.from_url.return_value = mock_gl
 
-        components, _ = fetch_shipment_components("https://gitlab.example.com/mr/1")
+        components = fetch_shipment_components("https://gitlab.example.com/mr/1")
 
         self.assertEqual(len(components), 0)
         mock_requests.get.assert_not_called()
@@ -573,7 +570,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
         mock_mr.diffs.list.return_value = [MagicMock(id=1)]
@@ -608,7 +604,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
         mock_mr.diffs.list.return_value = [MagicMock(id=1)]
@@ -636,7 +631,7 @@ shipment:
         advisory_file = MagicMock()
         advisory_file.decode.return_value = yaml.dump(advisory_content).encode("utf-8")
         mock_project.files.get.side_effect = [mock_file, advisory_file]
-        components, _ = fetch_shipment_components("https://gitlab.cee.redhat.com/group/project/-/merge_requests/1")
+        components = fetch_shipment_components("https://gitlab.cee.redhat.com/group/project/-/merge_requests/1")
         self.assertEqual(len(components), 1)
         self.assertEqual(components[0][0], "ose-cli")
         mock_gl.get_project.assert_any_call("rhtap-release/advisories")
@@ -663,7 +658,6 @@ shipment:
         mock_diff.diffs = [{"new_path": "shipments/4.18/4.18.51.yaml"}]
 
         mock_mr = MagicMock()
-        mock_mr.title = "Shipment for 4.18.51"
         mock_mr.source_branch = "shipment-4.18.51"
         mock_mr.source_project_id = 123
         mock_mr.diffs.list.return_value = [MagicMock(id=1)]
@@ -680,17 +674,44 @@ shipment:
         mock_requests.get.assert_not_called()
 
 
+class TestVerifyImageGradesCLI(unittest.TestCase):
+    @patch(
+        "elliottlib.cli.verify_image_grades_cli.get_assembly_shipment_url",
+        return_value="https://gitlab.example.com/mr/1",
+    )
+    @patch("elliottlib.cli.verify_image_grades_cli.fetch_shipment_components")
+    @patch("elliottlib.cli.verify_image_grades_cli.query_freshness_grades")
+    def test_report_uses_assembly_metadata(self, mock_query, mock_fetch, mock_url):
+        mock_fetch.return_value = [("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa")]
+        mock_query.return_value = ([{"start_date": "2020-01-01T00:00:00+00:00", "grade": "A"}], True)
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        self.enterContext(patch("asyncio.get_event_loop", return_value=loop))
+
+        for assembly_type, assembly, expected in (
+            (AssemblyTypes.STANDARD, "5.0.7", "5.0.7"),
+            (AssemblyTypes.CANDIDATE, "rc.1", "5.0.0-rc.1"),
+            (AssemblyTypes.PREVIEW, "ec.2", "5.0.0-ec.2"),
+            (AssemblyTypes.STREAM, "stream", ""),
+        ):
+            with self.subTest(assembly=assembly):
+                runtime = MagicMock(group="openshift-5.0", assembly=assembly, assembly_type=assembly_type)
+                result = CliRunner().invoke(verify_image_grades_cli, ["-o", "json"], obj=runtime)
+                self.assertEqual(result.exit_code, 0, result.exception)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["shipment_version"], expected)
+                self.assertEqual(report["shipment_mr_url"], mock_url.return_value)
+                self.assertTrue(report["passed"])
+
+
 class TestVerifyImageGrades(unittest.IsolatedAsyncioTestCase):
     @patch("elliottlib.cli.verify_image_grades_cli.fetch_shipment_components")
     @patch("elliottlib.cli.verify_image_grades_cli.query_freshness_grades")
     async def test_all_healthy(self, mock_query, mock_fetch):
-        mock_fetch.return_value = (
-            [
-                ("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa"),
-                ("ose-installer", "registry.redhat.io/openshift4/ose-installer@sha256:bbb"),
-            ],
-            "4.18.51",
-        )
+        mock_fetch.return_value = [
+            ("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa"),
+            ("ose-installer", "registry.redhat.io/openshift4/ose-installer@sha256:bbb"),
+        ]
         past = "2026-01-01T00:00:00+00:00"
         mock_query.return_value = ([{"start_date": past, "grade": "A"}], True)
 
@@ -704,10 +725,7 @@ class TestVerifyImageGrades(unittest.IsolatedAsyncioTestCase):
     @patch("elliottlib.cli.verify_image_grades_cli.fetch_shipment_components")
     @patch("elliottlib.cli.verify_image_grades_cli.query_freshness_grades")
     async def test_unhealthy_detected(self, mock_query, mock_fetch):
-        mock_fetch.return_value = (
-            [("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa")],
-            "4.18.51",
-        )
+        mock_fetch.return_value = [("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa")]
         past = "2026-01-01T00:00:00+00:00"
         mock_query.return_value = ([{"start_date": past, "grade": "D"}], True)
 
@@ -721,10 +739,7 @@ class TestVerifyImageGrades(unittest.IsolatedAsyncioTestCase):
     @patch("elliottlib.cli.verify_image_grades_cli.fetch_shipment_components")
     @patch("elliottlib.cli.verify_image_grades_cli.query_freshness_grades")
     async def test_unavailable_tracked(self, mock_query, mock_fetch):
-        mock_fetch.return_value = (
-            [("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa")],
-            "4.18.51",
-        )
+        mock_fetch.return_value = [("ose-cli", "registry.redhat.io/openshift4/ose-cli@sha256:aaa")]
         mock_query.return_value = ([], False)
 
         result = await verify_image_grades("https://gitlab.example.com/mr/1")
@@ -736,10 +751,7 @@ class TestVerifyImageGrades(unittest.IsolatedAsyncioTestCase):
     @patch("elliottlib.cli.verify_image_grades_cli.fetch_shipment_components")
     @patch("elliottlib.cli.verify_image_grades_cli.query_freshness_grades")
     async def test_no_digest_in_pullspec(self, mock_query, mock_fetch):
-        mock_fetch.return_value = (
-            [("ose-cli", "registry.redhat.io/openshift4/ose-cli:v4.18")],
-            "4.18.51",
-        )
+        mock_fetch.return_value = [("ose-cli", "registry.redhat.io/openshift4/ose-cli:v4.18")]
 
         result = await verify_image_grades("https://gitlab.example.com/mr/1")
 

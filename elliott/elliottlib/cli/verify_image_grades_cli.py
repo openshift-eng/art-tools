@@ -12,6 +12,7 @@ import click
 import requests
 import yaml
 from artcommonlib.gitlab import GitLabClient
+from artcommonlib.util import get_release_name
 from gitlab.exceptions import GitlabError
 from tenacity import before_sleep_log, retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -157,7 +158,7 @@ def _fetch_advisory_images(advisory_url: str, gl: GitLabClient, mr_url: str) -> 
     return images
 
 
-def fetch_shipment_components(mr_url: str) -> tuple[list[tuple[str, str]], str]:
+def fetch_shipment_components(mr_url: str) -> list[tuple[str, str]]:
     gl = GitLabClient.from_url(mr_url)
     mr = gl.get_mr_from_url(mr_url)
     if mr.state == "merged" and mr.merge_commit_sha:
@@ -166,10 +167,6 @@ def fetch_shipment_components(mr_url: str) -> tuple[list[tuple[str, str]], str]:
     else:
         project = gl.get_project(mr.source_project_id)
         file_ref = mr.source_branch
-
-    title = mr.title or ""
-    match = re.search(r"Shipment for (\d+\.\d+\.\d+(?:-\S+)?)", title, re.IGNORECASE)
-    version = match.group(1) if match else ""
 
     diff_versions = mr.diffs.list(all=True)
     if not diff_versions:
@@ -213,7 +210,7 @@ def fetch_shipment_components(mr_url: str) -> tuple[list[tuple[str, str]], str]:
     if failures:
         raise RuntimeError(f"Failed to read shipment advisories from MR {mr_url}: {'; '.join(failures)}")
 
-    return components, version
+    return components
 
 
 class PyxisServerError(Exception):
@@ -271,12 +268,12 @@ async def query_freshness_grades(
         return [], False
 
 
-async def verify_image_grades(shipment_mr_url: str) -> VerifyImageGradesResult:
-    components, version = await asyncio.to_thread(fetch_shipment_components, shipment_mr_url)
+async def verify_image_grades(shipment_mr_url: str, shipment_version: str = "") -> VerifyImageGradesResult:
+    components = await asyncio.to_thread(fetch_shipment_components, shipment_mr_url)
 
     result = VerifyImageGradesResult(
         shipment_mr_url=shipment_mr_url,
-        shipment_version=version,
+        shipment_version=shipment_version,
     )
 
     LOGGER.info("Checking freshness grades for %d shipment components", len(components))
@@ -390,7 +387,12 @@ async def verify_image_grades_cli(runtime, output):
     runtime.initialize()
     shipment_mr_url = get_assembly_shipment_url(runtime, required=True)
     LOGGER.info("Resolved shipment MR URL: %s", shipment_mr_url)
-    result = await verify_image_grades(shipment_mr_url=shipment_mr_url)
+    try:
+        release_name = get_release_name(runtime.assembly_type, runtime.group, runtime.assembly)
+    except ValueError as exc:
+        LOGGER.warning("Cannot determine release name for the report: %s", exc)
+        release_name = ""
+    result = await verify_image_grades(shipment_mr_url=shipment_mr_url, shipment_version=release_name)
     click.echo(render_result(result, output))
     if not result.passed:
         raise SystemExit(1)
