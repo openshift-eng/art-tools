@@ -120,6 +120,17 @@ COREOS_RHEL10_STREAMS = [
     "rhel-coreos-10",
     "rhel-coreos-10-extensions",
 ]
+
+# Distgit keys of ART-built RHCOS node images and extensions for RHEL 9 and 10.
+RHCOS_ART_IMAGE_KEYS = frozenset(
+    {
+        'rhcos-node-image',
+        'rhcos-node-extensions',
+        'rhcos-node-image-rhel10',
+        'rhcos-node-extensions-rhel10',
+    }
+)
+
 # Legacy constant removed - use get_art_prod_image_repo_for_version() from artcommonlib.util instead
 
 # ---------------------------------------------------------------------------

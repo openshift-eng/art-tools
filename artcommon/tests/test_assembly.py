@@ -17,6 +17,7 @@ from artcommonlib.assembly import (
     assembly_validate_member_distgit_keys,
 )
 from artcommonlib.model import Missing, Model
+from parameterized import parameterized
 
 
 class TestAssembly(TestCase):
@@ -858,26 +859,97 @@ releases:
 
 
 class TestAssemblyPermits(TestCase):
-    def test_rhcos_conflicting_inherited_dependency_forbidden(self):
-        """CONFLICTING_INHERITED_DEPENDENCY permits for rhcos component should be rejected."""
-        releases_yml = """
-releases:
-  test_assembly:
-    assembly:
-      basis:
-        time: "2026-01-01T00:00:00+00:00"
-      permits:
-        - code: CONFLICTING_INHERITED_DEPENDENCY
-          component: rhcos
-"""
-        releases_config = Model(dict_to_model=yaml.safe_load(releases_yml))
-        group_config = Model(dict_to_model={'software_lifecycle': {'phase': 'release'}})
+    _rhcos_components = (
+        'rhcos-node-image',
+        'rhcos-node-extensions',
+        'rhcos-node-image-rhel10',
+        'rhcos-node-extensions-rhel10',
+    )
 
-        with self.assertRaises(ValueError) as cm:
-            assembly_permits(releases_config, group_config, "test_assembly")
+    @parameterized.expand(_rhcos_components)
+    def test_rhcos_conflicting_inherited_dependency_forbidden(self, component):
+        for phase, permit_key in (
+            ('release', 'permits'),
+            ('pre-release', 'permits'),
+            ('pre-release', 'prerelease_permits'),
+        ):
+            with self.subTest(phase=phase, permit_key=permit_key):
+                releases_config = Model(
+                    {
+                        'releases': {
+                            'test_assembly': {
+                                'assembly': {
+                                    permit_key: [{'code': 'CONFLICTING_INHERITED_DEPENDENCY', 'component': component}],
+                                }
+                            }
+                        }
+                    }
+                )
+                group_config = Model({'software_lifecycle': {'phase': phase}, 'rhcos': {'from_art': True}})
 
-        self.assertIn("CONFLICTING_INHERITED_DEPENDENCY cannot be permitted for rhcos", str(cm.exception))
-        self.assertIn("RPM advisories to claim newer versions", str(cm.exception))
+                with self.assertRaises(ValueError) as cm:
+                    assembly_permits(releases_config, group_config, 'test_assembly')
+
+                self.assertIn(
+                    f'CONFLICTING_INHERITED_DEPENDENCY cannot be permitted for {component} component',
+                    str(cm.exception),
+                )
+                self.assertIn('assembly: test_assembly', str(cm.exception))
+                self.assertIn('RPM advisories to claim newer versions', str(cm.exception))
+                self.assertIn('Choose a matching nightly', str(cm.exception))
+
+    @parameterized.expand(
+        [
+            ('missing', {}),
+            ('empty', {'rhcos': {}}),
+            ('external', {'rhcos': {'from_art': False}}),
+            ('mirrored_external', {'rhcos': {'from_art': False, 'mirror_to_release_dev': True}}),
+        ]
+    )
+    def test_external_rhcos_preserves_legacy_guard(self, _name, source_config):
+        group_config = Model({'software_lifecycle': {'phase': 'release'}, **source_config})
+        for component in ('rhcos', *self._rhcos_components):
+            with self.subTest(component=component):
+                releases_config = Model(
+                    {
+                        'releases': {
+                            'test_assembly': {
+                                'assembly': {
+                                    'permits': [{'code': 'CONFLICTING_INHERITED_DEPENDENCY', 'component': component}]
+                                }
+                            }
+                        }
+                    }
+                )
+                if component == 'rhcos':
+                    with self.assertRaisesRegex(ValueError, 'cannot be permitted for rhcos component'):
+                        assembly_permits(releases_config, group_config, 'test_assembly')
+                else:
+                    permits = assembly_permits(releases_config, group_config, 'test_assembly')
+                    self.assertEqual(len(permits), 1)
+
+    def test_inherited_rhcos_permit_forbidden(self):
+        releases_config = Model(
+            {
+                'releases': {
+                    'parent': {
+                        'assembly': {
+                            'permits': [
+                                {
+                                    'code': 'CONFLICTING_INHERITED_DEPENDENCY',
+                                    'component': 'rhcos-node-image-rhel10',
+                                }
+                            ]
+                        }
+                    },
+                    'child': {'assembly': {'basis': {'assembly': 'parent'}}},
+                }
+            }
+        )
+        group_config = Model({'software_lifecycle': {'phase': 'release'}, 'rhcos': {'from_art': True}})
+
+        with self.assertRaisesRegex(ValueError, 'rhcos-node-image-rhel10 component.*assembly: child'):
+            assembly_permits(releases_config, group_config, 'child')
 
     def test_rhcos_conflicting_inherited_dependency_wildcard_component_allowed(self):
         """CONFLICTING_INHERITED_DEPENDENCY permits for wildcard component should be allowed."""
@@ -892,14 +964,27 @@ releases:
           component: '*'
 """
         releases_config = Model(dict_to_model=yaml.safe_load(releases_yml))
-        group_config = Model(dict_to_model={'software_lifecycle': {'phase': 'release'}})
+        group_config = Model({'software_lifecycle': {'phase': 'release'}, 'rhcos': {'from_art': True}})
 
         # Should not raise
         permits = assembly_permits(releases_config, group_config, "test_assembly")
         self.assertEqual(len(permits), 1)
 
-    def test_rhcos_conflicting_inherited_dependency_other_component_allowed(self):
-        """CONFLICTING_INHERITED_DEPENDENCY permits for non-rhcos components should be allowed."""
+    @parameterized.expand(
+        [
+            'rhcos',
+            'some-image',
+            'rhcos-node-image-builder',
+            'rhel-coreos-tools',
+            'machine-os-content',
+            'rhel-coreos',
+            'rhel-coreos-extensions',
+            'rhel-coreos-10',
+            'rhel-coreos-10-extensions',
+        ]
+    )
+    def test_rhcos_conflicting_inherited_dependency_other_component_allowed(self, component):
+        """ART-built RHCOS is identified by distgit key, not aggregate or payload tag names."""
         releases_yml = """
 releases:
   test_assembly:
@@ -911,13 +996,14 @@ releases:
           component: some-image
 """
         releases_config = Model(dict_to_model=yaml.safe_load(releases_yml))
-        group_config = Model(dict_to_model={'software_lifecycle': {'phase': 'release'}})
+        group_config = Model({'software_lifecycle': {'phase': 'release'}, 'rhcos': {'from_art': True}})
 
-        # Should not raise
+        releases_config.releases.test_assembly.assembly.permits[0].component = component
         permits = assembly_permits(releases_config, group_config, "test_assembly")
         self.assertEqual(len(permits), 1)
 
-    def test_rhcos_other_issue_codes_allowed(self):
+    @parameterized.expand(_rhcos_components)
+    def test_rhcos_other_issue_codes_allowed(self, component):
         """Other issue codes for rhcos component should be allowed."""
         releases_yml = """
 releases:
@@ -932,9 +1018,10 @@ releases:
           component: rhcos
 """
         releases_config = Model(dict_to_model=yaml.safe_load(releases_yml))
-        group_config = Model(dict_to_model={'software_lifecycle': {'phase': 'release'}})
+        group_config = Model({'software_lifecycle': {'phase': 'release'}, 'rhcos': {'from_art': True}})
 
-        # Should not raise
+        for permit in releases_config.releases.test_assembly.assembly.permits:
+            permit.component = component
         permits = assembly_permits(releases_config, group_config, "test_assembly")
         self.assertEqual(len(permits), 2)
 
