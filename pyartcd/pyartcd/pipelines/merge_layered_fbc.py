@@ -203,6 +203,10 @@ class MergeLayeredFbcPipeline:
         # Remove an earlier aggregate result before preflight so it cannot masquerade as this run.
         self.output_file.unlink(missing_ok=True)
         plans = await self._resolve_assemblies()
+        if self.create_mr and not self.runtime.dry_run:
+            from pyartcd.unified_shipment import preflight_unified_shipment
+
+            await preflight_unified_shipment(self, plans)
         workers = [self._target_worker(plan) for plan in plans]
         # Check every target's selected build records before starting any build.
         for worker in workers:

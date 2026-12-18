@@ -204,6 +204,16 @@ class GitLabClient:
                 logger.warning(f"Could not resolve GitLab username: {username}")
         return user_ids
 
+    def validate_mr_approvers(self, approvers_config: dict[str, list[str]]) -> dict[str, list[int]]:
+        """Resolve all approval rules strictly without creating or modifying an MR."""
+        resolved = {}
+        for name, usernames in approvers_config.items():
+            try:
+                resolved[name] = self._resolve_user_ids(usernames, fail_on_missing_users=True)
+            except ValueError as exc:
+                raise ValueError(f"Approval rule {name!r}: {exc}") from exc
+        return resolved
+
     async def set_mr_approval_rules(
         self, mr_url: str, approvers_config: dict[str, list[str]], *, fail_on_missing_users: bool = False
     ):
@@ -233,10 +243,7 @@ class GitLabClient:
 
         resolved_rules = {}
         if fail_on_missing_users:
-            resolved_rules = {
-                name: self._resolve_user_ids(usernames, fail_on_missing_users=True)
-                for name, usernames in approvers_config.items()
-            }
+            resolved_rules = self.validate_mr_approvers(approvers_config)
 
         existing_rules = mr.approval_rules.list()
 

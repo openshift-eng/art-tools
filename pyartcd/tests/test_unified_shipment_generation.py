@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
-from artcommonlib.gitlab import GitLabClient
 from pyartcd.pipelines.merge_layered_fbc import FbcTargetPlan, MergeLayeredFbcPipeline
 from pyartcd.unified_shipment import UNIFIED_LABEL, check_overlap, create_unified_shipment, resolve_mr_approvers
 from yaml import safe_load
@@ -83,7 +82,10 @@ def test_target_failure_never_calls_generator(tmp_path):
         workers.append(worker)
     p._resolve_assemblies = AsyncMock(return_value=plans)
     p._target_worker = Mock(side_effect=workers)
-    with patch('pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock) as generate:
+    with (
+        patch('pyartcd.unified_shipment.preflight_unified_shipment', new_callable=AsyncMock),
+        patch('pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock) as generate,
+    ):
         with pytest.raises(RuntimeError, match='4.19'):
             asyncio.run(p._run_assembly_targets())
         generate.assert_not_awaited()
@@ -104,17 +106,22 @@ def test_successful_targets_only_generate_shipment_when_requested(tmp_path, dry_
         workers.append(worker)
     p._resolve_assemblies = AsyncMock(return_value=plans)
     p._target_worker = Mock(side_effect=workers)
-    with patch(
-        'pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock, return_value='newMR'
-    ) as generate:
+    with (
+        patch('pyartcd.unified_shipment.preflight_unified_shipment', new_callable=AsyncMock) as preflight,
+        patch(
+            'pyartcd.unified_shipment.create_unified_shipment', new_callable=AsyncMock, return_value='newMR'
+        ) as generate,
+    ):
         result = asyncio.run(p._run_assembly_targets())
     if create_mr and not dry_run:
+        preflight.assert_awaited_once_with(p, plans)
         assert result['shipment_mr'] == 'newMR'
         assert generate.await_args.args[1] == plans
         assert generate.await_args.args[2][0]['status'] == 'Succeeded'
         assert [outcome['reused'] for outcome in generate.await_args.args[2]] == [True, False]
         assert [outcome['nvr'] for outcome in generate.await_args.args[2]] == ['unified-4.18', 'unified-4.19']
     else:
+        preflight.assert_not_awaited()
         generate.assert_not_awaited()
         assert 'shipment_mr' not in result
 
@@ -277,13 +284,11 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         assert trace == ['locked', 'created']
         if failure == 'approval':
             raise RuntimeError('GitLab prohibited approval rules')
-        if failure == 'missing-approver':
-            client._client.users.list.side_effect = lambda username: [] if username == 'bob' else [Mock(id=1)]
-            client._resolve_user_ids = lambda users, **kwargs: GitLabClient._resolve_user_ids(client, users, **kwargs)
-            await GitLabClient.set_mr_approval_rules(client, url, rules, fail_on_missing_users=fail_on_missing_users)
         trace.append('approved')
 
     client.set_mr_approval_rules.side_effect = approve
+    if failure == 'missing-approver':
+        client.validate_mr_approvers.side_effect = ValueError('Could not resolve GitLab username: bob')
 
     with (
         patch('pyartcd.unified_shipment.GitRepository', return_value=repo),
@@ -311,7 +316,7 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
         patch('pyartcd.unified_shipment.asyncio.sleep', side_effect=wait) as sleep,
     ):
         github.return_value.get_repo.return_value = build_data
-        if failure in ('provenance', 'rpa', 'overlap', 'escape', 'approver-config'):
+        if failure in ('provenance', 'rpa', 'overlap', 'escape', 'approver-config', 'missing-approver'):
             with pytest.raises((ValueError, RuntimeError)):
                 asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
             mr.assert_not_called()
@@ -320,14 +325,11 @@ def test_complete_publication_is_validated_and_locked(tmp_path, failure, monkeyp
             sleep.assert_not_awaited()
             client.trigger_ci_pipeline.assert_not_awaited()
             client.set_mr_approval_rules.assert_not_awaited()
-        elif failure in ('approval', 'missing-approver'):
-            error = 'GitLab prohibited' if failure == 'approval' else 'Could not resolve GitLab username: bob'
+        elif failure == 'approval':
+            error = 'GitLab prohibited'
             with pytest.raises(RuntimeError, match=f'approval rules.*newMR.*{error}'):
                 asyncio.run(create_unified_shipment(pipeline, [plan], [outcome]))
             client.set_mr_approval_rules.assert_awaited_once_with('newMR', approvers, fail_on_missing_users=True)
-            if failure == 'missing-approver':
-                client.get_mr_from_url.return_value.approval_rules.list.assert_not_called()
-                client.get_mr_from_url.return_value.approval_rules.create.assert_not_called()
             assert trace == ['locked', 'created', 'unlocked']
             assert mr.await_args.args[1]['title'].startswith('Draft:')
             client.set_mr_ready.assert_not_awaited()

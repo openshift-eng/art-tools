@@ -143,6 +143,25 @@ class TestMrApprovalUserResolution(unittest.TestCase):
     MR_URL = "https://gitlab.example.com/group/project/-/merge_requests/10"
 
     @patch("artcommonlib.gitlab.gitlab.Gitlab")
+    def test_preflight_resolves_users_without_accessing_an_mr(self, gitlab_class):
+        from artcommonlib.gitlab import GitLabClient
+
+        client = GitLabClient("https://gitlab.example.com", "fake-token")
+        client._client.users.list.side_effect = lambda username: [MagicMock(id={'alice': 1, 'bob': 2}[username])]
+        self.assertEqual(client.validate_mr_approvers({'QE': ['alice', 'bob']}), {'QE': [1, 2]})
+        client._client.projects.get.assert_not_called()
+
+    @patch("artcommonlib.gitlab.gitlab.Gitlab")
+    def test_preflight_missing_user_reports_approval_rule(self, gitlab_class):
+        from artcommonlib.gitlab import GitLabClient
+
+        client = GitLabClient("https://gitlab.example.com", "fake-token")
+        client._client.users.list.return_value = []
+        with self.assertRaisesRegex(ValueError, "Approval rule 'QE': Could not resolve GitLab username: missing"):
+            client.validate_mr_approvers({'QE': ['missing']})
+        client._client.projects.get.assert_not_called()
+
+    @patch("artcommonlib.gitlab.gitlab.Gitlab")
     def test_any_missing_username_preserves_existing_rules(self, gitlab_class):
         from artcommonlib.gitlab import GitLabClient
 
