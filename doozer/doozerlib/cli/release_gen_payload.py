@@ -3421,14 +3421,15 @@ class PayloadGenerator:
         """
         Each payload tag name maps to exactly one release imagemeta.
         :return: Returns a map[payload_tag_name] -> ArchiveImageInspector containing an image for the payload.
-                 The value may be None if there is no arch specific build for the tag. This does not include RHCOS
-                 since that is not a member of the group.
+                 The value may be None if there is no arch specific build for the tag. RHCOS tags are
+                 resolved separately from rhcos.payload_tags, even when their images are group members.
         """
 
         brew_arch = brew_arch_for_go_arch(arch)  # Make certain this is brew arch nomenclature
         members: Dict[str, Optional[ImageInspector]] = (
             dict()
         )  # Maps release payload tag name to the archive which should populate it
+        rhcos_tags = rhcos.get_container_names(assembly_inspector.runtime)
         for dgk, build_inspector in assembly_inspector.get_group_release_images().items():
             if build_inspector is None:
                 # There was no build for this image found associated with the assembly.
@@ -3446,6 +3447,9 @@ class PayloadGenerator:
                 continue
 
             tag_name = image_meta.get_payload_tag_info()
+            if tag_name in rhcos_tags:
+                # Resolve RHCOS through its configured source rather than the group's build records.
+                continue
 
             if arch not in image_meta.get_arches():
                 # If this image is not meant for this architecture
