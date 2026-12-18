@@ -504,6 +504,8 @@ def categorize_bugs_by_type(
     operator_bundle_advisory: Optional[str] = "metadata",
     permissive: bool = False,
     exclude_trackers: bool = False,
+    *,
+    require_tracker_builds: bool = False,
 ) -> tuple[Dict[str, type_bug_set], List[str]]:
     """Categorize bugs into different types of advisories
     :param bugs: List of Bug objects to categorize
@@ -513,6 +515,7 @@ def categorize_bugs_by_type(
     :param operator_bundle_advisory: Type of advisory for operator bundles, defaults to "metadata"
     :param permissive: If True, ignore invalid bugs instead of raising an error
     :param exclude_trackers: If True, exclude tracker bugs from the categorization
+    :param require_tracker_builds: If True, unmatched trackers fail even in permissive mode
     :return: (bugs_by_type, issues) where bugs_by_type is a dict of {advisory_kind: bug_ids} and issues is a list of problems found
     """
 
@@ -613,7 +616,7 @@ def categorize_bugs_by_type(
         tracker_bugs -= invalid_summary_trackers
 
     # If advisories are not provided, we cannot categorize tracker bugs
-    if not builds_by_advisory_kind:
+    if not builds_by_advisory_kind and not require_tracker_builds:
         logger.warning(
             "Skipping categorizing Tracker Bugs; builds attached to advisories must be given for this operation. All "
             "tracker bugs are assumed to belong to `image` advisory"
@@ -663,7 +666,7 @@ def categorize_bugs_by_type(
             f'No attached builds found in advisories for tracker bugs (bug, package): '
             f'{bug_data}. Either exclude the bugs or ensure the corresponding builds are attached to the relevant advisory or otherwise included for this assembly'
         )
-        if permissive:
+        if permissive and not require_tracker_builds:
             logger.warning(f"{message} Ignoring them because --permissive.")
             issues.append(message)
         else:

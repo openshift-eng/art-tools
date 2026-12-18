@@ -2,7 +2,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from artcommonlib.model import Model
-from elliottlib.cli.attach_cve_flaws_cli import get_konflux_component_by_component
+from elliottlib.cli.attach_cve_flaws_cli import (
+    AttachCveFlaws,
+    get_konflux_component_by_component,
+)
 from elliottlib.cli.process_release_from_fbc_bugs_cli import process_bugs
 from elliottlib.imagecfg import ImageMetadata
 from elliottlib.util import get_component_by_delivery_repo
@@ -105,6 +108,38 @@ class TestDeliveryRepoLookup(unittest.TestCase):
 
     def test_unknown_component_does_not_match(self):
         self.assertIsNone(get_konflux_component_by_component(self.runtime, 'unknown-container'))
+
+    def test_exact_delivery_repositories_select_one_rhel_variant(self):
+        self.runtime.group = 'openshift-5.1'
+        images = []
+        for el_target in (9, 10):
+            image = _operator_image()
+            image.distgit_key = f'test-operator-rhel{el_target}'
+            image.config.delivery.delivery_repo_names = [f'openshift5/test-operator-rhel{el_target}']
+            image.config.delivery.bundle_delivery_repo_name = f'openshift5/test-operator-bundle-rhel{el_target}'
+            image.config.konflux = {'component': {'bundle_name_override': f'custom-bundle-rhel{el_target}'}}
+            images.append(image)
+        self.runtime.image_metas.return_value = images
+        attached = {
+            'ose-5-1-test-operator-rhel9',
+            'ose-5-1-test-operator-rhel10',
+            'custom-bundle-rhel9',
+            'custom-bundle-rhel10',
+        }
+        for repo, expected in (
+            ('openshift5/test-operator-rhel10', 'ose-5-1-test-operator-rhel10'),
+            ('openshift5/test-operator-bundle-rhel10', 'custom-bundle-rhel10'),
+        ):
+            with self.subTest(repo=repo):
+                result = AttachCveFlaws.get_cve_component_mapping(
+                    self.runtime,
+                    [Mock(id=101, alias=['CVE-2026-12345'])],
+                    [Mock(id='OCPBUGS-1', whiteboard_component=repo)],
+                    {'OCPBUGS-1': [101]},
+                    attached,
+                    konflux=True,
+                )
+                self.assertEqual(result, {'CVE-2026-12345': {expected}})
 
 
 class TestBundleCveReleaseNotes(unittest.IsolatedAsyncioTestCase):

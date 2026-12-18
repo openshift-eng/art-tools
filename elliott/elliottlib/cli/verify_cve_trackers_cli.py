@@ -114,6 +114,7 @@ async def find_cve_tracker_bugs(runtime, permissive: bool = True) -> dict[str, L
         operator_bundle_advisory="metadata",
         permissive=permissive,
         exclude_trackers=False,
+        require_tracker_builds=True,
     )
 
     return {kind: list(kind_bugs) for kind, kind_bugs in bugs_by_type.items()}

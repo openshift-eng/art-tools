@@ -1,5 +1,6 @@
 """Exercise RHCOS tracker routing and CVE associations with dual-RHEL image metadata."""
 
+import asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -8,6 +9,7 @@ from elliottlib.cli.attach_cve_flaws_cli import AttachCveFlaws
 from elliottlib.cli.find_bugs_sweep_cli import categorize_bugs_by_type, filter_art_managed_jira_trackers
 from elliottlib.cli.verify_cve_trackers_cli import verify_cve_trackers
 from elliottlib.imagecfg import ImageMetadata
+from elliottlib.shipment_model import Issue, Issues, ReleaseNotes, Snapshot, SnapshotSpec
 
 
 @pytest.fixture
@@ -129,8 +131,6 @@ def test_rhel9_cve_mapping_rejects_shipment_without_rhel9(runtime, attached):
 
 @pytest.mark.parametrize('attached', [set(), {'OCPBUGS-1'}])
 def test_verify_checks_art_trackers_in_shipment_and_skips_rhcos_et(runtime, attached):
-    import asyncio
-
     runtime.get_releases_config.return_value = Model(
         {
             'releases': {
@@ -155,3 +155,72 @@ def test_verify_checks_art_trackers_in_shipment_and_skips_rhcos_et(runtime, atta
     assert result.ok == bool(attached)
     assert [tracker.kind for tracker in result.missed_trackers] == ([] if attached else ['image'])
     errata.get_raw_erratum.assert_not_called()
+
+
+@pytest.mark.parametrize('builds', [{}, {'image': []}, {'rpm': ['rpm-1-1']}, {'image': _builds((9,))}])
+def test_verify_fails_for_unmatched_rhcos_trackers_even_when_permissive(runtime, builds):
+    runtime.get_major_minor.return_value = (5, 1)
+    with (
+        patch(
+            'elliottlib.cli.verify_cve_trackers_cli.get_bugs_sweep',
+            new=AsyncMock(return_value=[_tracker('openshift/ose-rhel-coreos-10')]),
+        ),
+        patch('elliottlib.cli.verify_cve_trackers_cli.get_builds_by_advisory_kind', return_value=builds),
+        pytest.raises(ValueError, match='No attached builds found.*OCPBUGS-1'),
+    ):
+        asyncio.run(verify_cve_trackers(runtime))
+
+
+@pytest.mark.parametrize('has_snapshot', [False, True])
+def test_cve_attachment_distinguishes_missing_and_empty_snapshots(runtime, has_snapshot):
+    runtime.get_errata_config.return_value = {}
+    runtime.get_major_minor_patch.return_value = (5, 1, 0)
+    runtime.get_releases_config.return_value = Model(
+        {
+            'releases': {
+                '5.1.0': {
+                    'assembly': {
+                        'group': {
+                            'shipment': {'url': 'https://gitlab.example.com/mr/1', 'advisories': [{'kind': 'image'}]}
+                        }
+                    }
+                }
+            }
+        }
+    )
+    notes = ReleaseNotes(
+        type='RHBA',
+        synopsis='Original synopsis',
+        topic='Original topic',
+        description='Original description',
+        solution='Original solution',
+        issues=Issues(fixed=[Issue(id='OCPBUGS-1', source='redhat.atlassian.net')]),
+    )
+    snapshot = (
+        Snapshot(spec=SnapshotSpec(application='openshift-5-1', components=[]), nvrs=[]) if has_snapshot else None
+    )
+    shipment = Mock(shipment=Mock(snapshot=snapshot, data=Mock(releaseNotes=notes)))
+    pipeline = AttachCveFlaws(runtime, 0, False, 'image', 'json', False)
+    pipeline.get_attached_trackers = Mock(return_value=[_tracker('rhcos-node-image-container')])
+    flaw = Mock(id=101, alias=['CVE-2026-12345'], severity='high', summary='CVE-2026-12345 example flaw')
+    boilerplate = {
+        'synopsis': 'Security update',
+        'topic': 'Security fixes',
+        'description': 'Details',
+        'solution': 'Update',
+    }
+    with (
+        patch('elliottlib.cli.attach_cve_flaws_cli.get_shipment_config_from_mr', return_value=shipment),
+        patch('elliottlib.cli.attach_cve_flaws_cli.get_flaws', return_value=({'OCPBUGS-1': [101]}, [flaw])),
+        patch.object(pipeline, '_fail_on_vulnerability_draft_flaws'),
+        patch('elliottlib.cli.attach_cve_flaws_cli.get_advisory_boilerplate', return_value=boilerplate),
+    ):
+        if has_snapshot:
+            with pytest.raises(ValueError, match='not present in the shipment'):
+                asyncio.run(pipeline.handle_konflux_cve_flaws())
+        else:
+            updated = asyncio.run(pipeline.handle_konflux_cve_flaws())
+            assert {(cve.key, cve.component) for cve in updated.cves} == {
+                ('CVE-2026-12345', 'ose-5-1-rhcos-node-image'),
+                ('CVE-2026-12345', 'ose-5-1-rhcos-node-image-rhel10'),
+            }

@@ -56,6 +56,13 @@ def get_konflux_components_by_component(runtime: Runtime, component_name: str) -
     if is_ocp_delivery_repo(component_name):
         # Preserve an exact delivery repository match before the legacy lookup
         # strips RHEL suffixes from repositories sharing a package name.
+        matched_bundles = [
+            image
+            for image in images
+            if image.is_olm_operator and component_name == image.config.delivery.bundle_delivery_repo_name
+        ]
+        if matched_bundles:
+            return [image.get_konflux_bundle_component_name(application) for image in matched_bundles]
         matched_images = [image for image in images if component_name in image.config.delivery.delivery_repo_names]
         if matched_images:
             return [konflux_image_component_name(application, image.distgit_key) for image in matched_images]
@@ -307,11 +314,14 @@ class AttachCveFlaws:
         if not release_notes:
             raise ValueError(f"No release notes found in shipment config for {self.default_advisory_type}")
 
-        # Extract component names from the shipment snapshot
-        attached_components = set()
-        if shipment_config.shipment.snapshot and shipment_config.shipment.snapshot.spec.components:
+        # An absent snapshot leaves membership unknown; a present empty snapshot
+        # confirms that no components are included.
+        attached_components = None
+        if shipment_config.shipment.snapshot is not None:
             attached_components = {comp.name for comp in shipment_config.shipment.snapshot.spec.components}
-        self.logger.info(f"Found {len(attached_components)} components in shipment")
+            self.logger.info(f"Found {len(attached_components)} components in shipment")
+        else:
+            self.logger.info("Shipment has no snapshot; component membership is unknown")
 
         # Fetch the bug IDs from the release notes
         bug_ids = [issue.id for issue in release_notes.issues.fixed] if release_notes.issues else []
