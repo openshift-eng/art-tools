@@ -2115,6 +2115,22 @@ class KonfluxClient:
                 }
             )
 
+        if "fbc-fips-check-oci-ta" in remaining_task_names:
+            task_run_specs.append(
+                {
+                    "pipelineTaskName": "fbc-fips-check-oci-ta",
+                    "stepSpecs": [
+                        {
+                            "name": "get-unique-related-images",
+                            "computeResources": {
+                                "requests": {"memory": "10Gi"},
+                                "limits": {"memory": "10Gi"},
+                            },
+                        }
+                    ],
+                }
+            )
+
         has_rpms_signature_scan = "rpms-signature-scan" in remaining_task_names
         if has_rpms_signature_scan:
             task_run_specs += [
