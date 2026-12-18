@@ -1336,7 +1336,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         fms_mock.assert_called_once_with([])
         self.assertEqual(len(gpcli.assembly_issues), 0)
 
-    def _make_sibling_inspector(self, source_url, commit, distgit_key, allow_mismatched=False, is_payload=True):
+    def _make_sibling_inspector(
+        self, source_url, commit, distgit_key, allow_mismatched=False, is_payload=True, el_target=9
+    ):
         """Helper to build a mock BuildRecordInspector for sibling tests."""
         source_config = dict(
             git=dict(url=source_url),
@@ -1349,6 +1351,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         meta.config = Model(raw_config.primitive())
         meta.distgit_key = distgit_key
         meta.is_payload = is_payload
+        # Pin the RHEL target so same-repo images are grouped together by default. Without this, the
+        # MagicMock would return a distinct object per inspector and break sibling grouping.
+        meta.branch_el_target.return_value = el_target
         inspector = MagicMock()
         inspector.get_image_meta.return_value = meta
         inspector.get_source_git_commit.return_value = commit
@@ -1400,6 +1405,30 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         img_d = self._make_sibling_inspector("https://github.com/openshift/other.git", "ddd", "image-d")
         result = rgp_cli.PayloadGenerator.find_mismatched_siblings([img_a, img_b, img_c, img_d])
         self.assertEqual(len(result), 1, "only unflagged siblings from other.git should mismatch")
+
+    def test_find_mismatched_siblings_different_el_target_not_flagged(self):
+        """Same repo but different RHEL targets are not siblings, even at different commits."""
+        img_a = self._make_sibling_inspector("https://github.com/openshift-priv/os.git", "aaa", "image-a", el_target=9)
+        img_b = self._make_sibling_inspector("https://github.com/openshift-priv/os.git", "bbb", "image-b", el_target=10)
+        result = rgp_cli.PayloadGenerator.find_mismatched_siblings([img_a, img_b])
+        self.assertEqual(len(result), 0, "images with different el_target should not be flagged")
+
+    def test_find_mismatched_siblings_same_el_target_mismatch(self):
+        """Same repo and same RHEL target at different commits should be flagged."""
+        img_a = self._make_sibling_inspector("https://github.com/openshift-priv/os.git", "aaa", "image-a", el_target=9)
+        img_b = self._make_sibling_inspector("https://github.com/openshift-priv/os.git", "bbb", "image-b", el_target=9)
+        result = rgp_cli.PayloadGenerator.find_mismatched_siblings([img_a, img_b])
+        self.assertEqual(len(result), 1, "same repo and el_target at different commits should mismatch")
+
+    def test_find_mismatched_siblings_mixed_el_targets_single_repo(self):
+        """In one repo, an el9 pair at different commits mismatches while an el9-vs-el10 pair does not."""
+        source_url = "https://github.com/openshift-priv/os.git"
+        el9_a = self._make_sibling_inspector(source_url, "aaa", "el9-a", el_target=9)
+        el9_b = self._make_sibling_inspector(source_url, "bbb", "el9-b", el_target=9)
+        el10 = self._make_sibling_inspector(source_url, "ccc", "el10", el_target=10)
+        result = rgp_cli.PayloadGenerator.find_mismatched_siblings([el9_a, el9_b, el10])
+        self.assertEqual(len(result), 1, "only the el9 pair at different commits should be flagged")
+        self.assertEqual(result, [(el9_b, el9_a)])
 
     def test_id_tags_list(self):
         gpcli = rgp_cli.GenPayloadCli()
