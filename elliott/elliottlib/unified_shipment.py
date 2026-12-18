@@ -16,6 +16,20 @@ from yaml import safe_load
 from elliottlib.shipment_model import Shipment
 from elliottlib.shipment_utils import _checked_ci_status, _prod_bridge_was_attempted
 
+# Temporary exception for the already-staged MTA 8.3.5 unified catalog.
+_MTA_835_UNIFIED_MR = 'https://gitlab.cee.redhat.com/hybrid-platforms/art/ocp-shipment-data/-/merge_requests/1425'
+_MTA_835_STATIC_REPORT_NVR = 'mta-static-report-container-8.3.5-202612161208.p2.g45cf420.assembly.stream.el9'
+
+
+def _retired_mta_835_builder(contributor, allow_mta_835_static_report: bool) -> str | None:
+    if allow_mta_835_static_report and (contributor.group, contributor.assembly, contributor.revision) == (
+        'mta-8.3',
+        '8.3.5',
+        '3c7cab70e5c3aac750294390cf8cb068ad835b03',
+    ):
+        return _MTA_835_STATIC_REPORT_NVR
+    return None
+
 
 def effective_inputs(releases: dict, assembly: str, target: str) -> dict:
     """Capture release content without mutable delivery bookkeeping.
@@ -49,13 +63,16 @@ def effective_inputs(releases: dict, assembly: str, target: str) -> dict:
     return {'image_nvrs': pins, 'fbcs': selected}
 
 
-def validate_contributor_inputs(provenance: dict, contributors: list, load_releases) -> None:
+def validate_contributor_inputs(
+    provenance: dict, contributors: list, load_releases, *, allow_mta_835_static_report: bool = False
+) -> None:
     """Compare current assembly content with the pinned catalog input selection.
 
     Args:
         provenance: Catalog provenance read at its immutable source commit.
         contributors: Validated shipment contributor models.
         load_releases: Callable accepting (group, revision); None means current branch.
+        allow_mta_835_static_report: Allow the retired builder pin for the frozen MTA 8.3.5 shipment.
 
     Raises:
         ValueError: If provenance associations differ or relevant input content changed.
@@ -82,6 +99,9 @@ def validate_contributor_inputs(provenance: dict, contributors: list, load_relea
         if selections != {r['nvr']: r['pullspec'] for r in expected['fbcs'].values()}:
             raise ValueError(f'{a.group}/{a.assembly} FBC selection differs from pinned provenance')
         current = load_releases(a.group, None)
+        retired_builder = _retired_mta_835_builder(a, allow_mta_835_static_report)
+        if retired_builder:
+            expected['image_nvrs'].remove(retired_builder)
         if effective_inputs(current, a.assembly, target) != expected:
             raise ValueError(f'{a.group}/{a.assembly} changed since unified preparation; regenerate and restage')
         pointer = current['releases'][a.assembly]['assembly'].get('group', {}).get('shipment', {}).get('mr')
@@ -123,7 +143,7 @@ def load_pinned_provenance(shipment) -> dict:
     return provenance
 
 
-def validate_current_inputs(shipment, provenance: dict) -> None:
+def validate_current_inputs(shipment, provenance: dict, *, allow_mta_835_static_report: bool = False) -> None:
     """Recompute pinned/current effective inputs, using provenance's build-data repository."""
 
     url = provenance.get('build_data_repo', 'https://github.com/openshift-eng/ocp-build-data')
@@ -139,7 +159,9 @@ def validate_current_inputs(shipment, provenance: dict) -> None:
         revision = revision or heads[group]
         return safe_load(repo.get_contents('releases.yml', ref=revision).decoded_content)
 
-    validate_contributor_inputs(provenance, shipment.unified.assemblies, load)
+    validate_contributor_inputs(
+        provenance, shipment.unified.assemblies, load, allow_mta_835_static_report=allow_mta_835_static_report
+    )
 
     for contributor in shipment.unified.assemblies:
         for revision in (contributor.revision, heads[contributor.group]):
@@ -202,12 +224,14 @@ def production_pipelines(project, mr):
                 yield parent, child
 
 
-def validate_image_production(shipment, provenance: dict, gitlab_client) -> None:
+def validate_image_production(
+    shipment, provenance: dict, gitlab_client, *, allow_mta_835_static_report: bool = False
+) -> None:
     """Require successful production watch jobs for the exact contributing image content.
 
     Approval, merge, stage success and prod labels alone are not delivery proof.
     The successful job's parent revision must contain the current image snapshot,
-    including all digests pinned from build records at catalog build time.
+    including the pinned digests required for delivery.
     """
 
     for contributor in shipment.unified.assemblies:
@@ -226,6 +250,8 @@ def validate_image_production(shipment, provenance: dict, gitlab_client) -> None
         repo = get_github_client_for_org(owner).get_repo(f'{owner}/{name}')
         original = safe_load(repo.get_contents('releases.yml', ref=contributor.revision).decoded_content)
         required.update(effective_inputs(original, contributor.assembly, catalog_target(shipment))['image_nvrs'])
+        retired_builder = _retired_mta_835_builder(contributor, allow_mta_835_static_report)
+        delivery_required = required - {retired_builder}
         images = {}
         for path, data in shipment_files(project, mr, mr.sha):
             meta = data.get('metadata', {})
@@ -236,7 +262,9 @@ def validate_image_production(shipment, provenance: dict, gitlab_client) -> None
                 and meta.get('assembly') == contributor.assembly
             ):
                 images[path] = data
-        if not images or not required.issubset({n for data in images.values() for n in data['snapshot']['nvrs']}):
+        if not images or not delivery_required.issubset(
+            {n for data in images.values() for n in data['snapshot']['nvrs']}
+        ):
             raise RuntimeError(f'{contributor.imageShipmentMR} does not contain matching contributing images')
         pending = set(images)
         for parent, child in production_pipelines(project, mr):
@@ -255,6 +283,7 @@ def validate_image_production(shipment, provenance: dict, gitlab_client) -> None
         if pending:
             raise RuntimeError(f'Image production incomplete for {contributor.imageShipmentMR}: {sorted(pending)}')
 
+        # Keep the complete build provenance even when the retired builder needs no delivery evidence.
         expected = provenance.get('image_digests', {}).get(contributor.group, {})
         if set(expected) != required or any(not re.fullmatch(r'sha256:[0-9a-f]{64}', d) for d in expected.values()):
             raise RuntimeError(f'Missing build digest provenance for {contributor.group}/{contributor.assembly}')
@@ -263,7 +292,7 @@ def validate_image_production(shipment, provenance: dict, gitlab_client) -> None
             for image in images.values()
             for component in image['snapshot']['spec']['components']
         }
-        mismatches = sorted(nvr for nvr, digest in expected.items() if digest not in shipped_digests)
+        mismatches = sorted(nvr for nvr in delivery_required if expected[nvr] not in shipped_digests)
         if mismatches:
             raise RuntimeError(
                 f'{contributor.imageShipmentMR} production snapshot is missing pinned digests: {mismatches}'
@@ -316,11 +345,20 @@ async def validate_unified_release(
         or labels.get('org.opencontainers.image.revision') != component.source.git.revision
     ):
         raise ValueError('Unified image labels do not match shipment NVR/source revision')
-    await exectools.to_thread(validate_current_inputs, shipment, provenance)
+    allow_mta_835_static_report = env == 'prod' and shipment.metadata.product == 'mta' and mr_url == _MTA_835_UNIFIED_MR
+    await exectools.to_thread(
+        validate_current_inputs, shipment, provenance, allow_mta_835_static_report=allow_mta_835_static_report
+    )
     if mr_url:
         await exectools.to_thread(validate_production_freeze, shipment, config_path, gitlab_client, mr_url)
     if env == 'prod':
         if not mr_url or gitlab_client is None:
             raise ValueError('Unified production requires its shipment MR URL for content-freeze checks')
-        await exectools.to_thread(validate_image_production, shipment, provenance, gitlab_client)
+        await exectools.to_thread(
+            validate_image_production,
+            shipment,
+            provenance,
+            gitlab_client,
+            allow_mta_835_static_report=allow_mta_835_static_report,
+        )
     return provenance
