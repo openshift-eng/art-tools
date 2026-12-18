@@ -632,7 +632,7 @@ def categorize_bugs_by_type(
         attached_nvrs = builds_by_advisory_kind.get(kind, [])
         packages = {parse_nvr(nvr)["name"] for nvr in attached_nvrs}
         exception_packages = []
-        if kind == 'image':
+        if kind == 'image' and (attached_nvrs or not require_tracker_builds):
             # golang builder is a special tracker component
             # which applies to all our golang images
             exception_packages.append(constants.GOLANG_BUILDER_CVE_COMPONENT)
@@ -640,7 +640,12 @@ def categorize_bugs_by_type(
         for bug in tracker_bugs:
             package_name = bug.whiteboard_component
             package_name = normalize_component_by_ocp_delivery_repo(runtime, package_name)
-            if kind == "microshift" and package_name == "microshift" and len(packages) == 0:
+            if (
+                kind == "microshift"
+                and package_name == "microshift"
+                and len(packages) == 0
+                and not require_tracker_builds
+            ):
                 # microshift is special since it has a separate advisory, and it's build is attached
                 # after payload is promoted. So do not pre-emptively complain
                 logger.info(

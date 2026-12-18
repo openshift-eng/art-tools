@@ -491,6 +491,58 @@ class TestCategorizeBugsByType(unittest.TestCase):
         self.runtime = MagicMock(get_default_advisories=MagicMock(return_value={"rpm": -1, "image": -1}))
         self.runtime.group_config = Model({})
 
+    def test_required_builds_reject_empty_special_tracker_paths(self):
+        for component in ('microshift', constants.GOLANG_BUILDER_CVE_COMPONENT):
+            for builds in ({}, {'image': []}, {'rpm': ['example-rpm-1-1']}):
+                for permissive in (False, True):
+                    with self.subTest(component=component, builds=builds, permissive=permissive):
+                        tracker = Mock(id='OCPBUGS-1', whiteboard_component=component)
+                        tracker.is_tracker_bug.return_value = True
+                        tracker.has_valid_target_version_in_summary.return_value = True
+                        with self.assertRaisesRegex(ValueError, 'No attached builds found.*OCPBUGS-1'):
+                            categorize_bugs_by_type(
+                                self.runtime,
+                                [tracker],
+                                builds,
+                                self.major_version,
+                                self.minor_version,
+                                permissive=permissive,
+                                require_tracker_builds=True,
+                            )
+
+    def test_special_tracker_exceptions_are_preserved_by_default(self):
+        for component in ('microshift', constants.GOLANG_BUILDER_CVE_COMPONENT):
+            with self.subTest(component=component):
+                tracker = Mock(id='OCPBUGS-1', whiteboard_component=component)
+                tracker.is_tracker_bug.return_value = True
+                tracker.has_valid_target_version_in_summary.return_value = True
+                result, issues = categorize_bugs_by_type(
+                    self.runtime, [tracker], {'image': []}, self.major_version, self.minor_version
+                )
+                self.assertEqual(issues, [])
+                self.assertEqual(result['image'], {tracker} if component != 'microshift' else set())
+                self.assertEqual(result['microshift'], set())
+
+    def test_required_builds_allow_special_trackers_with_applicable_builds(self):
+        for component, kind, nvr in (
+            (constants.GOLANG_BUILDER_CVE_COMPONENT, 'image', 'example-container-1-1'),
+            ('microshift', 'microshift', 'microshift-1-1'),
+        ):
+            with self.subTest(component=component):
+                tracker = Mock(id='OCPBUGS-1', whiteboard_component=component)
+                tracker.is_tracker_bug.return_value = True
+                tracker.has_valid_target_version_in_summary.return_value = True
+                result, issues = categorize_bugs_by_type(
+                    self.runtime,
+                    [tracker],
+                    {kind: [nvr]},
+                    self.major_version,
+                    self.minor_version,
+                    require_tracker_builds=True,
+                )
+                self.assertEqual(result[kind], {tracker})
+                self.assertEqual(issues, [])
+
     def test_categorize_no_trackers(self):
         bugs = [
             # extras bug
