@@ -175,6 +175,25 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         cpe_product_name="multicluster_engine",
     ),
     ProductConfig(
+        product_id=ProductId.SUBMARINER,
+        build_data_group_prefix="sub",
+        namespace="art-acm-tenant",
+        kubeconfig_env="ACM_KONFLUX_SA_KUBECONFIG",
+        base_image_release=ReleaseTarget(
+            release_plan="acm-images-base-silent",
+            application="acm-images-base",
+        ),
+        conforma_stage_policies=ConformaPolicies(
+            image_policy="rhtap-releng-tenant/registry-art-acm-stage",
+            fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+        ),
+        fbc_stage_release_plans={
+            (0, 23): "sub-advisory-stage-auto-0-23",
+        },
+        cpe_product_name="acm",
+    ),
+    ProductConfig(
         aliases=("logging",),
         product_id=ProductId.LOGGING,
         build_data_group_prefix="logging",

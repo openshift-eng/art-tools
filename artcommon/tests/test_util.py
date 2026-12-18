@@ -1922,6 +1922,7 @@ class TestResolveKonfluxFbcStageReleasePlan(unittest.TestCase):
             ("multicluster-engine", 5, 0): "mce-advisory-stage-auto-5-0",
             ("multicluster-engine", 5, 1): "mce-advisory-stage-auto-5-1",
             ("multicluster-engine", 5, 2): "mce-advisory-stage-auto-5-2",
+            ("submariner", 0, 23): "sub-advisory-stage-auto-0-23",
             ("ocp", 4, 12): "ocp-art-advisory-stage-auto-4-12",
             ("ocp", 4, 13): "ocp-art-advisory-stage-auto-4-13",
             ("ocp", 4, 14): "ocp-art-advisory-stage-auto-4-14",
