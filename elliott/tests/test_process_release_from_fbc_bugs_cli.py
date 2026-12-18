@@ -1,15 +1,19 @@
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+import requests
 from artcommonlib.jira_config import JIRA_DOMAIN_NAME
 from elliottlib.cli.process_release_from_fbc_bugs_cli import (
     GOLANG_BUILDER_DELIVERY_REPO,
+    OSIDB_FLAWS_URL,
     _extract_cve_id_from_labels,
     _extract_flaw_bug_ids_from_labels,
     _extract_pscomponent_from_labels,
     process_bugs,
 )
 
+FLAW_UUID = "12345678-1234-4234-8234-123456789abc"
+PATCH_OSIDB_GET = "elliottlib.cli.process_release_from_fbc_bugs_cli.requests.get"
 PATCH_CREATE_TRACKER = "elliottlib.cli.process_release_from_fbc_bugs_cli._create_jira_tracker"
 PATCH_GET_DELIVERY_REPO = "elliottlib.cli.process_release_from_fbc_bugs_cli.get_component_by_delivery_repo"
 PATCH_GET_KONFLUX_COMPONENT = "elliottlib.cli.process_release_from_fbc_bugs_cli.get_konflux_component_by_component"
@@ -148,8 +152,10 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
     @patch(PATCH_CREATE_TRACKER)
-    async def test_cve_without_cve_label_raises(self, mock_create_tracker, mock_get_delivery, mock_get_konflux):
-        """A Vulnerability JIRA without a CVE label should raise RuntimeError."""
+    async def test_vulnerability_without_cve_or_flaw_uuid_raises(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        """A Vulnerability JIRA without a CVE label or flaw UUID should raise RuntimeError."""
         bug = self._make_jira_bug(
             "OADP-9999",
             is_vulnerability=True,
@@ -165,6 +171,75 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("OADP-9999", str(ctx.exception))
         self.assertIn("no CVE label", str(ctx.exception))
+
+    @patch(PATCH_OSIDB_GET)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_confirmed_cveless_flaw_remains_a_fixed_issue(self, mock_create_tracker, mock_get):
+        mock_create_tracker.return_value.get_bug.return_value = self._make_jira_bug(
+            "OADP-9999",
+            is_vulnerability=True,
+            labels=[f"flawuuid:{FLAW_UUID}", "flaw:bz#98765"],
+        )
+        mock_get.return_value.json.return_value = {"uuid": FLAW_UUID, "cve_id": None, "embargoed": False}
+
+        result = await process_bugs(self.mock_runtime, ["OADP-9999"])
+
+        mock_get.assert_called_once_with(
+            f"{OSIDB_FLAWS_URL}/{FLAW_UUID}", params={"include_fields": "uuid,cve_id,embargoed"}, timeout=10
+        )
+        self.assertEqual(result.type, "RHBA")
+        self.assertIsNone(result.cves)
+        self.assertEqual([(i.id, i.source) for i in result.issues.fixed], [("OADP-9999", JIRA_DOMAIN_NAME)])
+
+    @patch(PATCH_OSIDB_GET)
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_cve_resolved_from_osidb_uses_normal_mapping(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux, mock_get
+    ):
+        mock_create_tracker.return_value.get_bug.return_value = self._make_jira_bug(
+            "OADP-9999",
+            is_vulnerability=True,
+            labels=[f"flawuuid:{FLAW_UUID}", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#98765"],
+        )
+        mock_get.return_value.json.return_value = {
+            "uuid": FLAW_UUID,
+            "cve_id": "CVE-2025-12345",
+            "embargoed": False,
+        }
+        mock_get_delivery.return_value = "oadp-velero-container"
+        mock_get_konflux.return_value = "oadp-1-4-oadp-velero"
+
+        result = await process_bugs(self.mock_runtime, ["OADP-9999"])
+
+        self.assertEqual(result.type, "RHSA")
+        self.assertEqual(
+            [(cve.key, cve.component) for cve in result.cves], [("CVE-2025-12345", "oadp-1-4-oadp-velero")]
+        )
+        self.assertEqual({issue.id for issue in result.issues.fixed}, {"OADP-9999", "98765"})
+
+    @patch(PATCH_OSIDB_GET)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_unverified_flaws_raise(self, mock_create_tracker, mock_get):
+        mock_create_tracker.return_value.get_bug.return_value = self._make_jira_bug(
+            "OADP-9999", is_vulnerability=True, labels=[f"flawuuid:{FLAW_UUID}"]
+        )
+        for flaw in (
+            {"uuid": FLAW_UUID, "embargoed": False},
+            {"uuid": "another-flaw", "cve_id": None, "embargoed": False},
+            {"uuid": FLAW_UUID, "cve_id": None, "embargoed": True},
+            {"uuid": FLAW_UUID, "cve_id": None},
+            {"uuid": FLAW_UUID, "cve_id": "", "embargoed": False},
+        ):
+            with self.subTest(flaw=flaw):
+                mock_get.return_value.json.return_value = flaw
+                with self.assertRaisesRegex(RuntimeError, "OADP-9999: unable to verify CVE status"):
+                    await process_bugs(self.mock_runtime, ["OADP-9999"])
+
+        mock_get.return_value.raise_for_status.side_effect = requests.HTTPError("401 Unauthorized")
+        with self.assertRaisesRegex(RuntimeError, "OADP-9999: unable to verify CVE status: 401 Unauthorized"):
+            await process_bugs(self.mock_runtime, ["OADP-9999"])
 
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)

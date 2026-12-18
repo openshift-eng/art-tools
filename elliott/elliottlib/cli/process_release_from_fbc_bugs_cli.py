@@ -2,8 +2,10 @@ import logging
 import re
 import sys
 from typing import List, Optional
+from uuid import UUID
 
 import click
+import requests
 from artcommonlib.jira_config import JIRA_SERVER_URL
 from artcommonlib.util import new_roundtrip_yaml_handler
 from doozerlib.util import konflux_application_name, konflux_image_component_name
@@ -19,6 +21,7 @@ from elliottlib.util import get_component_by_delivery_repo
 YAML = new_roundtrip_yaml_handler()
 logger = logging.getLogger(__name__)
 
+OSIDB_FLAWS_URL = "https://osidb.prodsec.redhat.com/osidb/api/v1/flaws"
 GOLANG_BUILDER_DELIVERY_REPO = "openshift4/openshift-golang-builder"
 GOLANG_BUILDER_COMPONENT = "openshift-golang-builder-container"
 GOLANG_BUILDER_PSCOMPONENTS = {GOLANG_BUILDER_DELIVERY_REPO, GOLANG_BUILDER_COMPONENT}
@@ -40,6 +43,33 @@ def _extract_cve_id_from_labels(labels: List[str]) -> Optional[str]:
         if label.startswith('CVE-'):
             return label
     return None
+
+
+def _lookup_cve_by_flaw_uuid(labels: List[str]) -> Optional[str]:
+    """Return the CVE ID of a confirmed non-embargoed flaw, or None if unassigned."""
+    flaw_ids = [label.removeprefix("flawuuid:") for label in labels if label.startswith("flawuuid:")]
+    if len(flaw_ids) != 1:
+        raise ValueError("has no CVE label and requires exactly one flawuuid label")
+    try:
+        flaw_uuid = str(UUID(flaw_ids[0]))
+    except ValueError as exc:
+        raise ValueError("has an invalid flawuuid label") from exc
+
+    response = requests.get(
+        f"{OSIDB_FLAWS_URL}/{flaw_uuid}",
+        params={"include_fields": "uuid,cve_id,embargoed"},
+        timeout=10,
+    )
+    response.raise_for_status()
+    flaw = response.json()
+    if not isinstance(flaw, dict) or flaw.get("uuid") != flaw_uuid or "cve_id" not in flaw:
+        raise ValueError("OSIDB returned an incomplete or mismatched flaw record")
+    if flaw.get("embargoed") is not False:
+        raise ValueError("OSIDB did not confirm the flaw is non-embargoed")
+    cve_id = flaw["cve_id"]
+    if cve_id is not None and (not isinstance(cve_id, str) or not re.fullmatch(r"CVE-\d{4}-\d{4,}", cve_id)):
+        raise ValueError("OSIDB returned an invalid CVE ID")
+    return cve_id
 
 
 def _extract_flaw_bug_ids_from_labels(labels: List[str]) -> List[int]:
@@ -76,11 +106,8 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
     For each JIRA:
       - If it is a Vulnerability type, extract CVE ID, flaw bug IDs, and pscomponent
         from labels to produce CveAssociation entries and flaw bug references.
+        Resolve missing CVE labels through OSIDB using the flawuuid label.
       - All JIRAs are added to the fixed issues list.
-
-    CVE data is extracted from JIRA labels (not custom fields) because non-OpenShift
-    products store this information in labels like 'CVE-xxxx', 'flaw:bz#xxxxx',
-    and 'pscomponent:xxx'.
 
     The advisory type is RHSA if any CVE is found, RHBA otherwise.
     """
@@ -110,10 +137,16 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
 
         cve_id = _extract_cve_id_from_labels(labels)
         if not cve_id:
-            msg = f"JIRA {jira_id} is Vulnerability but has no CVE label"
-            logger.error(msg)
-            cve_mapping_errors.append(msg)
-            continue
+            try:
+                cve_id = _lookup_cve_by_flaw_uuid(labels)
+            except (requests.RequestException, ValueError) as exc:
+                msg = f"JIRA {jira_id}: unable to verify CVE status: {exc}"
+                logger.error(msg)
+                cve_mapping_errors.append(msg)
+                continue
+            if cve_id is None:
+                logger.info("JIRA %s has a confirmed CVE-less OSIDB flaw, adding as a fixed issue", jira_id)
+                continue
 
         pscomponent = _extract_pscomponent_from_labels(labels)
         if not pscomponent:
@@ -220,7 +253,8 @@ async def process_release_from_fbc_bugs_cli(runtime: Runtime, jira_bugs: str):
     extracts flaw bug IDs and pscomponent for component mapping, and determines
     the advisory type (RHSA if CVEs present, RHBA otherwise).
 
-    The JIRA list is treated as source of truth -- no verification is performed.
+    The JIRA list determines the fixed issues. OSIDB verifies CVE status for
+    Vulnerability issues that lack a CVE label.
 
     Output is a YAML block suitable for shipment data.releaseNotes.
 
