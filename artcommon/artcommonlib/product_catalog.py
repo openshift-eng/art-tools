@@ -213,7 +213,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
             # ring) fails fbc-fips-check-oci-ta; OCPEXCEPT-85 waives that task
             # via the dedicated fbc-art-mta-stage/prod policies (konflux-release-data !!25458).
             fbc_policy="rhtap-releng-tenant/fbc-art-mta-stage",
-            unified_fbc_policy="rhtap-releng-tenant/fbc-stage",
+            unified_fbc_policy="rhtap-releng-tenant/fbc-art-mta-stage",
         ),
         fbc_stage_release_plans={
             (8, 0): "mta-advisory-stage-auto-8-0",

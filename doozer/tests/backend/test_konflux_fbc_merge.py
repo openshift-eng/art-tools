@@ -1675,7 +1675,7 @@ class TestLayeredFbcMerger(unittest.IsolatedAsyncioTestCase):
             ('rhacm2', 'fbc-art-acm-stage'),
             ('multicluster-engine', 'fbc-art-acm-stage'),
             ('cluster-observability-operator', 'fbc-art-coo-stage'),
-            ('mta', 'fbc-stage'),
+            ('mta', 'fbc-art-mta-stage'),
             ('oadp', 'fbc-art-oadp-stage'),
             ('ocp', 'fbc-ocp-art-stage'),
         ]
