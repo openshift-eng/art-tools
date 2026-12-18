@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock, patch
 
+from parameterized import parameterized
 from pyartcd.pipelines.scheduled.schedule_verify_release_scan import scan_and_trigger
 
 
@@ -31,12 +32,18 @@ class TestScheduleVerifyReleaseScan(unittest.IsolatedAsyncioTestCase):
         mock_jenkins.start_verify_release.assert_not_called()
         self.assertIn("[DRY-RUN] MR !42 — would queue verify-release for 4.22/4.22.9", "\n".join(logs.output))
 
+    @parameterized.expand(
+        [
+            ("Shipment for 4.22.9 (ship date: 2026-10-15)",),
+            ("Shipment for ocp 4.22.9",),
+            ("Shipment for ocp 4.22.9 (ship date: 2026-10-15)",),
+            ("Draft: Shipment for ocp 4.22.9 (ship date: 2026-10-15)",),
+        ]
+    )
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.jenkins")
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.GitLabClient")
-    async def test_triggers_qualifying_mr(self, mock_gitlab_cls, mock_jenkins):
-        mr = _make_mr(
-            42, "Shipment for 4.22.9 (ship date: 2026-10-15)", ["stage-release-success", "stage-testing-success"]
-        )
+    async def test_triggers_qualifying_mr(self, title, mock_gitlab_cls, mock_jenkins):
+        mr = _make_mr(42, title, ["stage-release-success", "stage-testing-success"])
         mock_client = mock_gitlab_cls.from_url.return_value
         mock_client.list_merge_requests.return_value = [mr]
 
@@ -87,17 +94,20 @@ class TestScheduleVerifyReleaseScan(unittest.IsolatedAsyncioTestCase):
 
         mock_jenkins.start_verify_release.assert_not_called()
 
+    @parameterized.expand([("", "rc.6"), ("ocp ", "rc.6"), ("ocp ", "ec.2")])
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.jenkins")
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.GitLabClient")
-    async def test_triggers_rc_assembly(self, mock_gitlab_cls, mock_jenkins):
-        mr = _make_mr(42, "Shipment for 5.0.0-rc.6", ["stage-release-success", "stage-testing-success"])
+    async def test_triggers_prerelease_assembly(self, product_prefix, assembly, mock_gitlab_cls, mock_jenkins):
+        mr = _make_mr(
+            42, f"Shipment for {product_prefix}5.0.0-{assembly}", ["stage-release-success", "stage-testing-success"]
+        )
         mock_client = mock_gitlab_cls.from_url.return_value
         mock_client.list_merge_requests.return_value = [mr]
 
         await scan_and_trigger(self.runtime)
 
         mock_jenkins.start_verify_release.assert_called_once_with(
-            version="5.0", assembly="rc.6", report_to_slack=True, report_to_mr=True, block_until_building=False
+            version="5.0", assembly=assembly, report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch("pyartcd.pipelines.scheduled.schedule_verify_release_scan.jenkins")

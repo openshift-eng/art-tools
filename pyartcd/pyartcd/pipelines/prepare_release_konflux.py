@@ -1463,9 +1463,9 @@ class PrepareReleaseKonfluxPipeline:
 
         # Include shipping date in MR title if available
         if self.release_date:
-            mr_title = f"Draft: Shipment for {self.release_name} (ship date: {self.release_date})"
+            mr_title = f"Draft: Shipment for {self.product} {self.release_name} (ship date: {self.release_date})"
         else:
-            mr_title = f"Draft: Shipment for {self.release_name}"
+            mr_title = f"Draft: Shipment for {self.product} {self.release_name}"
         mr_description = f"Created by job: {self.job_url}\n\n" if self.job_url else commit_message
 
         if self.dry_run:
