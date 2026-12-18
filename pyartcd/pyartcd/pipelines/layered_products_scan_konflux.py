@@ -30,7 +30,7 @@ from artcommonlib.util import product_version_from_group_name
 from pyartcd import constants, jenkins, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.locks import Lock
-from pyartcd.lp_recovery import RecoveryPlanner
+from pyartcd.lp_recovery import RecoveryPlanner, operator_nvrs
 from pyartcd.runtime import Runtime
 from pyartcd.stage_registry import check_bundle_in_stage_registry, resolve_stage_release_plan
 from pyartcd.util import load_group_config, private_fixes_git_repo, resolve_build_version
@@ -60,6 +60,11 @@ class LayeredProductsScanPipeline:
         # Track operators needing bundle/FBC builds
         self.operators_without_bundles: List[KonfluxBuildRecord] = []
         self.operators_without_fbcs: List[KonfluxBuildRecord] = []
+
+        # Per-operator set of OCP target versions whose FBC is missing or failed
+        # (keyed by operator.nvr). Populated by _check_fbc_per_version() and used
+        # by trigger_fbc_builds() to rebuild only the targets that need it.
+        self.fbc_rebuild_targets_by_operator: Dict[str, Set[str]] = {}
         self.bundles_by_operator: Dict[str, KonfluxBundleBuildRecord] = {}
         self.operators_needing_stage_release: List[KonfluxBuildRecord] = []  # Bundles built but not stage-released
 
@@ -622,7 +627,16 @@ class LayeredProductsScanPipeline:
                     # An unavailable registry is not proof that release happened.
                     return
 
-            fbc = await self.check_fbc_exists(fbc_db, operator, bundle)
+            try:
+                fbc = await self.check_fbc_exists(fbc_db, operator, bundle)
+            except Exception:
+                # A later target's lookup may raise after earlier targets were already
+                # confirmed missing/failed. Keep the operator queued for those confirmed
+                # targets (recorded in fbc_rebuild_targets_by_operator) before surfacing
+                # the error, so confirmed rebuild work is not dropped for this scan.
+                if self.fbc_rebuild_targets_by_operator.get(operator.nvr):
+                    self.operators_without_fbcs.append(operator)
+                raise
             if fbc is None or fbc.outcome.is_failure():
                 self.operators_without_fbcs.append(operator)
         # If bundle.outcome == PENDING, do nothing (auto-triggers when complete)
@@ -797,15 +811,28 @@ class LayeredProductsScanPipeline:
     ) -> Optional[KonfluxFbcBuildRecord]:
         """Check FBC existence for each OCP target version.
 
-        Checks ALL configured versions before returning.  Prioritises
-        "missing" over "pending": if ANY version has no FBC at all,
-        returns ``None`` so the operator is flagged for rebuild
-        (idempotent for versions already built).  If all versions have
-        an FBC but some are still pending, returns the pending record.
-        A failed record is returned immediately when found.
+        Checks ALL configured versions before returning and records, on
+        ``self.fbc_rebuild_targets_by_operator[operator.nvr]``, the exact set of
+        target versions whose FBC is missing OR failed (both treated as "needs
+        rebuild").  A failure no longer short-circuits the scan: every target is
+        evaluated so healthy targets are never dragged into a rebuild.
+
+        Prioritises "needs rebuild" over "pending": if the rebuild set is
+        non-empty, returns ``None`` so the operator is flagged (``trigger_fbc_builds``
+        then rebuilds only the recorded targets).  If every target has an FBC but
+        some are still pending, returns the pending record; otherwise the success
+        record.
+
+        The rebuild set is registered on ``self.fbc_rebuild_targets_by_operator``
+        up front and mutated in place, so targets already confirmed missing/failed
+        survive even if a later target's query raises (the error still propagates,
+        but the confirmed rebuild work is not dropped for this scan).
         """
 
-        missing_any = False
+        rebuild_targets: Set[str] = set()
+        # Register the live set before scanning so confirmed targets persist even
+        # if a later target query raises partway through the loop.
+        self.fbc_rebuild_targets_by_operator[operator.nvr] = rebuild_targets
         pending_record: Optional[KonfluxFbcBuildRecord] = None
         success_record: Optional[KonfluxFbcBuildRecord] = None
 
@@ -855,12 +882,16 @@ class LayeredProductsScanPipeline:
                     attempt = await self._active_or_failed_fbc_attempt(fbc_db, pending_fbc)
                     if attempt is None:
                         continue
-                    if attempt.outcome.is_failure():
-                        return attempt
-                    pending_record = attempt
                     pending_found = True
+                    if attempt.outcome.is_failure():
+                        rebuild_targets.add(target_version)
+                    else:
+                        pending_record = attempt
                     continue
+                pending_found = True
+
                 # Check if this pending build has a failure record
+                failure_found = False
                 async for failed_build in fbc_db.search_builds_by_fields(
                     where={'nvr': pending_fbc.nvr, 'outcome': [o for o in KonfluxBuildOutcome if o.is_failure()]},
                     limit=1,
@@ -872,22 +903,24 @@ class LayeredProductsScanPipeline:
                         failed_build.outcome.value,
                         failed_build.nvr,
                     )
-                    return failed_build
+                    # A failed target needs a rebuild; keep scanning the rest.
+                    rebuild_targets.add(target_version)
+                    failure_found = True
 
-                self.logger.info(
-                    '  FBC build for %s (ocp-target-version=%s) in progress: %s',
-                    operator.nvr,
-                    target_version,
-                    pending_fbc.nvr,
-                )
-                pending_record = pending_fbc
-                pending_found = True
+                if not failure_found:
+                    self.logger.info(
+                        '  FBC build for %s (ocp-target-version=%s) in progress: %s',
+                        operator.nvr,
+                        target_version,
+                        pending_fbc.nvr,
+                    )
+                    pending_record = pending_fbc
 
             if not pending_found:
                 self.logger.info('  FBC MISSING for operator %s (ocp-target-version=%s)', operator.nvr, target_version)
-                missing_any = True
+                rebuild_targets.add(target_version)
 
-        if missing_any:
+        if rebuild_targets:
             return None
         if pending_record:
             return pending_record
@@ -942,7 +975,11 @@ class LayeredProductsScanPipeline:
         When ``self.ocp_target_versions`` is populated (from the group
         config's ``OCP_TARGET_VERSIONS``), a separate ``build-fbc``
         PipelineRun is started for each target version – mirroring the
-        olm-bundle-konflux pattern.  Without target versions the method
+        olm-bundle-konflux pattern.  Each target version only rebuilds the
+        operators whose recorded rebuild set (``self.fbc_rebuild_targets_by_operator``)
+        includes that version, so a target with a healthy, current FBC is not
+        force-rebuilt just because a different target failed.  A target that no
+        operator needs is skipped entirely.  Without target versions the method
         raises ``RuntimeError``.
         """
 
@@ -957,6 +994,17 @@ class LayeredProductsScanPipeline:
         if self.ocp_target_versions:
             self.logger.info('Starting FBC builds for OCP target versions: %s', self.ocp_target_versions)
             for target_version in self.ocp_target_versions:
+                # Restrict this target's rebuild to operators that actually need it.
+                target_operators = [
+                    op for op in operators if target_version in self.fbc_rebuild_targets_by_operator.get(op.nvr, set())
+                ]
+                if not target_operators:
+                    self.logger.info(
+                        'No operators need an FBC rebuild for ocp-target-version=%s; skipping', target_version
+                    )
+                    continue
+
+                target_nvrs = [op.nvr for op in target_operators]
                 self.logger.info('Triggering build-fbc for ocp-target-version=%s', target_version)
                 if tekton.is_tekton_context():
                     self.trigger_recovery_runs(
@@ -965,20 +1013,21 @@ class LayeredProductsScanPipeline:
                             'version': self.version,
                             'assembly': self.assembly,
                             'group': self.group,
-                            'operator-nvrs': ','.join(nvrs),
+                            'operator-nvrs': ','.join(target_nvrs),
                             'data-path': self.data_path or '',
                             'data-gitref': self.data_gitref or '',
                             'dry-run': 'false',
                             'ocp-target-version': target_version,
                             'force': 'true',
                         },
-                        {op.nvr: self.bundles_by_operator.get(op.nvr) for op in operators},
+                        {op.nvr: self.bundles_by_operator.get(op.nvr) for op in target_operators},
+                        allowed_nvrs=set(target_nvrs),
                     )
                 else:
                     jenkins.start_build_fbc(
                         version=self.version,
                         assembly=self.assembly,
-                        operator_nvrs=nvrs,
+                        operator_nvrs=target_nvrs,
                         dry_run=False,
                         group=self.group,
                         ocp_target_version=target_version,
@@ -995,10 +1044,39 @@ class LayeredProductsScanPipeline:
                 'cannot trigger FBC builds without target versions for non-OpenShift groups'
             )
 
-    def trigger_recovery_runs(self, pipeline_name: str, params: dict, parents: dict):
+    def trigger_recovery_runs(
+        self, pipeline_name: str, params: dict, parents: dict, allowed_nvrs: Optional[Set[str]] = None
+    ):
+        """Submit recovery PipelineRuns planned by :class:`RecoveryPlanner`.
+
+        :param allowed_nvrs: When provided, each planned run's ``operator-nvrs`` is
+            restricted to this set. The planner replays a whole prior attempt's
+            operator list (its general contract for other callers); for per-target
+            FBC rebuilds this keeps only the operators actually selected for the
+            target, so operators that do not need this target are not force-rebuilt.
+            A plan left with no operators after filtering is skipped.
+
+            When scoping reduces a run to a strict subset of its source attempt's
+            operators, the full-attempt ``rebuilt_from`` lineage is dropped so
+            PipelineHealth does not mark the operators this scoped run did not
+            rebuild as repaired; lineage is kept only when the replay still covers
+            the whole source attempt.
+        """
         planner = RecoveryPlanner(self.group, self.assembly)
         try:
             for plan in planner.plan(pipeline_name, params, parents, self.rebuilding_operator_packages):
+                if allowed_nvrs is not None:
+                    scoped_nvrs = [nvr for nvr in plan['params']['operator-nvrs'].split(',') if nvr in allowed_nvrs]
+                    if not scoped_nvrs:
+                        continue
+                    plan['params'] = {**plan['params'], 'operator-nvrs': ','.join(scoped_nvrs)}
+
+                    # A scoped replay that no longer covers the whole source attempt must
+                    # not inherit that attempt's rebuilt_from lineage, or PipelineHealth
+                    # would mark the operators it did NOT rebuild as repaired.
+                    source = plan.get('rebuilt_from')
+                    if source is not None and not operator_nvrs(source).issubset(scoped_nvrs):
+                        plan['rebuilt_from'] = None
                 created_name = tekton.start_pipeline_run(**plan)
                 if created_name:
                     # Recovery runs belong to the original build chain. Using triggered-*
