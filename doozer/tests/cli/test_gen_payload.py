@@ -30,6 +30,49 @@ def as_multi_release_name(prefix):
 
 
 class TestGenPayloadCli(IsolatedAsyncioTestCase):
+    @parameterized.expand(
+        [
+            ('configured', ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']),
+            ('custom', ['custom-node', 'custom-extensions']),
+            ('default', None),
+        ]
+    )
+    def test_find_payload_entries_resolves_rhcos_without_inspecting_group_builds(self, _name, configured_tags):
+        tags = configured_tags if configured_tags is not None else ['machine-os-content']
+        group_config = {'rhcos': {'payload_tags': [{'name': tag} for tag in tags]}} if configured_tags else {}
+        runtime = MagicMock(group_config=Model(group_config))
+        inspector = MagicMock(runtime=runtime)
+        builds = {}
+        images = {}
+        for tag in ['pod', *tags]:
+            image = MagicMock(is_payload=True)
+            image.get_payload_tag_info.return_value = tag
+            image.get_arches.return_value = ['x86_64']
+            build = MagicMock()
+            if tag in tags:
+                build.get_image_inspector.side_effect = OSError('RHCOS group build must not be inspected')
+            images[f'image-{tag}'] = image
+            builds[f'image-{tag}'] = build
+        runtime.image_map = images
+        inspector.get_group_release_images.return_value = builds
+        rhcos_build = inspector.get_rhcos_build.return_value
+        rhcos_build.get_container_configs.return_value = [Model({'name': tag}) for tag in tags]
+        rhcos_build.get_container_pullspec.side_effect = lambda container: f'quay.io/rhcos@sha256:{container.name}'
+
+        entries, issues = rgp_cli.PayloadGenerator(runtime).find_payload_entries(
+            inspector, 'x86_64', 'quay.io/destination', registry_config='/tmp/registry.json'
+        )
+
+        self.assertEqual(set(entries), {'pod', *tags})
+        self.assertEqual(issues, [])
+        builds['image-pod'].get_image_inspector.assert_called_once_with('x86_64')
+        self.assertIs(entries['pod'].image_inspector, builds['image-pod'].get_image_inspector.return_value)
+        inspector.get_rhcos_build.assert_called_once_with('x86_64', registry_config='/tmp/registry.json')
+        for tag in tags:
+            builds[f'image-{tag}'].get_image_inspector.assert_not_called()
+            self.assertIs(entries[tag].rhcos_build, rhcos_build)
+            self.assertEqual(entries[tag].dest_pullspec, f'quay.io/rhcos@sha256:{tag}')
+
     @patch('doozerlib.cli.release_gen_payload.exectools.cmd_gather_async')
     @patch.object(rgp_cli.PayloadGenerator, 'find_payload_entries')
     async def test_reference_nightly_checks_art_rhcos_and_other_images(self, find_entries, command):
