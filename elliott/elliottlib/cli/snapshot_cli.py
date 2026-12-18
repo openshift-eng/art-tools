@@ -302,18 +302,26 @@ class CreateSnapshotCli:
         return snapshot_objs
 
     async def fetch_build_records(self) -> list[KonfluxRecord]:
-        LOGGER.info("Validating given NVRs...")
-        components = set()
-        for build in self.builds:
-            nvr = parse_nvr(build)
-            if nvr['name'] in components:
-                raise ValueError(
-                    f"Multiple builds found for component {nvr['name']}. Please provide only one build per component."
-                )
-            components.add(nvr['name'])
-
         LOGGER.info("Fetching NVRs from DB...")
         records = await get_build_records_by_nvrs(self.runtime, self.builds)
+
+        LOGGER.info("Validating given NVRs...")
+        # Validate that only one build is provided per Konflux component. Distinct components can
+        # share the same NVR package name: e.g. the dual-RHEL rhcos components differ only by the
+        # .el9/.el10 dist tag, which parse_nvr places in the release field, not the name. Deduping
+        # on the NVR package name would wrongly collapse them, so we validate uniqueness using the
+        # Konflux component identity (the DB build_component) instead.
+        component_nvrs: dict[str, str] = {}
+        for nvr, record in records.items():
+            component = record.get_konflux_component_name()
+            existing_nvr = component_nvrs.get(component)
+            if existing_nvr is not None and existing_nvr != nvr:
+                raise ValueError(
+                    f"Multiple builds found for component {component}: {existing_nvr} and {nvr}. "
+                    "Please provide only one build per component."
+                )
+            component_nvrs[component] = nvr
+
         return list(records.values())
 
 

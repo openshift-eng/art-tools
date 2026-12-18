@@ -44,6 +44,7 @@ from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.model import Model
 from artcommonlib.registry_config import RegistryConfig
 from artcommonlib.release_util import SoftwareLifecyclePhase
+from artcommonlib.rhcos import is_rhcos_from_art
 from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import convert_remote_git_to_ssh, new_roundtrip_yaml_handler
 from doozerlib.backend.konflux_client import API_VERSION, KIND_SNAPSHOT
@@ -463,6 +464,14 @@ class PrepareReleaseKonfluxPipeline:
         """
         SUPPORTED_IMPETUSES = {"rpm", "rhcos", "microshift"}
         impetus_advisories = self.assembly_group_config.get("advisories", {}).copy()
+        group_config = assembly_group_config(Model(self.releases_config), self.assembly, Model(self.group_config or {}))
+        if is_rhcos_from_art(group_config) and "rhcos" in impetus_advisories:
+            # ART RHCOS images are released through the image shipment. Remove
+            # inherited or previously initialized RHCOS advisory entries as well.
+            del impetus_advisories["rhcos"]
+            del self.updated_assembly_group_config.advisories["rhcos"]
+            if not impetus_advisories:
+                await self.create_update_build_data_pr()
         if not impetus_advisories:
             self.logger.warning("No advisories configured for assembly %s", self.assembly)
             return {}
