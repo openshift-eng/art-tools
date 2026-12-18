@@ -23,7 +23,12 @@ from elliottlib.cli.common import click_coroutine
 from elliottlib.exceptions import ElliottFatalError
 from elliottlib.rhcos_tracker import rhcos_tracker_matches_builds
 from elliottlib.shipment_utils import get_bug_ids_from_open_shipment_mrs, get_builds_from_mr
-from elliottlib.util import chunk, normalize_component_by_ocp_delivery_repo
+from elliottlib.util import (
+    chunk,
+    get_image_components_by_delivery_repo,
+    image_components_match_builds,
+    normalize_component_by_ocp_delivery_repo,
+)
 
 logger = logutil.get_logger(__name__)
 type_bug_list = List[Bug]
@@ -638,8 +643,16 @@ def categorize_bugs_by_type(
             exception_packages.append(constants.GOLANG_BUILDER_CVE_COMPONENT)
 
         for bug in tracker_bugs:
-            package_name = bug.whiteboard_component
-            package_name = normalize_component_by_ocp_delivery_repo(runtime, package_name)
+            original_component = bug.whiteboard_component
+            package_name = normalize_component_by_ocp_delivery_repo(runtime, original_component)
+            if is_ocp_delivery_repo(original_component) and package_name != constants.GOLANG_BUILDER_CVE_COMPONENT:
+                # Match the original repository's RHEL identity rather than its shared package name.
+                image_components = get_image_components_by_delivery_repo(runtime, original_component)
+                if image_components_match_builds(image_components, attached_nvrs):
+                    logger.info(f"{kind} build found for #{bug.id}, {original_component} ")
+                    found.add(bug)
+                    bugs_by_type[kind].add(bug)
+                continue
             if (
                 kind == "microshift"
                 and package_name == "microshift"

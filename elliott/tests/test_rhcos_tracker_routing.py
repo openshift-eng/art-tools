@@ -52,7 +52,16 @@ def _builds(el_targets=(9, 10)):
     return [f'rhcos-node-image-container-5.1.0-202612170000.p0.el{el_target}' for el_target in el_targets]
 
 
-@pytest.mark.parametrize('pscomponent', ['rhcos', 'openshift/ose-rhel-coreos-9', 'openshift/ose-rhel-coreos-10'])
+@pytest.mark.parametrize(
+    'pscomponent',
+    [
+        'rhcos',
+        'openshift/ose-rhel-coreos-9',
+        'openshift/ose-rhel-coreos-10',
+        'openshift5/ose-rhel-coreos-rhel9',
+        'openshift5/ose-rhel-coreos-rhel10',
+    ],
+)
 def test_trackers_survive_filtering_and_match_image_shipment(runtime, pscomponent):
     tracker = _tracker(pscomponent)
     bugs = filter_art_managed_jira_trackers(runtime, [tracker])
@@ -158,17 +167,31 @@ def test_verify_checks_art_trackers_in_shipment_and_skips_rhcos_et(runtime, atta
 
 
 @pytest.mark.parametrize('builds', [{}, {'image': []}, {'rpm': ['rpm-1-1']}, {'image': _builds((9,))}])
-def test_verify_fails_for_unmatched_rhcos_trackers_even_when_permissive(runtime, builds):
+@pytest.mark.parametrize('pscomponent', ['openshift/ose-rhel-coreos-10', 'openshift5/ose-rhel-coreos-rhel10'])
+def test_verify_fails_for_unmatched_rhcos_trackers_even_when_permissive(runtime, builds, pscomponent):
     runtime.get_major_minor.return_value = (5, 1)
     with (
         patch(
             'elliottlib.cli.verify_cve_trackers_cli.get_bugs_sweep',
-            new=AsyncMock(return_value=[_tracker('openshift/ose-rhel-coreos-10')]),
+            new=AsyncMock(return_value=[_tracker(pscomponent)]),
         ),
         patch('elliottlib.cli.verify_cve_trackers_cli.get_builds_by_advisory_kind', return_value=builds),
         pytest.raises(ValueError, match='No attached builds found.*OCPBUGS-1'),
     ):
         asyncio.run(verify_cve_trackers(runtime))
+
+
+def test_tracker_repository_without_exact_metadata_cannot_fall_back_to_shared_package(runtime):
+    runtime.image_metas.return_value = [image for image in runtime.image_metas() if image.branch_el_target() == 9]
+    with pytest.raises(ValueError, match='No attached builds found.*OCPBUGS-1'):
+        categorize_bugs_by_type(
+            runtime,
+            [_tracker('openshift5/ose-rhel-coreos-rhel10')],
+            {'image': _builds((9,))},
+            5,
+            1,
+            require_tracker_builds=True,
+        )
 
 
 @pytest.mark.parametrize('has_snapshot', [False, True])

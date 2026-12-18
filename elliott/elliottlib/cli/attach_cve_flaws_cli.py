@@ -35,6 +35,7 @@ from elliottlib.shipment_utils import get_shipment_config_from_mr, set_bugzilla_
 from elliottlib.util import (
     get_advisory_boilerplate,
     get_component_by_delivery_repo,
+    get_image_components_by_delivery_repo,
 )
 
 YAML = new_roundtrip_yaml_handler()
@@ -56,16 +57,14 @@ def get_konflux_components_by_component(runtime: Runtime, component_name: str) -
     if is_ocp_delivery_repo(component_name):
         # Preserve an exact delivery repository match before the legacy lookup
         # strips RHEL suffixes from repositories sharing a package name.
-        matched_bundles = [
-            image
-            for image in images
-            if image.is_olm_operator and component_name == image.config.delivery.bundle_delivery_repo_name
-        ]
-        if matched_bundles:
-            return [image.get_konflux_bundle_component_name(application) for image in matched_bundles]
-        matched_images = [image for image in images if component_name in image.config.delivery.delivery_repo_names]
-        if matched_images:
-            return [konflux_image_component_name(application, image.distgit_key) for image in matched_images]
+        matched_components = get_image_components_by_delivery_repo(runtime, component_name)
+        if matched_components:
+            return [
+                image.get_konflux_bundle_component_name(application)
+                if component_name == image.config.delivery.bundle_delivery_repo_name
+                else konflux_image_component_name(application, image.distgit_key)
+                for image, _ in matched_components
+            ]
         component_name = get_component_by_delivery_repo(runtime, component_name)
         if not component_name:
             return []

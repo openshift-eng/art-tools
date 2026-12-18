@@ -3,11 +3,11 @@
 from typing import TYPE_CHECKING
 
 from artcommonlib import arch_util
-from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rhcos import is_rhcos_from_art
 from artcommonlib.rpm_utils import parse_nvr
 
 from elliottlib.bzutil import is_rhcos_pscomponent
+from elliottlib.util import image_components_match_builds
 
 if TYPE_CHECKING:
     from elliottlib.imagecfg import ImageMetadata
@@ -31,10 +31,8 @@ def rhcos_tracker_matches_builds(runtime: 'Runtime', pscomponent: str, nvrs: lis
     """Match RHCOS aliases to Brew builds or ART builds of the requested RHEL version."""
     if not is_rhcos_pscomponent(pscomponent):
         return False
-    builds = [parse_nvr(nvr) for nvr in nvrs]
     if not is_rhcos_from_art(runtime.group_config):
-        return any(build['name'] in arch_util.RHCOS_BREW_COMPONENTS for build in builds)
-    components = {
-        (image.get_component_name(), image.branch_el_target()) for image in get_rhcos_image_metas(runtime, pscomponent)
-    }
-    return any((build['name'], isolate_el_version_in_release(build['release'])) in components for build in builds)
+        return any(parse_nvr(nvr)['name'] in arch_util.RHCOS_BREW_COMPONENTS for nvr in nvrs)
+    return image_components_match_builds(
+        [(image, image.get_component_name()) for image in get_rhcos_image_metas(runtime, pscomponent)], nvrs
+    )

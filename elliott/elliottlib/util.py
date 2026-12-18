@@ -9,7 +9,7 @@ from itertools import chain
 from multiprocessing import cpu_count
 from multiprocessing.dummy import Pool as ThreadPool
 from sys import getsizeof, stderr
-from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 import click
 import yaml
@@ -21,6 +21,7 @@ from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, Konfl
 from artcommonlib.konflux.konflux_db import KonfluxDb
 from artcommonlib.logutil import get_logger
 from artcommonlib.oc_image_info import oc_image_info__cached_async
+from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.util import (
     extract_group_from_nvr,
     extract_related_images_from_fbc,
@@ -30,6 +31,9 @@ from artcommonlib.util import (
 from errata_tool import Erratum
 
 from elliottlib import brew, constants
+
+if TYPE_CHECKING:
+    from elliottlib.imagecfg import ImageMetadata
 
 # -----------------------------------------------------------------------------
 # Constants and defaults
@@ -212,6 +216,30 @@ def minor_version_tuple(bz_target):
 
     match = re.match(r'^(\d+).(\d+)(.0|.z)?$', bz_target)
     return int(match.groups()[0]), int(match.groups()[1])
+
+
+def get_image_components_by_delivery_repo(runtime, delivery_repo_name: str) -> list[tuple['ImageMetadata', str]]:
+    """Resolve an exact delivery repository to image metadata and image or bundle package names."""
+    images = runtime.image_metas()
+    bundles = [
+        (image, image.get_olm_bundle_brew_component_name())
+        for image in images
+        if image.is_olm_operator and delivery_repo_name == image.config.delivery.bundle_delivery_repo_name
+    ]
+    return bundles or [
+        (image, image.get_component_name())
+        for image in images
+        if delivery_repo_name in image.config.delivery.delivery_repo_names
+    ]
+
+
+def image_components_match_builds(image_components: Iterable[tuple['ImageMetadata', str]], nvrs: Iterable[str]) -> bool:
+    """Match configured image or bundle packages and RHEL versions against attached builds."""
+    targets = {(component, image.branch_el_target()) for image, component in image_components}
+    return any(
+        (build['name'], isolate_el_version_in_release(build['release'])) in targets
+        for build in (parse_nvr(nvr) for nvr in nvrs)
+    )
 
 
 def get_component_by_delivery_repo(runtime, delivery_repo_name: str) -> Optional[str]:

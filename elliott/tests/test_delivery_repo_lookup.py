@@ -2,10 +2,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from artcommonlib.model import Model
+from elliottlib import constants
 from elliottlib.cli.attach_cve_flaws_cli import (
     AttachCveFlaws,
     get_konflux_component_by_component,
 )
+from elliottlib.cli.find_bugs_sweep_cli import categorize_bugs_by_type
 from elliottlib.cli.process_release_from_fbc_bugs_cli import process_bugs
 from elliottlib.imagecfg import ImageMetadata
 from elliottlib.util import get_component_by_delivery_repo
@@ -140,6 +142,56 @@ class TestDeliveryRepoLookup(unittest.TestCase):
                     konflux=True,
                 )
                 self.assertEqual(result, {'CVE-2026-12345': {expected}})
+
+    def test_tracker_repository_matches_the_attached_build_rhel_version(self):
+        self.runtime.get_default_advisories.return_value = {}
+        self.runtime.group_config = Model({})
+        images = []
+        for el_target in (9, 10):
+            image = _operator_image()
+            image.config.el_target = el_target
+            image.config.delivery.delivery_repo_names = [f'openshift5/test-operator-rhel{el_target}']
+            image.config.delivery.bundle_delivery_repo_name = f'openshift5/test-operator-bundle-rhel{el_target}'
+            images.append(image)
+        self.runtime.image_metas.return_value = images
+
+        for bundle in (False, True):
+            kind = 'metadata' if bundle else 'image'
+            package = images[0].get_olm_bundle_brew_component_name() if bundle else images[0].get_component_name()
+            for requested_el in (9, 10):
+                repo = f'openshift5/test-operator{"-bundle" if bundle else ""}-rhel{requested_el}'
+                for build_el in (9, 10):
+                    with self.subTest(repo=repo, build_el=build_el):
+                        tracker = Mock(id='OCPBUGS-1', whiteboard_component=repo)
+                        tracker.is_tracker_bug.return_value = True
+                        tracker.has_valid_target_version_in_summary.return_value = True
+                        args = (self.runtime, [tracker], {kind: [f'{package}-5.1.0-1.el{build_el}']}, 5, 1)
+                        if requested_el != build_el:
+                            with self.assertRaisesRegex(ValueError, 'No attached builds found.*OCPBUGS-1'):
+                                categorize_bugs_by_type(*args, permissive=True, require_tracker_builds=True)
+                        else:
+                            result, issues = categorize_bugs_by_type(*args, require_tracker_builds=True)
+                            self.assertEqual(result[kind], {tracker})
+                            self.assertEqual(issues, [])
+
+    def test_golang_builder_repository_tracker_retains_image_build_exception(self):
+        self.image.config['update-csv'] = False
+        self.image._component_name = constants.GOLANG_BUILDER_CVE_COMPONENT
+        self.image.config.delivery.delivery_repo_names = ['openshift5/openshift-golang-builder']
+        self.runtime.get_default_advisories.return_value = {}
+        tracker = Mock(id='OCPBUGS-1', whiteboard_component='openshift5/openshift-golang-builder')
+        tracker.is_tracker_bug.return_value = True
+        tracker.has_valid_target_version_in_summary.return_value = True
+        result, issues = categorize_bugs_by_type(
+            self.runtime,
+            [tracker],
+            {'image': ['example-container-5.1.0-1.el9']},
+            5,
+            1,
+            require_tracker_builds=True,
+        )
+        self.assertEqual(result['image'], {tracker})
+        self.assertEqual(issues, [])
 
 
 class TestBundleCveReleaseNotes(unittest.IsolatedAsyncioTestCase):
