@@ -3,6 +3,7 @@
 import asyncio
 import os
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import cache
 from pathlib import Path
@@ -27,8 +28,13 @@ from pyartcd.lp_shipment import create_shipment_mr_with_retry, resolve_shipment_
 UNIFIED_LABEL = 'unified-fbc'
 
 
-def resolve_mr_approvers(build_data, plans: list) -> dict[str, list[str]]:
-    """Combine group and operator approval rules at each contributor's pinned revision."""
+def resolve_mr_approvers(
+    build_data,
+    plans: list,
+    *,
+    validate: Callable[[dict[str, list[str]]], object] | None = None,
+) -> dict[str, list[str]]:
+    """Combine pinned approval rules, optionally validating each with contributor context."""
     approvers: dict[str, set[str]] = {}
     contributors = {}
     for plan in plans:
@@ -62,6 +68,11 @@ def resolve_mr_approvers(build_data, plans: list) -> dict[str, list[str]]:
                 or any(not isinstance(user, str) or not user.strip() for user in usernames)
             ):
                 raise ValueError(f'{context}: invalid mr_approvers rule {name!r}')
+            if validate is not None:
+                try:
+                    validate({name: usernames})
+                except ValueError as exc:
+                    raise ValueError(f'{context}: {exc}') from exc
             approvers.setdefault(name, set()).update(usernames)
 
     for (group, assembly, revision), operators in sorted(contributors.items()):
@@ -150,23 +161,8 @@ def check_overlap(client, project, product: str, targets: set[str]) -> None:
                         inspect(mr, summary.web_url, summary.sha)
 
 
-async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -> str:
-    """Validate every target and publish exactly one complete fresh shipment MR.
-
-    Args:
-        pipeline: Assembly-based unified orchestrator with a successful result set.
-        plans: Validated per-target input selections.
-        outcomes: Successful immutable build results in matching plan order.
-
-    Returns:
-        URL of the newly created shipment MR. Readiness and CI failures are logged as warnings.
-
-    Raises:
-        ValueError: If any target metadata, provenance or release mapping is invalid.
-        RuntimeError: If a conflicting delivery exists or MR creation fails.
-    """
-    if len(plans) != len(outcomes) or not plans:
-        raise ValueError('Cannot create a partial unified shipment')
+async def _shipment_repository(pipeline):
+    """Authenticate and fetch shipment-data main without publishing anything."""
     runtime = pipeline.runtime
     settings = runtime.config.get('shipment_config', {})
     pull = settings.get('shipment_data_url', SHIPMENT_DATA_URL_TEMPLATE)
@@ -185,6 +181,77 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         push, upstream_remote_url=pull, remote_auth_envs={'origin': build_git_auth_env(token, username='oauth2')}
     )
     await repo.fetch_switch_branch('main', remote='upstream')
+    return client, project, source, repo
+
+
+def _build_data_repository(pipeline):
+    from artcommonlib.github_auth import get_github_client_for_org
+    from artcommonlib.util import split_git_url
+
+    _, owner, name = split_git_url(pipeline.data_path)
+    return get_github_client_for_org(owner).get_repo(f'{owner}/{name}')
+
+
+def _validate_image_shipments(build_data, plans, client, shipment_url):
+    """Check each pinned image shipment association once, without requiring delivery."""
+    contributors = sorted(
+        {
+            (record['group'], record['assembly'], record['group_revision'])
+            for plan in plans
+            for record in plan.inputs.values()
+        }
+    )
+    checked = set()
+    for group, assembly, revision in contributors:
+        context = f'{group}@{revision} assembly {assembly}'
+        try:
+            releases = safe_load(build_data.get_contents('releases.yml', ref=revision).decoded_content)
+            mr_url = releases['releases'][assembly]['assembly']['group']['shipment']['mr']
+            if not isinstance(mr_url, str) or not re.fullmatch(r'https://[^/]+/.+/-/merge_requests/[0-9]+', mr_url):
+                raise ValueError('missing or malformed image shipment MR URL')
+            if urlparse(mr_url).netloc != urlparse(shipment_url).netloc:
+                raise ValueError('image shipment MR must use the configured shipment GitLab host')
+            if mr_url not in checked:
+                if client.get_mr_from_url(mr_url) is None:
+                    raise ValueError('image shipment MR could not be retrieved')
+                checked.add(mr_url)
+        except Exception as exc:
+            raise ValueError(f'{context}: invalid image shipment reference: {exc}') from exc
+
+
+async def preflight_unified_shipment(pipeline, plans: list) -> None:
+    """Validate shipment prerequisites before starting any unified target build."""
+    client, project, _, repo = await _shipment_repository(pipeline)
+    config = get_product_config(pipeline.product)
+    prefix = config.build_data_group_prefix or config.product_name
+    application = f'{prefix}-fbc-unified'.replace('.', '-').replace('_', '-')
+    resolve_shipment_release_plans(repo, application)
+    build_data = _build_data_repository(pipeline)
+    await exectools.to_thread(resolve_mr_approvers, build_data, plans, validate=client.validate_mr_approvers)
+    await exectools.to_thread(_validate_image_shipments, build_data, plans, client, project.web_url)
+    await exectools.to_thread(check_overlap, client, project, pipeline.product, {p.target for p in plans})
+    pipeline.runtime.logger.info('Unified shipment preflight passed for %d OCP targets', len(plans))
+
+
+async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -> str:
+    """Validate every target and publish exactly one complete fresh shipment MR.
+
+    Args:
+        pipeline: Assembly-based unified orchestrator with a successful result set.
+        plans: Validated per-target input selections.
+        outcomes: Successful immutable build results in matching plan order.
+
+    Returns:
+        URL of the newly created shipment MR. Readiness and CI failures are logged as warnings.
+
+    Raises:
+        ValueError: If any target metadata, provenance or release mapping is invalid.
+        RuntimeError: If a conflicting delivery exists or MR creation fails.
+    """
+    if len(plans) != len(outcomes) or not plans:
+        raise ValueError('Cannot create a partial unified shipment')
+    runtime = pipeline.runtime
+    client, project, source, repo = await _shipment_repository(pipeline)
     configs = []
     for plan, outcome in zip(plans, outcomes):
         required = ('nvr', 'pullspec', 'application', 'component', 'source_repo', 'source_commit', 'build_url')
@@ -193,11 +260,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
         stage, prod = resolve_shipment_release_plans(repo, outcome['application'])
         provenance = outcome['provenance']
         # Resolve associations from the same pinned build-data snapshots used for the build.
-        from artcommonlib.github_auth import get_github_client_for_org
-        from artcommonlib.util import split_git_url
-
-        _, owner, name = split_git_url(pipeline.data_path)
-        build_data = get_github_client_for_org(owner).get_repo(f'{owner}/{name}')
+        build_data = _build_data_repository(pipeline)
         contributors = {}
         for record in provenance['inputs']:
             key = (record['group'], record.get('assembly'), record.get('assembly_group_revision'))
@@ -252,6 +315,7 @@ async def create_unified_shipment(pipeline, plans: list, outcomes: list[dict]) -
     approvers_config = await exectools.to_thread(resolve_mr_approvers, build_data, plans)
 
     async def publish():
+        await exectools.to_thread(client.validate_mr_approvers, approvers_config)
         await exectools.to_thread(check_overlap, client, project, pipeline.product, {p.target for p in plans})
         stamp = datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S%f')
         branch = branch_prefix(pipeline.product) + stamp
