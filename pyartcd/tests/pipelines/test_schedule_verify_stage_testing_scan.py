@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from parameterized import parameterized
 from pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan import scan_and_trigger
 
 
@@ -43,6 +44,14 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
         mock_jenkins.start_verify_stage_testing.assert_not_called()
         self.assertIn("[DRY-RUN] MR !42 — would queue verify-stage-testing for 4.22/4.22.9", "\n".join(logs.output))
 
+    @parameterized.expand(
+        [
+            ("Shipment for 4.22.9 (ship date: 2026-10-15)",),
+            ("Shipment for ocp 4.22.9",),
+            ("Shipment for ocp 4.22.9 (ship date: 2026-10-15)",),
+            ("Draft: Shipment for ocp 4.22.9 (ship date: 2026-10-15)",),
+        ]
+    )
     @patch(
         "pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.get_image_info",
         new_callable=AsyncMock,
@@ -50,8 +59,8 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
     )
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.jenkins")
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.GitLabClient")
-    async def test_triggers_qualifying_mr(self, mock_gitlab_cls, mock_jenkins, mock_get_image_info):
-        mr = _make_mr(42, "Shipment for 4.22.9 (ship date: 2026-10-15)", ["stage-release-success"])
+    async def test_triggers_qualifying_mr(self, title, mock_gitlab_cls, mock_jenkins, mock_get_image_info):
+        mr = _make_mr(42, title, ["stage-release-success"])
         mock_client = mock_gitlab_cls.from_url.return_value
         mock_client.list_merge_requests.return_value = [mr]
 
@@ -173,6 +182,7 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(mock_jenkins.start_verify_stage_testing.call_count, 2)
 
+    @parameterized.expand([("", "rc.6"), ("ocp ", "rc.6"), ("ocp ", "ec.2")])
     @patch(
         "pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.get_image_info",
         new_callable=AsyncMock,
@@ -180,18 +190,22 @@ class TestScheduleVerifyStageTestingScan(unittest.IsolatedAsyncioTestCase):
     )
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.jenkins")
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.GitLabClient")
-    async def test_triggers_rc_assembly(self, mock_gitlab_cls, mock_jenkins, mock_get_image_info):
-        mr = _make_mr(42, "Shipment for 5.0.0-rc.6 (ship date: 2026-10-15)", ["stage-release-success"])
+    async def test_triggers_prerelease_assembly(
+        self, product_prefix, assembly, mock_gitlab_cls, mock_jenkins, mock_get_image_info
+    ):
+        mr = _make_mr(
+            42, f"Shipment for {product_prefix}5.0.0-{assembly} (ship date: 2026-10-15)", ["stage-release-success"]
+        )
         mock_client = mock_gitlab_cls.from_url.return_value
         mock_client.list_merge_requests.return_value = [mr]
 
         await scan_and_trigger(self.runtime)
 
         mock_get_image_info.assert_called_once_with(
-            "quay.io/openshift-release-dev/ocp-release:5.0.0-rc.6-x86_64", registry_config=None
+            f"quay.io/openshift-release-dev/ocp-release:5.0.0-{assembly}-x86_64", registry_config=None
         )
         mock_jenkins.start_verify_stage_testing.assert_called_once_with(
-            version="5.0", assembly="rc.6", report_to_slack=True, report_to_mr=True, block_until_building=False
+            version="5.0", assembly=assembly, report_to_slack=True, report_to_mr=True, block_until_building=False
         )
 
     @patch("pyartcd.pipelines.scheduled.schedule_verify_stage_testing_scan.get_image_info", new_callable=AsyncMock)
