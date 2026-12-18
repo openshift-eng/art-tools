@@ -61,7 +61,7 @@ def test_override_precedence(build_type, generic, fbc):
         ("rhacm2", "fbc-art-acm-stage", "fbc-art-acm-stage"),
         ("multicluster-engine", "fbc-art-acm-stage", "fbc-art-acm-stage"),
         ("cluster-observability-operator", "fbc-art-coo-stage", "fbc-stage"),
-        ("mta", "fbc-stage", "fbc-art-mta-stage"),
+        ("mta", "fbc-art-mta-stage", "fbc-art-mta-stage"),
         ("quay", "fbc-art-quay-stage", "fbc-stage"),
     ],
 )
