@@ -489,6 +489,7 @@ class TestCategorizeBugsByType(unittest.TestCase):
         self.major_version = 4
         self.minor_version = 11
         self.runtime = MagicMock(get_default_advisories=MagicMock(return_value={"rpm": -1, "image": -1}))
+        self.runtime.group_config = Model({})
 
     def test_categorize_no_trackers(self):
         bugs = [

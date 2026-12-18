@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set
 
 import click
-from artcommonlib import arch_util, logutil
+from artcommonlib import logutil
 from artcommonlib.assembly import (
     assembly_config_struct,
     assembly_issues_config,
@@ -17,10 +17,11 @@ from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import is_ocp_delivery_repo, new_roundtrip_yaml_handler
 
 from elliottlib import Runtime, bzutil, constants, errata
-from elliottlib.bzutil import Bug, BugTracker, JIRABug, is_rhcos_pscomponent
+from elliottlib.bzutil import Bug, BugTracker, JIRABug
 from elliottlib.cli import common
 from elliottlib.cli.common import click_coroutine
 from elliottlib.exceptions import ElliottFatalError
+from elliottlib.rhcos_tracker import rhcos_tracker_matches_builds
 from elliottlib.shipment_utils import get_bug_ids_from_open_shipment_mrs, get_builds_from_mr
 from elliottlib.util import chunk, normalize_component_by_ocp_delivery_repo
 
@@ -650,11 +651,7 @@ def categorize_bugs_by_type(
                     logger.info(f"{package_name} bugs included by default")
                 found.add(bug)
                 bugs_by_type[kind].add(bug)
-            elif is_rhcos_pscomponent(package_name) and packages & arch_util.RHCOS_BREW_COMPONENTS:
-                # rhcos trackers are special, since they have per-architecture component names
-                # (rhcos-x86_64, rhcos-aarch64, ...) in Brew,
-                # but the tracker bug has a generic "rhcos" (or "openshift/ose-rhel-coreos-N")
-                # component name
+            elif rhcos_tracker_matches_builds(runtime, package_name, attached_nvrs):
                 logger.info(f"{kind} build found for #{bug.id}, {package_name} ")
                 found.add(bug)
                 bugs_by_type[kind].add(bug)
