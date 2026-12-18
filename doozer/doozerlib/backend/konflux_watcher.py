@@ -9,12 +9,20 @@ import traceback
 from typing import Dict, List, Optional, Tuple
 
 from dateutil import parser
-from kubernetes.client import ApiClient, Configuration, CoreV1Api
+from kubernetes.client import ApiClient, ApiException, Configuration, CoreV1Api
 from kubernetes.dynamic import DynamicClient
 
 from .pipelinerun_utils import PipelineRunInfo, PodInfo
 
 LOGGER = logging.getLogger(__name__)
+
+
+class KonfluxAuthenticationError(PermissionError):
+    """The Konflux API rejected the watcher's credentials."""
+
+
+def _is_unauthorized(error: Exception) -> bool:
+    return isinstance(error, ApiException) and error.status == 401
 
 
 class KonfluxWatcher:
@@ -68,6 +76,7 @@ class KonfluxWatcher:
 
         # Cache for PipelineRun and Pod information
         self._cache_lock = threading.RLock()
+        self._auth_error: Optional[str] = None
         self._pipelinerun_cache: Dict[str, Dict] = {}  # pipelinerun_name -> pipelinerun_dict
         self._pod_cache: Dict[
             str, Dict[str, Tuple[Dict, Dict[str, str]]]
@@ -220,6 +229,8 @@ class KonfluxWatcher:
                                                     f"Fetched logs for pod {pod_name} container {container.name}"
                                                 )
                                             except Exception as log_err:
+                                                if _is_unauthorized(log_err):
+                                                    raise
                                                 self._logger.warning(
                                                     f"Failed to fetch logs for pod {pod_name} container {container.name}: {log_err}"
                                                 )
@@ -235,6 +246,8 @@ class KonfluxWatcher:
                                     self._pod_cache[pipelinerun_name][pod_name] = (pod_dict, merged_logs)
 
                     except Exception as e:
+                        if _is_unauthorized(e):
+                            raise
                         self._logger.warning(f"Error fetching pods for PipelineRun {pipelinerun_name}: {e}")
 
                 # Check for timeouts and cancel if needed
@@ -250,6 +263,15 @@ class KonfluxWatcher:
             self._notify_waiters()
 
         except Exception as e:
+            if _is_unauthorized(e):
+                # The watcher shares one credential across all runs. Publish the failure
+                # before waking waiters so even callers arriving after this poll fail.
+                with self._cache_lock:
+                    self._auth_error = f"Konflux API returned 401 Unauthorized in namespace {self.namespace}"
+                self._logger.error(self._auth_error)
+                self._stop_event.set()
+                self._notify_waiters()
+                return
             if not self._stop_event.is_set():
                 self._logger.error(f"Error polling PipelineRuns: {e}")
                 traceback.print_exc()
@@ -341,8 +363,12 @@ class KonfluxWatcher:
                             _request_timeout=self.request_timeout,
                         )
                     except Exception as e:
+                        if _is_unauthorized(e):
+                            raise
                         self._logger.error(f"Failed to cancel PipelineRun {pipelinerun_name}: {e}")
             except Exception as e:
+                if _is_unauthorized(e):
+                    raise
                 self._logger.warning(f"Failed to parse creationTimestamp for {pipelinerun_name}: {e}")
         else:
             self._logger.warning(f"PipelineRun {pipelinerun_name} has no creationTimestamp")
@@ -370,6 +396,10 @@ class KonfluxWatcher:
                         # Also clean up pod cache for this PLR
                         if plr_name in self._pod_cache:
                             del self._pod_cache[plr_name]
+
+    def _check_authentication(self):
+        if self._auth_error:
+            raise KonfluxAuthenticationError(self._auth_error)
 
     def _notify_waiters(self):
         """Notify all async waiters about cache updates."""
@@ -400,6 +430,7 @@ class KonfluxWatcher:
             # Check if PLR is already in cache
             for attempt in range(3):  # Check immediately, then wait for up to 2 polling intervals
                 with self._cache_lock:
+                    self._check_authentication()
                     if pipelinerun_name in self._pipelinerun_cache:
                         pipelinerun_dict = self._pipelinerun_cache[pipelinerun_name]
                         pod_cache_entries = self._pod_cache.get(pipelinerun_name, {})
@@ -431,6 +462,7 @@ class KonfluxWatcher:
         :return: List of PipelineRunInfo objects for all cached PipelineRuns
         """
         with self._cache_lock:
+            self._check_authentication()
             infos = []
             for pipelinerun_name, pipelinerun_dict in self._pipelinerun_cache.items():
                 pod_cache_entries = self._pod_cache.get(pipelinerun_name, {})
@@ -475,6 +507,7 @@ class KonfluxWatcher:
         try:
             while True:
                 with self._cache_lock:
+                    self._check_authentication()
                     if pipelinerun_name not in self._pipelinerun_cache:
                         elapsed_time = datetime.datetime.now(tz=datetime.timezone.utc) - initial_wait_start_time
                         self._logger.warning(

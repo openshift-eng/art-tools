@@ -1203,6 +1203,17 @@ class TestVerifyEnterpriseContract(IsolatedAsyncioTestCase):
         self.assertEqual(callback.await_args.args, ('Conforma', 'Failed'))
         self.assertEqual(callback.await_args.kwargs['url'], 'https://example.com/plr/test')
 
+    async def test_watcher_auth_failure_is_not_a_retryable_ec_result(self):
+        from doozerlib.backend.konflux_watcher import KonfluxAuthenticationError
+
+        client = self._make_client_with_ec_result(is_success=True)
+        client.wait_for_pipelinerun.side_effect = KonfluxAuthenticationError('401 Unauthorized')
+        callback = AsyncMock()
+        with self.assertRaisesRegex(KonfluxAuthenticationError, '401'):
+            await self._run_reported(client, callback)
+        self.assertEqual(callback.await_args.args, ('Conforma', 'Failed'))
+        self.collect.assert_not_awaited()
+
     async def test_wait_error_reports_created_link_without_changing_retry_result(self):
         client = self._make_client_with_ec_result(is_success=True)
         client.wait_for_pipelinerun.side_effect = TimeoutError('wait timed out')

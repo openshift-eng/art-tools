@@ -29,7 +29,7 @@ from artcommonlib.github_auth import get_github_app_token_for_org
 from async_lru import alru_cache
 from doozerlib import constants
 from doozerlib.backend.konflux_taskruns import collect_its_pipeline_run
-from doozerlib.backend.konflux_watcher import KonfluxWatcher
+from doozerlib.backend.konflux_watcher import KonfluxAuthenticationError, KonfluxWatcher
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
 from kubernetes import config, watch
 from kubernetes.client import ApiClient, ApiException, Configuration, CoreV1Api, V1ObjectMeta, V1Secret
@@ -1779,6 +1779,11 @@ class KonfluxClient:
                 reason=getattr(ec_condition, 'message', '') or check_reason,
             )
 
+        except KonfluxAuthenticationError as exc:
+            # A failed watcher cannot provide logs or support a new build attempt.
+            ec_plr_info = None
+            await _report_check(on_check_update, 'Conforma', 'Failed', url=check_pipeline_url, reason=str(exc))
+            raise
         except Exception as exc:
             logger.exception("EC verification error")
             ec_failed = True
