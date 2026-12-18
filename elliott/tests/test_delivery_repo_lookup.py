@@ -174,6 +174,29 @@ class TestDeliveryRepoLookup(unittest.TestCase):
                             self.assertEqual(result[kind], {tracker})
                             self.assertEqual(issues, [])
 
+    def test_cve_repository_without_exact_metadata_rejects_other_rhel_variant(self):
+        self.runtime.group = 'openshift-5.1'
+        for available_el, requested_el in ((9, 10), (10, 9)):
+            image = _operator_image()
+            image.distgit_key = f'test-operator-rhel{available_el}'
+            image.config.delivery.delivery_repo_names = [f'openshift5/test-operator-rhel{available_el}']
+            image.config.delivery.bundle_delivery_repo_name = f'openshift5/test-operator-bundle-rhel{available_el}'
+            self.runtime.image_metas.return_value = [image]
+            attached = {f'ose-5-1-{image.distgit_key}', f'ose-5-1-{image.distgit_key}-bundle'}
+            for bundle in (False, True):
+                repo = f'openshift5/test-operator{"-bundle" if bundle else ""}-rhel{requested_el}'
+                with self.subTest(repo=repo, available_el=available_el):
+                    self.assertIsNone(get_konflux_component_by_component(self.runtime, repo))
+                    with self.assertRaisesRegex(ValueError, f'Component {repo} could not be translated'):
+                        AttachCveFlaws.get_cve_component_mapping(
+                            self.runtime,
+                            [Mock(id=101, alias=['CVE-2026-12345'])],
+                            [Mock(id='OCPBUGS-1', whiteboard_component=repo)],
+                            {'OCPBUGS-1': [101]},
+                            attached,
+                            konflux=True,
+                        )
+
     def test_golang_builder_repository_tracker_retains_image_build_exception(self):
         self.image.config['update-csv'] = False
         self.image._component_name = constants.GOLANG_BUILDER_CVE_COMPONENT

@@ -55,19 +55,15 @@ def get_konflux_components_by_component(runtime: Runtime, component_name: str) -
 
     application = konflux_application_name(runtime.group)
     if is_ocp_delivery_repo(component_name):
-        # Preserve an exact delivery repository match before the legacy lookup
-        # strips RHEL suffixes from repositories sharing a package name.
+        # Repository trackers identify a specific RHEL variant. Never fall back
+        # to package-name lookup, which discards that identity.
         matched_components = get_image_components_by_delivery_repo(runtime, component_name)
-        if matched_components:
-            return [
-                image.get_konflux_bundle_component_name(application)
-                if component_name == image.config.delivery.bundle_delivery_repo_name
-                else konflux_image_component_name(application, image.distgit_key)
-                for image, _ in matched_components
-            ]
-        component_name = get_component_by_delivery_repo(runtime, component_name)
-        if not component_name:
-            return []
+        return [
+            image.get_konflux_bundle_component_name(application)
+            if component_name == image.config.delivery.bundle_delivery_repo_name
+            else konflux_image_component_name(application, image.distgit_key)
+            for image, _ in matched_components
+        ]
 
     matched_images = (
         get_rhcos_image_metas(runtime, component_name)
