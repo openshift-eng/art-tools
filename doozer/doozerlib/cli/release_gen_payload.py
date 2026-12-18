@@ -2776,9 +2776,12 @@ class PayloadGenerator:
             build_record_inspector: BuildRecordInspector
             source_git_commit: str
 
-        # Maps SOURCE_GIT_URL -> RepoBuildRecord(SOURCE_GIT_COMMIT, DISTGIT_KEY, NVR).
+        # Maps (SOURCE_GIT_URL, EL_TARGET) -> RepoBuildRecord(SOURCE_GIT_COMMIT, DISTGIT_KEY, NVR).
         # Where the Tuple is the first build encountered claiming it is sourced from the SOURCE_GIT_URL
-        repo_builds: Dict[str, RepoBuildRecord] = dict()
+        # for that RHEL target. Keying on the RHEL target in addition to the URL prevents images that
+        # share an upstream repo but target different RHEL versions (e.g. an el9 and an el10 variant)
+        # from being flagged as mismatched siblings when they are built from different commits.
+        repo_builds: Dict[Tuple[str, int], RepoBuildRecord] = dict()
 
         mismatched_siblings: List[Tuple[BuildRecordInspector, BuildRecordInspector]] = []
         for build_record_inspector in build_record_inspectors:
@@ -2804,7 +2807,11 @@ class PayloadGenerator:
             # Make sure URLs are comparable regardless of git: or https:
             source_url = convert_remote_git_to_https(source_url)
 
-            potential_conflict: RepoBuildRecord = repo_builds.get(source_url, None)
+            # Images sharing an upstream repo but targeting different RHEL versions are not siblings.
+            el_target = image_meta.branch_el_target()
+            repo_key = (source_url, el_target)
+
+            potential_conflict: RepoBuildRecord = repo_builds.get(repo_key, None)
             if potential_conflict:
                 # Another component has build from this repo before. Make
                 # sure it built from the same commit.
@@ -2818,7 +2825,7 @@ class PayloadGenerator:
                     )
             else:
                 # No conflict, so this is our first encounter for this repo; add it to our tracking dict.
-                repo_builds[source_url] = RepoBuildRecord(
+                repo_builds[repo_key] = RepoBuildRecord(
                     build_record_inspector=build_record_inspector, source_git_commit=source_git_commit
                 )
 
