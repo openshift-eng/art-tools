@@ -6,7 +6,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import click
-from pyartcd.pipelines.gen_assembly_lp import GenAssemblyLPPipeline
+from click.testing import CliRunner
+from pyartcd.pipelines.gen_assembly_lp import GenAssemblyLPPipeline, gen_assembly_lp
+from pyartcd.runtime import Runtime
 
 
 class TestGenAssemblyLPPipeline(unittest.TestCase):
@@ -439,6 +441,188 @@ class TestGenAssemblyLPRun(unittest.TestCase):
             assembly['members']['images'][0]['metadata']['is']['nvr!'],
             'search-v2-api-container-2.17.3-1',
         )
+
+
+class TestGenAssemblyLPStream(unittest.IsolatedAsyncioTestCase):
+    configs = """images:
+  console:
+    for_release: true
+  search:
+    for_release: true
+    distgit:
+      component: search-v2-container
+  internal:
+    for_release: false
+  unspecified: {}
+  base:
+    for_release: true
+    base_only: true
+  disabled:
+    for_release: true
+    mode: disabled
+  wip:
+    for_release: true
+    mode: wip
+  operator-fbc:
+    for_release: true
+    distgit:
+      component: operator-fbc
+  operator-metadata:
+    for_release: true
+    distgit:
+      component: operator-metadata-container
+"""
+    console = 'console-container-2.17.3-202612160100.p2.assembly.stream.el9'
+    search = 'search-v2-container-2.17.3-202612160200.p2.assembly.stream.el9'
+
+    def make_pipeline(self, **kwargs):
+        runtime = MagicMock(spec=Runtime, dry_run=True, config={})
+        runtime.working_dir = Path('/tmp/gen-assembly-stream-tests')
+        pipeline = GenAssemblyLPPipeline(runtime, 'acm-2.17', '2.17.3', mode='stream', **kwargs)
+        pipeline._load_product_from_group_config = AsyncMock(return_value='rhacm2')
+        pipeline._extract_nvrs_from_fbc = AsyncMock()
+        pipeline._create_or_update_pull_request = AsyncMock()
+        return pipeline
+
+    async def test_stream_sweep_filters_metadata_and_pflags(self):
+        for include_embargoed in (False, True):
+            with self.subTest(include_embargoed=include_embargoed):
+                pipeline = self.make_pipeline(include_embargoed=include_embargoed)
+                search = self.search.replace('.p2.', '.p3.') if include_embargoed else self.search
+                with (
+                    patch('pyartcd.pipelines.gen_assembly_lp.exectools.cmd_gather_async') as cmd,
+                    patch('pyartcd.pipelines.gen_assembly_lp.KonfluxDb') as db,
+                ):
+                    cmd.return_value = (0, self.configs, '')
+                    db.return_value.get_latest_builds = AsyncMock(
+                        return_value=[SimpleNamespace(nvr=nvr) for nvr in (self.console, search)]
+                    )
+                    result = await pipeline.run()
+
+                db.return_value.get_latest_builds.assert_awaited_once_with(
+                    names=['console', 'search'],
+                    group='acm-2.17',
+                    assembly='stream',
+                    outcome='success',
+                    artifact_type='image',
+                    engine='konflux',
+                    embargoed=None if include_embargoed else False,
+                    extra_patterns={'release': r'\.p[23]\.' if include_embargoed else r'\.p2\.'},
+                    exclude_large_columns=True,
+                )
+                assembly = result['releases']['2.17.3']['assembly']
+                self.assertEqual(assembly['basis'], {})
+                self.assertEqual(
+                    assembly['members']['images'],
+                    [
+                        {
+                            'distgit_key': 'console',
+                            'why': 'Pin this image build for the assembly',
+                            'metadata': {'is': {'nvr': self.console}},
+                        },
+                        {
+                            'distgit_key': 'search',
+                            'why': 'Pin this image build for the assembly',
+                            'metadata': {'is': {'nvr': search}},
+                        },
+                    ],
+                )
+                pipeline._extract_nvrs_from_fbc.assert_not_awaited()
+                pipeline._create_or_update_pull_request.assert_awaited_once_with(result)
+
+    async def test_stream_with_parent_and_explicit_overrides(self):
+        override = self.search.replace('202612160200', '202612160300')
+        pipeline = self.make_pipeline(basis_assembly='2.17.2', include=[f'search={override}'])
+        pipeline._resolve_parent_operands = AsyncMock(return_value={'console': self.console, 'search': self.search})
+        with (
+            patch('pyartcd.pipelines.gen_assembly_lp.exectools.cmd_gather_async') as cmd,
+            patch('pyartcd.pipelines.gen_assembly_lp.KonfluxDb') as db,
+        ):
+            cmd.return_value = (0, self.configs, '')
+            db.return_value.get_latest_builds = AsyncMock(
+                return_value=[SimpleNamespace(nvr=nvr) for nvr in (self.console, self.search)]
+            )
+            result = await pipeline.run()
+        assembly = result['releases']['2.17.3']['assembly']
+        self.assertEqual(assembly['basis'], {'assembly': '2.17.2'})
+        self.assertEqual(
+            assembly['members']['images'],
+            [
+                {
+                    'distgit_key': 'search',
+                    'why': 'Pin this image build for the assembly',
+                    'metadata': {'is': {'nvr!': override}},
+                }
+            ],
+        )
+
+    async def test_missing_stream_build_prevents_pr(self):
+        pipeline = self.make_pipeline()
+        with (
+            patch('pyartcd.pipelines.gen_assembly_lp.exectools.cmd_gather_async') as cmd,
+            patch('pyartcd.pipelines.gen_assembly_lp.KonfluxDb') as db,
+        ):
+            cmd.return_value = (0, self.configs, '')
+            db.return_value.get_latest_builds = AsyncMock(return_value=[SimpleNamespace(nvr=self.console), None])
+            with self.assertRaisesRegex(click.ClickException, 'No successful p2 stream build.*search'):
+                await pipeline.run()
+        pipeline._create_or_update_pull_request.assert_not_awaited()
+
+    async def test_no_release_images_prevents_query_and_pr(self):
+        pipeline = self.make_pipeline()
+        with (
+            patch('pyartcd.pipelines.gen_assembly_lp.exectools.cmd_gather_async') as cmd,
+            patch('pyartcd.pipelines.gen_assembly_lp.KonfluxDb') as db,
+        ):
+            cmd.return_value = (0, 'images: {internal: {for_release: false}}', '')
+            with self.assertRaisesRegex(click.ClickException, 'No enabled images with for_release: true'):
+                await pipeline.run()
+        db.assert_not_called()
+        pipeline._create_or_update_pull_request.assert_not_awaited()
+
+    async def test_constructor_rejects_incompatible_sources(self):
+        for kwargs, error in (
+            ({'fbc_pullspecs': ['quay.io/fbc']}, '--fbc-pullspecs cannot be used'),
+            ({'mode': 'fbc', 'include_embargoed': True}, '--include-embargoed requires'),
+        ):
+            runtime = MagicMock()
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, error):
+                GenAssemblyLPPipeline(runtime, 'acm-2.17', '2.17.3', **({'mode': 'stream'} | kwargs))
+
+
+class TestGenAssemblyLPCLI(unittest.TestCase):
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.addCleanup(self.loop.close)
+        self.runtime = MagicMock(spec=Runtime)
+
+    def test_stream_options_are_forwarded(self):
+        with patch('pyartcd.pipelines.gen_assembly_lp.GenAssemblyLPPipeline') as pipeline:
+            pipeline.return_value.run = AsyncMock()
+            result = CliRunner().invoke(
+                gen_assembly_lp,
+                ['-g', 'acm-2.17', '--assembly', '2.17.3', '--mode', 'stream', '--include-embargoed'],
+                obj=self.runtime,
+            )
+        self.assertEqual(result.exit_code, 0, result.output)
+        self.assertEqual(pipeline.call_args.kwargs['mode'], 'stream')
+        self.assertTrue(pipeline.call_args.kwargs['include_embargoed'])
+        pipeline.return_value.run.assert_awaited_once()
+
+    def test_invalid_source_options_fail_before_pipeline(self):
+        for args, error in (
+            ([], 'Provide --fbc-pullspecs, --basis-assembly, or --mode stream'),
+            (['--include-embargoed'], '--include-embargoed requires --mode stream'),
+            (['--mode', 'stream', '--fbc-pullspecs', 'quay.io/fbc'], '--fbc-pullspecs cannot be used'),
+        ):
+            with self.subTest(args=args), patch('pyartcd.pipelines.gen_assembly_lp.GenAssemblyLPPipeline') as pipeline:
+                result = CliRunner().invoke(
+                    gen_assembly_lp, ['-g', 'acm-2.17', '--assembly', '2.17.3', *args], obj=self.runtime
+                )
+                self.assertNotEqual(result.exit_code, 0)
+                self.assertIn(error, result.output)
+                pipeline.assert_not_called()
 
 
 class TestCanonicalAssemblyKeys(unittest.IsolatedAsyncioTestCase):
