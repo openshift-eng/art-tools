@@ -28,34 +28,56 @@ from elliottlib.cli.common import cli, click_coroutine, find_default_advisory, u
 from elliottlib.errata import is_security_advisory
 from elliottlib.errata_async import AsyncErrataAPI, AsyncErrataUtils
 from elliottlib.exceptions import ElliottFatalError
+from elliottlib.rhcos_tracker import get_rhcos_image_metas
 from elliottlib.runtime import Runtime
 from elliottlib.shipment_model import CveAssociation, ReleaseNotes
 from elliottlib.shipment_utils import get_shipment_config_from_mr, set_bugzilla_bug_ids
 from elliottlib.util import (
     get_advisory_boilerplate,
     get_component_by_delivery_repo,
+    get_image_components_by_delivery_repo,
 )
 
 YAML = new_roundtrip_yaml_handler()
 
 
 def get_konflux_component_by_component(runtime: Runtime, component_name: str) -> Optional[str]:
-    """Get the Konflux build component name from an image or OLM bundle component name
-    For example, "sriov-network-device-plugin-container" -> "ose-4-18-sriov-network-device-plugin"
-    """
-    if not runtime.image_metas():
+    """Return the first matching component for callers requiring a single component."""
+    components = get_konflux_components_by_component(runtime, component_name)
+    return components[0] if components else None
+
+
+def get_konflux_components_by_component(runtime: Runtime, component_name: str) -> list[str]:
+    """Resolve all image or bundle components, including shared packages and RHCOS aliases."""
+    images = runtime.image_metas()
+    if not images:
         raise ValueError("No image metas found. Forgot to initialize runtime with mode='images'?")
 
-    for image in runtime.image_metas():
-        if component_name == image.get_component_name():
-            application = konflux_application_name(runtime.group)
-            return konflux_image_component_name(application, image.distgit_key)
+    application = konflux_application_name(runtime.group)
+    if is_ocp_delivery_repo(component_name):
+        # Repository trackers identify a specific RHEL variant. Never fall back
+        # to package-name lookup, which discards that identity.
+        matched_components = get_image_components_by_delivery_repo(runtime, component_name)
+        return [
+            image.get_konflux_bundle_component_name(application)
+            if component_name == image.config.delivery.bundle_delivery_repo_name
+            else konflux_image_component_name(application, image.distgit_key)
+            for image, _ in matched_components
+        ]
 
-    for image in runtime.image_metas():
-        if image.is_olm_operator and component_name == image.get_olm_bundle_brew_component_name():
-            application = konflux_application_name(runtime.group)
-            return image.get_konflux_bundle_component_name(application)
-    return None
+    matched_images = (
+        get_rhcos_image_metas(runtime, component_name)
+        if is_rhcos_pscomponent(component_name)
+        else [image for image in images if component_name == image.get_component_name()]
+    )
+    if matched_images:
+        return [konflux_image_component_name(application, image.distgit_key) for image in matched_images]
+
+    return [
+        image.get_konflux_bundle_component_name(application)
+        for image in images
+        if image.is_olm_operator and component_name == image.get_olm_bundle_brew_component_name()
+    ]
 
 
 def _get_components_using_builder(runtime: Runtime, attached_components: Set[str], logger) -> Set[str]:
@@ -287,11 +309,14 @@ class AttachCveFlaws:
         if not release_notes:
             raise ValueError(f"No release notes found in shipment config for {self.default_advisory_type}")
 
-        # Extract component names from the shipment snapshot
-        attached_components = set()
-        if shipment_config.shipment.snapshot and shipment_config.shipment.snapshot.spec.components:
+        # An absent snapshot leaves membership unknown; a present empty snapshot
+        # confirms that no components are included.
+        attached_components = None
+        if shipment_config.shipment.snapshot is not None:
             attached_components = {comp.name for comp in shipment_config.shipment.snapshot.spec.components}
-        self.logger.info(f"Found {len(attached_components)} components in shipment")
+            self.logger.info(f"Found {len(attached_components)} components in shipment")
+        else:
+            self.logger.info("Shipment has no snapshot; component membership is unknown")
 
         # Fetch the bug IDs from the release notes
         bug_ids = [issue.id for issue in release_notes.issues.fixed] if release_notes.issues else []
@@ -555,6 +580,7 @@ class AttachCveFlaws:
         if logger is None:
             logger = logging.getLogger(__name__)
 
+        shipment_components = attached_components
         attached_components = attached_components if attached_components else set()
         cve_components_mapping: Dict[str, Set[str]] = {}
 
@@ -563,7 +589,7 @@ class AttachCveFlaws:
                 raise ValueError(f"Bug {tracker.id} doesn't have a valid whiteboard component.")
 
             whiteboard_component = tracker.whiteboard_component
-            if is_ocp_delivery_repo(whiteboard_component):
+            if not konflux and is_ocp_delivery_repo(whiteboard_component):
                 # this means the component here is the delivery repo name
                 # we need to translate it to build component name
                 new_component = get_component_by_delivery_repo(runtime, whiteboard_component)
@@ -574,8 +600,8 @@ class AttachCveFlaws:
             component_names = None  # Initialize to ensure it's always defined
 
             if konflux:
-                new_component = get_konflux_component_by_component(runtime, whiteboard_component)
-                if not new_component:
+                components = get_konflux_components_by_component(runtime, whiteboard_component)
+                if not components:
                     # Special case for builder containers: they should map to all components that use this builder
                     if whiteboard_component == "openshift-golang-builder-container":
                         # Check which components actually use the golang builder
@@ -598,7 +624,11 @@ class AttachCveFlaws:
                     else:
                         raise ValueError(f"Component {whiteboard_component} could not be translated")
                 else:
-                    whiteboard_component = new_component
+                    component_names = set(components)
+                    if shipment_components is not None:
+                        component_names &= attached_components
+                        if not component_names:
+                            raise ValueError(f"Component {whiteboard_component} is not present in the shipment")
 
             if component_names is None:  # Only set if not already set for builder containers
                 if is_rhcos_pscomponent(whiteboard_component):

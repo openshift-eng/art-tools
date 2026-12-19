@@ -6,6 +6,7 @@ from typing import List, Set
 
 import click
 from artcommonlib.jira_config import JIRA_DOMAIN_NAME
+from artcommonlib.rhcos import is_rhcos_from_art
 
 from elliottlib import errata
 from elliottlib.bzutil import Bug
@@ -113,6 +114,7 @@ async def find_cve_tracker_bugs(runtime, permissive: bool = True) -> dict[str, L
         operator_bundle_advisory="metadata",
         permissive=permissive,
         exclude_trackers=False,
+        require_tracker_builds=True,
     )
 
     return {kind: list(kind_bugs) for kind, kind_bugs in bugs_by_type.items()}
@@ -134,7 +136,10 @@ async def verify_cve_trackers(runtime, permissive: bool = True) -> VerifyCVETrac
         LOGGER.info("  %s: %s", kind, [b.id for b in bugs])
 
     # Get advisory IDs and determine which are RHSA
+    advisory_kinds = ("rpm",) if is_rhcos_from_art(runtime.group_config) else ("rpm", "rhcos")
     advisories = get_ocp_release_advisory_ids(runtime)
+    if "rhcos" not in advisory_kinds:
+        advisories.pop("rhcos", None)
     if not advisories:
         LOGGER.warning("No advisory IDs found in assembly config")
 
@@ -160,8 +165,7 @@ async def verify_cve_trackers(runtime, permissive: bool = True) -> VerifyCVETrac
         rhsa_covered_cves_by_kind[kind] = covered_cves
         LOGGER.info("RHSA advisory for %s covers %d unique CVEs", kind, len(covered_cves))
 
-    # Cross-check CVE trackers against RHSA advisories (for rpm and rhcos kinds)
-    advisory_kinds = ("rpm", "rhcos")
+    # ART RHCOS trackers are categorized as image and checked against the shipment.
     for kind in advisory_kinds:
         trackers = cve_trackers_by_kind.get(kind, [])
         kind_jira_issues = rhsa_jira_issues_by_kind.get(kind, set())
@@ -187,7 +191,7 @@ async def verify_cve_trackers(runtime, permissive: bool = True) -> VerifyCVETrac
         shipment_jira_issues = await asyncio.to_thread(get_shipment_jira_issues, mr_url, runtime.group)
         LOGGER.info("Found %d jira issues in shipment MR", len(shipment_jira_issues))
 
-        # Only check kinds that go through the shipment flow, not advisory-only kinds (e.g. rhcos, rpm)
+        # Only check kinds configured for shipment delivery.
         shipment_advisory_kinds = get_assembly_shipment_kinds(runtime)
         if not shipment_advisory_kinds:
             # Shipment MR exists but no kinds configured — fall back to all non-advisory kinds
@@ -233,7 +237,7 @@ async def verify_cve_trackers_cli(runtime, output, permissive):
     and/or shipment merge requests.
 
     Finds CVE tracker bugs for the assembly, then cross-checks them against:
-    - RHSA advisories: rpm and rhcos tracker bugs must be in RHSA advisory jira issues
+    - RHSA advisories: rpm and legacy RHCOS tracker bugs must be in RHSA advisory jira issues
     - Shipment MR (Konflux flow): all tracker bugs must be in shipment YAML files
 
     Exits with code 1 if any CVE tracker bug is missing.

@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from artcommonlib.model import Model
 from elliottlib.cli.verify_cve_trackers_cli import (
     MissedTracker,
     VerifyCVETrackersResult,
@@ -122,14 +123,14 @@ class TestGetAssemblyShipmentKinds(unittest.TestCase):
                 "url": "https://gitlab.example.com/mr/1",
             },
         }
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         kinds = get_assembly_shipment_kinds(runtime)
         self.assertEqual(kinds, {"image", "extras", "metadata", "fbc"})
 
     @patch("elliottlib.verify_common.assembly_config_struct")
     def test_get_assembly_shipment_kinds_empty(self, mock_acs):
         mock_acs.return_value = {}
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         kinds = get_assembly_shipment_kinds(runtime)
         self.assertEqual(kinds, set())
 
@@ -141,7 +142,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
     @patch("elliottlib.cli.verify_cve_trackers_cli.find_cve_tracker_bugs", new_callable=AsyncMock)
     async def test_no_trackers(self, mock_find, mock_errata, mock_get_ads, mock_get_mr):
         mock_find.return_value = {}
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         result = await verify_cve_trackers(runtime)
         self.assertTrue(result.ok)
 
@@ -177,7 +178,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
             ]
             if b.id in ids
         ]
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.get_bug_tracker.return_value = mock_bug_tracker
 
         result = await verify_cve_trackers(runtime)
@@ -199,7 +200,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
 
         mock_bug_tracker = MagicMock()
         mock_bug_tracker.get_bugs.return_value = [_mock_bug("OCPBUGS-1", "CVE-2026-1111")]
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.get_bug_tracker.return_value = mock_bug_tracker
 
         result = await verify_cve_trackers(runtime)
@@ -229,7 +230,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
         mock_get_shipment_issues.return_value = set()
         mock_get_assembly_shipment_kinds.return_value = {"image", "extras"}
 
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.group = "openshift-4.18"
         result = await verify_cve_trackers(runtime)
         self.assertFalse(result.ok)
@@ -258,7 +259,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
         mock_get_shipment_issues.return_value = {"OCPBUGS-50", "OCPBUGS-60"}
         mock_get_assembly_shipment_kinds.return_value = {"image", "extras"}
 
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.group = "openshift-4.18"
         result = await verify_cve_trackers(runtime)
         self.assertTrue(result.ok)
@@ -273,7 +274,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
         mock_get_mr.return_value = None
         mock_errata.get_raw_erratum.side_effect = RuntimeError("Errata API unavailable")
 
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         with self.assertRaises(RuntimeError):
             await verify_cve_trackers(runtime)
 
@@ -298,7 +299,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
         mock_get_shipment_issues.side_effect = RuntimeError("GitLab API unavailable")
         mock_get_assembly_shipment_kinds.return_value = {"image"}
 
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.group = "openshift-4.18"
         with self.assertRaises(RuntimeError):
             await verify_cve_trackers(runtime)
@@ -320,7 +321,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
 
         mock_bug_tracker = MagicMock()
         mock_bug_tracker.get_bugs.return_value = [_mock_bug("OCPBUGS-112843", "CVE-2025-49794")]
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.get_bug_tracker.return_value = mock_bug_tracker
 
         result = await verify_cve_trackers(runtime)
@@ -355,7 +356,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
 
         mock_bug_tracker = MagicMock()
         mock_bug_tracker.get_bugs.return_value = [_mock_bug("OCPBUGS-100", "CVE-2026-1111")]
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.get_bug_tracker.return_value = mock_bug_tracker
         runtime.group = "openshift-4.18"
 
@@ -382,7 +383,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
 
         mock_bug_tracker = MagicMock()
         mock_bug_tracker.get_bugs.return_value = [_mock_bug("OCPBUGS-1", "CVE-2026-1111")]
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.get_bug_tracker.return_value = mock_bug_tracker
 
         result = await verify_cve_trackers(runtime)
@@ -413,7 +414,7 @@ class TestVerifyCVETrackers(unittest.IsolatedAsyncioTestCase):
         mock_get_shipment_issues.return_value = set()
         mock_get_assembly_shipment_kinds.return_value = set()  # empty — no kinds configured
 
-        runtime = MagicMock()
+        runtime = MagicMock(group_config=Model({}))
         runtime.group = "openshift-4.18"
         result = await verify_cve_trackers(runtime)
         # image tracker should still be checked against shipment MR via fallback

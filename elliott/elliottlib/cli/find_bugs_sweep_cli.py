@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set
 
 import click
-from artcommonlib import arch_util, logutil
+from artcommonlib import logutil
 from artcommonlib.assembly import (
     assembly_config_struct,
     assembly_issues_config,
@@ -17,12 +17,18 @@ from artcommonlib.rpm_utils import parse_nvr
 from artcommonlib.util import is_ocp_delivery_repo, new_roundtrip_yaml_handler
 
 from elliottlib import Runtime, bzutil, constants, errata
-from elliottlib.bzutil import Bug, BugTracker, JIRABug, is_rhcos_pscomponent
+from elliottlib.bzutil import Bug, BugTracker, JIRABug
 from elliottlib.cli import common
 from elliottlib.cli.common import click_coroutine
 from elliottlib.exceptions import ElliottFatalError
+from elliottlib.rhcos_tracker import rhcos_tracker_matches_builds
 from elliottlib.shipment_utils import get_bug_ids_from_open_shipment_mrs, get_builds_from_mr
-from elliottlib.util import chunk, normalize_component_by_ocp_delivery_repo
+from elliottlib.util import (
+    chunk,
+    get_image_components_by_delivery_repo,
+    image_components_match_builds,
+    normalize_component_by_ocp_delivery_repo,
+)
 
 logger = logutil.get_logger(__name__)
 type_bug_list = List[Bug]
@@ -503,6 +509,8 @@ def categorize_bugs_by_type(
     operator_bundle_advisory: Optional[str] = "metadata",
     permissive: bool = False,
     exclude_trackers: bool = False,
+    *,
+    require_tracker_builds: bool = False,
 ) -> tuple[Dict[str, type_bug_set], List[str]]:
     """Categorize bugs into different types of advisories
     :param bugs: List of Bug objects to categorize
@@ -512,6 +520,7 @@ def categorize_bugs_by_type(
     :param operator_bundle_advisory: Type of advisory for operator bundles, defaults to "metadata"
     :param permissive: If True, ignore invalid bugs instead of raising an error
     :param exclude_trackers: If True, exclude tracker bugs from the categorization
+    :param require_tracker_builds: If True, unmatched trackers fail even in permissive mode
     :return: (bugs_by_type, issues) where bugs_by_type is a dict of {advisory_kind: bug_ids} and issues is a list of problems found
     """
 
@@ -612,7 +621,7 @@ def categorize_bugs_by_type(
         tracker_bugs -= invalid_summary_trackers
 
     # If advisories are not provided, we cannot categorize tracker bugs
-    if not builds_by_advisory_kind:
+    if not builds_by_advisory_kind and not require_tracker_builds:
         logger.warning(
             "Skipping categorizing Tracker Bugs; builds attached to advisories must be given for this operation. All "
             "tracker bugs are assumed to belong to `image` advisory"
@@ -628,15 +637,28 @@ def categorize_bugs_by_type(
         attached_nvrs = builds_by_advisory_kind.get(kind, [])
         packages = {parse_nvr(nvr)["name"] for nvr in attached_nvrs}
         exception_packages = []
-        if kind == 'image':
+        if kind == 'image' and (attached_nvrs or not require_tracker_builds):
             # golang builder is a special tracker component
             # which applies to all our golang images
             exception_packages.append(constants.GOLANG_BUILDER_CVE_COMPONENT)
 
         for bug in tracker_bugs:
-            package_name = bug.whiteboard_component
-            package_name = normalize_component_by_ocp_delivery_repo(runtime, package_name)
-            if kind == "microshift" and package_name == "microshift" and len(packages) == 0:
+            original_component = bug.whiteboard_component
+            package_name = normalize_component_by_ocp_delivery_repo(runtime, original_component)
+            if is_ocp_delivery_repo(original_component) and package_name != constants.GOLANG_BUILDER_CVE_COMPONENT:
+                # Match the original repository's RHEL identity rather than its shared package name.
+                image_components = get_image_components_by_delivery_repo(runtime, original_component)
+                if image_components_match_builds(image_components, attached_nvrs):
+                    logger.info(f"{kind} build found for #{bug.id}, {original_component} ")
+                    found.add(bug)
+                    bugs_by_type[kind].add(bug)
+                continue
+            if (
+                kind == "microshift"
+                and package_name == "microshift"
+                and len(packages) == 0
+                and not require_tracker_builds
+            ):
                 # microshift is special since it has a separate advisory, and it's build is attached
                 # after payload is promoted. So do not pre-emptively complain
                 logger.info(
@@ -650,11 +672,7 @@ def categorize_bugs_by_type(
                     logger.info(f"{package_name} bugs included by default")
                 found.add(bug)
                 bugs_by_type[kind].add(bug)
-            elif is_rhcos_pscomponent(package_name) and packages & arch_util.RHCOS_BREW_COMPONENTS:
-                # rhcos trackers are special, since they have per-architecture component names
-                # (rhcos-x86_64, rhcos-aarch64, ...) in Brew,
-                # but the tracker bug has a generic "rhcos" (or "openshift/ose-rhel-coreos-N")
-                # component name
+            elif rhcos_tracker_matches_builds(runtime, package_name, attached_nvrs):
                 logger.info(f"{kind} build found for #{bug.id}, {package_name} ")
                 found.add(bug)
                 bugs_by_type[kind].add(bug)
@@ -666,7 +684,7 @@ def categorize_bugs_by_type(
             f'No attached builds found in advisories for tracker bugs (bug, package): '
             f'{bug_data}. Either exclude the bugs or ensure the corresponding builds are attached to the relevant advisory or otherwise included for this assembly'
         )
-        if permissive:
+        if permissive and not require_tracker_builds:
             logger.warning(f"{message} Ignoring them because --permissive.")
             issues.append(message)
         else:
