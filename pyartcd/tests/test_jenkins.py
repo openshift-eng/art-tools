@@ -2,6 +2,7 @@ import os
 import unittest
 from unittest import mock
 
+import requests
 from pyartcd.jenkins import Jobs
 
 from pyartcd import jenkins
@@ -437,14 +438,59 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
         result = jenkins.start_build(Jobs.BUILD_MICROSHIFT, {}, return_build_url=True)
 
         self.assertEqual(result, (None, self.CHILD_URL))
-        self.build.block_until_complete.assert_not_called()
+        self.build.poll.assert_not_called()
+
+    def test_plashet_status_errors_retry_the_same_build(self):
+        gateway_timeout = requests.Response()
+        gateway_timeout.status_code = 504
+        retry_sleep = self.enterContext(mock.patch.object(jenkins._poll_build_status.retry, 'sleep'))
+        poll_sleep = self.enterContext(mock.patch('pyartcd.jenkins.time.sleep'))
+        self.build.poll.side_effect = [
+            requests.HTTPError(response=gateway_timeout),
+            {'building': True, 'result': None},
+            requests.Timeout(),
+            {'building': False, 'result': 'SUCCESS'},
+        ]
+
+        result = jenkins.start_build_plashets('openshift-4.18', '202612101759', 'stream', block_until_complete=True)
+
+        self.assertEqual(result, 'SUCCESS')
+        self.job.invoke.assert_called_once()
+        self.build_class.assert_called_once()
+        self.assertEqual(self.build.poll.call_args_list, [mock.call(tree='building,result')] * 4)
+        self.assertEqual(retry_sleep.call_args_list, [mock.call(2), mock.call(2)])
+        poll_sleep.assert_called_once_with(15)
+
+    def test_plashet_status_polling_has_bounded_retries(self):
+        retry_sleep = self.enterContext(mock.patch.object(jenkins._poll_build_status.retry, 'sleep'))
+        error = requests.ConnectionError()
+        self.build.poll.side_effect = error
+
+        with self.assertRaises(requests.ConnectionError) as raised:
+            jenkins.start_build_plashets('openshift-4.18', '202612101759', 'stream', block_until_complete=True)
+
+        self.assertIs(raised.exception, error)
+        self.job.invoke.assert_called_once()
+        self.assertEqual(self.build.poll.call_count, 5)
+        self.assertEqual(retry_sleep.call_args_list, [mock.call(2), mock.call(4), mock.call(8), mock.call(15)])
+
+    def test_plashet_status_does_not_retry_a_forbidden_response(self):
+        response = requests.Response()
+        response.status_code = 403
+        self.build.poll.side_effect = requests.HTTPError(response=response)
+
+        with self.assertRaises(requests.HTTPError):
+            jenkins.start_build_plashets('openshift-4.18', '202612101759', 'stream', block_until_complete=True)
+
+        self.job.invoke.assert_called_once()
+        self.build.poll.assert_called_once_with(tree='building,result')
 
     def test_completion_results_and_build_urls(self):
         for status in ('SUCCESS', 'FAILURE', 'ABORTED'):
             for return_build_url in (False, True):
                 with self.subTest(status=status, return_build_url=return_build_url):
                     self.job.invoke.reset_mock()
-                    self.build.block_until_complete.reset_mock()
+                    self.build.poll.reset_mock()
                     self.build.poll.return_value = {'result': status}
 
                     result = jenkins.start_build(
@@ -457,7 +503,7 @@ class TestTektonJenkinsStartBuild(unittest.TestCase):
 
                     self.assertEqual(result, (status, self.CHILD_URL) if return_build_url else status)
                     self.job.invoke.assert_called_once_with(build_params={})
-                    self.build.block_until_complete.assert_called_once_with()
+                    self.build.poll.assert_called_once_with(tree='building,result')
 
     def test_incomplete_tekton_context_requires_jenkins_parent(self):
         for variable in ('TASKRUN_NAME', 'TEKTON_PIPELINERUN_NAME'):

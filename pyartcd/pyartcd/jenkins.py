@@ -15,7 +15,7 @@ from jenkinsapi.jenkins import Jenkins
 from jenkinsapi.job import Job
 from jenkinsapi.queue import QueueItem
 from jenkinsapi.utils.crumb_requester import CrumbRequester
-from tenacity import retry, stop_after_attempt, wait_fixed
+from tenacity import before_sleep_log, retry, retry_if_exception, stop_after_attempt, wait_exponential, wait_fixed
 
 from pyartcd import constants, tekton
 
@@ -364,6 +364,25 @@ def get_propagatable_params() -> dict:
     return propagatable
 
 
+def _is_transient_poll_error(error: BaseException) -> bool:
+    if isinstance(error, requests.exceptions.HTTPError):
+        return error.response is not None and error.response.status_code in (502, 503, 504)
+    return isinstance(error, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)) and not isinstance(
+        error, requests.exceptions.SSLError
+    )
+
+
+@retry(
+    retry=retry_if_exception(_is_transient_poll_error),
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=2, max=15),
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+)
+def _poll_build_status(build: Build) -> dict:
+    return build.poll(tree='building,result')
+
+
 @check_trigger_context
 def start_build(
     job: Jobs,
@@ -407,9 +426,14 @@ def start_build(
         return None
 
     # Wait for the build to complete; get its status and return it
-    logger.info('Waiting for build to complete...')
-    triggered_build.block_until_complete()
-    result = triggered_build.poll()['result']
+    logger.info('Waiting for build to complete: %s', triggered_build.baseurl)
+    while True:
+        status = _poll_build_status(triggered_build)
+        result = status.get('result')
+        if not status.get('building') and result is not None:
+            break
+        logger.info('Build still in progress: %s', triggered_build.baseurl)
+        time.sleep(15)
     logger.info('Build completed with result: %s', result)
     if return_build_url:
         return result, triggered_build.baseurl
