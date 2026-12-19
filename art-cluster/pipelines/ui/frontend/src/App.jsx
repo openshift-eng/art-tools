@@ -3,12 +3,15 @@ import { Button, Label, Spinner, Title } from '@patternfly/react-core';
 import Alert from './CompactAlert';
 import { AuthenticationError, createApi } from './api';
 import PipelineHealth from './PipelineHealth';
+import ResourceUsage from './ResourceUsage';
 import { RunListFreshness, useRunList } from './RunListCache';
 import { DocumentationText, PipelineDocumentation, BeforeStarting, AfterStarting, ParameterFields } from './PipelineDocumentation';
 import BuildHistory from './BuildHistory';
 import BuildHealthWorkspace from './BuildHealthWorkspace';
 import TimeDisplay, { useTimePreferences } from './TimeDisplay';
-import NavigationGroups from './NavDropdown';
+import NavigationGroups, { NavDropdown } from './NavDropdown';
+import ClusterObservability from './ClusterObservability';
+import Rightsizing from './Rightsizing';
 import { PreferencesDialog } from './UserPreferences';
 import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
@@ -258,11 +261,19 @@ function App() {
       </a>
       <nav className="topnav" aria-label="Workspace navigation">
         <NavigationGroups kind={view.kind === 'konflux-activity' ? 'build-health' : view.kind} namespace={namespace} />
+        {session?.resourceDashboard && <NavDropdown label="Observability" id="observability-navigation" kind={view.kind} namespace={namespace} items={[
+          { kind: 'pod-usage', label: 'Pod Usage' },
+          { kind: 'node-usage', label: 'Node Usage' },
+          { kind: 'scaling-scheduling', label: 'Scaling & Scheduling' },
+          { kind: 'rightsizing', label: 'Rightsizing' },
+        ]} />}
         {showReleaseStatus && <a className={view.kind === 'release-status' ? 'nav active' : 'nav'} href={viewHref({ kind: 'release-status', filterNamespace: namespace })}>ReleaseStatus</a>}
         <a className={view.kind === 'incidents' ? 'nav active' : 'nav'} href={viewHref({ kind: 'incidents', filterNamespace: namespace })}>Incidents{activeIncidents.length > 0 && <Label color="orange" className="incident-count">{activeIncidents.length}</Label>}</a>
       </nav>
       <div className="topbar-right">
-        <div className="tenant-control"><TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} /></div>
+        <div className="tenant-control">{['node-usage', 'scaling-scheduling'].includes(view.kind)
+          ? <span>Cluster-wide</span>
+          : <TenantSelector namespaces={namespaces} namespace={namespace} error={error} disabled={!initialized} onChange={(event) => selectTenant(event.target.value)} />}</div>
         <span className="cluster-name">{CLUSTER_NAME}</span>
         <button className="theme-toggle" type="button" aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}><ThemeIcon theme={theme} /></button>
         <UserMenu session={session} request={request} disabled={!session} onPreferences={() => setPreferencesOpen(true)} />
@@ -290,6 +301,15 @@ function App() {
         {view.kind === 'cronjob' && <CronJobDetail view={view} request={request} formatDate={formatDate} Status={Status} />}
         {['build-health', 'konflux-activity'].includes(view.kind) && <BuildHealthWorkspace namespace={namespace} namespaces={namespaces} request={request} view={view} onSelectTenant={selectTenant} isArtMember={session?.isArtMember === true && !session?.impersonatingGroup} />}
         {view.kind === 'build-history' && <BuildHistory key={`${namespace}:${session?.isArtMember === true}`} namespace={namespace} view={view} request={request} isArtMember={session?.isArtMember === true} />}
+        {['node-usage', 'scaling-scheduling'].includes(view.kind) && (session?.resourceDashboard
+          ? <ClusterObservability kind={view.kind} request={request} />
+          : <div className="empty">Observability is available to ART members.</div>)}
+        {view.kind === 'pod-usage' && (session?.resourceDashboard
+          ? <ResourceUsage key={namespace} namespace={namespace} request={request} formatDate={formatDate} />
+          : <div className="empty">Resource usage is unavailable for this session.</div>)}
+        {view.kind === 'rightsizing' && (session?.resourceDashboard
+          ? <Rightsizing key={namespace} namespace={namespace} request={request} />
+          : <div className="empty">Rightsizing is available only to ART members.</div>)}
         {view.kind === 'health' && <PipelineHealth namespace={namespace} request={request} />}
         {view.kind === 'release-status' && (showReleaseStatus ? <ReleaseStatus namespace={namespace} request={request} /> : <div className="empty">{releaseCapability?.namespace !== namespace ? 'Checking release pipeline availability…' : releaseCapability.error || 'ReleaseStatus is available for tenants with a release-from-fbc pipeline.'}</div>)}
         {view.kind === 'incidents' && <Incidents
