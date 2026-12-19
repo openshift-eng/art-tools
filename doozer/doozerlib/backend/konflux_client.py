@@ -255,11 +255,46 @@ API_VERSION_V1BETA2 = "appstudio.redhat.com/v1beta2"
 KIND_SNAPSHOT = "Snapshot"
 KIND_COMPONENT = "Component"
 KIND_APPLICATION = "Application"
+K8S_NAME_MAX_LENGTH = 63
+MINTMAKER_NAME_PREFIX = "mintmaker-"
 KIND_RELEASE = "Release"
 KIND_RELEASE_PLAN = "ReleasePlan"
 KIND_INTEGRATION_TEST_SCENARIO = "IntegrationTestScenario"
 
 DEFAULT_WAIT_HOURS_RELEASE = 5
+
+
+@dataclass(frozen=True)
+class MintMakerComponentSpec:
+    """A public repository and branch that should have one MintMaker Component.
+
+    ``candidate_names`` is the priority order used when creating a Component.
+    An existing Component for the same repository and branch keeps its current name.
+    """
+
+    source_url: str
+    revision: str
+    candidate_names: tuple[str, ...]
+
+
+def normalize_git_https_url(url: str) -> str:
+    """Normalize a git remote to the https form used for public upstreams."""
+    return art_util.convert_remote_git_to_https(url)
+
+
+def _same_git_url(left: Optional[str], right: Optional[str]) -> bool:
+    if not isinstance(left, str) or not isinstance(right, str) or not left or not right:
+        return False
+    return normalize_git_https_url(left) == normalize_git_https_url(right)
+
+
+def _component_git_identity(data: dict) -> Optional[tuple[str, str]]:
+    git = ((data.get("spec") or {}).get("source") or {}).get("git") or {}
+    url = git.get("url")
+    revision = git.get("revision")
+    if not isinstance(url, str) or not url or not isinstance(revision, str) or not revision:
+        return None
+    return normalize_git_https_url(url), revision
 
 
 class KonfluxClient:
@@ -681,6 +716,23 @@ class KonfluxClient:
         )
         return list(resources.items)
 
+    async def list_components(self, namespace: Optional[str] = None) -> list[resource.ResourceInstance]:
+        """List Konflux Component resources in a namespace.
+
+        Args:
+            namespace: Namespace to inspect. Defaults to the client's namespace.
+
+        Returns:
+            Component resources returned by the Kubernetes API.
+        """
+        api = await self._get_api(API_VERSION, KIND_COMPONENT)
+        resources = await exectools.to_thread(
+            api.get,
+            namespace=namespace or self.default_namespace,
+            _request_timeout=self.request_timeout,
+        )
+        return list(resources.items)
+
     @alru_cache
     async def _get__caching(
         self, api_version: str, kind: str, name: str, namespace: Optional[str] = None, strict: bool = True
@@ -995,19 +1047,291 @@ class KonfluxClient:
                     existing_url,
                     source_url,
                 )
-                await self._delete(API_VERSION, KIND_COMPONENT, comp_name, comp_ns)
-                # Wait until the Component is fully removed; finalizers may
-                # keep it visible after the DELETE returns, causing
-                # _create_or_replace to select the _replace path.
-                if not self.dry_run:
-                    for _ in range(60):
-                        if await self.get_component(comp_name, strict=False) is None:
-                            break
-                        await asyncio.sleep(1)
-                    else:
-                        raise TimeoutError(f"Component {comp_ns}/{comp_name} still present 60 s after deletion")
+                await KonfluxClient._delete_component_and_wait(self, comp_name, comp_ns)
         component = self._new_component(name, application, component_name, image_repo, source_url, revision)
         return await self._create_or_replace(component)
+
+    async def _wait_for_component_absence(self, name: str) -> None:
+        """Wait until a Component is gone.
+
+        Finalizers keep a deleted object visible. Creating or replacing it during
+        that window observes the terminating object.
+        """
+        if self.dry_run:
+            return
+        namespace = self.default_namespace
+        for _ in range(60):
+            if await self.get_component(name, strict=False) is None:
+                return
+            await asyncio.sleep(1)
+        raise TimeoutError(f"Component {namespace}/{name} still present 60 s after deletion")
+
+    async def _delete_component_and_wait(self, name: str, namespace: str) -> None:
+        """Delete a Component and wait until finalizers have removed it."""
+        await self._delete(API_VERSION, KIND_COMPONENT, name, namespace)
+        await KonfluxClient._wait_for_component_absence(self, name)
+
+    @staticmethod
+    def _mintmaker_application(existing: resource.ResourceInstance) -> Optional[str]:
+        return (existing.to_dict().get("spec") or {}).get("application")
+
+    @staticmethod
+    def _mintmaker_is_terminating(existing: resource.ResourceInstance) -> bool:
+        return bool((existing.to_dict().get("metadata") or {}).get("deletionTimestamp"))
+
+    @staticmethod
+    def _mintmaker_name_collision(name: str, existing: resource.ResourceInstance) -> str:
+        owner = (existing.to_dict().get("spec") or {}).get("application")
+        return (
+            f"MintMaker component name '{name}' is already used by Application {owner!r}. "
+            "Set 'konflux.component.name_override' so the mintmaker- prefixed name is unique."
+        )
+
+    @staticmethod
+    def _new_mintmaker_component(name: str, application: str, source_url: str, revision: str) -> dict:
+        """Component manifest for MintMaker.
+
+        Pipelines-as-Code stays disabled so Konflux does not write .tekton files
+        into the public repository. The docker-build pipeline annotation, the
+        MintMaker disabled annotation, and containerImage are omitted. The
+        Component is not added to a ReleasePlan.
+        """
+        return {
+            "apiVersion": API_VERSION,
+            "kind": KIND_COMPONENT,
+            "metadata": {
+                "name": name,
+                "annotations": {
+                    "build.appstudio.openshift.io/status": '{"pac":{"state":"disabled"}}',
+                },
+            },
+            "spec": {
+                "application": application,
+                "componentName": name,
+                "source": {
+                    "git": {
+                        "url": source_url,
+                        "revision": revision,
+                    },
+                },
+            },
+        }
+
+    @staticmethod
+    def _mintmaker_component_matches(
+        existing: resource.ResourceInstance,
+        application: str,
+        name: str,
+        source_url: str,
+        revision: str,
+    ) -> bool:
+        """Return True when the existing MintMaker Component already has the desired spec.
+
+        Annotations are ignored because Konflux controllers extend them after creation.
+        """
+        spec = existing.to_dict().get("spec") or {}
+        if spec.get("application") != application:
+            return False
+        if spec.get("componentName") != name:
+            return False
+        git = (spec.get("source") or {}).get("git") or {}
+        if not _same_git_url(git.get("url"), source_url):
+            return False
+        if git.get("revision") != revision:
+            return False
+        return True
+
+    async def ensure_mintmaker_component(
+        self,
+        name: str,
+        application: str,
+        source_url: str,
+        revision: str,
+    ) -> resource.ResourceInstance:
+        """Create or reuse a MintMaker Component pointed at a public repository and branch.
+
+        A repeated call with the same spec returns the existing Component.
+        Konflux forbids changing ``spec.source.git.url`` via replace, so a URL
+        change deletes the Component and creates it again. Equivalent https URLs
+        keep the stored string so a trailing ``.git`` does not force a recreate.
+        """
+        if len(name) > K8S_NAME_MAX_LENGTH:
+            raise ValueError(f"MintMaker component name '{name}' is {len(name)} chars, exceeding the 63-char limit.")
+        source_url = normalize_git_https_url(source_url)
+        for attempt in range(2):
+            existing = await self.get_component(name, strict=False)
+            if existing and KonfluxClient._mintmaker_is_terminating(existing):
+                if KonfluxClient._mintmaker_application(existing) != application:
+                    raise ValueError(KonfluxClient._mintmaker_name_collision(name, existing))
+                self._logger.info("MintMaker component %s is terminating; waiting before recreate", name)
+                await KonfluxClient._wait_for_component_absence(self, name)
+                existing = None
+            if existing:
+                if KonfluxClient._mintmaker_application(existing) != application:
+                    raise ValueError(KonfluxClient._mintmaker_name_collision(name, existing))
+                existing_url = existing.to_dict().get("spec", {}).get("source", {}).get("git", {}).get("url")
+                if _same_git_url(existing_url, source_url):
+                    source_url = existing_url
+                elif existing_url:
+                    existing_meta = existing.to_dict().get("metadata", {})
+                    comp_name = existing_meta.get("name", name)
+                    comp_ns = existing_meta.get("namespace", self.default_namespace)
+                    self._logger.info(
+                        "Source URL changed for MintMaker component %s (%s -> %s); deleting before recreate",
+                        comp_name,
+                        existing_url,
+                        source_url,
+                    )
+                    await KonfluxClient._delete_component_and_wait(self, comp_name, comp_ns)
+                    existing = None
+            if existing and KonfluxClient._mintmaker_component_matches(
+                existing, application, name, source_url, revision
+            ):
+                return existing
+            component = self._new_mintmaker_component(name, application, source_url, revision)
+            try:
+                return await KonfluxClient._create_or_replace_mintmaker_component(self, component, application)
+            except exceptions.ConflictError as exc:
+                summary = exc.summary() if hasattr(exc, "summary") else ""
+                if attempt == 0 and "already exists" in str(summary):
+                    self._logger.info("MintMaker component %s was created concurrently; rechecking it", name)
+                    continue
+                raise
+        raise RuntimeError(f"MintMaker component {name} was not created")
+
+    async def _create_or_replace_mintmaker_component(self, manifest: dict, application: str):
+        """Create or replace a MintMaker Component without taking another Application's name.
+
+        ``_create_or_replace`` replaces whatever object it finds. A Component
+        created for another Application between the caller's lookup and this
+        fetch must be rejected before that replace.
+        """
+        api_version, kind, name, namespace = KonfluxClient._extract_manifest_metadata(self, manifest)
+
+        def reject_foreign(existing):
+            if KonfluxClient._mintmaker_application(existing) != application:
+                raise ValueError(KonfluxClient._mintmaker_name_collision(name, existing))
+
+        existing = await self._get(api_version, kind, name, namespace, strict=False)
+        if not existing:
+            try:
+                return await self._create(manifest)
+            except exceptions.ConflictError as exc:
+                summary = exc.summary() if hasattr(exc, "summary") else ""
+                if "already exists" not in str(summary):
+                    raise
+                existing = await self._get(api_version, kind, name, namespace, strict=False)
+                if existing:
+                    reject_foreign(existing)
+                raise
+        reject_foreign(existing)
+        if not manifest.get("metadata", {}).get("resourceVersion"):
+            manifest.setdefault("metadata", {})["resourceVersion"] = existing.metadata.resourceVersion
+        while True:
+            try:
+                return await self._replace(manifest)
+            except exceptions.ConflictError:
+                existing = await self._get(api_version, kind, name, namespace, strict=False)
+                if not existing:
+                    raise
+                reject_foreign(existing)
+                manifest["metadata"]["resourceVersion"] = existing.metadata.resourceVersion
+
+    async def reconcile_mintmaker_components(
+        self,
+        application: str,
+        components: Sequence[MintMakerComponentSpec],
+    ) -> None:
+        """Keep one MintMaker Component per requested repository and branch.
+
+        Components in ``application`` whose repository and branch are no longer
+        requested are deleted. A requested pair that already has a Component keeps
+        that Component's name. Components in other Applications are left in place.
+        """
+        if not application.startswith(MINTMAKER_NAME_PREFIX):
+            raise ValueError(
+                f"MintMaker application name must start with {MINTMAKER_NAME_PREFIX!r}, got {application!r}"
+            )
+        if len(application) > K8S_NAME_MAX_LENGTH:
+            raise ValueError(
+                f"MintMaker application name '{application}' is {len(application)} chars, exceeding the 63-char limit."
+            )
+
+        if components:
+            await self.ensure_application(application, application)
+        else:
+            existing_app = await self.get_application(application, strict=False)
+            if existing_app is None:
+                self._logger.info("MintMaker application %s is absent; nothing to remove", application)
+                return
+
+        by_pair: dict[Optional[tuple[str, str]], list[tuple[str, str]]] = {}
+        foreign_names: set[str] = set()
+        for component in await self.list_components():
+            data = component.to_dict() if hasattr(component, "to_dict") else dict(component)
+            spec = data.get("spec") or {}
+            meta = data.get("metadata") or {}
+            name = meta.get("name")
+            if not name:
+                continue
+            if spec.get("application") != application:
+                foreign_names.add(name)
+                continue
+            namespace = meta.get("namespace") or self.default_namespace
+            by_pair.setdefault(_component_git_identity(data), []).append((name, namespace))
+
+        claimed: set[str] = set()
+        planned: list[tuple[str, str, str]] = []
+        unmatched: list[MintMakerComponentSpec] = []
+        for component in components:
+            pair = (normalize_git_https_url(component.source_url), component.revision)
+            available = [name for name, _namespace in by_pair.get(pair, []) if name not in claimed]
+            if not available:
+                unmatched.append(component)
+                continue
+            preferred = next((name for name in component.candidate_names if name in available), None)
+            chosen = preferred or sorted(available)[0]
+            claimed.add(chosen)
+            planned.append((chosen, pair[0], pair[1]))
+
+        for component in unmatched:
+            pair = (normalize_git_https_url(component.source_url), component.revision)
+            chosen = next(
+                (name for name in component.candidate_names if name not in claimed and name not in foreign_names),
+                None,
+            )
+            if chosen is None:
+                if not component.candidate_names:
+                    raise ValueError(
+                        f"MintMaker component for {pair[0]}@{pair[1]} exceeds the 63-char limit and has no "
+                        "existing Component. Set 'konflux.component.name_override' so the mintmaker- prefixed "
+                        "name fits in 63 characters."
+                    )
+                raise ValueError(
+                    f"No available MintMaker component name for {pair[0]}@{pair[1]}. "
+                    "Set 'konflux.component.name_override' so the mintmaker- prefixed name is unique "
+                    "and within 63 characters."
+                )
+            claimed.add(chosen)
+            planned.append((chosen, pair[0], pair[1]))
+
+        for _pair, entries in by_pair.items():
+            for name, namespace in entries:
+                if name in claimed:
+                    continue
+                self._logger.info("Deleting MintMaker component %s/%s", namespace, name)
+                try:
+                    await self._delete(API_VERSION, KIND_COMPONENT, name, namespace)
+                except exceptions.NotFoundError:
+                    self._logger.info("MintMaker component %s/%s is already absent", namespace, name)
+
+        for name, source_url, revision in planned:
+            await self.ensure_mintmaker_component(
+                name=name,
+                application=application,
+                source_url=source_url,
+                revision=revision,
+            )
 
     @staticmethod
     def _new_integration_test_scenario(

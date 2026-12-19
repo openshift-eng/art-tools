@@ -259,18 +259,60 @@ class BuildLayeredProductsPipeline:
             await self._configure_installer_payload(group_config)
 
         image_repo = group_config.get('konflux', {}).get('image_repo') or KONFLUX_DEFAULT_IMAGE_REPO
-        await self._rebase_and_build(product, image_repo)
-        self.trigger_bundle_build()
+        workflow_error: Optional[BaseException] = None
+        try:
+            await self._rebase_and_build(product, image_repo)
+            self.trigger_bundle_build()
+            if self.embargoed_operators_skipped:
+                self._logger.warning(
+                    'Job completed, but skipped triggering bundle build for %d embargoed operator NVR(s): %s',
+                    len(self.embargoed_operators_skipped),
+                    ', '.join(self.embargoed_operators_skipped),
+                )
+                # Exit with code 2 to mark Jenkins job as UNSTABLE.
+                # The Jenkinsfile should catch this exit code and set currentBuild.result = 'UNSTABLE'.
+                # MintMaker sync still runs from the finally block before this exit propagates.
+                sys.exit(2)
+        except BaseException as exc:
+            workflow_error = exc
+            raise
+        finally:
+            try:
+                await self._sync_mintmaker(product)
+            except Exception:
+                self._logger.exception("MintMaker sync failed")
+                if workflow_error is None:
+                    raise
 
-        if self.embargoed_operators_skipped:
-            self._logger.warning(
-                'Job completed, but skipped triggering bundle build for %d embargoed operator NVR(s): %s',
-                len(self.embargoed_operators_skipped),
-                ', '.join(self.embargoed_operators_skipped),
+    async def _sync_mintmaker(self, product: str) -> None:
+        """Reconcile MintMaker components once for the whole group.
+
+        Image selection for this job is not forwarded. Removed image configs are
+        visible only when every configured image is considered. The caller runs
+        this after rebase and build, under the layered-product group lock.
+        """
+        build_variant = get_build_variant_for_product(product)
+        command = self._doozer_base_command(build_variant)
+        namespace = resolve_konflux_namespace_by_product(product)
+        kubeconfig = resolve_konflux_kubeconfig_by_product(product, self.kubeconfig)
+        if not kubeconfig:
+            available_env_vars = get_kubeconfig_env_vars()
+            raise ValueError(
+                "Kubeconfig required for MintMaker sync. Provide --kubeconfig parameter "
+                f"or set one of: {', '.join(available_env_vars)}"
             )
-            # Exit with code 2 to mark Jenkins job as UNSTABLE
-            # The Jenkinsfile should catch this exit code and set currentBuild.result = 'UNSTABLE'
-            sys.exit(2)
+        command.extend(
+            [
+                "mintmaker:sync",
+                f"--konflux-namespace={namespace}",
+                "--konflux-kubeconfig",
+                kubeconfig,
+            ]
+        )
+        if self.runtime.dry_run:
+            command.append("--dry-run")
+        self._logger.info("Reconciling MintMaker components for %s", self.group)
+        await exectools.cmd_assert_async(command, env=self._doozer_env_vars)
 
     async def _configure_installer_payload(self, group_config: dict):
         info = await oc.get_release_image_info(

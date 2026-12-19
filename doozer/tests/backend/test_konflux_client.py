@@ -15,6 +15,7 @@ from doozerlib.backend.konflux_client import (
     GitHubApiUrlInfo,
     ImageBuildParams,
     KonfluxClient,
+    MintMakerComponentSpec,
     parse_github_api_url,
 )
 from doozerlib.backend.pipelinerun_utils import PipelineRunInfo
@@ -2284,6 +2285,579 @@ class TestEnsureComponent(IsolatedAsyncioTestCase):
         self.assertEqual(client.get_component.call_count, 3)
         client._create_or_replace.assert_called_once()
         self.assertIs(result, new_resource)
+
+
+def _mintmaker_resource(name, application, url, revision, namespace="test-ns", component_name=None):
+    data = {
+        "metadata": {"name": name, "namespace": namespace, "annotations": {}},
+        "spec": {
+            "application": application,
+            "componentName": component_name or name,
+            "source": {"git": {"url": url, "revision": revision}},
+        },
+    }
+    mock = MagicMock()
+    mock.to_dict.return_value = data
+    return mock
+
+
+class TestMintMakerComponent(IsolatedAsyncioTestCase):
+    def test_build_component_keeps_mintmaker_disabled(self):
+        manifest = KonfluxClient._new_component(
+            name="app-image",
+            application="app",
+            component_name="app-image",
+            image_repo="quay.io/test/image",
+            source_url="https://github.com/openshift-priv/repo",
+            revision="art-group-assembly-test-dgk-image",
+        )
+        annotations = manifest["metadata"]["annotations"]
+        self.assertEqual(annotations["mintmaker.appstudio.redhat.com/disabled"], "true")
+        self.assertIn("build.appstudio.openshift.io/pipeline", annotations)
+        self.assertEqual(manifest["spec"]["containerImage"], "quay.io/test/image")
+        self.assertEqual(manifest["spec"]["source"]["git"]["url"], "https://github.com/openshift-priv/repo")
+
+    def test_mintmaker_manifest_omits_build_fields(self):
+        manifest = KonfluxClient._new_mintmaker_component(
+            name="mintmaker-app-image",
+            application="mintmaker-app",
+            source_url="https://github.com/openshift/repo",
+            revision="release-4.18",
+        )
+        annotations = manifest["metadata"]["annotations"]
+        self.assertEqual(annotations, {"build.appstudio.openshift.io/status": '{"pac":{"state":"disabled"}}'})
+        self.assertNotIn("mintmaker.appstudio.redhat.com/disabled", annotations)
+        self.assertNotIn("build.appstudio.openshift.io/pipeline", annotations)
+        self.assertNotIn("containerImage", manifest["spec"])
+        self.assertNotIn("releasePlan", manifest["spec"])
+        self.assertEqual(manifest["spec"]["application"], "mintmaker-app")
+        self.assertEqual(manifest["spec"]["source"]["git"]["revision"], "release-4.18")
+
+    async def test_reuses_matching_component(self):
+        client = MagicMock(spec=KonfluxClient)
+        existing = _mintmaker_resource(
+            "mintmaker-app-image",
+            "mintmaker-app",
+            "https://github.com/openshift/repo.git",
+            "release-4.18",
+        )
+        client.get_component = AsyncMock(return_value=existing)
+        client._create_or_replace = AsyncMock()
+        client._delete = AsyncMock()
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+
+        first = await KonfluxClient.ensure_mintmaker_component(
+            client,
+            name="mintmaker-app-image",
+            application="mintmaker-app",
+            source_url="https://github.com/openshift/repo",
+            revision="release-4.18",
+        )
+        second = await KonfluxClient.ensure_mintmaker_component(
+            client,
+            name="mintmaker-app-image",
+            application="mintmaker-app",
+            source_url="https://github.com/openshift/repo",
+            revision="release-4.18",
+        )
+
+        client._create_or_replace.assert_not_called()
+        client._delete.assert_not_called()
+        self.assertIs(first, existing)
+        self.assertIs(second, existing)
+
+    async def test_creates_when_component_is_absent(self):
+        client = MagicMock(spec=KonfluxClient)
+        client.get_component = AsyncMock(return_value=None)
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client._get = AsyncMock(return_value=None)
+        created = MagicMock()
+        client._create = AsyncMock(return_value=created)
+        client._replace = AsyncMock()
+
+        result = await KonfluxClient.ensure_mintmaker_component(
+            client,
+            name="mintmaker-app-image",
+            application="mintmaker-app",
+            source_url="https://github.com/openshift/repo",
+            revision="release-4.18",
+        )
+
+        manifest = client._create.await_args.args[0]
+        self.assertNotIn("containerImage", manifest["spec"])
+        self.assertNotIn("mintmaker.appstudio.redhat.com/disabled", manifest["metadata"]["annotations"])
+        self.assertEqual(manifest["spec"]["source"]["git"]["url"], "https://github.com/openshift/repo")
+        client._replace.assert_not_called()
+        self.assertIs(result, created)
+
+    async def test_deletes_and_recreates_when_source_url_changes(self):
+        client = MagicMock(spec=KonfluxClient)
+        existing = _mintmaker_resource(
+            "mintmaker-app-image",
+            "mintmaker-app",
+            "https://github.com/openshift/old",
+            "release-4.18",
+        )
+        client.get_component = AsyncMock(side_effect=[existing, existing, None])
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+        client._delete = AsyncMock()
+        client._get = AsyncMock(return_value=None)
+        created = MagicMock()
+        client._create = AsyncMock(return_value=created)
+        client._replace = AsyncMock()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="mintmaker-app-image",
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/new",
+                revision="release-4.18",
+            )
+
+        client._delete.assert_called_once_with(
+            "appstudio.redhat.com/v1alpha1", "Component", "mintmaker-app-image", "test-ns"
+        )
+        manifest = client._create.await_args.args[0]
+        self.assertEqual(manifest["spec"]["source"]["git"]["url"], "https://github.com/openshift/new")
+        client._replace.assert_not_called()
+        self.assertIs(result, created)
+
+    async def test_rejects_component_name_over_63_chars(self):
+        client = MagicMock(spec=KonfluxClient)
+        with self.assertRaises(ValueError) as ctx:
+            await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="m" * 64,
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/repo",
+                revision="main",
+            )
+        self.assertIn("63-char limit", str(ctx.exception))
+
+    async def test_rejects_name_owned_by_another_application(self):
+        client = MagicMock(spec=KonfluxClient)
+        existing = _mintmaker_resource(
+            "mintmaker-app-image",
+            "build-app",
+            "https://github.com/openshift-priv/repo",
+            "art-assembly",
+        )
+        client.get_component = AsyncMock(return_value=existing)
+        client._delete = AsyncMock()
+        client._create_or_replace = AsyncMock()
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+
+        with self.assertRaises(ValueError) as ctx:
+            await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="mintmaker-app-image",
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/repo",
+                revision="release-4.18",
+            )
+
+        self.assertIn("build-app", str(ctx.exception))
+        client._delete.assert_not_called()
+        client._create_or_replace.assert_not_called()
+
+    async def test_recreates_after_a_matching_component_is_terminating(self):
+        client = MagicMock(spec=KonfluxClient)
+        existing = _mintmaker_resource(
+            "mintmaker-app-image",
+            "mintmaker-app",
+            "https://github.com/openshift/repo",
+            "release-4.18",
+        )
+        existing.to_dict.return_value["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+        client.get_component = AsyncMock(side_effect=[existing, None])
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+        client._delete = AsyncMock()
+        client._get = AsyncMock(return_value=None)
+        created = MagicMock()
+        client._create = AsyncMock(return_value=created)
+        client._replace = AsyncMock()
+
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            result = await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="mintmaker-app-image",
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/repo",
+                revision="release-4.18",
+            )
+
+        client._delete.assert_not_called()
+        client._create.assert_awaited_once()
+        client._replace.assert_not_called()
+        self.assertIs(result, created)
+
+    async def test_uses_component_created_by_another_process(self):
+        from types import SimpleNamespace
+
+        from kubernetes.dynamic.exceptions import ConflictError
+
+        client = MagicMock(spec=KonfluxClient)
+        winner = _mintmaker_resource(
+            "mintmaker-app-image",
+            "mintmaker-app",
+            "https://github.com/openshift/repo",
+            "release-4.18",
+        )
+        client.get_component = AsyncMock(side_effect=[None, winner])
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+        client._get = AsyncMock(return_value=None)
+        client._create = AsyncMock(
+            side_effect=ConflictError(
+                SimpleNamespace(status=409, reason="Conflict", body="already exists", headers=None)
+            )
+        )
+        client._replace = AsyncMock()
+
+        result = await KonfluxClient.ensure_mintmaker_component(
+            client,
+            name="mintmaker-app-image",
+            application="mintmaker-app",
+            source_url="https://github.com/openshift/repo",
+            revision="release-4.18",
+        )
+
+        client._create.assert_awaited_once()
+        client._replace.assert_not_called()
+        self.assertIs(result, winner)
+
+    async def test_rejects_component_created_concurrently_for_another_application(self):
+        client = MagicMock(spec=KonfluxClient)
+        foreign = _mintmaker_resource(
+            "mintmaker-app-image",
+            "build-app",
+            "https://github.com/openshift-priv/repo",
+            "art-assembly",
+        )
+        client.get_component = AsyncMock(return_value=None)
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+        client._get = AsyncMock(return_value=foreign)
+        client._create = AsyncMock()
+        client._replace = AsyncMock()
+        client._delete = AsyncMock()
+
+        with self.assertRaises(ValueError) as ctx:
+            await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="mintmaker-app-image",
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/repo",
+                revision="release-4.18",
+            )
+
+        self.assertIn("build-app", str(ctx.exception))
+        client._create.assert_not_called()
+        client._replace.assert_not_called()
+        client._delete.assert_not_called()
+
+    async def test_rejects_foreign_component_found_after_a_create_conflict(self):
+        from types import SimpleNamespace
+
+        from kubernetes.dynamic.exceptions import ConflictError
+
+        client = MagicMock(spec=KonfluxClient)
+        foreign = _mintmaker_resource(
+            "mintmaker-app-image",
+            "build-app",
+            "https://github.com/openshift-priv/repo",
+            "art-assembly",
+        )
+        client.get_component = AsyncMock(return_value=None)
+        client._new_mintmaker_component = KonfluxClient._new_mintmaker_component
+        client.default_namespace = "test-ns"
+        client.dry_run = False
+        client._logger = logging.getLogger("test")
+        client._get = AsyncMock(side_effect=[None, foreign])
+        client._create = AsyncMock(
+            side_effect=ConflictError(
+                SimpleNamespace(status=409, reason="Conflict", body="already exists", headers=None)
+            )
+        )
+        client._replace = AsyncMock()
+        client._delete = AsyncMock()
+
+        with self.assertRaises(ValueError) as ctx:
+            await KonfluxClient.ensure_mintmaker_component(
+                client,
+                name="mintmaker-app-image",
+                application="mintmaker-app",
+                source_url="https://github.com/openshift/repo",
+                revision="release-4.18",
+            )
+
+        self.assertIn("build-app", str(ctx.exception))
+        client._replace.assert_not_called()
+        client._delete.assert_not_called()
+
+
+def _reconcile_client(resources):
+    client = MagicMock()
+    client.default_namespace = "test-ns"
+    client.dry_run = False
+    client._logger = logging.getLogger("test")
+    client.get_application = AsyncMock(return_value=MagicMock())
+    client.ensure_application = AsyncMock()
+    client.list_components = AsyncMock(return_value=resources)
+    client._delete = AsyncMock()
+    client.ensure_mintmaker_component = AsyncMock()
+    return client
+
+
+class TestReconcileMintMakerComponents(IsolatedAsyncioTestCase):
+    async def test_deletes_component_no_configured_image_uses(self):
+        application = "mintmaker-acm-5-1"
+        keep = _mintmaker_resource(
+            "mintmaker-acm-5-1-agent",
+            application,
+            "https://github.com/openshift/agent",
+            "main",
+        )
+        orphan = _mintmaker_resource(
+            "mintmaker-acm-5-1-removed",
+            application,
+            "https://github.com/openshift/removed",
+            "main",
+        )
+        other_app = _mintmaker_resource(
+            "acm-5-1-agent",
+            "acm-5-1",
+            "https://github.com/openshift-priv/agent",
+            "art-assembly",
+        )
+        client = _reconcile_client([keep, orphan, other_app])
+
+        await KonfluxClient.reconcile_mintmaker_components(
+            client,
+            application,
+            [
+                MintMakerComponentSpec(
+                    source_url="https://github.com/openshift/agent",
+                    revision="main",
+                    candidate_names=("mintmaker-acm-5-1-agent",),
+                )
+            ],
+        )
+
+        client._delete.assert_awaited_once_with(
+            "appstudio.redhat.com/v1alpha1", "Component", "mintmaker-acm-5-1-removed", "test-ns"
+        )
+        client.ensure_mintmaker_component.assert_awaited_once_with(
+            name="mintmaker-acm-5-1-agent",
+            application=application,
+            source_url="https://github.com/openshift/agent",
+            revision="main",
+        )
+
+    async def test_keeps_existing_name_for_shared_repository(self):
+        application = "mintmaker-acm-5-1"
+        existing = _mintmaker_resource(
+            "mintmaker-acm-5-1-legacy",
+            application,
+            "https://github.com/openshift/operator.git",
+            "release-4.18",
+        )
+        client = _reconcile_client([existing])
+
+        await KonfluxClient.reconcile_mintmaker_components(
+            client,
+            application,
+            [
+                MintMakerComponentSpec(
+                    source_url="https://github.com/openshift/operator",
+                    revision="release-4.18",
+                    candidate_names=("mintmaker-acm-5-1-operator", "mintmaker-acm-5-1-agent"),
+                )
+            ],
+        )
+
+        client._delete.assert_not_called()
+        client.ensure_mintmaker_component.assert_awaited_once_with(
+            name="mintmaker-acm-5-1-legacy",
+            application=application,
+            source_url="https://github.com/openshift/operator",
+            revision="release-4.18",
+        )
+
+    async def test_deletes_duplicate_and_reuses_preferred_name(self):
+        application = "mintmaker-acm-5-1"
+        preferred = _mintmaker_resource(
+            "mintmaker-acm-5-1-operator",
+            application,
+            "https://github.com/openshift/operator",
+            "main",
+        )
+        duplicate = _mintmaker_resource(
+            "mintmaker-acm-5-1-agent",
+            application,
+            "https://github.com/openshift/operator",
+            "main",
+        )
+        client = _reconcile_client([preferred, duplicate])
+
+        await KonfluxClient.reconcile_mintmaker_components(
+            client,
+            application,
+            [
+                MintMakerComponentSpec(
+                    source_url="https://github.com/openshift/operator",
+                    revision="main",
+                    candidate_names=("mintmaker-acm-5-1-operator",),
+                )
+            ],
+        )
+
+        client._delete.assert_awaited_once_with(
+            "appstudio.redhat.com/v1alpha1", "Component", "mintmaker-acm-5-1-agent", "test-ns"
+        )
+        self.assertEqual(
+            client.ensure_mintmaker_component.await_args.kwargs["name"],
+            "mintmaker-acm-5-1-operator",
+        )
+
+    async def test_absent_application_with_nothing_desired_does_not_list(self):
+        client = _reconcile_client([])
+        client.get_application = AsyncMock(return_value=None)
+
+        await KonfluxClient.reconcile_mintmaker_components(client, "mintmaker-acm-5-1", [])
+
+        client.list_components.assert_not_called()
+        client._delete.assert_not_called()
+        client.ensure_application.assert_not_called()
+
+    async def test_disabling_every_image_deletes_remaining_components(self):
+        application = "mintmaker-acm-5-1"
+        leftover = _mintmaker_resource(
+            "mintmaker-acm-5-1-operator",
+            application,
+            "https://github.com/openshift/operator",
+            "main",
+        )
+        client = _reconcile_client([leftover])
+
+        await KonfluxClient.reconcile_mintmaker_components(client, application, [])
+
+        client._delete.assert_awaited_once()
+        client.ensure_mintmaker_component.assert_not_called()
+        client.ensure_application.assert_not_called()
+
+    async def test_selects_another_candidate_when_the_name_belongs_to_another_application(self):
+        application = "mintmaker-acm-5-1"
+        foreign = _mintmaker_resource(
+            "mintmaker-acm-5-1-operator",
+            "acm-5-1",
+            "https://github.com/openshift-priv/operator",
+            "art-assembly",
+        )
+        client = _reconcile_client([foreign])
+
+        await KonfluxClient.reconcile_mintmaker_components(
+            client,
+            application,
+            [
+                MintMakerComponentSpec(
+                    source_url="https://github.com/openshift/operator",
+                    revision="main",
+                    candidate_names=("mintmaker-acm-5-1-operator", "mintmaker-acm-5-1-agent"),
+                )
+            ],
+        )
+
+        client._delete.assert_not_called()
+        client.ensure_mintmaker_component.assert_awaited_once_with(
+            name="mintmaker-acm-5-1-agent",
+            application=application,
+            source_url="https://github.com/openshift/operator",
+            revision="main",
+        )
+
+    async def test_keeps_existing_component_when_no_new_name_fits(self):
+        application = "mintmaker-acm-5-1"
+        existing = _mintmaker_resource(
+            "mintmaker-acm-5-1-short",
+            application,
+            "https://github.com/openshift/operator",
+            "main",
+        )
+        client = _reconcile_client([existing])
+
+        await KonfluxClient.reconcile_mintmaker_components(
+            client,
+            application,
+            [
+                MintMakerComponentSpec(
+                    source_url="https://github.com/openshift/operator",
+                    revision="main",
+                    candidate_names=(),
+                )
+            ],
+        )
+
+        client._delete.assert_not_called()
+        self.assertEqual(
+            client.ensure_mintmaker_component.await_args.kwargs["name"],
+            "mintmaker-acm-5-1-short",
+        )
+
+    async def test_raises_when_creation_needs_a_name_and_none_fits(self):
+        client = _reconcile_client([])
+        with self.assertRaises(ValueError) as ctx:
+            await KonfluxClient.reconcile_mintmaker_components(
+                client,
+                "mintmaker-acm-5-1",
+                [
+                    MintMakerComponentSpec(
+                        source_url="https://github.com/openshift/operator",
+                        revision="main",
+                        candidate_names=(),
+                    )
+                ],
+            )
+        self.assertIn("63-char limit", str(ctx.exception))
+        client.ensure_mintmaker_component.assert_not_called()
+
+    async def test_treats_missing_orphan_as_already_removed(self):
+        from types import SimpleNamespace
+
+        from kubernetes.dynamic.exceptions import NotFoundError
+
+        application = "mintmaker-acm-5-1"
+        leftover = _mintmaker_resource(
+            "mintmaker-acm-5-1-removed",
+            application,
+            "https://github.com/openshift/removed",
+            "main",
+        )
+        client = _reconcile_client([leftover])
+        client._delete = AsyncMock(
+            side_effect=NotFoundError(SimpleNamespace(status=404, reason="Not Found", body="not found", headers=None))
+        )
+
+        await KonfluxClient.reconcile_mintmaker_components(client, application, [])
+
+        client._delete.assert_awaited_once()
+        client.ensure_mintmaker_component.assert_not_called()
 
 
 class TestScanMemoryOverrides(IsolatedAsyncioTestCase):
