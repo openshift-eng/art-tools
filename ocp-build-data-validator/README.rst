@@ -140,6 +140,17 @@ mapping. A repository listed under another component does not satisfy the check.
 Registry hosts are removed before comparing repository paths. Image and bundle
 component names honor Doozer's explicit overrides.
 
+LP image release preparation supplies assembly-based tags for every image
+shipment, so RPA validation automatically rejects conflicting
+``{{ labels.version }}`` templates for LP applications. No shipment file or
+additional CLI option is needed. Checks cover mapping defaults, selected image
+and bundle components, and their repository tags, including NVR templates
+containing ``com.redhat.component``. Errors identify the RPA file and mapping
+location. Literal version aliases, digest tags and stage timestamps remain valid.
+Separate stage-auto RPAs and unrelated FBC/base components retain their tag
+policy. OCP applications (``openshift-*``) retain their existing image-version
+policy because they use a separate release preparation path.
+
 Components delivered to the CDN, such as OVE ISOs, can instead use a nonempty
 ``files`` mapping and ``contentGateway`` configuration. The expected component
 must still be present in both stage and production; container and bundle
@@ -210,3 +221,34 @@ all Pyxis reads are local and require no Pyxis API credentials. For example::
 Regression cases cover the Quay RHEL 9 repositories and the OCP AWS node
 termination handler corrected in `Pyxis MR !2027
 <https://gitlab.cee.redhat.com/releng/pyxis-repo-configs/-/merge_requests/2027>`__.
+
+LP Containerfile label audit
+----------------------------
+
+With a non-``openshift-*`` ``--application``, remote image source checks also
+report Containerfile label warnings (ART-26639). These warnings do not fail the
+job and appear in the JSON report's ``warnings`` list. The audit follows the
+same changed-component and ``--schema-only`` policy as source validation, using
+its resolved target, fallback and public branches after group-variable expansion.
+It shares the GitHub client and downloaded file contents with source validation;
+the label rules do not download the same repository/path/ref again.
+
+The configured ``content.source.dockerfile`` takes precedence. Otherwise the
+audit tries ``Dockerfile``, ``Containerfile``, ``konflux.Dockerfile`` and
+``Containerfile.art`` in the source directory. Missing or unreadable files are
+audit warnings; existing source-validation errors retain their behavior.
+
+``com.redhat.component`` is compared with the Brew/NVR component used by the
+image rebaser, including ``distgit.component`` and namespace defaults. This is
+distinct from the Konflux resource name and its ``konflux.component.name_override``.
+The ``name`` label must match ``delivery.delivery_repo_names`` for release images.
+A literal ``com.redhat.delivery.operator.bundle=true`` selects bundle component
+and delivery names instead. The bundler writes these labels independently; it
+does not concatenate the marker with ``name``. Bundle delivery-name overrides
+follow the bundler's single-repository rule.
+
+Only explicit final-stage labels are inspected. Template expressions are left
+unresolved and their comparisons are skipped. Inherited labels and labels added
+later by rebasing or bundle generation cannot be confirmed from this source
+audit. Inspect warnings across LP branches before making any of these checks
+required. Advisory tag checks remain separate from these warning-only findings.
