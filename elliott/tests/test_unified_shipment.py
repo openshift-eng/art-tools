@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 from elliottlib.shipment_model import ShipmentConfig
-from elliottlib.unified_shipment import _MTA_835_STATIC_REPORT_NVR, _MTA_835_UNIFIED_MR, effective_inputs
+from elliottlib.unified_shipment import effective_inputs
 from pydantic import ValidationError
 
 
@@ -107,19 +107,13 @@ def test_effective_inputs_detect_manual_pin_change_ignore_bookkeeping():
         effective_inputs(changed, '8.2.3', '4.18')
 
 
-@pytest.mark.parametrize('retired_builder', [False, True])
-def test_provenance_comparison_uses_content_not_branch_commit(shipment, retired_builder):
+def test_provenance_comparison_uses_content_not_branch_commit(shipment):
     from elliottlib.unified_shipment import validate_contributor_inputs
 
-    contributor = shipment['shipment']['unified']['assemblies'][0]
-    if retired_builder:
-        contributor.update(group='mta-8.3', assembly='8.3.5', revision='3c7cab70e5c3aac750294390cf8cb068ad835b03')
     contributors = ShipmentConfig.model_validate(shipment).shipment.unified.assemblies
-    assembly_name = contributor['assembly']
-    nvr = 'operator-container-1'
-    pins = [nvr, _MTA_835_STATIC_REPORT_NVR] if retired_builder else [nvr]
+    nvr = 'operator-container-8.2.3-1'
     assembly = {
-        'members': {'images': [{'distgit_key': pin, 'metadata': {'is': {'nvr': pin}}} for pin in pins]},
+        'members': {'images': [{'distgit_key': 'operator', 'metadata': {'is': {'nvr': nvr}}}]},
         'group': {
             'shipment': {'mr': contributors[0].imageShipmentMR},
             'fbc_builds': {
@@ -127,20 +121,20 @@ def test_provenance_comparison_uses_content_not_branch_commit(shipment, retired_
                     'operator': {
                         'nvr': 'operator-fbc-8.2.3-1.ocp4.18',
                         'pullspec': 'quay.io/example/fbc@sha256:' + 'a' * 64,
-                        'operand_nvrs': pins,
+                        'operand_nvrs': [nvr],
                     }
                 }
             },
         },
     }
-    releases = {'releases': {assembly_name: {'assembly': assembly}}}
+    releases = {'releases': {'8.2.3': {'assembly': assembly}}}
     provenance = {
         'ocp_target_version': '4.18',
         'inputs': [
             {
-                'group': contributor['group'],
-                'assembly': assembly_name,
-                'assembly_group_revision': contributor['revision'],
+                'group': 'mta-8.2',
+                'assembly': '8.2.3',
+                'assembly_group_revision': 'c' * 40,
                 'nvr': 'operator-fbc-8.2.3-1.ocp4.18',
                 'pullspec': 'quay.io/example/fbc@sha256:' + 'a' * 64,
             }
@@ -152,19 +146,12 @@ def test_provenance_comparison_uses_content_not_branch_commit(shipment, retired_
     def load(group, revision):
         return releases if revision else current
 
-    current_assembly = current['releases'][assembly_name]['assembly']
-    current_fbc = current_assembly['group']['fbc_builds']['4.18']['operator']
     validate_contributor_inputs(provenance, contributors, load)
-    if retired_builder:
-        current_assembly['members']['images'].pop()
-        current_fbc['operand_nvrs'].remove(_MTA_835_STATIC_REPORT_NVR)
-        with pytest.raises(ValueError, match='changed since unified'):
-            validate_contributor_inputs(provenance, contributors, load)
-    validate_contributor_inputs(provenance, contributors, load, allow_mta_835_static_report=retired_builder)
-
-    current_fbc['pullspec'] = 'quay.io/example/fbc@sha256:' + 'd' * 64
+    current['releases']['8.2.3']['assembly']['group']['fbc_builds']['4.18']['operator']['pullspec'] = (
+        'quay.io/example/fbc@sha256:' + 'd' * 64
+    )
     with pytest.raises(ValueError, match='changed since unified'):
-        validate_contributor_inputs(provenance, contributors, load, allow_mta_835_static_report=retired_builder)
+        validate_contributor_inputs(provenance, contributors, load)
 
 
 def test_effective_inputs_include_inherited_pins():
@@ -262,9 +249,8 @@ def test_production_freeze_preserves_content_allows_results(shipment, mode):
     ],
 )
 @pytest.mark.parametrize('older_attempt', [False, True])
-@pytest.mark.parametrize('retired_builder', [False, True])
 def test_image_prod_requires_successful_matching_watch_job(
-    shipment, status, historic_matches, swap_digest, older_attempt, retired_builder
+    shipment, status, historic_matches, swap_digest, older_attempt
 ):
     import json
     from types import SimpleNamespace
@@ -272,28 +258,23 @@ def test_image_prod_requires_successful_matching_watch_job(
 
     from elliottlib.unified_shipment import validate_image_production
 
-    contributor = shipment['shipment']['unified']['assemblies'][0]
-    if retired_builder:
-        contributor.update(group='mta-8.3', assembly='8.3.5', revision='3c7cab70e5c3aac750294390cf8cb068ad835b03')
     config = ShipmentConfig.model_validate(shipment).shipment
-    group, assembly = contributor['group'], contributor['assembly']
-    pin, bundle = 'operator-container-1', 'operator-bundle-1'
-    pins = [pin, _MTA_835_STATIC_REPORT_NVR] if retired_builder else [pin]
+    pin, bundle = 'operator-container-8.2.3-1', 'operator-bundle-8.2.3-1'
     image_digest = 'sha256:' + 'a' * 64
     bundle_digest = 'sha256:' + 'b' * 64
     shipped_image_digest = 'sha256:' + 'c' * 64 if swap_digest else image_digest
     records = {
         'releases': {
-            assembly: {
+            '8.2.3': {
                 'assembly': {
-                    'members': {'images': [{'distgit_key': nvr, 'metadata': {'is': {'nvr': nvr}}} for nvr in pins]},
+                    'members': {'images': [{'distgit_key': 'operator', 'metadata': {'is': {'nvr': pin}}}]},
                     'group': {
                         'fbc_builds': {
                             '4.18': {
                                 'operator': {
                                     'nvr': 'operator-fbc-8.2.3-1.ocp4.18',
                                     'pullspec': 'quay.io/example/fbc@sha256:' + 'a' * 64,
-                                    'operand_nvrs': pins,
+                                    'operand_nvrs': [pin],
                                 }
                             }
                         }
@@ -303,7 +284,7 @@ def test_image_prod_requires_successful_matching_watch_job(
         }
     }
     image = {
-        'metadata': {'product': 'mta', 'group': group, 'assembly': assembly, 'fbc': False},
+        'metadata': {'product': 'mta', 'group': 'mta-8.2', 'assembly': '8.2.3', 'fbc': False},
         'snapshot': {
             'nvrs': [pin, bundle],
             'spec': {
@@ -323,11 +304,9 @@ def test_image_prod_requires_successful_matching_watch_job(
     child = Mock()
     child.jobs.list.return_value = [SimpleNamespace(name='image-watch-prod', status=status)]
     provenance = {
-        'inputs': [{'group': group, 'assembly': assembly, 'bundle_nvr': bundle}],
-        'image_digests': {group: {pin: image_digest, bundle: bundle_digest}},
+        'inputs': [{'group': 'mta-8.2', 'assembly': '8.2.3', 'bundle_nvr': bundle}],
+        'image_digests': {'mta-8.2': {pin: image_digest, bundle: bundle_digest}},
     }
-    if retired_builder:
-        provenance['image_digests'][group][_MTA_835_STATIC_REPORT_NVR] = 'sha256:' + 'd' * 64
     attempts = [(SimpleNamespace(sha='shipped'), child)]
     older = SimpleNamespace(sha='before-file')
     if older_attempt:
@@ -348,43 +327,27 @@ def test_image_prod_requires_successful_matching_watch_job(
         github.return_value.get_repo.return_value.get_contents.return_value.decoded_content = json.dumps(
             records
         ).encode()
-        if retired_builder:
-            with pytest.raises(RuntimeError, match='does not contain matching contributing images'):
-                validate_image_production(config, provenance, client)
-            current_files.reset_mock()
-
         if swap_digest:
             with pytest.raises(RuntimeError, match=f'production snapshot is missing pinned digests:.*{pin}'):
-                validate_image_production(config, provenance, client, allow_mta_835_static_report=retired_builder)
+                validate_image_production(config, provenance, client)
         elif status == 'success' and historic_matches:
-            validate_image_production(config, provenance, client, allow_mta_835_static_report=retired_builder)
+            validate_image_production(config, provenance, client)
         else:
             with pytest.raises(RuntimeError, match='production incomplete'):
-                validate_image_production(config, provenance, client, allow_mta_835_static_report=retired_builder)
+                validate_image_production(config, provenance, client)
         assert current_files.call_count == 1
         if status == 'success' and historic_matches:
             assert [call.args[2] for call in historical_files.call_args_list] == ['shipped']
 
 
-@pytest.mark.parametrize(
-    'environment,product,mr_url,exception_allowed',
-    [
-        ('stage', 'mta', _MTA_835_UNIFIED_MR, False),
-        ('prod', 'mta', _MTA_835_UNIFIED_MR, True),
-        ('prod', 'quay', _MTA_835_UNIFIED_MR, False),
-        ('prod', 'mta', 'https://gitlab.example/art/shipments/-/merge_requests/1', False),
-    ],
-)
-def test_stage_can_precede_image_prod_but_prod_checks_readiness(
-    shipment, environment, product, mr_url, exception_allowed
-):
+@pytest.mark.parametrize('environment', ['stage', 'prod'])
+def test_stage_can_precede_image_prod_but_prod_checks_readiness(shipment, environment):
     import asyncio
     from unittest.mock import AsyncMock, Mock, patch
 
     from elliottlib.unified_shipment import validate_unified_release
 
     config = ShipmentConfig.model_validate(shipment).shipment
-    config.metadata.product = product
     provenance = {'ocp_target_version': '4.18'}
     labels = {'com.redhat.art.nvr': config.snapshot.nvrs[0], 'org.opencontainers.image.revision': 'b' * 40}
 
@@ -408,17 +371,13 @@ def test_stage_can_precede_image_prod_but_prod_checks_readiness(
                 config,
                 environment,
                 gitlab_client=Mock(),
-                mr_url=mr_url,
+                mr_url='https://gitlab.example/art/shipments/-/merge_requests/1',
                 config_path='shipment/unified.yaml',
             )
         )
-    current.assert_called_once_with(config, provenance, allow_mta_835_static_report=exception_allowed)
+    current.assert_called_once()
     freeze.assert_called_once()
-    if environment == 'prod':
-        images.assert_called_once()
-        assert images.call_args.kwargs == {'allow_mta_835_static_report': exception_allowed}
-    else:
-        images.assert_not_called()
+    assert images.call_count == (1 if environment == 'prod' else 0)
 
 
 @pytest.mark.parametrize('absolute', [True, False])
