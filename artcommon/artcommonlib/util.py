@@ -557,12 +557,16 @@ def get_release_name(
     group_name: str,
     assembly_name: str,
     release_offset: Optional[int] = None,
+    *,
+    is_hotfix: bool = False,
 ) -> str:
     """Derive the OCP release name from assembly metadata.
 
     STANDARD  -> assembly name as-is  (e.g. "4.22.9")
     CANDIDATE / PREVIEW -> {major}.{minor}.0-{assembly}  (e.g. "5.0.0-rc.5")
     CUSTOM    -> {major}.{minor}.{offset}-assembly.{assembly}
+    Hotfixes inherited from a standard release use +assembly instead, so the
+    payload does not sort below its GA basis and trip CVO's rollback guard.
     """
 
     major, minor = isolate_major_minor_in_group(group_name)
@@ -578,7 +582,8 @@ def get_release_name(
     if assembly_type == AssemblyTypes.CUSTOM:
         if release_offset is None:
             raise ValueError("release_offset is required for a CUSTOM release.")
-        return f"{major}.{minor}.{release_offset}-assembly.{assembly_name}"
+        separator = '+' if is_hotfix else '-'
+        return f"{major}.{minor}.{release_offset}{separator}assembly.{assembly_name}"
 
     if assembly_type in (AssemblyTypes.CANDIDATE, AssemblyTypes.PREVIEW):
         if release_offset is not None:
@@ -586,6 +591,16 @@ def get_release_name(
         return f"{major}.{minor}.0-{assembly_name}"
 
     raise ValueError(f"Assembly type {assembly_type} is not supported.")
+
+
+def get_release_image_tag(release_name: str) -> str:
+    """Encode SemVer build metadata in an image or ImageStream tag.
+
+    Registry tags cannot contain '+'. An underscore preserves the distinction
+    from prerelease names, so existing -assembly payload tags are not reused.
+    The embedded payload version must retain its original '+' separator.
+    """
+    return release_name.replace('+', '_')
 
 
 def uses_konflux_imagestream_override(version: str) -> bool:

@@ -25,6 +25,12 @@ from artcommonlib.util import (
 
 
 class TestUtil(unittest.TestCase):
+    def test_release_tags_preserve_hotfix_identity(self):
+        self.assertEqual(util.get_release_image_tag('5.0.1+assembly.art26861'), '5.0.1_assembly.art26861')
+        for version in ['5.0.1', '5.0.0-rc.1', '5.0.1-assembly.art26861']:
+            with self.subTest(version=version):
+                self.assertEqual(util.get_release_image_tag(version), version)
+
     def test_convert_remote_git_to_https(self):
         # git@ to https
         self.assertEqual(

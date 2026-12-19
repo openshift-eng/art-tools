@@ -9,6 +9,7 @@ import requests
 from artcommonlib.release_util import get_patch_from_release, isolate_el_version_in_release
 from artcommonlib.rhcos import get_container_configs
 from artcommonlib.rpm_utils import parse_nvr
+from artcommonlib.util import get_release_image_tag
 from doozerlib.cli.get_nightlies import find_rc_nightlies, get_public_nightly_image_references
 from prettytable import PrettyTable
 from pyartcd.util import get_release_name_for_assembly
@@ -942,7 +943,7 @@ async def find_bugs_golang_cli(
     if runtime.assembly != 'stream' and analyze and not pullspec:
         releases_config = runtime.get_releases_config()
         release_name = get_release_name_for_assembly(runtime.group, releases_config, runtime.assembly)
-        pullspec = f'{pyartcd_constants.RELEASE_IMAGE_REPO}:{release_name}-x86_64'
+        pullspec = f'{pyartcd_constants.RELEASE_IMAGE_REPO}:{get_release_image_tag(release_name)}-x86_64'
         LOGGER.info(f"Will try to use x86 payload for analysis: {pullspec}. To override, use --pullspec")
 
     if cve_ids:
