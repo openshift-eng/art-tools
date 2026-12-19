@@ -101,7 +101,7 @@ constraint-dependencies = [
 ]
 
 [tool.uv.sources]
-rpm-lockfile-prototype = { git = "https://github.com/konflux-ci/rpm-lockfile-prototype", tag = "v0.30.0" }
+rpm-lockfile-prototype = { git = "https://github.com/konflux-ci/rpm-lockfile-prototype", tag = "v0.31.0" }
 
 [dependency-groups]
 dev = [
