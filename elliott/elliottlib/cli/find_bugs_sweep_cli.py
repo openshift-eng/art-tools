@@ -660,6 +660,14 @@ def categorize_bugs_by_type(
                 bugs_by_type[kind].add(bug)
 
     not_found = set(tracker_bugs) - found
+    already_attached = {b for b in not_found if b.is_attached}
+    if already_attached:
+        logger.info(
+            f"Skipping build verification for tracker bugs already marked as attached: "
+            f"{sorted(b.id for b in already_attached)}"
+        )
+        not_found -= already_attached
+
     if not_found:
         bug_data = [(b.id, b.whiteboard_component) for b in not_found]
         message = (
