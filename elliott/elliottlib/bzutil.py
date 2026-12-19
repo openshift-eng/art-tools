@@ -304,6 +304,7 @@ class JIRABug(Bug):
 
     def __init__(self, bug_obj: Issue):
         super().__init__(bug_obj)
+        self.was_on_qa_at_cutoff = False
 
     @property
     def id(self):
@@ -930,6 +931,10 @@ class JIRABugTracker(BugTracker):
                 logger.warn(msg)
         return bugs
 
+    def get_bug_remote_link_urls(self, bug: JIRABug) -> list[str]:
+        """Return all linked URLs, even when multiple PRs share a relationship or have none."""
+        return [link.object.url for link in self._client.remote_links(bug.id)]
+
     def get_bug_remote_links(self, bug: JIRABug):
         remote_links = self._client.remote_links(bug)
         link_dict = {}
@@ -1254,6 +1259,7 @@ class JIRABugTracker(BugTracker):
                     f"{regressed_changes} afterwards"
                 )
                 continue
+            bug.was_on_qa_at_cutoff = cutoff_rank == _bug_status_rank("ON_QA")
             qualified_bugs.append(bug)
 
         return qualified_bugs
