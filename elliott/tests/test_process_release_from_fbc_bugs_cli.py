@@ -1,10 +1,10 @@
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import Mock, patch
 
 from artcommonlib.jira_config import JIRA_DOMAIN_NAME
+from elliottlib.bzutil import JIRABug, JIRABugTracker
 from elliottlib.cli.process_release_from_fbc_bugs_cli import (
     GOLANG_BUILDER_DELIVERY_REPO,
-    _extract_cve_id_from_labels,
     _extract_flaw_bug_ids_from_labels,
     _extract_pscomponent_from_labels,
     process_bugs,
@@ -18,14 +18,6 @@ PATCH_GET_BUILDER_COMPONENTS = "elliottlib.cli.process_release_from_fbc_bugs_cli
 
 class TestLabelExtraction(unittest.TestCase):
     """Tests for the label-based extraction helpers."""
-
-    def test_extract_cve_id_found(self):
-        labels = ["SecurityTracking", "CVE-2025-12345", "pscomponent:oadp/oadp-velero-rhel9"]
-        self.assertEqual(_extract_cve_id_from_labels(labels), "CVE-2025-12345")
-
-    def test_extract_cve_id_not_found(self):
-        labels = ["SecurityTracking", "pscomponent:oadp/oadp-velero-rhel9"]
-        self.assertIsNone(_extract_cve_id_from_labels(labels))
 
     def test_extract_flaw_bug_ids(self):
         labels = ["flaw:bz#98765", "CVE-2025-12345", "flaw:bz#11111"]
@@ -49,13 +41,14 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         self.mock_runtime = Mock()
         self.mock_runtime.image_metas.return_value = []
 
-    def _make_jira_bug(self, key, is_vulnerability=False, labels=None):
-        """Helper to create a mocked JIRABug with labels."""
-        bug = MagicMock()
-        bug.id = key
-        bug.is_type_vulnerability.return_value = is_vulnerability
-        bug.bug.fields.labels = labels or []
-        return bug
+    def _make_jira_bug(self, key, is_vulnerability=False, labels=None, cve_id=None):
+        """Wrap mocked Jira fields so tests exercise the real CVE ID accessor."""
+        bug = Mock()
+        bug.key = key
+        bug.fields.issuetype.name = "Vulnerability" if is_vulnerability else "Bug"
+        bug.fields.labels = labels or []
+        setattr(bug.fields, JIRABugTracker.field_cve_id, cve_id)
+        return JIRABug(bug)
 
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
@@ -86,14 +79,15 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
     @patch(PATCH_GET_DELIVERY_REPO)
     @patch(PATCH_CREATE_TRACKER)
     async def test_cve_bug_produces_rhsa(self, mock_create_tracker, mock_get_delivery, mock_get_konflux):
-        """A Vulnerability JIRA with CVE labels should produce RHSA with CVE associations and flaw bugs."""
+        """A CVE ID field without a CVE label should produce RHSA and flaw references."""
         mock_get_delivery.return_value = "oadp-velero-container"
         mock_get_konflux.return_value = "oadp-1-4-oadp-velero"
 
         cve_bug = self._make_jira_bug(
             "OADP-7223",
             is_vulnerability=True,
-            labels=["SecurityTracking", "CVE-2025-12345", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#98765"],
+            cve_id="CVE-2025-12345",
+            labels=["SecurityTracking", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#98765"],
         )
 
         mock_tracker = Mock()
@@ -119,6 +113,33 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
     @patch(PATCH_CREATE_TRACKER)
+    async def test_cve_id_field_takes_precedence_over_label(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        """Use the same CVE ID as Konflux even if a label contains a different CVE."""
+        mock_get_delivery.return_value = "oadp-velero-container"
+        mock_get_konflux.return_value = "oadp-1-4-oadp-velero"
+        bug = self._make_jira_bug(
+            "OADP-7223",
+            is_vulnerability=True,
+            cve_id="CVE-2026-133354",
+            labels=["CVE-2025-12345", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#2596778"],
+        )
+        mock_create_tracker.return_value.get_bug.return_value = bug
+
+        result = await process_bugs(self.mock_runtime, ["OADP-7223"])
+
+        self.assertEqual(result.type, "RHSA")
+        self.assertEqual(
+            [(c.key, c.component) for c in result.cves],
+            [
+                ("CVE-2026-133354", "oadp-1-4-oadp-velero"),
+            ],
+        )
+
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
     async def test_mixed_cve_and_regular_bugs(self, mock_create_tracker, mock_get_delivery, mock_get_konflux):
         """A mix of CVE and regular bugs should produce RHSA."""
         mock_get_delivery.return_value = "oadp-velero-container"
@@ -127,6 +148,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         cve_bug = self._make_jira_bug(
             "OADP-7223",
             is_vulnerability=True,
+            cve_id="CVE-2025-12345",
             labels=["CVE-2025-12345", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#98765"],
         )
         regular_bug = self._make_jira_bug("OADP-6707")
@@ -148,23 +170,32 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
     @patch(PATCH_CREATE_TRACKER)
-    async def test_cve_without_cve_label_raises(self, mock_create_tracker, mock_get_delivery, mock_get_konflux):
-        """A Vulnerability JIRA without a CVE label should raise RuntimeError."""
+    async def test_cve_label_without_cve_id_field_raises(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        """A CVE label must not mask an empty CVE ID field, as on COO-2871 and COO-2872."""
         bug = self._make_jira_bug(
             "OADP-9999",
             is_vulnerability=True,
-            labels=["SecurityTracking", "pscomponent:oadp/oadp-velero-rhel9"],
+            labels=["CVE-2026-133354", "SecurityTracking", "pscomponent:oadp/oadp-velero-rhel9"],
         )
 
         mock_tracker = Mock()
         mock_tracker.get_bug.return_value = bug
         mock_create_tracker.return_value = mock_tracker
 
-        with self.assertRaises(RuntimeError) as ctx:
-            await process_bugs(self.mock_runtime, ["OADP-9999"])
+        for empty_value in (None, ""):
+            with self.subTest(cve_id=empty_value):
+                setattr(bug.bug.fields, JIRABugTracker.field_cve_id, empty_value)
+                with self.assertRaises(RuntimeError) as ctx:
+                    await process_bugs(self.mock_runtime, ["OADP-9999"])
 
-        self.assertIn("OADP-9999", str(ctx.exception))
-        self.assertIn("no CVE label", str(ctx.exception))
+                self.assertIn("OADP-9999", str(ctx.exception))
+                self.assertIn("no CVE ID field value", str(ctx.exception))
+                self.assertIn("customfield_10667", str(ctx.exception))
+                self.assertIn("Populate the CVE ID field", str(ctx.exception))
+        mock_get_delivery.assert_not_called()
+        mock_get_konflux.assert_not_called()
 
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
@@ -174,6 +205,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug = self._make_jira_bug(
             "OADP-8888",
             is_vulnerability=True,
+            cve_id="CVE-2025-99999",
             labels=["CVE-2025-99999", "SecurityTracking"],
         )
 
@@ -197,6 +229,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug = self._make_jira_bug(
             "OADP-7777",
             is_vulnerability=True,
+            cve_id="CVE-2025-11111",
             labels=["CVE-2025-11111", "pscomponent:unknown/unknown-container"],
         )
 
@@ -221,6 +254,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug = self._make_jira_bug(
             "OADP-7777",
             is_vulnerability=True,
+            cve_id="CVE-2025-11111",
             labels=["CVE-2025-11111", "pscomponent:oadp/some-rhel9"],
         )
 
@@ -244,11 +278,13 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug1 = self._make_jira_bug(
             "OADP-1111",
             is_vulnerability=True,
+            cve_id="CVE-2025-00001",
             labels=["CVE-2025-00001", "pscomponent:unknown/repo-a"],
         )
         bug2 = self._make_jira_bug(
             "OADP-2222",
             is_vulnerability=True,
+            cve_id="CVE-2025-00002",
             labels=["CVE-2025-00002", "pscomponent:unknown/repo-b"],
         )
 
@@ -278,6 +314,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug = self._make_jira_bug(
             "OADP-7902",
             is_vulnerability=True,
+            cve_id="CVE-2026-32281",
             labels=[
                 "CVE-2026-32281",
                 f"pscomponent:{GOLANG_BUILDER_DELIVERY_REPO}",
@@ -315,6 +352,7 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         bug = self._make_jira_bug(
             "OADP-7902",
             is_vulnerability=True,
+            cve_id="CVE-2026-32281",
             labels=["CVE-2026-32281", f"pscomponent:{GOLANG_BUILDER_DELIVERY_REPO}"],
         )
 
@@ -347,11 +385,13 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         builder_bug = self._make_jira_bug(
             "OADP-7902",
             is_vulnerability=True,
+            cve_id="CVE-2026-32281",
             labels=["CVE-2026-32281", f"pscomponent:{GOLANG_BUILDER_DELIVERY_REPO}", "flaw:bz#2456333"],
         )
         regular_cve = self._make_jira_bug(
             "OADP-7792",
             is_vulnerability=True,
+            cve_id="CVE-2026-32280",
             labels=["CVE-2026-32280", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#2456339"],
         )
 
@@ -402,11 +442,13 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         cve1 = self._make_jira_bug(
             "OADP-1001",
             is_vulnerability=True,
+            cve_id="CVE-2025-00001",
             labels=["CVE-2025-00001", "pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#11111"],
         )
         cve2 = self._make_jira_bug(
             "OADP-1002",
             is_vulnerability=True,
+            cve_id="CVE-2025-00002",
             labels=["CVE-2025-00002", "pscomponent:oadp/oadp-operator-rhel9", "flaw:bz#22222"],
         )
 
