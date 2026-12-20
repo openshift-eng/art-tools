@@ -219,10 +219,13 @@ def test_production_freeze_preserves_content_allows_results(shipment, mode):
     client._parse_mr_url.return_value = ('art/shipments', '1')
     client.get_mr_from_url.return_value = SimpleNamespace(sha='current')
     with (
-        patch('elliottlib.unified_shipment.production_pipelines', return_value=[(SimpleNamespace(sha='old'), None)]),
+        patch(
+            'elliottlib.unified_shipment.production_pipelines',
+            return_value=[(SimpleNamespace(sha='old', ref='refs/merge-requests/1/head'), None)],
+        ),
         patch(
             'elliottlib.unified_shipment.revision_shipment_files',
-            side_effect=lambda project, mr, ref: [
+            side_effect=lambda project, mr, ref, **kwargs: [
                 ('shipment/test.yaml', old if ref == 'old' else shipment['shipment'])
             ],
         ),
@@ -307,8 +310,8 @@ def test_image_prod_requires_successful_matching_watch_job(
         'inputs': [{'group': 'mta-8.2', 'assembly': '8.2.3', 'bundle_nvr': bundle}],
         'image_digests': {'mta-8.2': {pin: image_digest, bundle: bundle_digest}},
     }
-    attempts = [(SimpleNamespace(sha='shipped'), child)]
-    older = SimpleNamespace(sha='before-file')
+    attempts = [(SimpleNamespace(sha='shipped', ref='refs/merge-requests/1/head'), child)]
+    older = SimpleNamespace(sha='before-file', ref='refs/merge-requests/1/head')
     if older_attempt:
         attempts += [(older, child)]
 
@@ -321,7 +324,9 @@ def test_image_prod_requires_successful_matching_watch_job(
         ) as current_files,
         patch(
             'elliottlib.unified_shipment.revision_shipment_files',
-            side_effect=lambda project, mr, ref: [('shipment/image.yaml', historic)] if ref == 'shipped' else [],
+            side_effect=lambda project, mr, ref, **kwargs: (
+                [('shipment/image.yaml', historic)] if ref == 'shipped' else []
+            ),
         ) as historical_files,
     ):
         github.return_value.get_repo.return_value.get_contents.return_value.decoded_content = json.dumps(
@@ -499,7 +504,10 @@ def test_production_freeze_detects_removed_file_missing_from_current_mr_diff(shi
         'diffs': [{'new_path': 'shipment/A.yaml'}] + ([{'new_path': 'shipment/B.yaml'}] if ref == 'old' else [])
     }
     project.files.raw.return_value = json.dumps(shipment).encode()
-    with patch('elliottlib.unified_shipment.production_pipelines', return_value=[(SimpleNamespace(sha='old'), None)]):
+    with patch(
+        'elliottlib.unified_shipment.production_pipelines',
+        return_value=[(SimpleNamespace(sha='old', ref='refs/merge-requests/1/head'), None)],
+    ):
         with pytest.raises(RuntimeError, match='content changed after production'):
             validate_production_freeze(
                 ShipmentConfig.model_validate(shipment).shipment,
@@ -570,3 +578,73 @@ def test_revision_shipment_files_fails_when_raw_file_cannot_be_read():
 
     with pytest.raises(GitlabGetError):
         list(revision_shipment_files(project, mr, 'production-sha'))
+
+
+@pytest.mark.parametrize('change', ['unchanged', 'bookkeeping', 'catalog', 'added', 'removed', 'renamed'])
+def test_production_freeze_uses_merged_pipeline_target_parent(shipment, change):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from elliottlib.unified_shipment import validate_production_freeze
+
+    path = 'shipment/A.yaml'
+    current = {path: deepcopy(shipment), 'shipment/B.yaml': deepcopy(shipment)}
+    historical = deepcopy(current)
+    historical[path]['shipment']['environments']['prod']['result'] = {'pipeline': 'https://example/old-prod'}
+    if change == 'bookkeeping':
+        current[path]['shipment']['environments']['stage']['result'] = {'pipeline': 'https://example/new-stage'}
+    elif change == 'catalog':
+        current[path]['shipment']['snapshot']['spec']['components'][0]['containerImage'] = (
+            'quay.io/example/fbc@sha256:' + 'd' * 64
+        )
+    elif change == 'added':
+        current['shipment/C.yaml'] = deepcopy(shipment)
+    elif change == 'removed':
+        del current['shipment/B.yaml']
+    elif change == 'renamed':
+        current['shipment/C.yaml'] = current.pop('shipment/B.yaml')
+    project, client = Mock(), Mock()
+    client._parse_mr_url.return_value = ('art/shipments', '1')
+    client.get_project.return_value = project
+    client.get_mr_from_url.return_value = SimpleNamespace(sha='current', diff_refs={'base_sha': 'base'}, web_url='MR1')
+    parent = SimpleNamespace(sha='merged', ref='refs/merge-requests/1/merge')
+    project.commits.get.return_value = SimpleNamespace(parent_ids=['target', 'source'])
+    files = {'current': current, 'merged': historical}
+
+    def compare(base, revision, straight):
+        paths = list(files[revision])
+        # Comparing the merged commit with the old MR base also includes target-branch shipments.
+        if revision == 'merged' and base == 'base':
+            paths.append('shipment/unrelated.yaml')
+        return {'diffs': [{'new_path': p} for p in paths]}
+
+    project.repository_compare.side_effect = compare
+    project.files.raw.side_effect = lambda file_path, ref: json.dumps(files[ref].get(file_path, shipment)).encode()
+    with patch('elliottlib.unified_shipment.production_pipelines', return_value=[(parent, None)]):
+        config = ShipmentConfig.model_validate(current[path]).shipment
+        if change in ('unchanged', 'bookkeeping'):
+            validate_production_freeze(config, path, client, 'https://gitlab.example/art/shipments/-/merge_requests/1')
+        else:
+            with pytest.raises(RuntimeError, match='content changed after production'):
+                validate_production_freeze(
+                    config, path, client, 'https://gitlab.example/art/shipments/-/merge_requests/1'
+                )
+    project.repository_compare.assert_any_call('target', 'merged', straight=False)
+    project.files.raw.assert_any_call(file_path=path, ref='merged')
+
+
+@pytest.mark.parametrize('parents', [[], ['source'], ['target', 'source', 'extra']])
+def test_revision_shipment_files_rejects_invalid_merged_result_parents(parents):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from elliottlib.unified_shipment import revision_shipment_files
+
+    project = Mock()
+    mr = SimpleNamespace(diff_refs={'base_sha': 'base'}, web_url='MR1')
+    project.commits.get.return_value = SimpleNamespace(parent_ids=parents)
+    with pytest.raises(RuntimeError, match='merged-result shipment membership.*expected two parents'):
+        list(revision_shipment_files(project, mr, 'merged', pipeline_ref='refs/merge-requests/1/merge'))
+    project.repository_compare.assert_not_called()
+    project.files.raw.assert_not_called()
