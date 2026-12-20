@@ -197,6 +197,71 @@ class TestProcessReleaseFromFbcBugs(unittest.IsolatedAsyncioTestCase):
         mock_get_delivery.assert_not_called()
         mock_get_konflux.assert_not_called()
 
+    @patch(PATCH_GET_BUILDER_COMPONENTS)
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_invalid_cve_id_field_raises_before_component_mapping(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux, mock_get_builder
+    ):
+        """Invalid field values must not reach either association path or fall back to labels."""
+        invalid_values = [
+            "   ",
+            "\t\n",
+            "not-a-cve",
+            " CVE-2026-133354 ",
+            "CVE-2026-133354\n",
+            "CVE-26-1234",
+            "CVE-2026-123",
+            "CVE-2026-1234,CVE-2026-5678",
+            1234,
+            ["CVE-2026-1234"],
+        ]
+        for repo in ("oadp/oadp-velero-rhel9", GOLANG_BUILDER_DELIVERY_REPO):
+            for value in invalid_values:
+                with self.subTest(repo=repo, cve_id=value):
+                    bug = self._make_jira_bug(
+                        "OADP-9999",
+                        is_vulnerability=True,
+                        cve_id=value,
+                        labels=["CVE-2026-133354", f"pscomponent:{repo}", "flaw:bz#2596778"],
+                    )
+                    mock_create_tracker.return_value.get_bug.return_value = bug
+
+                    with self.assertRaises(RuntimeError) as ctx:
+                        await process_bugs(self.mock_runtime, ["OADP-9999"])
+
+                    self.assertIn("OADP-9999", str(ctx.exception))
+                    self.assertIn("invalid CVE ID field value", str(ctx.exception))
+                    self.assertIn("customfield_10667", str(ctx.exception))
+                    mock_get_delivery.assert_not_called()
+                    mock_get_konflux.assert_not_called()
+                    mock_get_builder.assert_not_called()
+
+    @patch(PATCH_GET_KONFLUX_COMPONENT)
+    @patch(PATCH_GET_DELIVERY_REPO)
+    @patch(PATCH_CREATE_TRACKER)
+    async def test_cve_id_field_accepts_four_or_more_sequence_digits(
+        self, mock_create_tracker, mock_get_delivery, mock_get_konflux
+    ):
+        """Valid CVE IDs retain their exact value, including longer sequence numbers."""
+        mock_get_delivery.return_value = "oadp-velero-container"
+        mock_get_konflux.return_value = "oadp-1-4-oadp-velero"
+        for value in ("CVE-2026-1234", "CVE-2026-133354", "CVE-2026-1234567890"):
+            with self.subTest(cve_id=value):
+                bug = self._make_jira_bug(
+                    "OADP-7223",
+                    is_vulnerability=True,
+                    cve_id=value,
+                    labels=["pscomponent:oadp/oadp-velero-rhel9", "flaw:bz#2596778"],
+                )
+                mock_create_tracker.return_value.get_bug.return_value = bug
+
+                result = await process_bugs(self.mock_runtime, ["OADP-7223"])
+
+                self.assertEqual(result.type, "RHSA")
+                self.assertEqual([(c.key, c.component) for c in result.cves], [(value, "oadp-1-4-oadp-velero")])
+
     @patch(PATCH_GET_KONFLUX_COMPONENT)
     @patch(PATCH_GET_DELIVERY_REPO)
     @patch(PATCH_CREATE_TRACKER)

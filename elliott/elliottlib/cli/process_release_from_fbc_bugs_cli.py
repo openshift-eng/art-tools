@@ -110,6 +110,17 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
             cve_mapping_errors.append(msg)
             continue
 
+        if not isinstance(cve_id, str) or not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve_id):
+            msg = (
+                f"JIRA {jira_id} has an invalid CVE ID field value {cve_id!r} "
+                f"({JIRABugTracker.field_cve_id}). Set the field to a valid CVE ID "
+                "(e.g., CVE-2026-133354) before releasing; "
+                "Konflux embargo-check reads this field, not CVE labels."
+            )
+            logger.error(msg)
+            cve_mapping_errors.append(msg)
+            continue
+
         pscomponent = _extract_pscomponent_from_labels(labels)
         if not pscomponent:
             msg = f"JIRA {jira_id} (CVE {cve_id}) has no pscomponent label"
@@ -215,7 +226,7 @@ async def process_release_from_fbc_bugs_cli(runtime: Runtime, jira_bugs: str):
     extracts flaw bug IDs and pscomponent from labels for component mapping, and determines
     the advisory type (RHSA if CVEs present, RHBA otherwise).
 
-    The JIRA list is treated as source of truth. Vulnerability issues must have a CVE ID field value.
+    The JIRA list is treated as source of truth. Vulnerability issues must have a valid CVE ID field value.
 
     Output is a YAML block suitable for shipment data.releaseNotes.
 
