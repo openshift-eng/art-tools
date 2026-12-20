@@ -167,15 +167,23 @@ def shipment_files(project, mr, ref):
         yield path, data['shipment']
 
 
-def revision_shipment_files(project, mr, revision):
+def revision_shipment_files(project, mr, revision, *, pipeline_ref=None):
     """Read revision-specific MR membership, including files removed from today's diff.
 
-    GitLab computes the merge base against the MR base so unrelated earlier
-    target-branch files are excluded. Compare results must list every file,
-    but collapsed or oversized diff bodies are unnecessary: read raw contents
-    at the exact revision instead.
+    Merged-result pipelines compare against their commit's first (target)
+    parent, excluding unrelated target-branch changes since the MR base.
+    Source revisions compare against the MR base. Read contents at the exact
+    requested revision so validation still checks what the release job used.
     """
-    comparison = project.repository_compare(mr.diff_refs['base_sha'], revision, straight=False)
+    base = mr.diff_refs['base_sha']
+    if pipeline_ref and re.fullmatch(r'refs/merge-requests/[0-9]+/merge', pipeline_ref):
+        parents = project.commits.get(revision).parent_ids
+        if len(parents) != 2:
+            raise RuntimeError(
+                f'Cannot inspect merged-result shipment membership for {mr.web_url}: expected two parents'
+            )
+        base = parents[0]
+    comparison = project.repository_compare(base, revision, straight=False)
     if comparison.get('compare_timeout') or comparison.get('overflow'):
         raise RuntimeError(f'Cannot inspect complete historical shipment membership for {mr.web_url}')
     for change in comparison['diffs']:
@@ -245,7 +253,7 @@ def validate_image_production(shipment, provenance: dict, gitlab_client) -> None
             successful = {j.name for j in child.jobs.list(get_all=True) if j.status == 'success'}
             if not any(f'{PurePosixPath(path).stem}-watch-prod' in successful for path in pending):
                 continue
-            historic = dict(revision_shipment_files(project, mr, parent.sha))
+            historic = dict(revision_shipment_files(project, mr, parent.sha, pipeline_ref=parent.ref))
             for path in list(pending):
                 job = f'{PurePosixPath(path).stem}-watch-prod'
                 if job in successful and historic.get(path, {}).get('snapshot') == images[path]['snapshot']:
@@ -284,10 +292,10 @@ def validate_production_freeze(shipment, config_path: str, gitlab_client, mr_url
         }
         return data
 
-    def shipment_set(revision):
+    def shipment_set(revision, pipeline_ref=None):
         return {
             path: content(Shipment.model_validate(data).model_dump(exclude_none=True, exclude_unset=True))
-            for path, data in revision_shipment_files(project, mr, revision)
+            for path, data in revision_shipment_files(project, mr, revision, pipeline_ref=pipeline_ref)
             if data.get('metadata', {}).get('unified')
         }
 
@@ -298,7 +306,7 @@ def validate_production_freeze(shipment, config_path: str, gitlab_client, mr_url
             supplied = content(shipment.model_dump(exclude_none=True, exclude_unset=True))
             if current.get(config_path) != supplied:
                 raise RuntimeError('Release job shipment differs from current MR content')
-        if shipment_set(parent.sha) != current:
+        if shipment_set(parent.sha, parent.ref) != current:
             raise RuntimeError('Unified shipment content changed after production started; create a new MR')
 
 
