@@ -120,6 +120,7 @@ class TestBundleCveReleaseNotes(unittest.IsolatedAsyncioTestCase):
         ]:
             bug = Mock()
             bug.is_type_vulnerability.return_value = True
+            bug.cve_id = 'CVE-2026-85466'
             bug.bug.fields.labels = ['CVE-2026-85466', f'pscomponent:{repo}', 'flaw:bz#2528216']
             bugs[key] = bug
         create_tracker.return_value.get_bug.side_effect = bugs.__getitem__
