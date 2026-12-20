@@ -34,14 +34,6 @@ def _create_jira_tracker() -> JIRABugTracker:
     return JIRABugTracker(config)
 
 
-def _extract_cve_id_from_labels(labels: List[str]) -> Optional[str]:
-    """Extract CVE ID from JIRA labels (e.g., 'CVE-2025-12345')."""
-    for label in labels:
-        if label.startswith('CVE-'):
-            return label
-    return None
-
-
 def _extract_flaw_bug_ids_from_labels(labels: List[str]) -> List[int]:
     """Extract Bugzilla flaw bug IDs from JIRA labels (e.g., 'flaw:bz#12345')."""
     flaw_ids = []
@@ -74,13 +66,12 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
     """Process a list of JIRA IDs and produce a ReleaseNotes object.
 
     For each JIRA:
-      - If it is a Vulnerability type, extract CVE ID, flaw bug IDs, and pscomponent
-        from labels to produce CveAssociation entries and flaw bug references.
+      - If it is a Vulnerability type, read the CVE ID field and extract flaw bug IDs
+        and pscomponent from labels to produce CveAssociation entries and flaw bug references.
       - All JIRAs are added to the fixed issues list.
 
-    CVE data is extracted from JIRA labels (not custom fields) because non-OpenShift
-    products store this information in labels like 'CVE-xxxx', 'flaw:bz#xxxxx',
-    and 'pscomponent:xxx'.
+    CVE IDs come from the dedicated JIRA field to match Konflux embargo-check.
+    Flaw bug IDs and component mappings come from 'flaw:bz#xxxxx' and 'pscomponent:xxx' labels.
 
     The advisory type is RHSA if any CVE is found, RHBA otherwise.
     """
@@ -108,9 +99,24 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
         labels = getattr(jira_bug.bug.fields, 'labels', []) or []
         logger.info("JIRA %s labels: %s", jira_id, labels)
 
-        cve_id = _extract_cve_id_from_labels(labels)
+        cve_id = jira_bug.cve_id
         if not cve_id:
-            msg = f"JIRA {jira_id} is Vulnerability but has no CVE label"
+            msg = (
+                f"JIRA {jira_id} is Vulnerability but has no CVE ID field value "
+                f"({JIRABugTracker.field_cve_id}). Populate the CVE ID field before releasing; "
+                "Konflux embargo-check requires this field and does not use CVE labels."
+            )
+            logger.error(msg)
+            cve_mapping_errors.append(msg)
+            continue
+
+        if not isinstance(cve_id, str) or not re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,}", cve_id):
+            msg = (
+                f"JIRA {jira_id} has an invalid CVE ID field value {cve_id!r} "
+                f"({JIRABugTracker.field_cve_id}). Set the field to a valid CVE ID "
+                "(e.g., CVE-2026-133354) before releasing; "
+                "Konflux embargo-check reads this field, not CVE labels."
+            )
             logger.error(msg)
             cve_mapping_errors.append(msg)
             continue
@@ -216,11 +222,11 @@ async def process_bugs(runtime: Runtime, jira_ids: List[str]) -> ReleaseNotes:
 async def process_release_from_fbc_bugs_cli(runtime: Runtime, jira_bugs: str):
     """Process JIRA bugs for a release-from-fbc advisory and output ReleaseNotes YAML.
 
-    This command fetches each JIRA issue, detects CVEs (Vulnerability type issues),
-    extracts flaw bug IDs and pscomponent for component mapping, and determines
+    This command fetches each JIRA issue, reads the CVE ID field for Vulnerability issues,
+    extracts flaw bug IDs and pscomponent from labels for component mapping, and determines
     the advisory type (RHSA if CVEs present, RHBA otherwise).
 
-    The JIRA list is treated as source of truth -- no verification is performed.
+    The JIRA list is treated as source of truth. Vulnerability issues must have a valid CVE ID field value.
 
     Output is a YAML block suitable for shipment data.releaseNotes.
 
