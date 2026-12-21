@@ -382,6 +382,10 @@ class SourceResolver:
         else:
             raise ValueError(f'{meta.distgit_key}: a public source is required')
         original_pull = git.get('url_pull')
+        if original_pull:
+            original_pull = art_util.convert_remote_git_to_https(original_pull)
+            if '/openshift-priv/' in original_pull.lower():
+                raise ValueError(f'{meta.distgit_key}: private url_pull is forbidden for public source builds')
         public_url, branch, _ = self.get_public_upstream(git['url'], self._group_config.public_upstreams)
         if '/openshift-priv/' in public_url:
             raise ValueError(f'{meta.distgit_key}: no mapped public source; private fallback is forbidden')

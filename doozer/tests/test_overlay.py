@@ -239,6 +239,98 @@ def test_explicit_overlay_pin_wins_over_branch():
     )
 
 
+@pytest.mark.parametrize(
+    'override,expected',
+    [
+        ({'is': {'nvr': 'child-1-1'}}, 'child-1-1'),
+        ({'is!': {'nvr': 'child-1-1'}}, 'child-1-1'),
+        ({'is?': {'nvr': 'child-1-1'}}, 'parent-1-1'),
+        ({'is-': {}}, None),
+        ({'is': {'nvr-': 'parent-1-1'}}, None),
+    ],
+)
+@pytest.mark.parametrize('distgit_key', ['component', '*'])
+def test_overlay_image_pin_uses_assembly_merge_rules(override, expected, distgit_key):
+    rt = runtime()
+    rt.releases_config.releases['art123'] = {
+        'assembly': {
+            'type': 'overlay',
+            'basis': {'assembly': 'stream'},
+            'members': {'images': [{'distgit_key': 'component', 'metadata': {'is': {'nvr': 'parent-1-1'}}}]},
+        }
+    }
+    child = rt.releases_config.releases.art27474.assembly
+    child.basis['assembly'] = 'art123'
+    child['members'] = {'images': [{'distgit_key': distgit_key, 'metadata': override}]}
+    plan = OverlayPlan(rt)
+    meta = component()
+    assert plan.explicit_pin(meta) == expected
+    plan.owner = Mock(return_value=rt.assembly)
+    plan.source = Mock(return_value=SimpleNamespace(commit='a' * 40))
+    asyncio.run(plan.get_build(meta))
+    if expected:
+        rt.konflux_db.get_build_record_by_nvr.assert_awaited_once_with(
+            expected, strict=True, exclude_large_columns=False
+        )
+        rt.konflux_db.get_latest_build.assert_not_awaited()
+    else:
+        rt.konflux_db.get_build_record_by_nvr.assert_not_awaited()
+        rt.konflux_db.get_latest_build.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    'override,expected',
+    [
+        ({'is': {'el9': 'rpm-9-1'}}, ('rpm-8-1', 'rpm-9-1')),
+        ({'is!': {'el9': 'rpm-9-1'}}, (None, 'rpm-9-1')),
+        ({'is?': {'el9': 'rpm-9-1'}}, ('rpm-8-1', None)),
+        ({'is-': {}}, (None, None)),
+        ({'is': {'el8-': 'rpm-8-1', 'el9': 'rpm-9-1'}}, (None, 'rpm-9-1')),
+    ],
+)
+def test_overlay_rpm_pin_uses_assembly_merge_rules(override, expected):
+    rt = runtime()
+    rt.releases_config.releases['art123'] = {
+        'assembly': {
+            'type': 'overlay',
+            'basis': {'assembly': 'stream'},
+            'members': {'rpms': [{'distgit_key': 'component', 'metadata': {'is': {'el8': 'rpm-8-1'}}}]},
+        }
+    }
+    child = rt.releases_config.releases.art27474.assembly
+    child.basis['assembly'] = 'art123'
+    child['members'] = {'rpms': [{'distgit_key': 'component', 'metadata': override}]}
+    meta = component()
+    meta.meta_type = 'rpm'
+    meta.determine_rhel_targets = lambda: [8, 9]
+    plan = OverlayPlan(rt)
+    assert plan.explicit_pin(meta) == expected[0]
+    assert plan.explicit_pin(meta, 'el8') == expected[0]
+    assert plan.explicit_pin(meta, 9) == expected[1]
+
+
+def test_overlay_pin_respects_member_order_without_promoting_basis_or_image_file_pins():
+    rt = runtime()
+    rt.releases_config.releases['4.12.99'] = {
+        'assembly': {
+            'type': 'standard',
+            'members': {'images': [{'distgit_key': 'component', 'metadata': {'is': {'nvr': 'basis-1-1'}}}]},
+        }
+    }
+    child = rt.releases_config.releases.art27474.assembly
+    child.basis['assembly'] = '4.12.99'
+    meta = component()
+    meta.config['is'] = {'nvr': 'image-file-1-1'}
+    assert OverlayPlan(rt).explicit_pin(meta) is None
+    child['members'] = {
+        'images': [
+            {'distgit_key': 'component', 'metadata': {'is': {'nvr': 'first-1-1'}}},
+            {'distgit_key': 'component', 'metadata': {'is': {'nvr': 'last-1-1'}}},
+        ]
+    }
+    assert OverlayPlan(rt).explicit_pin(meta) == 'last-1-1'
+
+
 def test_payload_selection_is_shared_across_implicit_and_explicit_el_targets():
     rt = runtime()
     plan = OverlayPlan(rt)
@@ -333,6 +425,60 @@ def test_public_source_mapping_does_not_turn_an_external_fork_into_a_managed_sou
     resolver = SourceResolver('/tmp/unused-overlay-test', None, runtime().group_config)
     assert resolver.configure_public_source(meta) is False
     assert meta.config.content.source.git.url_pull == 'https://github.com/example/fork'
+
+
+@pytest.mark.parametrize(
+    'url_pull',
+    [
+        'https://github.com/openshift-priv/component',
+        'git@github.com:openshift-priv/component.git',
+        'ssh://git@github.com/openshift-priv/component.git',
+        'https://github.com/OpenShift-Priv/component',
+    ],
+)
+@pytest.mark.parametrize('alias', [False, True])
+def test_public_source_rejects_private_pull_overrides(url_pull, alias):
+    from doozerlib.source_resolver import SourceResolver
+
+    rt = runtime()
+    meta = component()
+    meta.config.content.source.git['url_pull'] = url_pull
+    if alias:
+        rt.group_config['sources'] = {'test-source': meta.config.content.source.git.primitive()}
+        meta.config.content['source'] = {'alias': 'test-source'}
+    resolver = SourceResolver('/tmp/unused-overlay-test', None, rt.group_config)
+    with pytest.raises(ValueError, match='private url_pull is forbidden'):
+        resolver.configure_public_source(meta)
+
+
+@pytest.mark.parametrize('url_pull', ['https://github.com/example/fork', '', None])
+@pytest.mark.parametrize('meta_type', ['image', 'rpm'])
+@pytest.mark.parametrize('alias', [False, True])
+def test_overlay_rejects_configured_pull_overrides_before_source_lookup(url_pull, meta_type, alias):
+    rt = runtime()
+    meta = component()
+    meta.meta_type = meta_type
+    meta.config.content.source.git['url_pull'] = url_pull
+    if alias:
+        rt.group_config['sources'] = {'test-source': meta.config.content.source.git.primitive()}
+        meta.config.content['source'] = {'alias': 'test-source'}
+    plan = OverlayPlan(rt)
+    with patch('doozerlib.overlay.exectools.cmd_gather') as lookup:
+        with pytest.raises(ValueError, match='overlays do not support configured url_pull'):
+            plan.configure_source(meta)
+    lookup.assert_not_called()
+
+
+def test_overlay_can_resolve_generated_basis_pull_url_more_than_once():
+    rt = runtime()
+    meta = component()
+    plan = OverlayPlan(rt)
+    plan.source_commit = Mock(return_value='a' * 40)
+    with patch('doozerlib.overlay.exectools.cmd_gather', return_value=(2, '', '')):
+        plan.configure_source(meta)
+        plan.configure_source(meta)
+    assert meta.config.content.source.git.url_pull == 'https://github.com/openshift/component'
+    assert meta.commitish == 'a' * 40
 
 
 def test_longest_private_prefix_wins_even_when_public_prefix_is_longer():

@@ -131,10 +131,14 @@ source URL points to `openshift-priv`. Other source URLs are skipped with an INF
 warning that embargo support requires a private fork and an updated source URL.
 Public source URLs are not mapped to guessed private repositories for discovery.
 Explicit pins and dependent image rebuilds still apply.
+Configured `url_pull` overrides, including source aliases, are rejected for overlay
+sources. Doozer selects the overlay branch or basis pull URL itself. Public-source
+builds also reject `url_pull` overrides pointing to `openshift-priv`.
 
 Selection precedence is explicit overlay pin, successful participating overlay
-build, then basis content. A missing/deleted branch removes that component from
-the overlay; stale overlay builds are ignored. Branch lookup errors fail the run.
+build, then basis content. Overlay pins follow normal assembly inheritance and
+merge operators, including `is!`, `is?`, and `is-`. A missing/deleted branch removes
+that component from the overlay; stale overlay builds are ignored. Branch lookup errors fail the run.
 A participating component without a successful build holds the payload update.
 Named-basis cutoffs do not restrict overlay build queries.
 

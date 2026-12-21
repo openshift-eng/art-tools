@@ -36,6 +36,8 @@ class OverlayPlan:
         self.releases = runtime.releases_config.primitive()
         self.chain = overlay_chain(self.releases, runtime.assembly)
         self.basis = self.releases['releases'][self.chain[-1]]['assembly']['basis']['assembly']
+        # Basis pins remain fallback selections; only overlay members override overlay branches.
+        self.pin_releases = Model({'releases': {name: self.releases['releases'][name] for name in self.chain}})
         self.sources = {}
         self.branches = {}
         self.pin_rebuilds = set()
@@ -174,6 +176,8 @@ class OverlayPlan:
         if not git:
             self.sources[key] = None
             return None
+        if 'url_pull' in git:
+            raise ValueError(f'{meta.distgit_key}: overlays do not support configured url_pull')
         url = convert_remote_git_to_https(git['url'])
         if '/openshift-priv/' not in url:
             LOGGER.info(
@@ -258,21 +262,16 @@ class OverlayPlan:
         return min(owners, key=self.chain.index) if owners else None
 
     def explicit_pin(self, meta, el_target=None):
-        for assembly in self.chain:
-            members = self.releases['releases'][assembly]['assembly'].get('members', {})
-            for member in members.get('images' if meta.meta_type == 'image' else 'rpms', []):
-                if member['distgit_key'] != meta.distgit_key:
-                    continue
-                pin = member.get('metadata', {}).get('is')
-                if not pin:
-                    continue
-                if meta.meta_type == 'image':
-                    return pin['nvr'] if isinstance(pin, dict) else pin
-                target = str(el_target or meta.determine_rhel_targets()[0])
-                selected = pin.get(target if target.startswith('el') else 'el' + target)
-                if selected:
-                    return selected
-        return None
+        config = assembly_metadata_config(
+            self.pin_releases, self.runtime.assembly, meta.meta_type, meta.distgit_key, Model({})
+        )
+        pin = config.get('is')
+        if not pin:
+            return None
+        if meta.meta_type == 'image':
+            return pin.get('nvr') if isinstance(pin, dict) else pin
+        target = str(el_target or meta.determine_rhel_targets()[0])
+        return pin.get(target if target.startswith('el') else 'el' + target)
 
     async def image_pin_changes_basis(self, meta):
         name = meta.distgit_key
