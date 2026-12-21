@@ -6,6 +6,7 @@ import click
 import koji
 from artcommonlib.arch_util import brew_arch_for_go_arch
 from artcommonlib.assembly import AssemblyTypes, assembly_rhcos_config, assembly_type
+from artcommonlib.rhcos import get_container_configs
 
 from elliottlib import brew, rhcos
 from elliottlib.build_finder import BuildFinder
@@ -64,14 +65,14 @@ class FindUnconsumedRpms:
         rhcos_config = assembly_rhcos_config(self._runtime.releases_config, self._runtime.assembly)
         rhcos_build_ids = {}
         for brew_arch in self._runtime.group_config.arches:
-            for container_conf in rhcos.get_container_configs(self._runtime):
+            for container_conf in get_container_configs(self._runtime):
                 # first we look at the assembly definition as the source of truth for RHCOS containers
                 assembly_rhcos_arch_pullspec = rhcos_config[container_conf.name].images[brew_arch]
                 if assembly_rhcos_arch_pullspec:
                     rhcos_build_id, arch = rhcos.get_build_from_pullspec(assembly_rhcos_arch_pullspec)
                     if brew_arch_for_go_arch(arch) != brew_arch:
                         raise ValueError(f"Pullspec {assembly_rhcos_arch_pullspec} is not {brew_arch}")
-                    rhcos_build_ids[brew_arch] = rhcos_build_id
+                    rhcos_build_ids.setdefault(brew_arch, set()).add(rhcos_build_id)
                     continue
                 # for non-stream assemblies we expect explicit config for RHCOS
                 if runtime_assembly_type is not AssemblyTypes.STREAM:
@@ -84,16 +85,17 @@ class FindUnconsumedRpms:
                     # previous assemblies don't specify it
                     continue
                 rhcos_build_id = rhcos.latest_build_id(self._runtime, f"{major}.{minor}", brew_arch)
-                rhcos_build_ids[brew_arch] = rhcos_build_id
+                rhcos_build_ids.setdefault(brew_arch, set()).add(rhcos_build_id)
 
         # list rpms installed in RHCOS builds
         rpm_nvras = set()
-        for brew_arch, rhcos_build_id in rhcos_build_ids.items():
-            rhcos_rpms = rhcos.get_rpms(self._runtime, rhcos_build_id, f"{major}.{minor}", brew_arch)
-            if rhcos_rpms is None:
-                raise ValueError("Error getting rhcos rpms")
-            for rpm in rhcos_rpms:
-                rpm_nvras.add(f"{rpm[0]}-{rpm[2]}-{rpm[3]}.{rpm[4]}")
+        for brew_arch, arch_build_ids in rhcos_build_ids.items():
+            for rhcos_build_id in arch_build_ids:
+                rhcos_rpms = rhcos.get_rpms(self._runtime, rhcos_build_id, f"{major}.{minor}", brew_arch)
+                if rhcos_rpms is None:
+                    raise ValueError("Error getting rhcos rpms")
+                for rpm in rhcos_rpms:
+                    rpm_nvras.add(f"{rpm[0]}-{rpm[2]}-{rpm[3]}.{rpm[4]}")
         tasks = []
         with koji_api.multicall(strict=True) as m:
             for nvra in rpm_nvras:

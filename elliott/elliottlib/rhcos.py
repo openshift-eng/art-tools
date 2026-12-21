@@ -105,7 +105,7 @@ def get_build_from_payload(runtime, payload_pullspec):
 def get_build_from_pullspec(rhcos_pullspec):
     out, _ = exectools.cmd_assert(["oc", "image", "info", "-o", "json", rhcos_pullspec])
     image_info = json.loads(out)
-    build_id = image_info["config"]["config"]["Labels"]["version"]
+    build_id = get_build_id_from_rhcos_pullspec(rhcos_pullspec)
     arch = image_info["config"]["architecture"]
     return build_id, arch
 

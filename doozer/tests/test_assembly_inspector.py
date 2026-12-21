@@ -392,6 +392,127 @@ class TestRhcosBuildSelection(TestCase):
 
 
 class TestAssemblyInspector(IsolatedAsyncioTestCase):
+    @patch('doozerlib.assembly_inspector.BuildRecordInspector.get_build_record_inspector')
+    async def test_missing_builds_survive_payload_selection(self, inspect_build):
+        from doozerlib.cli.release_gen_payload import GenPayloadCli
+
+        runtime = MagicMock(
+            mode='both',
+            assembly='stream',
+            releases_config=Model({}),
+            group_config=Model({'rhcos': {'from_art': True}}),
+        )
+        images = []
+        for name, latest in [('pod', {'nvr': 'pod-1-1'}), ('missing', None), ('machine-os-content', None)]:
+            image = MagicMock(distgit_key=name, is_payload=True)
+            image.get_payload_tag_info.return_value = name
+            image.get_latest_build = AsyncMock(return_value=latest)
+            images.append(image)
+        runtime.get_for_release_image_metas.return_value = images
+        inspector = AssemblyInspector(runtime)
+
+        await inspector.initialize(rhcos_from_payload=True)
+        inspector.set_payload_entries({'x86_64': {}})
+
+        self.assertEqual(inspector.get_missing_image_builds(), ['missing'])
+        images[-1].get_latest_build.assert_not_awaited()
+        runtime.get_non_release_image_metas.return_value = []
+        cli = GenPayloadCli(runtime)
+        cli.generate_assembly_issues_report = AsyncMock(return_value=(True, {}))
+
+        report = await cli.generate_assembly_report(inspector)
+
+        self.assertEqual(report['missing_image_builds'], ['missing'])
+
+    @patch('doozerlib.assembly_inspector.BuildRecordInspector.get_build_record_inspector')
+    async def test_payload_image_list_includes_resolved_rhcos_builds(self, inspect_build):
+        runtime = MagicMock(
+            mode='both',
+            assembly='rc.1',
+            group_config=Model(
+                {'rhcos': {'from_art': True, 'payload_tags': [{'name': 'custom-node'}, {'name': 'custom-extensions'}]}}
+            ),
+        )
+        images = []
+        for name, tag in [('pod', 'pod'), ('rhcos-node', 'custom-node'), ('rhcos-ext', 'custom-extensions')]:
+            image = MagicMock(distgit_key=name, is_payload=True)
+            image.get_payload_tag_info.return_value = tag
+            image.get_latest_build = AsyncMock()
+            if name != 'pod':
+                image.get_latest_build.side_effect = AssertionError('RHCOS must not be selected by basis time')
+            images.append(image)
+        runtime.get_for_release_image_metas.return_value = images
+        inspector = AssemblyInspector(runtime)
+
+        await inspector.initialize(rhcos_from_payload=True)
+
+        images[0].get_latest_build.assert_awaited_once()
+        for image in images[1:]:
+            image.get_latest_build.assert_not_awaited()
+        self.assertEqual(
+            inspector.get_group_release_images(),
+            {'pod': inspect_build.return_value, 'rhcos-node': None, 'rhcos-ext': None},
+        )
+        from doozerlib.cli.release_gen_payload import PayloadEntry
+        from doozerlib.rhcos import RHCOSBuildInspector
+
+        payloads = {}
+        for arch in ('x86_64', 'aarch64'):
+            rhcos_build = MagicMock(spec=RHCOSBuildInspector)
+            payloads[arch] = {
+                'pod': PayloadEntry(
+                    issues=[],
+                    dest_pullspec='quay.io/pod@sha256:selected',
+                    image_meta=images[0],
+                    build_record_inspector=inspect_build.return_value,
+                ),
+                'custom-node': PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f'quay.io/rhcos@sha256:node-{arch}',
+                    rhcos_build=rhcos_build,
+                ),
+                'custom-extensions': PayloadEntry(
+                    issues=[],
+                    dest_pullspec=f'quay.io/rhcos@sha256:extensions-{arch}',
+                    rhcos_build=rhcos_build,
+                ),
+            }
+        inspector.set_payload_entries(payloads)
+
+        for arch, entries in payloads.items():
+            selected_images = inspector.get_group_release_images(arch)
+            self.assertEqual(set(selected_images), {'pod', 'rhcos-node', 'rhcos-ext'})
+            self.assertIs(selected_images['rhcos-node'], entries['custom-node'].rhcos_build)
+            self.assertIs(selected_images['rhcos-ext'], entries['custom-extensions'].rhcos_build)
+        self.assertIs(inspector.get_group_release_images()['rhcos-node'], payloads['x86_64']['custom-node'].rhcos_build)
+
+        replacement = MagicMock()
+        payloads['x86_64']['pod'] = payloads['x86_64']['pod']._replace(build_record_inspector=replacement)
+        self.assertIs(inspector.get_group_release_images()['pod'], replacement)
+
+    @patch('doozerlib.assembly_inspector.BuildRecordInspector.get_build_record_inspector')
+    async def test_legacy_image_list_retains_group_builds(self, inspect_build):
+        for config in ({}, {'rhcos': {}}, {'rhcos': {'from_art': False}}):
+            for system in ('brew', 'konflux'):
+                with self.subTest(config=config, system=system):
+                    runtime = MagicMock(mode='both', build_system=system, group_config=Model(config), assembly='stream')
+                    image = MagicMock(distgit_key='rhcos-image', is_payload=True)
+                    image.get_payload_tag_info.return_value = 'machine-os-content'
+                    image.get_latest_build = AsyncMock(return_value={'nvr': 'rhcos-image-1-1'})
+                    missing = MagicMock(distgit_key='missing-build')
+                    missing.get_latest_build = AsyncMock(return_value=None)
+                    runtime.get_for_release_image_metas.return_value = [image, missing]
+                    inspector = AssemblyInspector(runtime)
+
+                    await inspector.initialize(rhcos_from_payload=True)
+                    group_builds = inspector.get_group_release_images()
+                    inspector.set_payload_entries({'x86_64': {}})
+
+                    image.get_latest_build.assert_awaited_once_with(default=None, el_target=image.branch_el_target())
+                    self.assertEqual(group_builds, {'rhcos-image': inspect_build.return_value, 'missing-build': None})
+                    self.assertIs(inspector.get_group_release_images(), group_builds)
+                    self.assertIs(inspector.get_group_release_images('aarch64'), group_builds)
+
     async def test_check_image_source_repository(self):
         private_url = "https://example.com/private/component"
         public_url = "https://example.com/public/component"

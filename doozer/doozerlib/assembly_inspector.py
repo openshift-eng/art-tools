@@ -1,7 +1,7 @@
 import asyncio
 import json
 import re
-from typing import Any, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
 import artcommonlib.util as artutil
 from aiohttp import ClientResponseError
@@ -31,6 +31,9 @@ from doozerlib.rpm_delivery import RPMDeliveries, RPMDelivery
 from doozerlib.rpmcfg import RPMMetadata
 from doozerlib.source_resolver import SourceResolver
 from doozerlib.util import get_nightly_pullspec
+
+if TYPE_CHECKING:
+    from doozerlib.cli.release_gen_payload import PayloadEntry
 
 
 class AssemblyInspector:
@@ -64,8 +67,11 @@ class AssemblyInspector:
                     for package in delivery.packages:
                         self._delivery_brew_tags.setdefault(package, set()).add(target_tag)
         self._release_build_record_inspectors: Dict[str, Optional[BuildRecordInspector]] = dict()
+        self._payload_entries_for_arch: Optional[Dict[str, Dict[str, 'PayloadEntry']]] = None
+        self._payload_component_for_tag: Dict[str, str] = {}
+        self._missing_image_builds: List[str] = []
 
-    async def initialize(self, lookup_mode: Optional[str] = "both"):
+    async def initialize(self, lookup_mode: Optional[str] = "both", rhcos_from_payload: bool = False):
         """
         :param lookup_mode:
             None: Create a lite version without the ability to inspect Images; can be used to check
@@ -73,6 +79,8 @@ class AssemblyInspector:
             "images": Do the lookups to enable image inspection, but expect code touching group RPMs
                       to fail (limited use case)
             "both": Do the lookups for a full inspection
+        :param rhcos_from_payload: Defer resolving RHCOS until set_payload_entries receives the selected images.
+            RHCOS remains in the image list and is inspected using its resolved RHCOSBuildInspector.
         """
         if lookup_mode and self.runtime.mode != lookup_mode:
             raise ValueError(f'Runtime must be initialized with "{lookup_mode}"')
@@ -80,7 +88,15 @@ class AssemblyInspector:
         if not lookup_mode:  # do no lookups
             return
         # If an image component has a latest build, an ImageInspector associated with the image.
+        rhcos_tags = (
+            {container.name for container in get_container_configs(self.runtime)}
+            if rhcos_from_payload and is_rhcos_from_art(self.runtime.group_config)
+            else set()
+        )
         for image_meta in self.runtime.get_for_release_image_metas():
+            if rhcos_tags and image_meta.is_payload and image_meta.get_payload_tag_info() in rhcos_tags:
+                self._release_build_record_inspectors[image_meta.distgit_key] = None
+                continue
             latest_build_obj = await image_meta.get_latest_build(default=None, el_target=image_meta.branch_el_target())
             if latest_build_obj:
                 self._release_build_record_inspectors[image_meta.distgit_key] = (
@@ -88,6 +104,7 @@ class AssemblyInspector:
                 )
             else:
                 self._release_build_record_inspectors[image_meta.distgit_key] = None
+                self._missing_image_builds.append(image_meta.distgit_key)
 
         # Preprocess rpm_deliveries group config
         # This is mainly to support weekly kernel delivery
@@ -728,11 +745,68 @@ class AssemblyInspector:
     def get_assembly_name(self):
         return self.runtime.assembly
 
-    def get_group_release_images(self) -> Dict[str, Optional[BuildRecordInspector]]:
+    def set_payload_entries(self, entries_for_arch: Dict[str, Dict[str, 'PayloadEntry']]):
         """
-        :return: Returns a map of distgit_key -> ImageInspector for each image built in this group. The value will be None if no build was found.
+        Make the selected payload entries the source of the assembly image list.
+
+        Keep the entry dictionaries themselves so DTK replacements remain visible.
+        RHCOS images retain their RHCOSBuildInspectors, including the selected
+        pullspecs and RPM metadata, rather than independently selected build records.
+        Non-payload release images retain their group build candidates.
+        Releases without rhcos.from_art retain their group build candidates.
         """
-        return self._release_build_record_inspectors
+        if not is_rhcos_from_art(self.runtime.group_config):
+            return
+        self._payload_entries_for_arch = entries_for_arch
+        self._payload_component_for_tag = {
+            image.get_payload_tag_info(): image.distgit_key
+            for image in self.runtime.get_for_release_image_metas()
+            if image.is_payload
+        }
+
+    def get_missing_image_builds(self) -> List[str]:
+        """
+        Return components with no group build, excluding deferred RHCOS lookups.
+        """
+        return list(self._missing_image_builds)
+
+    def get_payload_entries(self, arch: str) -> Optional[Dict[str, 'PayloadEntry']]:
+        """
+        Return selected tags for an architecture, or None if it was not generated.
+        """
+        if self._payload_entries_for_arch is None:
+            return None
+        return self._payload_entries_for_arch.get(brew_arch_for_go_arch(arch))
+
+    def get_group_release_images(
+        self, arch: Optional[str] = None
+    ) -> Dict[str, Optional[BuildRecordInspector | RHCOSBuildInspector]]:
+        """
+        Return release image inspectors by component, including RHCOS builds.
+
+        After payload selection, read the requested architecture's entries (or
+        the first selected architecture by default) and retain group candidates
+        for non-payload images. Before selection, or for an architecture excluded
+        from generation, return group candidates, with None for unresolved builds.
+        """
+        if self._payload_entries_for_arch is None:
+            return self._release_build_record_inspectors
+        if arch and brew_arch_for_go_arch(arch) not in self._payload_entries_for_arch:
+            return self._release_build_record_inspectors
+        images = {
+            dgk: build
+            for dgk, build in self._release_build_record_inspectors.items()
+            if build and not build.get_image_meta().is_payload
+        }
+        if not self._payload_entries_for_arch:
+            return images
+        arch = brew_arch_for_go_arch(arch) if arch else next(iter(self._payload_entries_for_arch))
+        for tag, entry in self._payload_entries_for_arch.get(arch, {}).items():
+            if entry.build_record_inspector:
+                images[entry.image_meta.distgit_key] = entry.build_record_inspector
+            elif entry.rhcos_build:
+                images[self._payload_component_for_tag.get(tag, tag)] = entry.rhcos_build
+        return images
 
     def get_group_rpm_build_dicts(self, el_ver: int) -> Dict[str, Optional[Dict]]:
         """
