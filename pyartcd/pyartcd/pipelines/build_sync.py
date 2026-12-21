@@ -53,6 +53,8 @@ class BuildSyncPipeline:
             if not isinstance(releases, dict):
                 raise ValueError(f"Unable to load assembly visibility from {group_ref}")
             self.private_only = assembly_is_private(Model(releases), self.assembly)
+            if releases.get('releases', {}).get(self.assembly, {}).get('assembly', {}).get('type') == 'overlay':
+                raise ValueError('Overlay assemblies must use build-sync-multi with MULTI_MODEL empty')
             if self.private_only and (self.publish or self.retrigger_current_nightly or self.embargo_permit_ack):
                 raise ValueError(
                     "visibility: private is incompatible with --publish, --retrigger-current-nightly, "

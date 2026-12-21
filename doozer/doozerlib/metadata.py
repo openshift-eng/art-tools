@@ -11,7 +11,7 @@ from typing import Dict, List, NamedTuple, Optional, Tuple, cast
 import dateutil.parser
 import requests
 from artcommonlib import exectools
-from artcommonlib.assembly import assembly_metadata_config
+from artcommonlib.assembly import AssemblyTypes, assembly_metadata_config
 from artcommonlib.brew import BuildStates
 from artcommonlib.metadata import MetadataBase
 from artcommonlib.model import Missing, Model
@@ -113,7 +113,12 @@ class Metadata(MetadataBase):
         # targets with the same distgit commit as the primary target.
         self.targets: List[str] = self.determine_targets()
 
-        if self.runtime.assembly_basis_event and self.config.content.source.git.branch.target and not commitish:
+        if (
+            self.runtime.assembly_type is not AssemblyTypes.OVERLAY
+            and self.runtime.assembly_basis_event
+            and self.config.content.source.git.branch.target
+            and not commitish
+        ):
             # Ok, so we are a release assembly like 'art1999'. We inherit from
             # 4.7.22 which was composed primarily out of "assembly.stream" builds
             # but maybe one or two pinned "assembly.4.7.22" builds.

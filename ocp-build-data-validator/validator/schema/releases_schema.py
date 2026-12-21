@@ -1,6 +1,7 @@
 import importlib.resources as importlib_resources
 import json
 
+from artcommonlib.overlay_assemblies import overlay_chain
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
 from schema import SchemaError
@@ -49,3 +50,16 @@ def validate(_, data):
     except ValidationError:
         errors = validator.iter_errors(demerged_data)
         return '\n'.join([f"{e.json_path}: {e.message}" for e in errors])
+
+    try:
+        for name, entry in demerged_data.get('releases', {}).items():
+            definition = entry.get('assembly', {})
+            if definition.get('type') == 'overlay':
+                overlay_chain(demerged_data, name)
+            else:
+                parent = definition.get('basis', {}).get('assembly')
+                parent_type = demerged_data.get('releases', {}).get(parent, {}).get('assembly', {}).get('type')
+                if parent_type == 'overlay':
+                    raise ValueError(f'{name}: a non-overlay assembly cannot directly inherit an overlay')
+    except ValueError as error:
+        return str(error)

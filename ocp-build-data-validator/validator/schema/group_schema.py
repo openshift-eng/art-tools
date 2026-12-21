@@ -8,6 +8,7 @@ import importlib.resources as importlib_resources
 import json
 
 from artcommonlib.image_version import get_image_build_ordering
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.util import validate_bridge_release_basis_group
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
@@ -57,6 +58,9 @@ def validate(_, data):
     Return Value(s):
         str: Error message if validation fails, empty string otherwise
     """
+    for key in data:
+        if key != 'overlay_assemblies' and key.rstrip('!?-') == 'overlay_assemblies':
+            return 'overlay_assemblies does not support merge operators in group.yml'
     # Load Json schemas
     path = importlib_resources.files("validator") / "json_schemas"
     schemas = {source.name: json.load(open(source)) for source in path.iterdir() if source.name.endswith(".json")}
@@ -82,6 +86,9 @@ def validate(_, data):
 
     try:
         get_image_build_ordering(group_name, demerged_data)
+        get_overlay_assembly_config(
+            group_name, {**demerged_data, 'overlay_assemblies': data.get('overlay_assemblies', {})}
+        )
     except ValueError as error:
         return str(error)
 

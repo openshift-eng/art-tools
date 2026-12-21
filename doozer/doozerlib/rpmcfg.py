@@ -60,8 +60,10 @@ class RPMMetadata(Metadata):
             out, _ = exectools.cmd_assert(["git", "rev-parse", "HEAD"])
             self.pre_init_sha = source_full_sha = out.strip()
 
-            # Determine if the source contains private fixes by checking if the private org branch commit exists in the public org
-            if self.private_fix is None:
+            # Private overlay branches do not need a corresponding public upstream branch.
+            if self.runtime.assembly_type is AssemblyTypes.OVERLAY:
+                self.private_fix = True
+            elif self.private_fix is None:
                 if source_resolution.is_fork_build:
                     raise DoozerFatalError(
                         "Cannot determine embargo status for an RPM built from a fork; use --embargoed to mark it private."

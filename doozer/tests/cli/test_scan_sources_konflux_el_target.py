@@ -8,6 +8,7 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import MagicMock, patch
 
 import aiohttp
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.variants import BuildVariant
 from doozerlib.cli.scan_sources_konflux import ConfigScanSources
 from doozerlib.image import ImageMetadata
@@ -24,6 +25,7 @@ class TestGetImageElTarget(IsolatedAsyncioTestCase):
         Set up test fixtures.
         """
         self.runtime = MagicMock(spec=Runtime)
+        self.runtime.assembly_type = AssemblyTypes.STREAM
         self.runtime.konflux_db = MagicMock()
         self.runtime.group = 'openshift-5.0'
         self.runtime.branch = 'rhaos-5.0-rhel-9'  # Default OCP branch

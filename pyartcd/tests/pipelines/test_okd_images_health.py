@@ -201,6 +201,7 @@ class TestGetReport(IsolatedAsyncioTestCase):
         doozer_runtime.variant = BuildVariant.OKD
         doozer_runtime.branch = 'openshift-5.1'
         doozer_runtime.assembly = 'stream'
+        doozer_runtime.assembly_type = None
         doozer_runtime.assembly_basis_event = None
         doozer_runtime.group_config = Model({})
         doozer_runtime.get_releases_config.return_value = Model({})

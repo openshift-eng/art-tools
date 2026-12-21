@@ -4,6 +4,7 @@ from unittest import mock
 from unittest.mock import MagicMock
 
 import yaml
+from artcommonlib.assembly import AssemblyTypes
 from doozerlib.exceptions import DoozerFatalError
 from doozerlib.rpmcfg import RPMMetadata
 from doozerlib.source_resolver import SourceResolution
@@ -67,6 +68,48 @@ targets:
         self.assertEqual(metadata.public_upstream_url, source_resolution.public_upstream_url)
         self.assertEqual(metadata.public_upstream_branch, source_resolution.public_upstream_branch)
         is_public.assert_called_once_with(source_commit, "release-4.7", source_resolution.source_path)
+
+    def test_clone_source_marks_overlays_private_without_a_public_overlay_branch(self):
+        for private_fix in (None, False, True):
+            with self.subTest(private_fix=private_fix):
+                runtime = mock.MagicMock(
+                    build_system="konflux", assembly_basis_event=None, assembly_type=AssemblyTypes.OVERLAY
+                )
+                data_obj = mock.MagicMock(
+                    key="foo",
+                    filename="foo.yml",
+                    path="/path/to/ocp-build-data/rpms/foo.yml",
+                    data=yaml.safe_load(self.FOO_RPM_CONFIG),
+                )
+                metadata = RPMMetadata(runtime, data_obj, clone_source=False)
+                metadata.private_fix = private_fix
+                source_commit = "a" * 40
+                runtime.source_resolver.resolve_source.return_value = SourceResolution(
+                    source_path="/path/to/sources/foo",
+                    url="https://github.com/openshift-priv/foo.git",
+                    branch="release-4.7--art27475",
+                    https_url="https://github.com/openshift-priv/foo",
+                    commit_hash=source_commit,
+                    committer_date=datetime.fromtimestamp(0, timezone.utc),
+                    latest_tag="v4.7.0",
+                    has_public_upstream=True,
+                    public_upstream_url="https://github.com/openshift/foo",
+                    public_upstream_branch="release-4.7--art27475",
+                )
+                with (
+                    mock.patch("doozerlib.rpmcfg.Dir"),
+                    mock.patch("doozerlib.rpmcfg.exectools.cmd_assert", return_value=(source_commit, "")),
+                    mock.patch("doozerlib.rpmcfg.os.path.isfile", return_value=True),
+                    mock.patch.object(metadata, "extract_kube_env_vars", return_value={}),
+                    mock.patch(
+                        "doozerlib.rpmcfg.util.is_commit_in_public_upstream",
+                        side_effect=OSError("Not a valid object name public_upstream/release-4.7--art27475"),
+                    ) as is_public,
+                ):
+                    self.assertEqual(metadata.clone_source(), "/path/to/sources/foo")
+                self.assertIs(metadata.private_fix, True)
+                self.assertEqual(metadata.pre_init_sha, source_commit)
+                is_public.assert_not_called()
 
     def test_clone_source_rejects_unchecked_fork_and_detached_source(self):
         for branch, pull_url, error in (

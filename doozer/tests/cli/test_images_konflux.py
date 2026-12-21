@@ -353,6 +353,60 @@ class TestKonfluxBundleCli(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result, expected.nvr)
         builder.build.assert_not_awaited()
 
+    async def test_overlay_reuses_bundle_only_for_exact_resolved_operands(self):
+        from artcommonlib.assembly import AssemblyTypes
+        from doozerlib.overlay import OverlayPlan
+
+        self.runtime.assembly = 'art123'
+        self.runtime.assembly_type = AssemblyTypes.OVERLAY
+        plan = object.__new__(OverlayPlan)
+        plan.chain = ['art123']
+        plan.basis = 'stream'
+        self.runtime.overlay_plan = plan
+        operator = self._create_operator_build('operator', 'operator-container-1-1.p2')
+        meta = mock.Mock()
+        self.runtime.image_map = {'operator': meta}
+        old = 'agent-container-1-1.p2'
+        current = 'agent-container-1-2.p3'
+        latest = KonfluxBundleBuildRecord(
+            nvr='operator-bundle-1.1.p3-2',
+            assembly='art123',
+            operator_nvr=operator.nvr,
+            operand_nvrs=[old],
+            image_pullspec='quay.io/test/bundle@sha256:old',
+        )
+        matching = KonfluxBundleBuildRecord(
+            nvr='operator-bundle-1.1.p3-1',
+            assembly='art123',
+            operator_nvr=operator.nvr,
+            operand_nvrs=[current],
+            image_pullspec='quay.io/test/bundle@sha256:match',
+        )
+
+        for candidates in ((latest,), (latest, matching)):
+            with self.subTest(reuse=len(candidates) == 2):
+
+                async def search(**kwargs):
+                    for bundle in candidates:
+                        yield bundle
+
+                async def rebase(*args, find_existing):
+                    return await find_existing({current}) or 'operator-bundle-1.1.p3-3'
+
+                self.mock_bundle_db.search_builds_by_fields = mock.Mock(side_effect=search)
+                self.bundle_cli._next_bundle_release = mock.AsyncMock(return_value='3')
+                self.bundle_cli._get_bundle_build_by_nvr = mock.AsyncMock(return_value=None)
+                builder = mock.AsyncMock()
+                result = await self.bundle_cli._rebase_and_build(
+                    mock.Mock(rebase=mock.AsyncMock(side_effect=rebase)), builder, meta, operator
+                )
+                if matching in candidates:
+                    self.assertEqual(result, matching.nvr)
+                    builder.build.assert_not_awaited()
+                else:
+                    self.assertEqual(result, 'operator-bundle-1.1.p3-3')
+                    builder.build.assert_awaited_once()
+
     async def test_forced_rebuild_allocates_after_releases_from_other_assemblies(self):
         operator = self._create_operator_build("operator", "operator-container-1-1.p2")
         image_meta = mock.Mock()
