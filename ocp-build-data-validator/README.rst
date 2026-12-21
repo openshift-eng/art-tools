@@ -145,8 +145,10 @@ Components delivered to the CDN, such as OVE ISOs, can instead use a nonempty
 must still be present in both stage and production; container and bundle
 repository checks continue to apply to other components and mixed mappings.
 
-Disabled images, WIP images and ``for_release: false`` images are excluded from
-RPA checks. The shared entry point discovers LP RPAs by application and reports
+Disabled and WIP images are excluded from RPA checks. Images with
+``for_release: false`` must not define image or bundle delivery repositories,
+and their components must not have repositories in the application's stage or
+production RPAs. The shared entry point discovers LP RPAs by application and reports
 malformed mappings. The original OCP shell step is unchanged; migrating its
 callers is separate work.
 

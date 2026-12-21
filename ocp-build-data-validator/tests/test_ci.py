@@ -13,6 +13,39 @@ pytestmark = subprocess_calls_legit(
 )
 
 
+def test_non_release_image_checks_metadata_and_admission_together(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'delivery:\n  delivery_repo_names: [test/image]\nfrom:\n  image: quay.io/example/base:latest\n'
+    )
+    admissions = tmp_path / 'admissions'
+    admissions.mkdir()
+    (admissions / 'stage.yaml').write_text(
+        json.dumps(
+            {
+                'kind': 'ReleasePlanAdmission',
+                'spec': {
+                    'applications': ['product-1-0'],
+                    'data': {
+                        'intention': 'stage',
+                        'mapping': {
+                            'components': [
+                                {'name': 'product-1-0-test', 'repositories': [{'url': 'registry.redhat.io/test/image'}]}
+                            ]
+                        },
+                    },
+                },
+            }
+        )
+    )
+    errors = ci.validate(tmp_path, [Path('images/test.yml')], True, None, admissions, 'product-1-0')
+    assert any('delivery.delivery_repo_names' in error and 'for_release' in error for error in errors), errors
+    assert any('stage.yaml' in error and 'product-1-0-test' in error and 'for_release' in error for error in errors), (
+        errors
+    )
+
+
 @pytest.mark.parametrize('host', ['registry.access.redhat.com', 'registry.access.redhat.io'])
 @pytest.mark.parametrize('port', ['', ':443'])
 @pytest.mark.parametrize('location', ['stream', 'parent', 'builder'])

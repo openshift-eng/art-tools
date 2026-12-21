@@ -99,6 +99,23 @@ def test_release_exclusions_do_not_disable_source_or_owners_checks():
     assert checks.validate_image(data) == ['owners must contain at least one nonblank email address']
 
 
+@pytest.mark.parametrize(
+    'field,value',
+    [('delivery_repo_names', ['product/operator']), ('bundle_delivery_repo_name', 'product/operator-bundle')],
+)
+def test_non_release_image_rejects_delivery_repositories(field, value):
+    data = image()
+    data.update(for_release=False, delivery={field: value})
+    assert any(field in error and 'for_release' in error for error in checks.validate_image(data))
+
+
+@pytest.mark.parametrize('delivery', [{}, {'delivery_repo_names': [], 'bundle_delivery_repo_name': ''}])
+def test_non_release_image_accepts_empty_delivery_repositories(delivery):
+    data = image()
+    data.update(for_release=False, delivery=delivery)
+    assert checks.validate_image(data) == []
+
+
 @pytest.mark.parametrize('path', ['/etc/passwd', '../Dockerfile', 'a/../../Dockerfile'])
 def test_source_paths_cannot_escape_repository(path):
     """Source paths cannot escape repository."""
@@ -440,6 +457,74 @@ def test_rpa_preserves_original_release_exceptions(tmp_path, exception):
     data = image()
     data.update(exception)
     assert checks.validate_admissions({'operator': data}, tmp_path, 'openshift-4-22') == []
+
+
+@pytest.mark.parametrize('environment', ['stage', 'prod'])
+@pytest.mark.parametrize('bundle', [False, True])
+def test_non_release_component_must_not_have_rpa_repositories(tmp_path, environment, bundle):
+    from ruamel.yaml import YAML
+
+    data = image()
+    data.update(for_release=False, delivery={})
+    component = 'product-1-0-operator-bundle' if bundle else 'product-1-0-operator'
+    rpa = admission(
+        environment, [{'name': component, 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}]
+    )
+    YAML().dump(rpa, tmp_path / f'{environment}.yaml')
+    errors = checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0')
+    assert any(environment in error and component in error and 'for_release' in error for error in errors), errors
+
+
+def test_non_release_does_not_reject_other_component_repositories(tmp_path):
+    from ruamel.yaml import YAML
+
+    data = image()
+    data.update(for_release=False, delivery={})
+    YAML().dump(
+        admission(
+            'stage', [{'name': 'product-1-0-other', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}]
+        ),
+        tmp_path / 'stage.yaml',
+    )
+    assert checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0') == []
+
+
+def test_non_release_explicit_repository_is_rejected_under_other_component(tmp_path):
+    from ruamel.yaml import YAML
+
+    data = image()
+    data.update(for_release=False, delivery={'delivery_repo_names': ['product/operator']})
+    rpa = admission(
+        'stage', [{'name': 'product-1-0-other', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}]
+    )
+    YAML().dump(rpa, tmp_path / 'stage.yaml')
+    errors = checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0')
+    assert any(
+        'stage.yaml' in error and 'product/operator' in error and 'product-1-0-other' in error for error in errors
+    ), errors
+
+
+def test_non_release_ignores_separate_base_image_application(tmp_path):
+    from ruamel.yaml import YAML
+
+    data = image()
+    data.update(for_release=False, delivery={})
+    rpa = admission('prod', [{'name': 'product-1-0-operator', 'repositories': [{'url': 'registry.redhat.io/base'}]}])
+    rpa['spec']['applications'] = ['product-images-base']
+    YAML().dump(rpa, tmp_path / 'base.yaml')
+    assert checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0') == []
+
+
+def test_non_release_resolves_component_overrides(tmp_path):
+    from ruamel.yaml import YAML
+
+    data = image()
+    data.update(for_release=False, delivery={}, konflux={'component': {'name_override': 'custom-image'}})
+    rpa = admission('stage', [{'name': 'custom-image', 'repositories': [{'url': 'registry.redhat.io/product/image'}]}])
+    YAML().dump(rpa, tmp_path / 'stage.yaml')
+    assert any(
+        'custom-image' in error for error in checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0')
+    )
 
 
 @pytest.mark.parametrize('missing', [None, 'stage-repo', 'prod-repo', 'bundle', 'component'])

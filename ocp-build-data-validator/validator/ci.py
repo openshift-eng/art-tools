@@ -197,6 +197,7 @@ def validate(
             errors.append(f'{relative}: {error}')
     client = checks.GitHubClient(token=token)
     valid_images = {}
+    non_release_images = {}
     for relative in selected:
         data = None
         file_errors = []
@@ -229,6 +230,8 @@ def validate(
                 if semantic_error := releases.validate(data, group_config=group):
                     file_errors.append(semantic_error)
             if relative.parts[0] == 'images':
+                if data.get('for_release') is False and data.get('mode') != 'wip':
+                    non_release_images[relative.stem] = data
                 semantic_errors = checks.validate_image(data)
                 file_errors.extend(semantic_errors)
                 if not semantic_errors:
@@ -255,7 +258,7 @@ def validate(
                 raise ValueError('--application is required with --rpa-root')
             if not rpa_root.is_dir():
                 raise ValueError('RPA directory does not exist')
-            errors.extend(checks.validate_admissions(valid_images, rpa_root, application))
+            errors.extend(checks.validate_admissions({**valid_images, **non_release_images}, rpa_root, application))
     except (ValueError, TypeError, KeyError, YAMLError) as error:
         errors.append(f'repository validation: {error}')
     if pyxis_root:
