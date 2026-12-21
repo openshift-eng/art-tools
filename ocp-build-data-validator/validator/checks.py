@@ -139,10 +139,13 @@ def validate_image(data: dict) -> list[str]:
     ):
         errors.append('owners must contain at least one nonblank email address')
     if data.get('for_release') is False:
-        delivery = data.get('delivery') or {}
-        for field in ('delivery_repo_names', 'bundle_delivery_repo_name'):
-            if delivery.get(field):
-                errors.append(f'delivery.{field} must be empty when for_release is false')
+        delivery = data.get('delivery')
+        if delivery is not None and not isinstance(delivery, dict):
+            errors.append('delivery must be a mapping')
+        else:
+            for field in ('delivery_repo_names', 'bundle_delivery_repo_name'):
+                if (delivery or {}).get(field):
+                    errors.append(f'delivery.{field} must be empty when for_release is false')
     else:
         repos = data.get('delivery', {}).get('delivery_repo_names', [])
         if not isinstance(repos, list) or not repos or data.get('name') not in repos:
@@ -493,12 +496,16 @@ def validate_admissions(images: dict[str, dict], root: Path, application: str) -
     non_release_components = {}
     non_release_repositories = {}
     for name, data in non_release_images.items():
-        for bundle in (False, True):
+        for bundle in (False, True) if 'update-csv' in data else (False,):
             component = component_name(application, name, data, bundle=bundle)
             non_release_components.setdefault(component, set()).add(name)
         delivery = data.get('delivery') or {}
-        repositories = list(delivery.get('delivery_repo_names') or [])
-        if bundle_repo := delivery.get('bundle_delivery_repo_name'):
+        if not isinstance(delivery, dict):
+            continue
+        names = delivery.get('delivery_repo_names')
+        repositories = [repo for repo in names if isinstance(repo, str)] if isinstance(names, list) else []
+        bundle_repo = delivery.get('bundle_delivery_repo_name')
+        if isinstance(bundle_repo, str) and bundle_repo:
             repositories.append(bundle_repo)
         for repository in repositories:
             non_release_repositories.setdefault(repository, set()).add(name)

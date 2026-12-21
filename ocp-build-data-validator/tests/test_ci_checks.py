@@ -116,6 +116,12 @@ def test_non_release_image_accepts_empty_delivery_repositories(delivery):
     assert checks.validate_image(data) == []
 
 
+def test_non_release_image_rejects_invalid_delivery_mapping():
+    data = image()
+    data.update(for_release=False, delivery='invalid')
+    assert any('delivery' in error and 'mapping' in error for error in checks.validate_image(data))
+
+
 @pytest.mark.parametrize('path', ['/etc/passwd', '../Dockerfile', 'a/../../Dockerfile'])
 def test_source_paths_cannot_escape_repository(path):
     """Source paths cannot escape repository."""
@@ -466,6 +472,8 @@ def test_non_release_component_must_not_have_rpa_repositories(tmp_path, environm
 
     data = image()
     data.update(for_release=False, delivery={})
+    if bundle:
+        data['update-csv'] = {}
     component = 'product-1-0-operator-bundle' if bundle else 'product-1-0-operator'
     rpa = admission(
         environment, [{'name': component, 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}]
@@ -473,6 +481,44 @@ def test_non_release_component_must_not_have_rpa_repositories(tmp_path, environm
     YAML().dump(rpa, tmp_path / f'{environment}.yaml')
     errors = checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0')
     assert any(environment in error and component in error and 'for_release' in error for error in errors), errors
+
+
+def test_non_operator_does_not_claim_other_images_bundle_named_component(tmp_path):
+    from ruamel.yaml import YAML
+
+    base = image()
+    base.update(for_release=False, delivery={})
+    released = image()
+    for environment in ('stage', 'prod'):
+        YAML().dump(
+            admission(
+                environment,
+                [{'name': 'product-1-0-base-bundle', 'repositories': [{'url': 'registry.redhat.io/product/operator'}]}],
+            ),
+            tmp_path / f'{environment}.yaml',
+        )
+    assert checks.validate_admissions({'base': base, 'base-bundle': released}, tmp_path, 'product-1-0') == []
+
+
+def test_non_release_invalid_delivery_does_not_crash_admission_checks(tmp_path):
+    data = image()
+    data.update(for_release=False, delivery='invalid')
+    assert checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0') == []
+
+
+@pytest.mark.parametrize(
+    'delivery',
+    [
+        {'delivery_repo_names': 1},
+        {'delivery_repo_names': [{'invalid': 'value'}]},
+        {'bundle_delivery_repo_name': {'invalid': 'value'}},
+    ],
+)
+def test_non_release_invalid_delivery_fields_do_not_crash_admission_checks(tmp_path, delivery):
+    data = image()
+    data.update(for_release=False, delivery=delivery)
+    assert checks.validate_image(data)
+    assert checks.validate_admissions({'operator': data}, tmp_path, 'product-1-0') == []
 
 
 def test_non_release_does_not_reject_other_component_repositories(tmp_path):

@@ -46,6 +46,34 @@ def test_non_release_image_checks_metadata_and_admission_together(tmp_path):
     )
 
 
+def test_non_release_invalid_delivery_writes_json_report(tmp_path):
+    repository(tmp_path)
+    (tmp_path / 'images/test.yml').write_text(
+        'name: test/image\nowners: [test@example.com]\nfor_release: false\n'
+        'delivery: invalid\nfrom:\n  image: quay.io/example/base:latest\n'
+    )
+    admissions = tmp_path / 'admissions'
+    admissions.mkdir()
+    report = tmp_path / 'report.json'
+    assert (
+        ci.main(
+            [
+                '--repo',
+                str(tmp_path),
+                '--schema-only',
+                '--rpa-root',
+                str(admissions),
+                '--application',
+                'product-1-0',
+                '--report',
+                str(report),
+            ]
+        )
+        == 1
+    )
+    assert any('delivery' in error for error in json.loads(report.read_text())['errors'])
+
+
 @pytest.mark.parametrize('host', ['registry.access.redhat.com', 'registry.access.redhat.io'])
 @pytest.mark.parametrize('port', ['', ':443'])
 @pytest.mark.parametrize('location', ['stream', 'parent', 'builder'])
