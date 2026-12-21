@@ -138,7 +138,16 @@ def validate_image(data: dict) -> list[str]:
         or any(not isinstance(owner, str) or not owner.strip() or '@' not in owner for owner in owners)
     ):
         errors.append('owners must contain at least one nonblank email address')
-    if data.get('for_release') is not False:
+    if data.get('for_release') is False:
+        delivery = data.get('delivery')
+        if delivery is not None and not isinstance(delivery, dict):
+            errors.append('delivery must be a mapping')
+        else:
+            for field, expected_type in (('delivery_repo_names', list), ('bundle_delivery_repo_name', str)):
+                value = (delivery or {}).get(field)
+                if value is not None and (not isinstance(value, expected_type) or value):
+                    errors.append(f'delivery.{field} must be empty when for_release is false')
+    else:
         repos = data.get('delivery', {}).get('delivery_repo_names', [])
         if not isinstance(repos, list) or not repos or data.get('name') not in repos:
             errors.append('name must match an entry in delivery.delivery_repo_names')
@@ -480,13 +489,27 @@ def valid_admission_component(component: object) -> bool:
 
 def validate_admissions(images: dict[str, dict], root: Path, application: str) -> list[str]:
     """Require image and bundle delivery under their own components in stage and prod."""
-    images = {
-        name: data
-        for name, data in images.items()
-        if data.get('mode') not in {'disabled', 'wip'} and data.get('for_release') is not False
-    }
+    images = {name: data for name, data in images.items() if data.get('mode') not in {'disabled', 'wip'}}
     if not images:
         return []
+    release_images = {name: data for name, data in images.items() if data.get('for_release') is not False}
+    non_release_images = {name: data for name, data in images.items() if data.get('for_release') is False}
+    non_release_components = {}
+    non_release_repositories = {}
+    for name, data in non_release_images.items():
+        for bundle in (False, True) if 'update-csv' in data else (False,):
+            component = component_name(application, name, data, bundle=bundle)
+            non_release_components.setdefault(component, set()).add(name)
+        delivery = data.get('delivery') or {}
+        if not isinstance(delivery, dict):
+            continue
+        names = delivery.get('delivery_repo_names')
+        repositories = [repo for repo in names if isinstance(repo, str)] if isinstance(names, list) else []
+        bundle_repo = delivery.get('bundle_delivery_repo_name')
+        if isinstance(bundle_repo, str) and bundle_repo:
+            repositories.append(bundle_repo)
+        for repository in repositories:
+            non_release_repositories.setdefault(repository, set()).add(name)
     admissions = {'stage': [], 'prod': []}
     errors = []
     for path in sorted(root.rglob('*.yaml')):
@@ -514,23 +537,38 @@ def validate_admissions(images: dict[str, dict], root: Path, application: str) -
                 elif any(not valid_admission_component(component) for component in components):
                     errors.append(f'{path.name}: invalid RPA component/repository mapping')
                 else:
-                    admissions[environment].extend(components)
+                    admissions[environment].extend((component, path.name) for component in components)
         except (ValueError, TypeError, KeyError, AttributeError, YAMLError) as error:
             errors.append(f'{path.name}: invalid admission: {error}')
     for environment, components in admissions.items():
         if not components:
-            errors.append(f'{environment}: no usable RPA mapping for application {application}')
+            if release_images:
+                errors.append(f'{environment}: no usable RPA mapping for application {application}')
             continue
         component_repos = {}
         cdn_components = set()
-        for component in components:
+        for component, source_file in components:
             if 'repositories' in component:
                 component_repos.setdefault(component['name'], set()).update(
                     repo['url'].partition('/')[2] for repo in component['repositories']
                 )
+                if component['repositories']:
+                    own_images = non_release_components.get(component['name'], set())
+                    for name in sorted(own_images):
+                        errors.append(
+                            f"{name}: {environment} RPA {source_file} component {component['name']} "
+                            'has delivery repositories but for_release is false'
+                        )
+                    for repo in component['repositories']:
+                        repository = repo['url'].partition('/')[2]
+                        for name in sorted(non_release_repositories.get(repository, set()) - own_images):
+                            errors.append(
+                                f"{name}: {environment} RPA {source_file} component {component['name']} "
+                                f'contains delivery repository {repository} but for_release is false'
+                            )
             if 'files' in component:
                 cdn_components.add(component['name'])
-        for name, data in images.items():
+        for name, data in release_images.items():
             delivery = data.get('delivery', {})
             expected = [(component_name(application, name, data), delivery.get('delivery_repo_names', []), False)]
             if bundle := delivery.get('bundle_delivery_repo_name'):
