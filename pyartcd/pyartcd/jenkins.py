@@ -1073,6 +1073,7 @@ def start_build_conforma_verify(
     include_corresponding_bundles: bool = False,
     include_corresponding_fbcs: bool = False,
     report_to_slack: bool = False,
+    allow_failed: bool = False,
     **kwargs,
 ) -> Optional[str]:
     params = {
@@ -1086,6 +1087,7 @@ def start_build_conforma_verify(
         'INCLUDE_CORRESPONDING_BUNDLES': include_corresponding_bundles,
         'INCLUDE_CORRESPONDING_FBCS': include_corresponding_fbcs,
         'REPORT_TO_SLACK': report_to_slack,
+        'ALLOW_FAILED': allow_failed,
     }
 
     return start_build(

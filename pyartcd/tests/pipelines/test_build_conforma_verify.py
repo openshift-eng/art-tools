@@ -4,6 +4,8 @@ import os
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
+from artcommonlib.konflux.konflux_db import KonfluxDb
 from click.testing import CliRunner
 from pyartcd.pipelines.build_conforma_verify import (
     BuildConformaVerifyPipeline,
@@ -11,6 +13,7 @@ from pyartcd.pipelines.build_conforma_verify import (
     _resolve_ec_policy_configuration,
     build_conforma_verify,
 )
+from pyartcd.runtime import Runtime
 
 SAMPLE_EC_REPORT_LOG = """\
 Enterprise Contract Verification Results
@@ -126,6 +129,26 @@ def _make_pipeline(**kwargs):
 
 
 class TestCliHelp(unittest.TestCase):
+    @patch("pyartcd.pipelines.build_conforma_verify.BuildConformaVerifyPipeline")
+    def test_allow_failed_cli_default_and_opt_in(self, pipeline_cls):
+        pipeline_cls.return_value.run = AsyncMock()
+        for flags, expected in (([], False), (["--allow-failed"], True)):
+            with self.subTest(flags=flags):
+                loop = asyncio.new_event_loop()
+                try:
+                    asyncio.set_event_loop(loop)
+                    result = CliRunner().invoke(
+                        build_conforma_verify,
+                        ["--group=openshift-5.1", "--assembly=test", "--builds=image-v5.1.0-1", *flags],
+                        obj=MagicMock(spec=Runtime),
+                    )
+                finally:
+                    loop.close()
+                    asyncio.set_event_loop(None)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(pipeline_cls.call_args.kwargs["allow_failed"], expected)
+                self.assertEqual(pipeline_cls.call_args.kwargs["builds"], ["image-v5.1.0-1"])
+
     def test_policy_help_describes_dynamic_defaults_and_fbc_precedence(self):
         result = CliRunner().invoke(build_conforma_verify, ["--help"], terminal_width=160)
 
@@ -139,6 +162,48 @@ class TestCliHelp(unittest.TestCase):
         options = {parameter.name: parameter for parameter in build_conforma_verify.params}
         self.assertIsNone(options["ec_policy"].default)
         self.assertIsNone(options["fbc_ec_policy"].default)
+
+
+class TestLookupBuildRecords(unittest.IsolatedAsyncioTestCase):
+    @patch("artcommonlib.bigquery.BigQueryClient")
+    async def test_failed_record_requires_opt_in(self, bq_client):
+        nvr = "rhcos-node-extensions-container-v5.1.0-202612210846.p2.g44645a4.assembly.test.el10"
+        record = KonfluxBuildRecord(
+            nvr=nvr,
+            group="openshift-5.1",
+            outcome=KonfluxBuildOutcome.ITS_ERROR,
+            image_pullspec="quay.io/example/image@sha256:1234",
+        )
+        db = KonfluxDb(enable_cache=False)
+        db.cache = MagicMock()
+        db.cache.get_by_nvr.return_value = record
+        db._ensure_group_cached = AsyncMock()
+        db._query_bigquery_exponential = AsyncMock(return_value=None)
+
+        with patch("pyartcd.pipelines.build_conforma_verify.KonfluxDb", return_value=db):
+            pipeline = _make_pipeline(group="openshift-5.1", assembly="test")
+            with self.assertRaisesRegex(OSError, "Build record not found"):
+                await pipeline._lookup_build_records([nvr])
+            self.assertEqual(db._query_bigquery_exponential.call_args.kwargs["outcome"], KonfluxBuildOutcome.SUCCESS)
+
+            pipeline = _make_pipeline(group="openshift-5.1", assembly="test", allow_failed=True)
+            self.assertEqual(await pipeline._lookup_build_records([nvr]), {nvr: record})
+
+    @patch("pyartcd.pipelines.build_conforma_verify.KonfluxDb")
+    async def test_lookup_preserves_group_and_engine_filters(self, db_cls):
+        db = db_cls.return_value
+        db.get_build_records_by_nvrs = AsyncMock(return_value=[])
+        for allow_failed in (False, True):
+            with self.subTest(allow_failed=allow_failed):
+                pipeline = _make_pipeline(group="openshift-5.1", allow_failed=allow_failed)
+                await pipeline._lookup_build_records(["image-v5.1.0-1"])
+                db.get_build_records_by_nvrs.assert_awaited_with(
+                    ["image-v5.1.0-1"],
+                    outcome=None if allow_failed else KonfluxBuildOutcome.SUCCESS,
+                    where={"group": "openshift-5.1", "engine": "konflux"},
+                    strict=True,
+                    exclude_large_columns=True,
+                )
 
 
 class TestPipelineInit(unittest.TestCase):
@@ -183,6 +248,7 @@ class TestPipelineInit(unittest.TestCase):
 
     def test_default_values(self):
         p = _make_pipeline()
+        self.assertFalse(p.allow_failed)
         self.assertEqual(p.effective_time, "now")
         self.assertIsNone(p.fbc_ec_policy)
         self.assertFalse(p.include_corresponding_bundles)

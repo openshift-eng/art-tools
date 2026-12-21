@@ -94,6 +94,7 @@ class BuildConformaVerifyPipeline:
         include_corresponding_bundles: bool = False,
         include_corresponding_fbcs: bool = False,
         slack_client: Optional[SlackClient] = None,
+        allow_failed: bool = False,
     ):
         self.runtime = runtime
         self.group = group
@@ -111,6 +112,7 @@ class BuildConformaVerifyPipeline:
         self.include_corresponding_bundles = include_corresponding_bundles
         self.include_corresponding_fbcs = include_corresponding_fbcs
         self.slack_client = slack_client
+        self.allow_failed = allow_failed
         self.dry_run = runtime.dry_run
         self.logger = LOGGER
         self._group_config = None
@@ -314,6 +316,7 @@ class BuildConformaVerifyPipeline:
         where = {"group": self.group, "engine": Engine.KONFLUX.value}
         records = await db.get_build_records_by_nvrs(
             nvrs,
+            outcome=None if self.allow_failed else KonfluxBuildOutcome.SUCCESS,
             where=where,
             strict=True,
             exclude_large_columns=True,
@@ -845,6 +848,12 @@ class BuildConformaVerifyPipeline:
 @click.option("--data-gitref", default=None, help="ocp-build-data git ref")
 @click.option("--builds", default="", help="Comma-separated image NVRs to verify (empty = fetch latest)")
 @click.option(
+    "--allow-failed",
+    is_flag=True,
+    default=False,
+    help="Also consider terminal failed image NVRs (e.g. its_error). Latest-build discovery remains success-only",
+)
+@click.option(
     "--ec-policy",
     default=None,
     help="EnterpriseContractPolicy CR reference (namespace/name). "
@@ -898,6 +907,7 @@ async def build_conforma_verify(
     include_corresponding_bundles: bool,
     include_corresponding_fbcs: bool,
     report_to_slack: bool,
+    allow_failed: bool,
 ):
     builds_list = [b.strip() for b in builds.split(",") if b.strip()] if builds else []
 
@@ -924,5 +934,6 @@ async def build_conforma_verify(
         include_corresponding_bundles=include_corresponding_bundles,
         include_corresponding_fbcs=include_corresponding_fbcs,
         slack_client=slack_client,
+        allow_failed=allow_failed,
     )
     await pipeline.run()
