@@ -225,6 +225,13 @@ class TestJenkinsStartBuild(unittest.TestCase):
         self.assertEqual(start_build_mock.call_args.kwargs["job"], Jobs.BUILD_CONFORMA_VERIFY)
         self.assertEqual(params["GROUP"], "oadp-1.5")
         self.assertNotIn("BUILD_VERSION", params)
+        self.assertFalse(params["ALLOW_FAILED"])
+
+    @mock.patch("pyartcd.jenkins.start_build")
+    def test_start_build_conforma_verify_allows_failed_nvrs(self, start_build_mock):
+        jenkins.start_build_conforma_verify(group="openshift-5.1", allow_failed=True)
+
+        self.assertTrue(start_build_mock.call_args.kwargs["params"]["ALLOW_FAILED"])
 
     @mock.patch("pyartcd.jenkins.start_build")
     def test_start_olm_bundle_konflux_without_force_release(self, start_build_mock):
