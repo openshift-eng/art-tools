@@ -109,11 +109,35 @@ def test_non_release_image_rejects_delivery_repositories(field, value):
     assert any(field in error and 'for_release' in error for error in checks.validate_image(data))
 
 
-@pytest.mark.parametrize('delivery', [{}, {'delivery_repo_names': [], 'bundle_delivery_repo_name': ''}])
+@pytest.mark.parametrize(
+    'delivery',
+    [
+        {},
+        {'delivery_repo_names': [], 'bundle_delivery_repo_name': ''},
+        {'delivery_repo_names': None, 'bundle_delivery_repo_name': None},
+    ],
+)
 def test_non_release_image_accepts_empty_delivery_repositories(delivery):
     data = image()
     data.update(for_release=False, delivery=delivery)
     assert checks.validate_image(data) == []
+
+
+@pytest.mark.parametrize(
+    'field,value',
+    [
+        ('delivery_repo_names', 0),
+        ('delivery_repo_names', {}),
+        ('delivery_repo_names', ''),
+        ('bundle_delivery_repo_name', 0),
+        ('bundle_delivery_repo_name', {}),
+        ('bundle_delivery_repo_name', []),
+    ],
+)
+def test_non_release_image_rejects_wrong_type_empty_delivery_fields(field, value):
+    data = image()
+    data.update(for_release=False, delivery={field: value})
+    assert any(field in error for error in checks.validate_image(data))
 
 
 def test_non_release_image_rejects_invalid_delivery_mapping():

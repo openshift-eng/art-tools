@@ -143,8 +143,9 @@ def validate_image(data: dict) -> list[str]:
         if delivery is not None and not isinstance(delivery, dict):
             errors.append('delivery must be a mapping')
         else:
-            for field in ('delivery_repo_names', 'bundle_delivery_repo_name'):
-                if (delivery or {}).get(field):
+            for field, expected_type in (('delivery_repo_names', list), ('bundle_delivery_repo_name', str)):
+                value = (delivery or {}).get(field)
+                if value is not None and (not isinstance(value, expected_type) or value):
                     errors.append(f'delivery.{field} must be empty when for_release is false')
     else:
         repos = data.get('delivery', {}).get('delivery_repo_names', [])
