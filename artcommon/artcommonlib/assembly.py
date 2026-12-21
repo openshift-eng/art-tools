@@ -1,5 +1,6 @@
 import copy
 import difflib
+import re
 import typing
 from datetime import datetime, timezone
 from enum import Enum
@@ -14,6 +15,18 @@ class AssemblyTypes(Enum):
     CANDIDATE = "candidate"  # Indicates release candidate or feature candidate
     CUSTOM = "custom"  # No constraints enforced
     PREVIEW = "preview"  # Indcates a .next (internal name) or preview release
+
+
+def infer_assembly_type(custom: bool, assembly_name: str) -> AssemblyTypes:
+    # Infer assembly type
+    if custom:
+        return AssemblyTypes.CUSTOM
+    elif re.search(r'^[fr]c\.[0-9]+$', assembly_name):
+        return AssemblyTypes.CANDIDATE
+    elif re.search(r'^ec\.[0-9]+$', assembly_name):
+        return AssemblyTypes.PREVIEW
+    else:
+        return AssemblyTypes.STANDARD
 
 
 class AssemblyIssueCode(Enum):

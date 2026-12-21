@@ -8,7 +8,7 @@ import click
 import requests
 from artcommonlib import exectools, rhcos
 from artcommonlib.arch_util import go_arch_for_brew_arch
-from artcommonlib.assembly import AssemblyTypes
+from artcommonlib.assembly import AssemblyTypes, infer_assembly_type
 from artcommonlib.constants import RHCOS_RELEASES_STREAM_URL
 from artcommonlib.konflux.konflux_build_record import KonfluxBuildRecord
 from artcommonlib.konflux.package_rpm_finder import PackageRpmFinder
@@ -223,7 +223,7 @@ class GenAssemblyCli:
         self.release_date = release_date
 
         # Infer assembly type
-        self.assembly_type = util.infer_assembly_type(self.custom, self.gen_assembly_name)
+        self.assembly_type = infer_assembly_type(self.custom, self.gen_assembly_name)
 
         # Load releases_config
         self.releases_config = self.runtime.get_releases_config()

@@ -17,7 +17,7 @@ import aiohttp
 import requests
 import requests_gssapi
 from artcommonlib import logutil
-from artcommonlib.assembly import AssemblyTypes
+from artcommonlib.assembly import AssemblyTypes, infer_assembly_type
 from artcommonlib.constants import (
     GOLANG_BUILDER_IMAGE_NAME,
     KONFLUX_DEFAULT_IMAGE_REPO,
@@ -404,7 +404,7 @@ def get_inflight(assembly, group, date=None):
     :return: Version string (e.g., '4.21.16') of the in-flight release, or None
     """
     inflight_release = None
-    if re.match(r'^([efr]c)\.[0-9]+$', assembly):
+    if infer_assembly_type(custom=False, assembly_name=assembly) in (AssemblyTypes.CANDIDATE, AssemblyTypes.PREVIEW):
         assembly_release_date = datetime.now(timezone.utc).strftime("%Y-%b-%d")
     else:
         assembly_release_date = get_assembly_release_date(assembly, group, date)
