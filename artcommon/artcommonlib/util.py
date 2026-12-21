@@ -389,6 +389,14 @@ def get_inflight(assembly, group, date=None):
     A same-day release is included because it is expected to ship by the time
     the assembly reaches customers.
 
+    For EC/RC (preview/candidate) assemblies, the assembly release date is
+    always treated as today, since those are generated against a milestone
+    date that is often set far in advance of the actual gen-assembly run --
+    anchoring on it would treat a Y-1 release that is merely scheduled around
+    that future date, not yet built, as already in-flight. Standard releases
+    are generated close to their actual ship date, so the given/fetched
+    release date is used as-is for them.
+
     :param assembly: Assembly name
     :param group: Group name
     :param date: Optional explicitly provided date. Accepts YYYY-MM-DD
@@ -396,7 +404,10 @@ def get_inflight(assembly, group, date=None):
     :return: Version string (e.g., '4.21.16') of the in-flight release, or None
     """
     inflight_release = None
-    assembly_release_date = get_assembly_release_date(assembly, group, date)
+    if re.match(r'^([efr]c)\.[0-9]+$', assembly):
+        assembly_release_date = datetime.now(timezone.utc).strftime("%Y-%b-%d")
+    else:
+        assembly_release_date = get_assembly_release_date(assembly, group, date)
     major, minor = get_ocp_version_from_group(group)
 
     try:
