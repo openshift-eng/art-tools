@@ -233,7 +233,7 @@ class KonfluxOlmBundleRebaser:
                 branch=bundle_build_branch,
                 local_dir=bundle_dir,
                 logger=self._logger,
-                verify_remote=bool(self.private_source_repo),
+                verify_remote=bool(self.private_source_repo) or source.managed_source,
             )
             await bundle_build_repo.ensure_source(upcycle=self.upcycle)
             logger.info("Bundle repository cloned to %s", bundle_dir)
@@ -1132,9 +1132,38 @@ class KonfluxOlmBundleRebaser:
             image_tag = match.group(2)
             art_references[pullspec] = (namespace, image_short_name, image_tag)
 
-        for _pullspec, (namespace, image_short_name, image_tag) in art_references.items():
+        overlay_builds = {}
+        is_overlay = engine is Engine.KONFLUX and metadata.runtime.assembly_type is AssemblyTypes.OVERLAY
+        if is_overlay and art_references:
+            metas = self._build_component_to_meta_map(metadata.runtime)
+            for pullspec, (namespace, image_short_name, _) in art_references.items():
+                candidates = [
+                    meta
+                    for meta in metas.values()
+                    if image_short_name == meta.image_name_short
+                    or f'{namespace}/{image_short_name}'
+                    in meta.config.get('delivery', {}).get('delivery_repo_names', [])
+                ]
+                if len(candidates) != 1:
+                    raise KonfluxOlmBundleRebaseError(f'Cannot uniquely resolve overlay operand {pullspec}')
+                operand_meta = candidates[0]
+                await metadata.runtime.overlay_plan.prepare_images([operand_meta])
+                build = (
+                    operator_build
+                    if operator_build and operand_meta.distgit_key == metadata.distgit_key
+                    else await operand_meta.get_latest_konflux_build(exclude_large_columns=True)
+                )
+                if not build:
+                    raise KonfluxOlmBundleRebaseError(f'No selected overlay build for {operand_meta.distgit_key}')
+                overlay_builds[pullspec] = build
+
+        for pullspec, (namespace, image_short_name, image_tag) in art_references.items():
             if engine is Engine.KONFLUX:
-                build_pullspec = f"{self.image_repo}:{image_short_name}-{image_tag}"
+                build_pullspec = (
+                    overlay_builds[pullspec].image_pullspec
+                    if is_overlay
+                    else f"{self.image_repo}:{image_short_name}-{image_tag}"
+                )
                 image_info_coros.append(
                     util.oc_image_info_for_arch_async(
                         build_pullspec,
@@ -1168,13 +1197,10 @@ class KonfluxOlmBundleRebaser:
                 operand_meta = _component_to_meta.get(image_component_name)
                 if operand_meta is None:
                     raise KonfluxOlmBundleRebaseError(f"No image metadata for stream operand {image_nvr}")
-                if operator_build and operand_meta.distgit_key == metadata.distgit_key:
+                if is_overlay:
+                    build = overlay_builds[pullspec]
+                elif operator_build and operand_meta.distgit_key == metadata.distgit_key:
                     build = operator_build
-                elif metadata.runtime.assembly_type is AssemblyTypes.OVERLAY:
-                    await metadata.runtime.overlay_plan.prepare_images([operand_meta])
-                    build = await operand_meta.get_latest_konflux_build(exclude_large_columns=True)
-                    if not build:
-                        raise KonfluxOlmBundleRebaseError(f'No selected overlay build for {operand_meta.distgit_key}')
                 else:
                     build = await self._get_stream_operand_build(operand_meta)
                 if pin and build.nvr != pin:

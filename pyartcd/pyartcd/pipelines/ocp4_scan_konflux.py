@@ -39,7 +39,7 @@ class Ocp4ScanPipeline:
         self.assembly = assembly
         self.data_gitref = data_gitref
         self.image_list = image_list
-        self.is_overlay = bool(re.fullmatch(r'art[0-9]+', assembly))
+        self.is_overlay = False
         self.skip_rpms = skip_rpms
         self.skip_plashet_checks = skip_plashet_checks
         self.rebuild_before = rebuild_before
@@ -47,7 +47,7 @@ class Ocp4ScanPipeline:
 
         self.logger = logging.getLogger(__name__)
         self._doozer_working = self.runtime.working_dir / (
-            f'doozer_working-{assembly}' if self.is_overlay else 'doozer_working'
+            f'doozer_working-{assembly}' if assembly not in ('stream', 'test') else 'doozer_working'
         )
         self._elliott_working = self.runtime.working_dir / "elliott_working"
         self.changes = {}
@@ -104,12 +104,13 @@ class Ocp4ScanPipeline:
             scan_info += f'@{self.data_gitref}'
         self.logger.info(scan_info)
 
-        if self.is_overlay:
+        if self.assembly not in ('stream', 'test'):
             group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
             releases = await util.load_releases_config(group_ref, self.data_path)
-            definition = (releases or {}).get('releases', {}).get(self.assembly, {}).get('assembly', {})
-            if definition.get('type') != 'overlay':
-                raise ValueError('Only explicitly defined overlays can use non-stream live scans')
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            definition = releases.get('releases', {}).get(self.assembly, {}).get('assembly', {})
+            self.is_overlay = definition.get('type') == 'overlay'
         self.check_params()
 
         # Scan for changes and RHCOS inconsistencies

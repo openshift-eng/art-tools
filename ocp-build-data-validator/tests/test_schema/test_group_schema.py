@@ -40,6 +40,16 @@ class TestGroupSchema(unittest.TestCase):
         }
         self.assertEqual('', group_schema.validate('group.yml', config))
 
+    def test_overlay_rollout_controls_resolve_custom_group_variables(self):
+        for name, allowed in [('openshift-{VERSION}', True), ('logging-{VERSION}', False)]:
+            with self.subTest(name=name):
+                config = {'name': name, 'vars': {'VERSION': '4.12'}, 'overlay_assemblies': {'enabled': True}}
+                error = group_schema.validate('group.yml', config)
+                if allowed:
+                    self.assertEqual('', error)
+                else:
+                    self.assertIn('only be enabled for OpenShift', error)
+
     def test_overlay_rollout_controls_reject_other_products(self):
         for field in ('enabled', 'public_source_enabled'):
             with self.subTest(field=field):

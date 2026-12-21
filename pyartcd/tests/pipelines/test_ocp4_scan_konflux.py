@@ -28,6 +28,24 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
             skip_rpms=False,
         )
 
+    async def test_art_named_non_overlay_keeps_the_existing_dry_run_path(self):
+        pipeline = Ocp4ScanPipeline(self.runtime, '4.14', 'private-build-data', 'art1999', '', '', False)
+        pipeline.get_changes = AsyncMock()
+        pipeline.get_rhcos_inconsistencies = AsyncMock()
+        pipeline.handle_bridge_bug_mirroring = AsyncMock()
+        pipeline.handle_rhcos_changes = AsyncMock()
+        pipeline.handle_source_changes = Mock(return_value=False)
+        pipeline._report_issues = Mock()
+        pipeline._handle_scan_issues = AsyncMock()
+        pipeline._finalize = Mock()
+        with patch(
+            'pyartcd.pipelines.ocp4_scan_konflux.util.load_releases_config',
+            return_value={'releases': {'art1999': {'assembly': {'type': 'standard'}}}},
+        ):
+            await pipeline.run()
+        self.assertFalse(pipeline.is_overlay)
+        pipeline.get_rhcos_inconsistencies.assert_awaited_once()
+
     async def test_live_scans_require_the_matching_public_or_private_repository(self):
         public = 'https://github.com/openshift-eng/ocp-build-data'
         private = 'https://github.com/openshift-priv/ocp-build-data'
@@ -44,6 +62,7 @@ class TestOcp4ScanKonfluxPipeline(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(assembly=assembly, path=path, ref=ref):
                 pipeline = Ocp4ScanPipeline(self.runtime, '4.14', path, assembly, ref, '', False)
+                pipeline.is_overlay = assembly == 'art27475'
                 if allowed:
                     pipeline.check_params()
                 else:

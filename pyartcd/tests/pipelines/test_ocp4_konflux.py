@@ -18,8 +18,13 @@ from pyartcd.util import update_build_fail_counters
 
 class TestPayloadSyncRouting(unittest.IsolatedAsyncioTestCase):
     async def test_completed_overlay_build_routes_to_multi_and_preserves_private_data(self):
-        for assembly, kind in [('stream', 'stream'), ('art27476', 'overlay'), ('art123', 'custom')]:
-            with self.subTest(assembly=assembly):
+        for assembly, kind, arches in [
+            ('stream', 'stream', []),
+            ('art27476', 'overlay', []),
+            ('art27476', 'overlay', ['x86_64']),
+            ('art123', 'custom', []),
+        ]:
+            with self.subTest(assembly=assembly, arches=arches):
                 private = 'https://github.com/openshift-priv/ocp-build-data'
                 pipeline = KonfluxOcpPipeline(
                     runtime=MagicMock(dry_run=False),
@@ -34,7 +39,12 @@ class TestPayloadSyncRouting(unittest.IsolatedAsyncioTestCase):
                 pipeline.parse_record_log = MagicMock(
                     return_value={'image_build_konflux': [{'name': 'configmap-reload', 'status': '0'}]}
                 )
+                pipeline.arches = arches
                 with (
+                    patch(
+                        'pyartcd.pipelines.ocp4_konflux.exectools.cmd_gather_async',
+                        return_value=(0, '[x86_64, aarch64]', ''),
+                    ),
                     patch('pyartcd.pipelines.ocp4_konflux.update_build_fail_counters', new_callable=AsyncMock),
                     patch('pyartcd.pipelines.ocp4_konflux.jenkins') as jenkins,
                     patch(
@@ -51,7 +61,6 @@ class TestPayloadSyncRouting(unittest.IsolatedAsyncioTestCase):
                         multi_model='',
                         doozer_data_path=private,
                         doozer_data_gitref='a' * 40,
-                        exclude_arches=[],
                     )
                 else:
                     jenkins.start_build_sync_multi.assert_not_called()

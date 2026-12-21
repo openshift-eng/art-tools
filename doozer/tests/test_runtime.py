@@ -4,6 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+import pytest
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
 from doozerlib import runtime
@@ -152,3 +153,27 @@ def test_overlay_group_variables_do_not_generate_a_named_release():
         result = rt.get_replace_vars(Model({'vars': {'MAJOR': 4, 'MINOR': 14}}))
     assert result['runtime_assembly'] == 'art27474'
     assert result['release_name'] == '' and 'PATCH' not in result
+
+
+def test_overlay_cannot_be_demoted_when_assembly_support_is_disabled(tmp_path):
+    rt = stub_runtime()
+    rt.working_dir = str(tmp_path)
+    rt.group = 'openshift-4.14'
+    rt.assembly = 'art123'
+    rt.releases_config = Model(
+        {'releases': {'art123': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}}}}
+    )
+    config = Model({'name': rt.group, 'overlay_assemblies': {'enabled': True}})
+    with (
+        mock.patch.object(runtime.GroupRuntime, 'initialize'),
+        mock.patch.object(rt, 'init_state'),
+        mock.patch.object(rt, 'resolve_metadata'),
+        mock.patch.object(rt, 'get_releases_config', return_value=rt.releases_config),
+        mock.patch.object(rt, 'get_group_config', return_value=config),
+        mock.patch.object(runtime.dblib, 'DB'),
+        mock.patch.object(runtime, 'verify_overlay_jira') as jira,
+    ):
+        with pytest.raises(ValueError, match='assemblies.enabled: true'):
+            rt.initialize(config_only=True)
+        assert rt.assembly == 'art123'
+        jira.assert_not_called()

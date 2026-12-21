@@ -4,6 +4,24 @@ from validator.schema import releases_schema
 
 
 class TestReleasesSchema(unittest.TestCase):
+    def test_overlay_top_level_merge_keys_are_rejected_like_the_runtime(self):
+        for field in ('type', 'active', 'visibility', 'basis', 'overlay', 'members'):
+            for suffix in ('!', '?', '-'):
+                with self.subTest(field=field, suffix=suffix):
+                    definition = {'type': 'overlay', 'basis': {'assembly': 'stream'}, field + suffix: {}}
+                    if field == 'active':
+                        definition[field + suffix] = True
+                    elif field == 'type':
+                        del definition['type']
+                        definition[field + suffix] = 'overlay'
+                    elif field == 'visibility':
+                        definition[field + suffix] = 'private'
+                    elif field == 'basis':
+                        del definition['basis']
+                        definition[field + suffix] = {'assembly': 'stream'}
+                    data = {'releases': {'art1': {'assembly': definition}}}
+                    self.assertIn('unsupported overlay assembly fields', releases_schema.validate('releases.yml', data))
+
     def test_art_yaml_overrides_switch_is_group_yml_only(self):
         for key in ('art_yaml_overrides_enabled', 'art_yaml_overrides_enabled!'):
             with self.subTest(key=key):

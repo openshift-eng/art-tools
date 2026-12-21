@@ -2831,3 +2831,38 @@ class TestSetArgDefaults(IsolatedAsyncioTestCase):
         self.assertIn("  arg DIGEST_MULTI=sha256:multi", lines)
         self.assertIn("ARG DIGEST_X86_64=sha256:old", lines)
         self.assertNotIn("ARG RELEASE_VERSION", lines)
+
+    async def test_unmanaged_source_removes_stale_managed_provenance_labels(self):
+        runtime = MagicMock()
+        runtime.group = 'openshift-4.22'
+        runtime.group_config = Model({'vars': {}, 'product': 'openshift'})
+        metadata = MagicMock()
+        metadata.image_name_short = 'operator'
+        metadata.get_jira_info.return_value = ('PROJECT', 'component')
+        metadata.get_component_name.return_value = 'operator-container'
+        metadata.get_lockfile_backend.return_value = None
+        metadata.config = Model({'name': 'openshift/operator'})
+        source = SourceResolution(
+            source_path=self.directory.name,
+            url='https://github.com/openshift/operator',
+            branch='release-4.22',
+            https_url='https://github.com/openshift/operator',
+            commit_hash='selected',
+            committer_date=datetime.now(timezone.utc),
+            latest_tag='v4.22.0',
+            has_public_upstream=True,
+            public_upstream_url='https://github.com/openshift/operator',
+            public_upstream_branch='release-4.22',
+        )
+        df = DockerfileParser(str(self.df_path))
+        df.labels['io.openshift.build.source-origin'] = 'openshift-priv'
+        df.labels['io.openshift.build.source-pull-url'] = 'https://github.com/openshift-priv/old'
+        rebaser = KonfluxRebaser(runtime, Path(self.directory.name), MagicMock(), 'unsigned')
+        with patch.object(rebaser, '_add_build_repos'), patch.object(rebaser, '_modify_cachito_commands'):
+            await rebaser._update_dockerfile(
+                metadata, source, self.df_path, 'v4.22.0', '1.p2.el9', None, False, Path(self.directory.name)
+            )
+        labels = DockerfileParser(str(self.df_path)).labels
+        self.assertNotIn('io.openshift.build.source-origin', labels)
+        self.assertNotIn('io.openshift.build.source-pull-url', labels)
+        self.assertEqual(labels['io.openshift.build.source-location'], source.public_upstream_url)

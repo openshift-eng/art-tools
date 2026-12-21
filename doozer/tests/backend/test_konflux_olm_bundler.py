@@ -3010,12 +3010,27 @@ class TestNamedReleasePins(IsolatedAsyncioTestCase):
     @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
     async def test_overlay_legacy_operand_uses_the_selected_private_build(self, inspect):
         self.overlay_setup()
-        inspect.return_value = self.info
+
+        async def inspect_selected(pullspec, **kwargs):
+            self.assertEqual(pullspec, self.build.image_pullspec)
+            return self.info
+
+        inspect.side_effect = inspect_selected
         content, found = await self.rebaser._replace_image_references(
             'registry.redhat.io', 'image: registry.redhat.io/quay/quay-rhel9:old', Engine.KONFLUX, self.metadata
         )
         self.assertIn('quay.io/private@sha256:pinned', content)
         self.assertEqual(found['quay-rhel9'][2], self.pin)
+
+    @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
+    async def test_overlay_legacy_operand_rejects_wrong_selected_image_labels(self, inspect):
+        self.overlay_setup()
+        self.info['config']['config']['Labels']['release'] = 'wrong'
+        inspect.return_value = self.info
+        with self.assertRaisesRegex(KonfluxOlmBundleRebaseError, 'Expected operand'):
+            await self.rebaser._replace_image_references(
+                'registry.redhat.io', 'image: registry.redhat.io/quay/quay-rhel9:old', Engine.KONFLUX, self.metadata
+            )
 
     @patch('doozerlib.backend.konflux_olm_bundler.util.oc_image_info_for_arch_async')
     async def test_unpinned_operand_repo_override_controls_inspection(self, inspect):

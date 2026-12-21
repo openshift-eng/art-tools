@@ -85,6 +85,17 @@ def test_basis_bundle_is_reusable_only_when_its_inputs_are_still_selected():
         assert not asyncio.run(cli._overlay_bundle_matches(bundle, operator))
 
 
+@pytest.mark.parametrize('private', [False, True])
+def test_named_basis_does_not_bypass_stream_bundle_visibility(private):
+    cli, operator, bundle, metas = setup_selection(private=private)
+    cli.runtime.overlay_plan.basis = '4.14.1'
+    bundle.assembly = 'stream'
+    with patch(
+        'doozerlib.backend.konflux_olm_bundler.KonfluxOlmBundleRebaser._build_component_to_meta_map', return_value=metas
+    ):
+        assert asyncio.run(cli._overlay_bundle_matches(bundle, operator)) is (not private)
+
+
 def test_overlay_fbc_rejects_skip_rebase_before_preparing_sources():
     cli = object.__new__(FbcRebaseAndBuildCli)
     cli._logger = Mock()

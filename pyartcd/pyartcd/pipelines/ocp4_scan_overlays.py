@@ -2,6 +2,7 @@
 
 import logging
 import re
+from tempfile import TemporaryDirectory
 
 import click
 from artcommonlib import exectools
@@ -20,8 +21,13 @@ LOGGER = logging.getLogger(__name__)
 def discover_overlays(runtime: Runtime, version: str, data_path: str, data_gitref: str):
     """Read group controls and releases from one immutable build-data checkout."""
     group = f'openshift-{version}'
-    clone_dir = runtime.working_dir / 'overlay-discovery' / version
-    clone_dir.mkdir(parents=True, exist_ok=True)
+    discovery_root = runtime.working_dir / 'overlay-discovery' / version
+    discovery_root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=discovery_root) as clone_dir:
+        return _discover_overlays(group, data_path, data_gitref, clone_dir)
+
+
+def _discover_overlays(group, data_path, data_gitref, clone_dir):
     gitdata = GitData(
         data_path=data_path,
         clone_dir=str(clone_dir),

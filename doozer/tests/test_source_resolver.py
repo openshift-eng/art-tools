@@ -8,6 +8,7 @@ from artcommonlib import constants, exectools
 from artcommonlib.model import Missing, Model
 from doozerlib.source_resolver import SourceResolution, SourceResolver
 from flexmock import flexmock
+from parameterized import parameterized
 
 from conftest import subprocess_calls_legit
 
@@ -285,13 +286,18 @@ class SourceResolverTestCase(TestCase):
         mock_get_client.return_value.get_repo.return_value.get_branch.assert_called_with("release/4.19")
 
     # ART-24447: resolve_source must skip public upstream fetch for fork builds
+    @parameterized.expand([(False,), (True,)])
     @patch("doozerlib.source_resolver.get_github_git_auth_env", return_value={})
     @patch("doozerlib.source_resolver.get_github_client_for_org")
     @patch("doozerlib.source_resolver.git_clone")
-    def test_resolve_source_fetches_public_upstream_for_normal_build(self, mock_clone, mock_gh, mock_auth):
+    def test_resolve_source_fetches_public_upstream_for_normal_build(
+        self, public_source, mock_clone, mock_gh, mock_auth
+    ):
         """Normal build (no url_pull): public upstream IS fetched."""
         group_config = Model(
             dict(
+                name='openshift-4.18',
+                overlay_assemblies={'public_source_enabled': public_source},
                 public_upstreams=[
                     {"private": "https://github.com/openshift-priv", "public": "https://github.com/openshift"}
                 ],
@@ -329,6 +335,7 @@ class SourceResolverTestCase(TestCase):
             has_public_upstream=True,
             public_upstream_url="https://github.com/openshift/test-repo",
             public_upstream_branch="release-4.18",
+            pull_url='https://github.com/openshift/test-repo' if public_source else None,
         )
 
         def fake_register(alias, path):
@@ -339,6 +346,10 @@ class SourceResolverTestCase(TestCase):
         flexmock(SourceResolver).should_receive("_check_branch_protection").and_return(True)
         flexmock(SourceResolver).should_receive("setup_and_fetch_public_upstream_source").once()
         flexmock(sr).should_receive("register_source_alias").replace_with(fake_register)
+        if public_source:
+            flexmock(exectools).should_receive('cmd_assert').with_args(
+                'git remote set-url --push origin https://github.com/openshift-priv/test-repo'
+            ).once()
 
         sr.resolve_source(meta)
 

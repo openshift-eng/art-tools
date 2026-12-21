@@ -50,6 +50,23 @@ class TestOverlayDiscovery(TestCase):
         self.assertEqual(self.git.call_args.kwargs['commitish'], 'pilot-branch')
         self.assertEqual(self.loader.load_releases_config.call_count, 1)
 
+    def test_discovery_checkouts_are_unique_and_removed_after_reading(self):
+        directories = []
+
+        def capture(**kwargs):
+            directory = Path(kwargs['clone_dir'])
+            self.assertTrue(directory.is_dir())
+            directories.append(directory)
+            return SimpleNamespace(commit_hash=SHA)
+
+        self.git.side_effect = capture
+        for _ in range(2):
+            self.assertEqual(
+                overlays.discover_overlays(self.runtime, '4.14', DATA_PATH, ''), (['art27475', 'art900'], SHA)
+            )
+        self.assertNotEqual(*directories)
+        self.assertTrue(all(not directory.exists() for directory in directories))
+
     def test_uses_the_real_loader_for_templated_group_metadata(self):
         from artcommonlib.config import BuildDataLoader
         from ruamel.yaml import YAML

@@ -1,5 +1,4 @@
 import asyncio
-import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -18,6 +17,10 @@ async def rpm_records(**kwargs):
 def runtime():
     return SimpleNamespace(
         image_metas=lambda: [],
+        rpm_map={},
+        rpm_metas=lambda: [],
+        gitdata=SimpleNamespace(load_data=Mock(return_value={})),
+        get_replace_vars=lambda _: {},
         assembly='art27474',
         assembly_type=AssemblyTypes.OVERLAY,
         group='openshift-4.12',
@@ -107,7 +110,7 @@ def test_branch_lookup_errors_never_mean_absent(auth, status, meta_type):
 
 @pytest.mark.parametrize('meta_type', ['image', 'rpm'])
 @pytest.mark.parametrize('alias', [False, True])
-def test_public_source_skips_overlay_branch_discovery_and_logs_once(meta_type, alias, caplog):
+def test_public_source_skips_overlay_branch_discovery_and_logs_once(meta_type, alias):
     rt = runtime()
     meta = component()
     meta.meta_type = meta_type
@@ -119,17 +122,17 @@ def test_public_source_skips_overlay_branch_discovery_and_logs_once(meta_type, a
         meta.config.content.source['git'] = git_config
     plan = OverlayPlan(rt)
     with (
-        caplog.at_level(logging.INFO, logger='doozerlib.overlay'),
+        patch('doozerlib.overlay.LOGGER') as logger,
         patch('doozerlib.overlay.exectools.cmd_gather') as git,
     ):
         assert plan.source(meta) is None
         assert plan.owner(meta) is None
     git.assert_not_called()
-    assert len(caplog.records) == 1
-    assert caplog.records[0].levelno == logging.INFO
-    assert 'WARNING: skipping overlay branch discovery' in caplog.text
-    assert 'embargo support is not enabled' in caplog.text
-    assert 'forked to openshift-priv' in caplog.text
+    logger.info.assert_called_once()
+    message = logger.info.call_args.args[0]
+    assert 'WARNING: skipping overlay branch discovery' in message
+    assert 'embargo support is not enabled' in message
+    assert 'forked to openshift-priv' in message
 
 
 @patch('doozerlib.overlay.get_github_git_auth_env', return_value={})
@@ -250,6 +253,76 @@ def test_payload_selection_is_shared_across_implicit_and_explicit_el_targets():
 
     asyncio.run(resolve())
     rt.konflux_db.get_latest_build.assert_awaited_once()
+
+
+def test_projected_build_lookup_does_not_hide_installed_packages_from_a_later_lookup():
+    rt = runtime()
+    plan = OverlayPlan(rt)
+    plan.owner = Mock(return_value=rt.assembly)
+    plan.source = Mock(return_value=SimpleNamespace(commit='a' * 40))
+    projected = SimpleNamespace(nvr='component-1-1.p3', installed_packages=[])
+    complete = SimpleNamespace(nvr='component-1-1.p3', installed_packages=['package-1-1'])
+    rt.konflux_db.get_latest_build.side_effect = [projected, complete]
+    meta = component()
+
+    async def resolve():
+        assert await plan.get_build(meta, exclude_large_columns=True) is projected
+        assert await plan.get_build(meta) is complete
+        assert await plan.get_build(meta, exclude_large_columns=True) is projected
+
+    asyncio.run(resolve())
+    assert rt.konflux_db.get_latest_build.await_count == 2
+
+
+def test_preparing_an_image_invalidates_both_build_projections():
+    rt = runtime()
+    plan = OverlayPlan(rt)
+    meta = component()
+    for projected in (False, True):
+        plan.build_cache[('image', meta.distgit_key, '8', projected)] = object()
+    asyncio.run(plan.prepare_image(meta))
+    assert not plan.build_cache
+
+
+@pytest.mark.parametrize('visibility', ['p2', 'p3'])
+def test_overlay_bundle_release_allocation_uses_the_normalized_version(visibility):
+    from doozerlib.cli.images_konflux import KonfluxBundleCli
+
+    cli = object.__new__(KonfluxBundleCli)
+    cli.runtime = runtime()
+    cli.stream_visibility = None
+    queries = []
+
+    async def builds(**kwargs):
+        queries.append(kwargs['where'])
+        yield SimpleNamespace(release='3')
+
+    cli._db_for_bundles = SimpleNamespace(search_builds_by_fields=builds)
+    meta = SimpleNamespace(get_olm_bundle_short_name=lambda: 'operator-bundle')
+    operator = SimpleNamespace(nvr=f'operator-1-1.{visibility}', version='1', release=f'1.{visibility}')
+    assert asyncio.run(cli._next_bundle_release(meta, operator)) == '4'
+    assert queries[0]['version'] == '1.1.p3'
+    assert 'operator_nvr' not in queries[0]
+
+
+@pytest.mark.parametrize('hold_missing', [False, True])
+@pytest.mark.parametrize('reuse_stream', [False, True])
+def test_missing_participating_rpm_blocks_payloads_but_remains_scannable(hold_missing, reuse_stream):
+    rt = runtime()
+    rpm = component('rpm')
+    rpm.meta_type = 'rpm'
+    rpm.determine_rhel_targets = lambda: [8]
+    rt.rpm_map = {'rpm': rpm}
+    rt.rpm_metas = lambda: [rpm]
+    plan = OverlayPlan(rt)
+    plan.can_reuse_stream_plashets = AsyncMock(return_value=reuse_stream)
+    plan.source = Mock(return_value=object())
+    plan.get_build = AsyncMock(return_value=None)
+    context = (
+        pytest.raises(ValueError, match='successful overlay RPM builds: rpm:el8') if hold_missing else nullcontext()
+    )
+    with context:
+        asyncio.run(plan.prepare(hold_missing=hold_missing, resolve_repos=False))
 
 
 def test_public_source_mapping_does_not_turn_an_external_fork_into_a_managed_source():
@@ -608,6 +681,7 @@ def test_payload_planning_keeps_build_repo_requirements_out_of_existing_build_se
     rt.gpgcheck = True
     rt.repos = object()
     rt.konflux_db = runtime().konflux_db
+    rt.gitdata = SimpleNamespace(load_data=Mock(return_value={}))
     rt.get_replace_vars = Mock(return_value={'runtime_assembly': rt.assembly})
     group = {
         'repos': {

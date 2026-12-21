@@ -80,16 +80,14 @@ def validate(_, data):
     basis_group = bridge_release.get("basis_group")
     group_name = demerged_data.get("name")
     vars_map = demerged_data.get("vars") or {}
-    # Resolve group.yml names such as openshift-{MAJOR}.{MINOR} as Doozer does.
-    if group_name and "MAJOR" in vars_map and "MINOR" in vars_map:
-        group_name = replace_vars(group_name, vars_map)
-
     try:
+        if group_name and vars_map:
+            group_name = group_name.format(**vars_map)
         get_image_build_ordering(group_name, demerged_data)
         get_overlay_assembly_config(
             group_name, {**demerged_data, 'overlay_assemblies': data.get('overlay_assemblies', {})}
         )
-    except ValueError as error:
+    except (KeyError, ValueError) as error:
         return str(error)
 
     if demerged_data.get("art_yaml_overrides_enabled") and group_name != "openshift-4.23":

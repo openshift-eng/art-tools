@@ -607,6 +607,8 @@ class Runtime(GroupRuntime):
             from doozerlib.overlay import OverlayPlan
 
             get_overlay_assembly_config(self.group, self.group_config).require_enabled()
+            if not self.group_config.assemblies.enabled:
+                raise ValueError('Overlay execution requires assemblies.enabled: true')
             if (not config_only and self.build_system != 'konflux') or self.variant != BuildVariant.OCP:
                 raise ValueError('Overlay execution requires OpenShift Konflux builds')
             if self.releases_config.releases[self.assembly].assembly.get('active', True) is not True:

@@ -459,7 +459,6 @@ class KonfluxOcpPipeline:
                     multi_model='',
                     doozer_data_path=self.data_path,
                     doozer_data_gitref=self.data_gitref,
-                    exclude_arches=exclude_arches,
                 )
                 return
 

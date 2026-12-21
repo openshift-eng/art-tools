@@ -336,7 +336,7 @@ class SourceResolver:
 
                 # fetch public upstream source (skip for fork builds — the fork's
                 # branch likely doesn't exist on the public upstream repo)
-                is_fork = pull_url is not None and pull_url != url
+                is_fork = not managed and pull_url is not None and pull_url != url
                 if has_public_upstream and not is_fork and not overlay:
                     self.setup_and_fetch_public_upstream_source(
                         meta.public_upstream_url,

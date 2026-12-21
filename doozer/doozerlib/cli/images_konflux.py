@@ -1119,9 +1119,10 @@ class KonfluxBundleCli:
             "operator_nvr": operator_build.nvr,
             "outcome": str(KonfluxBuildOutcome.SUCCESS),
         }
-        if self.stream_visibility is not None:
+        is_overlay = getattr(self.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
+        if self.stream_visibility is not None or is_overlay:
             version = f"{operator_build.version}.{operator_build.release}"
-            if self.stream_visibility is BuildVisibility.PRIVATE:
+            if self.stream_visibility is BuildVisibility.PRIVATE or is_overlay:
                 version = re.sub(r"\.p2(?=\.|$)", ".p3", version)
             del where["operator_nvr"]
             where["version"] = version

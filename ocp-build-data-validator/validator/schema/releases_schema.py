@@ -35,6 +35,10 @@ def validate(_, data):
     for assembly_name, assembly in data.get('releases', {}).items():
         if "group!" in assembly.get('assembly', {}).keys():
             return f"Found forbidden key 'group!' in release '{assembly_name}'"
+        definition = assembly.get('assembly', {})
+        if any(key.rstrip('!?-') == 'type' and value == 'overlay' for key, value in definition.items()):
+            if any(key.rstrip('!?-') != key for key in definition):
+                return f'{assembly_name}: unsupported overlay assembly fields'
 
     # Load Json schemas
     path = importlib_resources.files("validator") / "json_schemas"
@@ -55,7 +59,7 @@ def validate(_, data):
         for name, entry in demerged_data.get('releases', {}).items():
             definition = entry.get('assembly', {})
             if definition.get('type') == 'overlay':
-                overlay_chain(demerged_data, name)
+                overlay_chain(data, name)
             else:
                 parent = definition.get('basis', {}).get('assembly')
                 parent_type = demerged_data.get('releases', {}).get(parent, {}).get('assembly', {}).get('type')

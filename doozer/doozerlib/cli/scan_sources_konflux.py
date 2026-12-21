@@ -710,10 +710,21 @@ class ConfigScanSources:
                     return
                 pins = self.runtime.overlay_plan.effective_pins.get(image_meta.distgit_key, {})
                 if not set(pins.values()).issubset(set(latest_build_record.installed_packages)):
-                    previous_digest = await self.fetch_config_digest(latest_build_record)
+                    try:
+                        previous_digest = await self.fetch_config_digest(latest_build_record)
+                    except Exception:
+                        self.logger.warning(
+                            'Unable to read previous overlay config digest; requesting rebuild', exc_info=True
+                        )
+                        self.add_image_meta_change(
+                            image_meta,
+                            RebuildHint(RebuildHintCode.CONFIG_CHANGE, 'Previous overlay config digest unavailable'),
+                        )
+                        return
                     current_digest = image_meta.calculate_config_digest(self.runtime.group_config, self.runtime.streams)
                     if previous_digest.strip() == current_digest.strip():
                         await self.scan_for_upstream_changes(image_meta)
+                        await self.scan_dependency_changes(image_meta)
                         if image_meta.distgit_key in self.changing_image_names:
                             return
                         self.issues.append(

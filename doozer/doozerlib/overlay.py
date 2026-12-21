@@ -45,6 +45,7 @@ class OverlayPlan:
         self.prepare_lock = asyncio.Lock()
         self.selected = {}
         self.rpm_pins = {}
+        self.missing_rpm_builds = set()
         self.prepared = False
         self.build_cache = {}
         self.basis_cache = {}
@@ -285,7 +286,7 @@ class OverlayPlan:
             return get_konflux_nvr_visibility(bundle.nvr) is BuildVisibility.PRIVATE
         if bundle.assembly not in {self.basis, 'stream'}:
             return False
-        return self.basis != 'stream' or bundle_matches_stream_visibility(
+        return bundle.assembly != 'stream' or bundle_matches_stream_visibility(
             bundle.nvr, bundle.operator_nvr, bundle.operand_nvrs, BuildVisibility.PUBLIC
         )
 
@@ -414,7 +415,7 @@ class OverlayPlan:
         target = el_target or (
             meta.branch_el_target() if meta.meta_type == 'image' else meta.determine_rhel_targets()[0]
         )
-        key = (meta.meta_type, meta.distgit_key, str(target).removeprefix('el'))
+        key = (meta.meta_type, meta.distgit_key, str(target).removeprefix('el'), exclude_large_columns)
         cacheable = (
             honor_is
             and completed_before is None
@@ -516,6 +517,12 @@ class OverlayPlan:
         """Resolve overlay membership before scanning, rebasing, or selecting a payload."""
         images = self.runtime.image_metas()
         await self.prepare_images(images, skip_rpms=skip_rpms, resolve_repos=resolve_repos)
+        if hold_missing and not skip_rpms and await self.can_reuse_stream_plashets():
+            # An overlay RPM branch with no successful build is absent from the
+            # recorded-build reuse check. It must still hold payload publication.
+            await self.prepare_rpm_pins(skip_rpms=False, resolve_repos=False, require_builds=True)
+        if hold_missing and self.missing_rpm_builds:
+            raise ValueError('Waiting for successful overlay RPM builds: ' + ', '.join(sorted(self.missing_rpm_builds)))
         for meta in images:
             record = await self.get_build(meta)
             if not hold_missing or not self.owner(meta):
@@ -536,11 +543,11 @@ class OverlayPlan:
             for meta in images:
                 await self.prepare_image(meta)
 
-    async def prepare_rpm_pins(self, skip_rpms, resolve_repos):
+    async def prepare_rpm_pins(self, skip_rpms, resolve_repos, require_builds=False):
         reuse_stream_plashets = await self.can_reuse_stream_plashets()
         if reuse_stream_plashets and resolve_repos:
             self.use_public_stream_repos()
-        if not skip_rpms and not reuse_stream_plashets:
+        if not skip_rpms and (not reuse_stream_plashets or require_builds):
             # Image-only commands still need the RPM selections that feed their private plashets.
             if not self.runtime.rpm_map:
                 from artcommonlib.gitdata import GitDataPathException
@@ -563,6 +570,8 @@ class OverlayPlan:
                         record = await self.get_build(meta, el_target=target)
                         if record:
                             self.rpm_pins[(target, parse_nvr(record.nvr)['name'])] = record.nvr
+                        else:
+                            self.missing_rpm_builds.add(f'{meta.distgit_key}:el{target}')
 
     async def prepare_image(self, meta, visiting=frozenset()):
         name = meta.distgit_key
@@ -584,7 +593,10 @@ class OverlayPlan:
                     self.parent_rebuilds.add(name)
             await self.prepare_image_rpm_pins(meta)
         # A build lookup performed before this image was prepared may be stale.
-        self.build_cache.pop(('image', name, str(meta.branch_el_target()).removeprefix('el')), None)
+        for exclude_large_columns in (False, True):
+            self.build_cache.pop(
+                ('image', name, str(meta.branch_el_target()).removeprefix('el'), exclude_large_columns), None
+            )
         self.prepared_images.add(name)
 
     async def parent_build_changed(self, meta, record):

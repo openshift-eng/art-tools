@@ -214,6 +214,7 @@ class KonfluxRebaser:
                 local_dir=dest_dir,
                 logger=self._logger,
                 pull_url=None if source.managed_source else source.pull_url,
+                verify_remote=source.managed_source,
             )
             await build_repo.ensure_source(upcycle=self.upcycle)
 
@@ -1495,6 +1496,10 @@ class KonfluxRebaser:
             if source.managed_source:
                 dfp.labels['io.openshift.build.source-origin'] = source.source_origin
                 dfp.labels['io.openshift.build.source-pull-url'] = source.https_pull_url
+            else:
+                for label in ('io.openshift.build.source-origin', 'io.openshift.build.source-pull-url'):
+                    if label in dfp.labels:
+                        del dfp.labels[label]
             dfp.labels[srclab['sha']] = source.commit_hash
             if source.public_upstream_url:
                 dfp.labels[srclab['source']] = source.public_upstream_url

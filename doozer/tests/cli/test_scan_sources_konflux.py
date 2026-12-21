@@ -2425,6 +2425,35 @@ class TestOverlayReviewRegressions(TestScanSourcesKonflux):
         self.assertIn('test-image', self.scanner.changing_image_names)
         self.assertEqual(self.scanner.issues, [])
 
+    async def test_unavailable_config_digest_does_not_permanently_hold_a_failed_rpm_installation(self):
+        self.overlay()
+        self.image_meta.qualified_key = 'image:test-image'
+        self.image_meta.children = []
+        self.image_meta.config = Model({})
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {'test-image': {'package': 'package-2-1'}}
+        self.scanner.fetch_config_digest = AsyncMock(side_effect=IOError('missing historical digest'))
+        await self.scanner.scan_image(self.image_meta)
+        self.assertIn('test-image', self.scanner.changing_image_names)
+        self.assertEqual(self.scanner.issues, [])
+
+    async def test_new_dependency_can_recover_an_unchanged_failed_rpm_installation(self):
+        self.overlay()
+        self.image_meta.config = Model({})
+        self.image_meta.calculate_config_digest.return_value = 'same'
+        self.build_record.installed_packages = []
+        self.runtime.overlay_plan.effective_pins = {'test-image': {'package': 'package-2-1'}}
+        self.scanner.fetch_config_digest = AsyncMock(return_value='same')
+        self.scanner.scan_for_upstream_changes = AsyncMock()
+
+        async def dependency_changed(meta):
+            self.scanner.changing_image_names.add(meta.distgit_key)
+
+        self.scanner.scan_dependency_changes = AsyncMock(side_effect=dependency_changed)
+        await self.scanner.scan_image(self.image_meta)
+        self.assertIn('test-image', self.scanner.changing_image_names)
+        self.assertEqual(self.scanner.issues, [])
+
     async def test_rpm_target_pin_does_not_hide_an_unpinned_target(self):
         self.overlay()
         rpm = MagicMock()

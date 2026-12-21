@@ -247,6 +247,8 @@ def test_overlay_rejects_partial_payload_before_external_writes(tmp_path, missin
     cli = payload_cli(runtime_for(*CASES[1]), tmp_path)
     cli.payload_permitted = True
     cli.private_payload_entries_for_arch = {arch: {'cluster-version-operator': Mock()} for arch in cli.runtime.arches}
+    for entries in cli.private_payload_entries_for_arch.values():
+        entries['cluster-version-operator'].image_meta.get_payload_tag_info.return_value = 'cluster-version-operator'
     if missing == 'architecture':
         del cli.private_payload_entries_for_arch['aarch64']
     else:
