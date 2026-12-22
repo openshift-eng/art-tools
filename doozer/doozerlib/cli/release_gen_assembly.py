@@ -350,7 +350,8 @@ class GenAssemblyCli:
                         'coreos.build.manifest-list-tag'
                     ].split("-")[2]
                     self.runtime.logger.info(f'Find rhcos node image id {self.rhcos_node_id}')
-                continue
+                if not rhcos.is_rhcos_from_art(self.runtime.group_config):
+                    continue
 
             # Use shared utility to extract NVR and get build inspector
             name, version, release_ver = await release_inspector.extract_nvr_from_pullspec(
@@ -425,7 +426,7 @@ class GenAssemblyCli:
         )
 
         # basis_event_ts (for Brew) or assembly_basis_time (for Konflux) should now be greater than the build completion
-        # / target tagging operation for any (non RHCOS) image in the nightlies. Because images are built after RPMs,
+        # / target tagging operation for any ART-built image (including RHCOS) in the nightlies. Because images are built after RPMs,
         # it must also hold that the basis_event_ts is also greater than build completion & tagging
         # of any member RPM.
 

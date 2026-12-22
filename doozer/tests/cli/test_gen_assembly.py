@@ -1,11 +1,237 @@
 from collections import defaultdict
-from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from datetime import datetime, timedelta, timezone
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from artcommonlib.assembly import AssemblyTypes
+from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Model
 from doozerlib.cli.release_gen_assembly import GenAssemblyCli
 from flexmock import flexmock
+
+
+class TestRhcosAssemblyBasisTime(IsolatedAsyncioTestCase):
+    def _make_cli(self, completion_times, from_art=True):
+        rhcos_tags = ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        runtime = MagicMock(
+            build_system='konflux',
+            registry_config='/tmp/registry.json',
+            group_config=Model(
+                {'rhcos': {'from_art': from_art, 'payload_tags': [{'name': tag} for tag in rhcos_tags]}}
+            ),
+        )
+        runtime.image_map = {}
+        runtime.get_major_minor_fields.return_value = (5, 1)
+        cli = GenAssemblyCli(runtime, gen_assembly_name='rc.1')
+        pullspecs = {tag: f'quay.io/nightly@sha256:{tag}' for tag in ['pod', *rhcos_tags]}
+        nvrs = {}
+        image_infos = {}
+        records = {}
+        for tag, pullspec in pullspecs.items():
+            component = (
+                'pod-container'
+                if tag == 'pod'
+                else 'rhcos-node-extensions-container'
+                if 'extensions' in tag
+                else 'rhcos-node-image-container'
+            )
+            release = (
+                '202612210500.p2.gabcdef0.assembly.stream.el10'
+                if '-10' in tag
+                else '202612210500.p2.gabcdef0.assembly.stream.el9'
+            )
+            nvrs[pullspec] = (component, 'v5.1.0', release)
+            nvr = '-'.join(nvrs[pullspec])
+            distgit_key = (
+                'pod' if tag == 'pod' else 'rhcos-node-extensions' if 'extensions' in tag else 'rhcos-node-image'
+            )
+            if '-10' in tag:
+                distgit_key += '-rhel10'
+            records[nvr] = KonfluxBuildRecord(name=distgit_key, nvr=nvr, end_time=completion_times[tag])
+            runtime.image_map[distgit_key] = MagicMock(
+                distgit_key=distgit_key,
+                is_payload=True,
+                base_only=False,
+                for_release=True,
+                get_payload_tag_info=MagicMock(return_value=tag),
+                get_component_name=MagicMock(return_value=component),
+                get_latest_konflux_build=AsyncMock(return_value=records[nvr]),
+            )
+            image_infos[pullspec] = {
+                'config': {
+                    'config': {'Labels': {'com.redhat.component': component, 'version': 'v5.1.0', 'release': release}}
+                }
+            }
+        runtime.image_metas.return_value = [meta for key, meta in runtime.image_map.items() if from_art or key == 'pod']
+        runtime.konflux_db.get_build_record_by_nvr = AsyncMock(side_effect=lambda **kwargs: records[kwargs['nvr']])
+        self.enterContext(
+            patch(
+                'doozerlib.cli.release_gen_assembly.release_inspector.introspect_release',
+                new=AsyncMock(
+                    return_value=Model(
+                        {
+                            'displayVersions': {'machine-os': {'Version': '5.1.9.8.202612210500-0'}},
+                            'references': {
+                                'spec': {
+                                    'tags': [
+                                        {'name': tag, 'from': {'name': pullspec}}
+                                        for tag, pullspec in {
+                                            **pullspecs,
+                                            'unselected': 'quay.io/other@sha256:unselected',
+                                        }.items()
+                                    ]
+                                }
+                            },
+                        }
+                    )
+                ),
+            )
+        )
+        self.enterContext(
+            patch(
+                'doozerlib.cli.release_gen_assembly.util.oc_image_info_for_arch_async',
+                new=AsyncMock(side_effect=lambda pullspec, *_args, **_kwargs: image_infos[pullspec]),
+            )
+        )
+        self.enterContext(
+            patch(
+                'doozerlib.cli.release_gen_assembly.release_inspector.extract_nvr_from_pullspec',
+                new=AsyncMock(side_effect=lambda pullspec, **_kwargs: nvrs[pullspec]),
+            )
+        )
+        return cli, runtime, rhcos_tags, pullspecs, records
+
+    async def test_each_art_rhcos_image_contributes_to_generated_basis_time(self):
+        ordinary_time = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        for arch in ('x86_64', 'aarch64'):
+            for latest_tag in ('rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions'):
+                with self.subTest(arch=arch, latest_tag=latest_tag):
+                    completion_times = {
+                        tag: ordinary_time - timedelta(minutes=15)
+                        for tag in [
+                            'pod',
+                            'rhel-coreos',
+                            'rhel-coreos-extensions',
+                            'rhel-coreos-10',
+                            'rhel-coreos-10-extensions',
+                        ]
+                    }
+                    completion_times['pod'] = ordinary_time
+                    completion_times[latest_tag] = ordinary_time + timedelta(minutes=15)
+                    cli, runtime, rhcos_tags, pullspecs, records = self._make_cli(completion_times)
+
+                    await cli._process_release(arch, 'quay.io/reference:nightly', set(rhcos_tags))
+
+                    self.assertEqual(cli.assembly_basis_time, completion_times[latest_tag])
+                    self.assertEqual(cli.rhcos_by_tag, {tag: {arch: pullspecs[tag]} for tag in rhcos_tags})
+                    self.assertEqual(runtime.konflux_db.get_build_record_by_nvr.await_count, 5)
+                    for call in runtime.konflux_db.get_build_record_by_nvr.await_args_list:
+                        self.assertIn(call.kwargs['nvr'], records)
+                        self.assertEqual(call.kwargs['outcome'], KonfluxBuildOutcome.SUCCESS)
+                        self.assertNotIn('completed_before', call.kwargs)
+                    runtime.konflux_db.get_latest_build.assert_not_called()
+                    with (
+                        patch.object(cli, '_get_advisories_release_jira', return_value=({}, 'ART-0')),
+                        patch.object(cli, '_get_shipment_info', return_value={}),
+                        patch.object(cli, '_get_release_date', return_value='2026-12-21'),
+                    ):
+                        generated = cli._generate_assembly_definition()
+                    self.assertEqual(
+                        generated['releases']['rc.1']['assembly']['basis']['time'], completion_times[latest_tag]
+                    )
+
+    async def test_older_art_rhcos_does_not_lower_basis_time(self):
+        completion_time = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        times = {
+            tag: completion_time
+            for tag in ['pod', 'rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        }
+        times['pod'] += timedelta(minutes=15)
+        cli, _, rhcos_tags, _, _ = self._make_cli(times)
+
+        await cli._process_release('x86_64', 'quay.io/reference:nightly', set(rhcos_tags))
+
+        self.assertEqual(cli.assembly_basis_time, times['pod'])
+
+    async def test_external_rhcos_does_not_require_art_build_records(self):
+        completion_time = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        times = {
+            tag: completion_time
+            for tag in ['pod', 'rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        }
+        cli, runtime, rhcos_tags, pullspecs, _ = self._make_cli(times, from_art=False)
+
+        await cli._process_release('x86_64', 'quay.io/reference:nightly', set(rhcos_tags))
+
+        self.assertEqual(cli.assembly_basis_time, completion_time)
+        runtime.konflux_db.get_build_record_by_nvr.assert_awaited_once()
+        self.assertEqual(cli.rhcos_by_tag, {tag: {'x86_64': pullspecs[tag]} for tag in rhcos_tags})
+
+    async def test_art_rhcos_uses_normal_component_tracking_and_outlier_pinning(self):
+        completion_time = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        for tag in ('rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions'):
+            for is_outlier in (False, True):
+                with self.subTest(tag=tag, is_outlier=is_outlier):
+                    times = {
+                        name: completion_time
+                        for name in [
+                            'pod',
+                            'rhel-coreos',
+                            'rhel-coreos-extensions',
+                            'rhel-coreos-10',
+                            'rhel-coreos-10-extensions',
+                        ]
+                    }
+                    cli, runtime, _, _, records = self._make_cli(times)
+                    meta = next(meta for meta in runtime.image_metas() if meta.get_payload_tag_info() == tag)
+                    runtime.image_metas.return_value = [runtime.image_map['pod'], meta]
+                    record = next(record for record in records.values() if record.name == meta.distgit_key)
+                    if is_outlier:
+                        meta.get_latest_konflux_build.return_value = KonfluxBuildRecord(
+                            name=record.name,
+                            nvr=record.nvr.replace('202612210500', '202612210501'),
+                            end_time=completion_time,
+                        )
+
+                    await cli._process_release('x86_64', 'quay.io/reference:nightly', {tag})
+
+                    component = meta.get_component_name()
+                    self.assertIs(cli.component_image_builds[component].get_build_obj(), record)
+
+                    await cli._collect_outliers()
+
+                    meta.get_latest_konflux_build.assert_awaited_once_with(
+                        default=None, completed_before=completion_time
+                    )
+                    images, rpms = cli._get_member_overrides()
+                    self.assertEqual(rpms, [])
+                    if is_outlier:
+                        self.assertEqual(cli.force_is, {component})
+                        self.assertEqual(len(images), 1)
+                        self.assertEqual(images[0]['distgit_key'], meta.distgit_key)
+                        self.assertEqual(images[0]['metadata']['is']['nvr'], record.nvr)
+                    else:
+                        self.assertEqual(cli.force_is, set())
+                        self.assertEqual(images, [])
+
+    async def test_brew_basis_keeps_target_tagging_margin(self):
+        completion_time = datetime(2026, 12, 21, 10, tzinfo=timezone.utc)
+        times = {
+            tag: completion_time
+            for tag in ['pod', 'rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']
+        }
+        cli, runtime, rhcos_tags, _, _ = self._make_cli(times, from_art=False)
+        runtime.build_system = 'brew'
+        build = MagicMock()
+        build.get_build_obj.return_value = {'completion_ts': 1000.0}
+
+        with patch(
+            'doozerlib.cli.release_gen_assembly.release_inspector.get_build_inspector_from_nvr',
+            new=AsyncMock(return_value=build),
+        ):
+            await cli._process_release('x86_64', 'quay.io/reference:nightly', set(rhcos_tags))
+
+        self.assertEqual(cli.basis_event_ts, 1300.0)
 
 
 class TestGenAssemblyCli(TestCase):
