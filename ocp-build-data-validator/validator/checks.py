@@ -9,6 +9,8 @@ from urllib.parse import quote
 
 import requests
 from artcommonlib.gitdata import SafeFormatter
+from artcommonlib.metadata import MetadataBase
+from artcommonlib.model import Missing, Model
 from requests.adapters import HTTPAdapter
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
@@ -155,6 +157,36 @@ def validate_image(data: dict) -> list[str]:
             errors.append('delivery.delivery_repo_names must not contain duplicates')
     errors.extend(validate_source_paths(data))
     return errors
+
+
+def validate_component_names(images: dict[str, dict], variables: dict | None = None) -> tuple[list[str], list[str]]:
+    """Reject collisions involving payload images and warn for other enabled images."""
+    components = {}
+    errors = []
+    warnings = []
+    for name, data in sorted(images.items()):
+        if data.get('mode') in {'wip', 'disabled'}:
+            continue
+        if not isinstance(data.get('distgit', {}), dict):
+            errors.append(f'{name}: distgit must be a mapping')
+            continue
+        config = Model(data)
+        meta_name = name.split('.')[0] if config.distgit.name is Missing else str(config.distgit.name)
+        _, component = MetadataBase.extract_component_info('image', meta_name, config)
+        if not isinstance(component, str) or not component:
+            continue  # Invalid component types are reported by schema validation.
+        if variables:
+            component = SafeFormatter().format(component, **variables)
+        components.setdefault(component, []).append(name)
+    for component, names in sorted(components.items()):
+        if len(names) < 2:
+            continue
+        message = f'Duplicate image component name {component!r}: {", ".join(names)}'
+        if any(images[name].get('for_payload') is True for name in names):
+            errors.append(message)
+        else:
+            warnings.append(message)
+    return errors, warnings
 
 
 def relative_path(value: str, *, directory: bool = False) -> bool:

@@ -3,8 +3,22 @@ import atexit
 import os
 import sys
 from multiprocessing import Pool, cpu_count
+from pathlib import Path
 
-from . import exceptions, format, github, global_session, releases, schema, support
+from . import checks, exceptions, format, github, global_session, releases, schema, support
+
+
+def validate_image_components(images_dir):
+    """Check all neighboring images even when only one file was selected."""
+    directory = Path(images_dir)
+    images = {
+        path.stem: checks.load_mapping(path)
+        for path in sorted(directory.iterdir())
+        if path.is_file() and path.suffix in {'.yml', '.yaml'}
+    }
+    group_file = directory.parent / 'group.yml'
+    group = checks.load_mapping(group_file) if group_file.is_file() else {}
+    return checks.validate_component_names(images, variables=group.get('vars', {}))
 
 
 def validate(file, schema_only, images_dir):
@@ -88,6 +102,14 @@ def main():
             args.images_dir = os.path.join(first_file.split('/binaries/')[0], 'images')
 
     print(f"Validating {len(args.files)} file(s)...")
+    if args.images_dir:
+        errors, warnings = validate_image_components(args.images_dir)
+        for warning in warnings:
+            print(f'WARNING: {warning}', file=sys.stderr)
+        if errors:
+            for error in errors:
+                print(error, file=sys.stderr)
+            raise SystemExit(1)
     if args.single_thread:
         for f in args.files:
             validate(f, args.schema_only, args.images_dir)

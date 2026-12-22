@@ -50,6 +50,14 @@ Validations
 
 -  Stream is supported (if declared, value must match one of the entries in ``streams.yml``)
 -  Member exists (if declared, member must be another existing declaration under ``images/``)
+-  Duplicate component names fail validation when at least one conflicting image
+   has ``for_payload: true``. Collisions involving only non-payload images produce
+   warnings. This includes names inferred from filenames or ``distgit.name`` and
+   names explicitly set by ``distgit.component``.
+   Reports include the component name and all conflicting image metadata keys.
+   The shared CI validator and the legacy CLI (when an images directory is available)
+   check the entire images directory, including with ``--schema-only`` and when
+   only one image is selected. Disabled and WIP images do not cause collisions.
 -  Parent ``from.member`` references must not form cycles or self-references,
    matching Doozer's existing ancestry validation. Group variables are resolved
    before checking; WIP/disabled images do not introduce blocking cycles.
