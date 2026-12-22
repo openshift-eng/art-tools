@@ -308,8 +308,15 @@ class KonfluxImageBuilder:
                 # Golang builder metadata moved from versioned component names such as
                 # openshift-golang-builder-1-26-container to the shared
                 # openshift-golang-builder-container component.
+                # RHEL 10 RHCOS components gained a -rhel10 suffix while retaining
+                # their metadata keys. Only accept the known forward renames.
+                rhcos_rhel10_rename = (
+                    metadata.distgit_key in ('rhcos-node-image-rhel10', 'rhcos-node-extensions-rhel10')
+                    and target_nvr_dict['name'] == f'{metadata.distgit_key}-container'
+                    and latest_nvr_dict['name'] == f'{metadata.distgit_key.removesuffix("-rhel10")}-container'
+                )
                 # compare_nvr returns: 1 if target > latest, 0 if equal, -1 if target < latest
-                ignore_name = metadata.runtime.assembly == "test" or metadata.is_golang_builder()
+                ignore_name = metadata.runtime.assembly == "test" or metadata.is_golang_builder() or rhcos_rhel10_rename
                 ordering = compare_image_nvr(
                     target_nvr_dict,
                     latest_nvr_dict,
