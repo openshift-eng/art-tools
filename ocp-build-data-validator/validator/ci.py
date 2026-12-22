@@ -250,6 +250,10 @@ def validate(
         else:
             errors.extend(f'{relative}: {error}' for error in file_errors)
     try:
+        component_errors, component_warnings = checks.validate_component_names(images, variables=group.get('vars', {}))
+        errors.extend(component_errors)
+        for warning in component_warnings:
+            print(f'WARNING: {warning}')
         errors.extend(checks.validate_references(images, streams, variables=group.get('vars', {})))
         if not schema_only:
             errors.extend(checks.validate_fbc_catalogs(group, registry_auth_file))

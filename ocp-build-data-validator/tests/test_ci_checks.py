@@ -154,6 +154,97 @@ def test_source_paths_cannot_escape_repository(path):
     assert any('relative' in error for error in checks.validate_image(data))
 
 
+@pytest.mark.parametrize(
+    'images,component',
+    [
+        (
+            {
+                'rhcos-node-image': {'distgit': {'component': 'rhcos-node-image-container'}},
+                'rhcos-node-image-rhel10': {'distgit': {'component': 'rhcos-node-image-container'}},
+            },
+            'rhcos-node-image-container',
+        ),
+        ({'a': {}, 'b': {'distgit': {'component': 'a-container'}}}, 'a-container'),
+        (
+            {'a': {'distgit': {'name': 'shared'}}, 'b': {'distgit': {'component': 'shared-container'}}},
+            'shared-container',
+        ),
+        ({'a': {}, 'a.variant': {}}, 'a-container'),
+        (
+            {
+                'a': {'distgit': {'namespace': 'apbs', 'name': 'shared'}},
+                'b': {'distgit': {'component': 'shared-apb'}},
+            },
+            'shared-apb',
+        ),
+    ],
+)
+def test_duplicate_component_names_follow_doozer_defaults_and_overrides(images, component):
+    images[next(iter(images))]['for_payload'] = True
+    assert checks.validate_component_names(images) == (
+        [f'Duplicate image component name {component!r}: {", ".join(sorted(images))}'],
+        [],
+    )
+
+
+def test_duplicate_components_report_every_conflicting_image_and_every_component():
+    images = {
+        'a': {'distgit': {'component': 'shared'}},
+        'b': {'distgit': {'component': 'shared'}},
+        'c': {'for_payload': True, 'distgit': {'component': 'shared'}},
+        'd': {'distgit': {'component': 'other'}},
+        'e': {'distgit': {'component': 'other'}},
+    }
+    assert checks.validate_component_names(images) == (
+        ["Duplicate image component name 'shared': a, b, c"],
+        ["Duplicate image component name 'other': d, e"],
+    )
+
+
+def test_component_names_resolve_group_variables_before_comparing():
+    images = {'a': {'distgit': {'component': 'image-rhel{RHEL}-container'}}, 'image-rhel10': {'for_payload': True}}
+    assert checks.validate_component_names(images, {'RHEL': 10}) == (
+        ["Duplicate image component name 'image-rhel10-container': a, image-rhel10"],
+        [],
+    )
+
+
+@pytest.mark.parametrize('mode', ['wip', 'disabled'])
+def test_component_names_ignore_inactive_images(mode):
+    images = {'a': {}, 'b': {'mode': mode, 'for_payload': True, 'distgit': {'component': 'a-container'}}}
+    assert checks.validate_component_names(images) == ([], [])
+
+
+@pytest.mark.parametrize('for_release', [True, False])
+def test_non_payload_component_duplicates_warn_regardless_of_release_flags(for_release):
+    images = {'a': {'name': 'same/repository'}, 'b': {'name': 'same/repository'}}
+    assert checks.validate_component_names(images) == ([], [])
+    for image in images.values():
+        image.update({'for_payload': False, 'for_release': for_release, 'distgit': {'component': 'shared'}})
+    assert checks.validate_component_names(images) == ([], ["Duplicate image component name 'shared': a, b"])
+
+
+@pytest.mark.parametrize('payload_image', [None, 'a', 'b', 'c'])
+def test_any_payload_image_makes_the_entire_collision_group_blocking(payload_image):
+    images = {name: {'distgit': {'component': 'shared'}} for name in ('a', 'b', 'c')}
+    if payload_image:
+        images[payload_image]['for_payload'] = True
+    errors, warnings = checks.validate_component_names(images)
+    message = "Duplicate image component name 'shared': a, b, c"
+    assert errors == ([message] if payload_image else [])
+    assert warnings == ([] if payload_image else [message])
+
+
+@pytest.mark.parametrize('mode', ['wip', 'disabled'])
+def test_inactive_payload_image_does_not_escalate_non_payload_duplicates(mode):
+    images = {
+        'a': {'distgit': {'component': 'shared'}},
+        'b': {'distgit': {'component': 'shared'}},
+        'c': {'mode': mode, 'for_payload': True, 'distgit': {'component': 'shared'}},
+    }
+    assert checks.validate_component_names(images) == ([], ["Duplicate image component name 'shared': a, b"])
+
+
 def test_reference_validation_reports_unknown_streams_and_missing_members():
     """Basic OCP member/stream validation remains available."""
     images = {'a': {'from': {'member': 'b'}}, 'b': {'from': {'member': 'a', 'builder': [{'stream': 'missing'}]}}}

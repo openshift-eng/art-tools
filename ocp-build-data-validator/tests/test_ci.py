@@ -163,6 +163,55 @@ def repository(tmp_path):
     return git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
 
 
+@pytest.mark.parametrize('schema_only', [False, True])
+@pytest.mark.parametrize('payload_image', [None, 'a', 'b'])
+def test_duplicate_components_are_checked_against_unchanged_images(
+    tmp_path, mocker, capsys, schema_only, payload_image
+):
+    """A one-image PR must still detect a component collision with its unchanged peer."""
+    repository(tmp_path)
+    source_check = mocker.patch('validator.checks.validate_sources', return_value=[])
+    data = {'name': 'test/image', 'from': {}, 'for_release': False, 'owners': ['owner@redhat.com']}
+    for name in ('a', 'b'):
+        image = dict(data)
+        if name == payload_image:
+            image.update(for_payload=True, payload_name=name)
+        (tmp_path / 'images' / f'{name}.yml').write_text(json.dumps(image))
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'distinct component names inferred from filenames')
+    base = git(tmp_path, 'rev-parse', 'HEAD').decode().strip()
+    changed = tmp_path / 'images/b.yml'
+    image = json.loads(changed.read_text())
+    image['distgit'] = {'component': 'a-container'}
+    changed.write_text(json.dumps(image))
+    git(tmp_path, 'add', '.')
+    git(tmp_path, 'commit', '-m', 'introduce component collision')
+    report = tmp_path / 'report.json'
+    args = ['--repo', str(tmp_path), '--base-ref', base, '--report', str(report)]
+    if schema_only:
+        args.append('--schema-only')
+
+    assert ci.main(args) == (1 if payload_image else 0)
+
+    result = json.loads(report.read_text())
+    assert result['files'] == ['images/b.yml']
+    message = "Duplicate image component name 'a-container': a, b"
+    assert result['errors'] == ([message] if payload_image else [])
+    assert (f'WARNING: {message}' in capsys.readouterr().out) is (payload_image is None)
+    assert source_check.call_count == (0 if schema_only else 1)
+
+
+@pytest.mark.parametrize('mode', ['wip', 'disabled'])
+def test_inactive_component_duplicates_do_not_fail_ci(tmp_path, mode):
+    repository(tmp_path)
+    data = {'name': 'test/image', 'from': {}, 'for_release': False, 'owners': ['owner@redhat.com']}
+    (tmp_path / 'images/a.yml').write_text(json.dumps(data))
+    data.update({'mode': mode, 'distgit': {'component': 'a-container'}})
+    (tmp_path / 'images/b.yml').write_text(json.dumps(data))
+
+    assert ci.main(['--repo', str(tmp_path), '--schema-only']) == 0
+
+
 @pytest.mark.parametrize(
     'configuration,message',
     [
