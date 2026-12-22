@@ -42,6 +42,7 @@ from artcommonlib.telemetry import start_as_current_span_async
 from artcommonlib.util import (
     convert_remote_git_to_https,
     get_art_prod_image_repo_for_version,
+    oc_image_info_for_arch,
     uses_konflux_imagestream_override,
 )
 from elliottlib.util import chunk
@@ -517,6 +518,7 @@ class GenPayloadCli:
         self.private_payload_entries_for_arch: Dict[str, Dict[str, PayloadEntry]] = {}
         # for gathering issues that are found while evaluating the payload:
         self.assembly_issues: List[AssemblyIssue] = list()
+        self._payload_issue_entries: Dict[AssemblyIssue, List[PayloadEntry]] = {}
         self.private_only = False
         self.privacy_modes: List[bool] = [False]
         # do we proceed with this payload after weighing issues against permits?
@@ -577,7 +579,9 @@ class GenPayloadCli:
         self.logger.info(f"Collecting latest information associated with the assembly: {rt.assembly}")
         with TRACER.start_as_current_span("Calls AssemblyInspector.__init__"):
             assembly_inspector = AssemblyInspector(rt, rt.build_retrying_koji_client())
-            await assembly_inspector.initialize(lookup_mode='both')
+            await assembly_inspector.initialize(
+                lookup_mode='both', rhcos_from_payload=rhcos.is_rhcos_from_art(rt.group_config)
+            )
 
         self.payload_entries_for_arch, self.private_payload_entries_for_arch = await self.generate_payload_entries(
             assembly_inspector
@@ -853,9 +857,11 @@ class GenPayloadCli:
         report = dict(
             non_release_images=[image_meta.distgit_key for image_meta in rt.get_non_release_image_metas()],
             release_images=[image_meta.distgit_key for image_meta in rt.get_for_release_image_metas()],
-            missing_image_builds=[
-                dgk for (dgk, ii) in assembly_inspector.get_group_release_images().items() if ii is None
-            ],  # A list of metas where the assembly did not find a build
+            missing_image_builds=(
+                assembly_inspector.get_missing_image_builds()
+                if rhcos.is_rhcos_from_art(rt.group_config)
+                else [dgk for (dgk, ii) in assembly_inspector.get_group_release_images().items() if ii is None]
+            ),
         )
         # Only named stream-type assemblies can use this fast path. Keep these checks for
         # the "stream" assembly even when emergency_ignore_issues is set (which overrides
@@ -883,6 +889,12 @@ class GenPayloadCli:
         rt = self.runtime
         self.logger.info("Checking assembly content for inconsistencies.")
         span.add_event("Checking assembly content for inconsistencies")
+
+        rhcos_from_art = rhcos.is_rhcos_from_art(rt.group_config)
+        if rhcos_from_art:
+            # ART RHCOS consistency checks can replace DTK entries. Validate
+            # the selected image builds after those replacements are finalized.
+            await self.detect_extend_payload_entry_issues(assembly_inspector)
         self.detect_mismatched_siblings(assembly_inspector)
         self.detect_rpm_image_sibling_mismatch(assembly_inspector)
 
@@ -910,14 +922,104 @@ class GenPayloadCli:
 
         self.detect_hermetic_mismatches(assembly_inspector)
 
-        # update issues found for payload images and check RPM consistency
-        await self.detect_extend_payload_entry_issues(assembly_inspector)
+        if not rhcos_from_art:
+            # update issues found for payload images and check RPM consistency
+            await self.detect_extend_payload_entry_issues(assembly_inspector)
 
         # If the assembly claims to have reference nightlies, assert that our payload matches them exactly.
         self.assembly_issues.extend(await self.payload_generator.check_nightlies_consistency(assembly_inspector))
 
+        if rhcos_from_art:
+            for _, entries in self._iter_payload_entry_sets():
+                for entry in entries.values():
+                    component = entry.image_meta.distgit_key if entry.image_meta else 'rhcos'
+                    entry.issues.extend(
+                        issue
+                        for issue in self.assembly_issues
+                        if issue.component == component
+                        and issue not in entry.issues
+                        and (
+                            issue not in self._payload_issue_entries
+                            or any(entry is target for target in self._payload_issue_entries[issue])
+                        )
+                    )
+
         span.add_event("Summarizing assembly issue permits")
         return self.summarize_issue_permits(assembly_inspector)
+
+    def _iter_payload_entry_sets(self) -> Iterable[Tuple[str, Dict[str, PayloadEntry]]]:
+        """
+        Yield each selected payload independently by architecture and privacy mode.
+        """
+        for private in self.privacy_modes:
+            entries_for_arch = self.private_payload_entries_for_arch if private else self.payload_entries_for_arch
+            yield from entries_for_arch.items()
+
+    def _get_payload_build_inspectors(self) -> List[BuildRecordInspector]:
+        """
+        Return distinct builds actually selected for the generated payloads.
+
+        RHCOS entries carry their resolved pullspec and RHCOS inspector instead
+        of an ART build record. Public fallbacks may select a different build
+        from the private payload, so retain both versions for validation.
+        """
+        builds = {}
+        for _, entries in self._iter_payload_entry_sets():
+            for entry in entries.values():
+                build = entry.build_record_inspector
+                if build:
+                    builds[(build.get_image_meta().distgit_key, build.get_nvr())] = build
+        return list(builds.values())
+
+    def _scope_payload_issues(self, issues: Iterable[AssemblyIssue], entries: Iterable[PayloadEntry]):
+        """
+        Keep payload-specific issues from annotating other selections of the same component.
+        """
+        entries = list(entries)
+        for issue in issues:
+            self._payload_issue_entries.setdefault(issue, []).extend(entries)
+
+    def _add_image_issues(self, build: BuildRecordInspector, issues: List[AssemblyIssue], arch: Optional[str] = None):
+        """
+        Record image issues and associate them with the selected build and architecture.
+        """
+        self.assembly_issues.extend(issues)
+        if not self.runtime or not rhcos.is_rhcos_from_art(self.runtime.group_config):
+            return
+        self._scope_payload_issues(
+            issues,
+            (
+                entry
+                for selected_arch, entries in self._iter_payload_entry_sets()
+                if arch is None or selected_arch == arch
+                for entry in entries.values()
+                if entry.build_record_inspector
+                and entry.image_meta.distgit_key == build.get_image_meta().distgit_key
+                and entry.build_record_inspector.get_nvr() == build.get_nvr()
+            ),
+        )
+
+    def _get_image_build_inspectors(
+        self, assembly_inspector: AssemblyInspector, payload_only: bool = False
+    ) -> List[Tuple[str, BuildRecordInspector]]:
+        """
+        Use selected payload builds and non-payload group builds for ART RHCOS releases.
+        Retain the original group builds otherwise.
+        """
+        if self.runtime and rhcos.is_rhcos_from_art(self.runtime.group_config):
+            images = [(build.get_image_meta().distgit_key, build) for build in self._get_payload_build_inspectors()]
+            if not payload_only:
+                images.extend(
+                    (dgk, build)
+                    for dgk, build in assembly_inspector.get_group_release_images().items()
+                    if build and not isinstance(build, RHCOSBuildInspector) and not build.get_image_meta().is_payload
+                )
+            return images
+        return [
+            (dgk, build)
+            for dgk, build in assembly_inspector.get_group_release_images().items()
+            if build and (not payload_only or build.get_image_meta().is_payload)
+        ]
 
     @TRACER.start_as_current_span("GenPayloadCli.detect_mismatched_siblings")
     def detect_mismatched_siblings(self, assembly_inspector: AssemblyInspector):
@@ -926,13 +1028,24 @@ class GenPayloadCli:
         """
         span = trace.get_current_span()
         self.logger.debug("Checking for mismatched sibling sources...")
-        group_images: List = [
-            img
-            for img in assembly_inspector.get_group_release_images().values()
-            if img and img.get_image_meta().is_payload
-        ]
         issues = []
-        for mismatched, sibling in self.payload_generator.find_mismatched_siblings(group_images):
+        rhcos_from_art = rhcos.is_rhcos_from_art(self.runtime.group_config)
+        mismatch_entries = {}
+        if rhcos_from_art:
+            mismatches = {}
+            for _, entries in self._iter_payload_entry_sets():
+                builds = [entry.build_record_inspector for entry in entries.values() if entry.build_record_inspector]
+                for mismatched, sibling in self.payload_generator.find_mismatched_siblings(builds):
+                    key = (mismatched.get_nvr(), sibling.get_nvr())
+                    mismatches[key] = (mismatched, sibling)
+                    mismatch_entries.setdefault(key, []).extend(entries.values())
+            mismatched_siblings = mismatches.values()
+        else:
+            group_images = [
+                build for _, build in self._get_image_build_inspectors(assembly_inspector, payload_only=True)
+            ]
+            mismatched_siblings = self.payload_generator.find_mismatched_siblings(group_images)
+        for mismatched, sibling in mismatched_siblings:
             component = mismatched.get_image_meta().distgit_key
             sibling_component = sibling.get_image_meta().distgit_key
 
@@ -945,6 +1058,8 @@ class GenPayloadCli:
                 code=AssemblyIssueCode.MISMATCHED_SIBLINGS,
             )
             issues.append(issue)
+            if rhcos_from_art:
+                self._scope_payload_issues([issue], mismatch_entries[mismatched.get_nvr(), sibling.get_nvr()])
 
             if assembly_inspector.does_permit(issue):
                 # If mismatched siblings are permitted, exclude them from the payload update
@@ -958,7 +1073,64 @@ class GenPayloadCli:
                     self.logger.warning(f"Also excluding sibling {sibling.get_nvr()} due to mismatch")
 
         self.assembly_issues.extend(issues)
+        self._detect_rhcos_mismatched_siblings()
         span.set_attribute("doozer.result.issues", list(map(lambda it: it.to_dict(), issues)))
+
+    def _detect_rhcos_mismatched_siblings(self):
+        """
+        Compare ART RHCOS siblings using the images selected for each payload.
+
+        Read the digest references already resolved from rhcos.payload_tags,
+        including assembly pins, so a floating tag moving during validation
+        cannot change the images being checked. RHEL streams are independent.
+        """
+        if not rhcos.is_rhcos_from_art(self.runtime.group_config):
+            return
+
+        configs = {container.name: container for container in rhcos.get_container_configs(self.runtime)}
+        labels_by_image = {}
+        reported = {}
+        for arch, entries in self._iter_payload_entry_sets():
+            siblings = {}
+            for tag, entry in entries.items():
+                if not entry.rhcos_build:
+                    continue
+                key = (arch, entry.dest_pullspec)
+                if key not in labels_by_image:
+                    image_info = oc_image_info_for_arch(
+                        entry.dest_pullspec,
+                        go_arch_for_brew_arch(arch),
+                        registry_config=self.runtime.registry_config,
+                    )
+                    labels_by_image[key] = image_info['config']['config'].get('Labels') or {}
+                labels = labels_by_image[key]
+                commit = labels.get('io.openshift.build.commit.id')
+                if not commit:
+                    raise DoozerFatalError(
+                        f'RHCOS payload image {tag} ({arch}, {entry.dest_pullspec}) '
+                        'has no io.openshift.build.commit.id label'
+                    )
+                rhel_version = configs[tag].rhel_version
+                if not rhel_version:
+                    raise DoozerFatalError(f'No rhel_version configured for ART RHCOS payload tag {tag}')
+                if rhel_version not in siblings:
+                    siblings[rhel_version] = (tag, entry, commit)
+                    continue
+                sibling_tag, sibling_entry, sibling_commit = siblings[rhel_version]
+                mismatch = (arch, entry.dest_pullspec, sibling_entry.dest_pullspec)
+                if commit == sibling_commit:
+                    continue
+                if mismatch not in reported:
+                    issue = AssemblyIssue(
+                        f'RHCOS payload image {tag} ({arch}, {entry.dest_pullspec}) was built from '
+                        f'a different upstream source commit ({commit}) than its sibling '
+                        f'{sibling_tag} ({sibling_entry.dest_pullspec}) from {sibling_commit}',
+                        component='rhcos',
+                        code=AssemblyIssueCode.MISMATCHED_SIBLINGS,
+                    )
+                    reported[mismatch] = issue
+                    self.assembly_issues.append(issue)
+                self._scope_payload_issues([reported[mismatch]], entries.values())
 
     @TRACER.start_as_current_span("GenPayloadCli.detect_rpm_image_sibling_mismatch")
     def detect_rpm_image_sibling_mismatch(self, assembly_inspector: AssemblyInspector):
@@ -974,9 +1146,7 @@ class GenPayloadCli:
         # Build a map of normalized source URL -> list of (distgit_key, source_commit) from payload images.
         # Multiple images can share the same upstream repo, so we store all of them.
         image_source_commits: Dict[str, List[Tuple[str, str]]] = {}
-        for img in assembly_inspector.get_group_release_images().values():
-            if not img or not img.get_image_meta().is_payload:
-                continue
+        for _, img in self._get_image_build_inspectors(assembly_inspector, payload_only=True):
             raw_source = img.get_image_meta().raw_config.content.source
             source_url = raw_source.git.url
             source_commit = img.get_source_git_commit()
@@ -1035,17 +1205,17 @@ class GenPayloadCli:
         self.assembly_issues.extend(issues)
         span.set_attribute("doozer.result.rpm_image_sibling_issues", list(map(lambda it: it.to_dict(), issues)))
 
-    @staticmethod
-    def generate_id_tags_list(assembly_inspector: AssemblyInspector) -> List[Tuple[int, str]]:
+    def generate_id_tags_list(self, assembly_inspector: AssemblyInspector) -> List[Tuple[int, str]]:
         """
         Construct a list of builds and desired tags (we use "hotfix" tags for this)
         """
 
-        return [  # (build_id, desired non-GC tag)
+        id_tags = [
             (bbii.get_build_id(), bbii.get_image_meta().hotfix_brew_tag())
-            for bbii in assembly_inspector.get_group_release_images().values()
-            if bbii
+            for _, bbii in self._get_image_build_inspectors(assembly_inspector)
+            if not isinstance(bbii, RHCOSBuildInspector)
         ]
+        return list(dict.fromkeys(id_tags))
 
     @TRACER.start_as_current_span("GenPayloadCli.collect_assembly_build_ids")
     def collect_assembly_build_ids(self, assembly_inspector: AssemblyInspector) -> Set[int]:
@@ -1133,9 +1303,7 @@ class GenPayloadCli:
             return
 
         self.logger.debug("detecting images with group RPMs installed that are not the latest builds...")
-        images = [
-            (dgk, inspector) for dgk, inspector in assembly_inspector.get_group_release_images().items() if inspector
-        ]
+        images = self._get_image_build_inspectors(assembly_inspector)
 
         if self.runtime.build_system == 'brew':
             results = [await inspector.find_non_latest_rpms() for _, inspector in images]
@@ -1156,13 +1324,17 @@ class GenPayloadCli:
                     if is_exempt:
                         self.logger.warning("%s is exempt from rpm change detection by '%s'", installed_nevra, pattern)
                         continue
-                    self.assembly_issues.append(
-                        AssemblyIssue(
-                            f"Found outdated RPM ({installed_nevra}) installed in {build_inspector.get_nvr()} ({arch})"
-                            f" when {newest_nevra} was available in repo {repo}",
-                            component=dgk,
-                            code=AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
-                        )
+                    self._add_image_issues(
+                        build_inspector,
+                        [
+                            AssemblyIssue(
+                                f"Found outdated RPM ({installed_nevra}) installed in {build_inspector.get_nvr()} ({arch})"
+                                f" when {newest_nevra} was available in repo {repo}",
+                                component=dgk,
+                                code=AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
+                            )
+                        ],
+                        arch=arch,
                     )
 
     @start_as_current_span_async(TRACER, "GenPayloadCli.detect_inconsistent_images")
@@ -1173,11 +1345,10 @@ class GenPayloadCli:
         """
 
         self.logger.debug("detecting images inconsistent with the assembly definition ...")
-        for _, bbii in assembly_inspector.get_group_release_images().items():
-            if bbii:
-                self.assembly_issues.extend(
-                    await assembly_inspector.check_group_image_consistency(bbii, self.package_rpm_finder)
-                )
+        for _, bbii in self._get_image_build_inspectors(assembly_inspector):
+            self._add_image_issues(
+                bbii, await assembly_inspector.check_group_image_consistency(bbii, self.package_rpm_finder)
+            )
 
     @TRACER.start_as_current_span("GenPayloadCli.detect_installed_rpms_issues")
     def detect_installed_rpms_issues(self, assembly_inspector: AssemblyInspector):
@@ -1185,11 +1356,10 @@ class GenPayloadCli:
         Create issues for image builds with installed rpms
         """
         self.logger.debug("Detecting issues with installed rpms...")
-        for dg_key, bbii in assembly_inspector.get_group_release_images().items():
-            if bbii:
-                self.assembly_issues.extend(
-                    assembly_inspector.check_installed_rpms_in_image(dg_key, bbii, self.package_rpm_finder)
-                )
+        for dg_key, bbii in self._get_image_build_inspectors(assembly_inspector):
+            self._add_image_issues(
+                bbii, assembly_inspector.check_installed_rpms_in_image(dg_key, bbii, self.package_rpm_finder)
+            )
 
     @TRACER.start_as_current_span("GenPayloadCli.detect_hermetic_mismatches")
     def detect_hermetic_mismatches(self, assembly_inspector: AssemblyInspector):
@@ -1202,20 +1372,21 @@ class GenPayloadCli:
             return
 
         self.logger.debug("Detecting hermetic mode mismatches...")
-        for dg_key, bbii in assembly_inspector.get_group_release_images().items():
-            if not bbii:
-                continue
+        for dg_key, bbii in self._get_image_build_inspectors(assembly_inspector):
             image_meta = bbii.get_image_meta()
             configured_mode = image_meta.get_konflux_network_mode()
 
             if configured_mode == "hermetic" and not bbii.get_build_obj().hermetic:
-                self.assembly_issues.append(
-                    AssemblyIssue(
-                        f"Image {dg_key} build {bbii.get_nvr()} was built non-hermetically "
-                        f"but configured network mode is 'hermetic'",
-                        component=dg_key,
-                        code=AssemblyIssueCode.MISMATCHED_NETWORK_MODE,
-                    )
+                self._add_image_issues(
+                    bbii,
+                    [
+                        AssemblyIssue(
+                            f"Image {dg_key} build {bbii.get_nvr()} was built non-hermetically "
+                            f"but configured network mode is 'hermetic'",
+                            component=dg_key,
+                            code=AssemblyIssueCode.MISMATCHED_NETWORK_MODE,
+                        )
+                    ],
                 )
 
     def full_component_repo(self, repo_type: RepositoryType = RepositoryType.PUBLIC) -> str:
@@ -1329,6 +1500,10 @@ class GenPayloadCli:
 
             self.assembly_issues.extend(list(private_only_issues))
 
+        if rhcos.is_rhcos_from_art(self.runtime.group_config):
+            assembly_inspector.set_payload_entries(
+                private_entries_for_arch if self.private_only else public_entries_for_arch
+            )
         return public_entries_for_arch, private_entries_for_arch
 
     @start_as_current_span_async(TRACER, "GenPayloadCli.detect_extend_payload_entry_issues")
@@ -1348,48 +1523,68 @@ class GenPayloadCli:
             False: [],
             True: [],
         }  # privacy mode: list of BuildInspector
-        entries_for_arch = self.private_payload_entries_for_arch if self.private_only else self.payload_entries_for_arch
-        for entries in entries_for_arch.values():
-            for tag, payload_entry in entries.items():
-                if payload_entry.image_meta:
-                    # Record the issues previously found for this image in corresponding payload_entry
-                    payload_entry.issues.extend(
-                        ai for ai in self.assembly_issues if ai.component == payload_entry.image_meta.distgit_key
-                    )
-                elif payload_entry.rhcos_build:
-                    if tag != primary_container_name:
-                        continue  # RHCOS is one build, only analyze once (for primary container)
+        rhcos_from_art = rhcos.is_rhcos_from_art(self.runtime.group_config)
+        privacy_modes = self.privacy_modes if rhcos_from_art else [self.private_only]
+        for private in privacy_modes:
+            entries_for_arch = self.private_payload_entries_for_arch if private else self.payload_entries_for_arch
+            for arch, entries in entries_for_arch.items():
+                for tag, payload_entry in entries.items():
+                    if payload_entry.image_meta:
+                        # Record the issues previously found for this image in corresponding payload_entry
+                        if not rhcos_from_art:
+                            payload_entry.issues.extend(
+                                ai
+                                for ai in self.assembly_issues
+                                if ai.component == payload_entry.image_meta.distgit_key
+                            )
+                    elif payload_entry.rhcos_build:
+                        if tag != primary_container_name:
+                            continue  # RHCOS is one build, only analyze once (for primary container)
 
-                    await self.detect_rhcos_issues(payload_entry, assembly_inspector)
-                    # Record the build to enable later consistency checks between all RHCOS builds.
-                    targeted_rhcos_builds[self.private_only].append(payload_entry.rhcos_build)
+                        previous_issue_count = len(self.assembly_issues)
+                        await self.detect_rhcos_issues(payload_entry, assembly_inspector)
+                        if rhcos_from_art:
+                            self._scope_payload_issues(self.assembly_issues[previous_issue_count:], entries.values())
+                        # Record the build to enable later consistency checks between all RHCOS builds.
+                        targeted_rhcos_builds[private].append(payload_entry.rhcos_build)
 
-                    if cross_payload_requirements:
-                        consistency_issues = self.payload_generator.find_rhcos_payload_rpm_inconsistencies(
-                            payload_entry.rhcos_build,
-                            assembly_inspector.get_group_release_images(),
-                            cross_payload_requirements,
-                            self.package_rpm_finder,
-                        )
-
-                        # For stream assemblies on the Konflux path, attempt to resolve
-                        # DTK/RHCOS kernel mismatches by finding an older DTK build whose
-                        # kernel-devel RPM matches what RHCOS ships.
-                        if (
-                            consistency_issues
-                            and self.runtime.assembly_type is AssemblyTypes.STREAM
-                            and self.runtime.build_system == 'konflux'
-                        ):
-                            consistency_issues = await self._try_resolve_dtk_mismatch(
-                                consistency_issues,
+                        if cross_payload_requirements:
+                            if rhcos_from_art:
+                                payload_builds = {
+                                    entry.image_meta.distgit_key: entry.build_record_inspector
+                                    for entry in entries.values()
+                                    if entry.build_record_inspector
+                                }
+                            else:
+                                payload_builds = assembly_inspector.get_group_release_images()
+                            consistency_issues = self.payload_generator.find_rhcos_payload_rpm_inconsistencies(
                                 payload_entry.rhcos_build,
-                                assembly_inspector,
+                                payload_builds,
                                 cross_payload_requirements,
+                                self.package_rpm_finder,
                             )
 
-                        self.assembly_issues.extend(consistency_issues)
-                else:
-                    raise DoozerFatalError(f"Unsupported PayloadEntry: {payload_entry}")
+                            # For stream assemblies on the Konflux path, attempt to resolve
+                            # DTK/RHCOS kernel mismatches by finding an older DTK build whose
+                            # kernel-devel RPM matches what RHCOS ships.
+                            if (
+                                consistency_issues
+                                and self.runtime.assembly_type is AssemblyTypes.STREAM
+                                and self.runtime.build_system == 'konflux'
+                            ):
+                                consistency_issues = await self._try_resolve_dtk_mismatch(
+                                    consistency_issues,
+                                    payload_entry.rhcos_build,
+                                    payload_builds,
+                                    cross_payload_requirements,
+                                    **({'payload': (arch, private)} if rhcos_from_art else {}),
+                                )
+
+                            self.assembly_issues.extend(consistency_issues)
+                            if rhcos_from_art:
+                                self._scope_payload_issues(consistency_issues, entries.values())
+                    else:
+                        raise DoozerFatalError(f"Unsupported PayloadEntry: {payload_entry}")
 
         self.detect_rhcos_kernel_inconsistencies(targeted_rhcos_builds)
         self.detect_rhcos_inconsistent_rpms(targeted_rhcos_builds)  # across all arches
@@ -1403,8 +1598,12 @@ class GenPayloadCli:
 
         # record issues found in assembly list and per payload entry
         rhcos_build = cast(RHCOSBuildInspector, payload_entry.rhcos_build)
-        self.assembly_issues.extend(await assembly_inspector.check_rhcos_issues(rhcos_build))
-        payload_entry.issues.extend(ai for ai in self.assembly_issues if ai.component == "rhcos")
+        issues = await assembly_inspector.check_rhcos_issues(rhcos_build)
+        self.assembly_issues.extend(issues)
+        if rhcos.is_rhcos_from_art(self.runtime.group_config):
+            payload_entry.issues.extend(issues)
+        else:
+            payload_entry.issues.extend(ai for ai in self.assembly_issues if ai.component == "rhcos")
 
     def detect_rhcos_inconsistent_rpms(self, targeted_rhcos_builds: Dict[bool, List[RHCOSBuildInspector]]):
         """
@@ -1417,14 +1616,20 @@ class GenPayloadCli:
                 rhcos_builds
             )
             if rhcos_inconsistencies:
-                self.assembly_issues.append(
-                    AssemblyIssue(
-                        f"Found RHCOS inconsistencies in builds {rhcos_builds} "
-                        f"(private={privacy_mode}): {rhcos_inconsistencies}",
-                        component="rhcos",
-                        code=AssemblyIssueCode.INCONSISTENT_RHCOS_RPMS,
-                    )
+                issue = AssemblyIssue(
+                    f"Found RHCOS inconsistencies in builds {rhcos_builds} "
+                    f"(private={privacy_mode}): {rhcos_inconsistencies}",
+                    component="rhcos",
+                    code=AssemblyIssueCode.INCONSISTENT_RHCOS_RPMS,
                 )
+                self.assembly_issues.append(issue)
+                if self.runtime and rhcos.is_rhcos_from_art(self.runtime.group_config):
+                    entries_for_arch = (
+                        self.private_payload_entries_for_arch if privacy_mode else self.payload_entries_for_arch
+                    )
+                    self._scope_payload_issues(
+                        [issue], (entry for entries in entries_for_arch.values() for entry in entries.values())
+                    )
 
     def detect_rhcos_kernel_inconsistencies(self, targeted_rhcos_builds: Dict[bool, List[RHCOSBuildInspector]]):
         for privacy_mode in self.privacy_modes:  # only for relevant modes
@@ -1432,21 +1637,34 @@ class GenPayloadCli:
             for rhcos_build in rhcos_builds:
                 inconsistencies = self.payload_generator.find_rhcos_build_kernel_inconsistencies(rhcos_build)
                 if inconsistencies:
-                    self.assembly_issues.append(
-                        AssemblyIssue(
-                            f"Found kernel inconsistencies in RHCOS build {rhcos_build} "
-                            f"(private={privacy_mode}): {inconsistencies}",
-                            component="rhcos",
-                            code=AssemblyIssueCode.FAILED_CROSS_RPM_VERSIONS_REQUIREMENT,
-                        )
+                    issue = AssemblyIssue(
+                        f"Found kernel inconsistencies in RHCOS build {rhcos_build} "
+                        f"(private={privacy_mode}): {inconsistencies}",
+                        component="rhcos",
+                        code=AssemblyIssueCode.FAILED_CROSS_RPM_VERSIONS_REQUIREMENT,
                     )
+                    self.assembly_issues.append(issue)
+                    if self.runtime and rhcos.is_rhcos_from_art(self.runtime.group_config):
+                        entries_for_arch = (
+                            self.private_payload_entries_for_arch if privacy_mode else self.payload_entries_for_arch
+                        )
+                        self._scope_payload_issues(
+                            [issue],
+                            (
+                                entry
+                                for entries in entries_for_arch.values()
+                                for entry in entries.values()
+                                if entry.rhcos_build is rhcos_build
+                            ),
+                        )
 
     async def _try_resolve_dtk_mismatch(
         self,
         consistency_issues: List[AssemblyIssue],
         rhcos_build: RHCOSBuildInspector,
-        assembly_inspector: AssemblyInspector,
+        payload_bri: Dict[str, BuildRecordInspector],
         cross_payload_requirements: Dict[str, Any],
+        payload: Optional[Tuple[str, bool]] = None,
     ) -> List[AssemblyIssue]:
         """
         For stream assemblies on the Konflux build path, attempt to resolve DTK/RHCOS
@@ -1455,8 +1673,10 @@ class GenPayloadCli:
 
         :param consistency_issues: Issues found by find_rhcos_payload_rpm_inconsistencies
         :param rhcos_build: The RHCOS build inspector for the current payload
-        :param assembly_inspector: The assembly inspector (holds the build map)
+        :param payload_bri: Build records used for payload consistency checks; updated when DTK is replaced.
         :param cross_payload_requirements: The rhcos.require_consistency config
+        :param payload: Limit ART RHCOS replacements to this (architecture, private) payload.
+            None preserves the legacy replacement across all payloads.
         :return: Updated list of consistency issues (DTK issues removed if resolved)
         """
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
@@ -1490,8 +1710,6 @@ class GenPayloadCli:
 
         # Search for a DTK with the development RPMs needed by this RHCOS build.
         group = f"openshift-{self.runtime.group_config.vars.MAJOR}.{self.runtime.group_config.vars.MINOR}"
-        payload_bri = assembly_inspector.get_group_release_images()
-
         konflux_db = KonfluxDb()
         konflux_db.bind(KonfluxBuildRecord)
 
@@ -1575,12 +1793,9 @@ class GenPayloadCli:
                 kernel_devel_nvr,
             )
 
-            # Build replacement entries for every arch BEFORE mutating any
-            # state.  If any arch fails to resolve an image inspector we
-            # abort the entire swap so we never end up with a mix of old
-            # and new builds across architectures.
-            # Both public and private payload entries must be updated so
-            # that mirroring and imagestream generation are consistent.
+            # Prepare replacements before mutating state. Legacy callers replace
+            # every payload atomically; ART callers replace only the selected
+            # architecture and privacy mode so other validated selections stay intact.
             # pending: list of (entries_dict, tag, new_PayloadEntry)
             pending: List[Tuple[Dict[str, PayloadEntry], str, PayloadEntry]] = []
             swap_failed = False
@@ -1589,8 +1804,12 @@ class GenPayloadCli:
                 (RepositoryType.PUBLIC, self.payload_entries_for_arch),
                 (RepositoryType.PRIVATE, self.private_payload_entries_for_arch),
             ]:
+                if payload is not None and (repo_type == RepositoryType.PRIVATE) != payload[1]:
+                    continue
                 dest_repo = self.full_component_repo(repo_type=repo_type)
                 for arch, entries in entries_for_arch.items():
+                    if payload is not None and arch != payload[0]:
+                        continue
                     for tag, entry in entries.items():
                         if entry.image_meta and entry.image_meta.distgit_key == dtk_key:
                             try:
@@ -3295,7 +3514,7 @@ class PayloadGenerator:
         members: Dict[str, PayloadEntry] = dict()
         issues: List[AssemblyIssue] = list()
         rhcos_build: RHCOSBuildInspector = assembly_inspector.get_rhcos_build(arch, registry_config=registry_config)
-        for container_config in rhcos_build.get_container_configs():
+        for container_config in rhcos.get_container_configs(assembly_inspector.runtime):
             try:
                 members[container_config.name] = PayloadEntry(
                     dest_pullspec=rhcos_build.get_container_pullspec(container_config),
@@ -3437,7 +3656,22 @@ class PayloadGenerator:
             dict()
         )  # Maps release payload tag name to the archive which should populate it
         rhcos_tags = rhcos.get_container_names(assembly_inspector.runtime)
-        for dgk, build_inspector in assembly_inspector.get_group_release_images().items():
+        rhcos_from_art = rhcos.is_rhcos_from_art(assembly_inspector.runtime.group_config)
+        group_images = (
+            assembly_inspector.get_group_release_images(arch)
+            if rhcos_from_art
+            else assembly_inspector.get_group_release_images()
+        )
+        for dgk, build_inspector in group_images.items():
+            if rhcos_from_art:
+                image_meta = assembly_inspector.runtime.image_map.get(dgk)
+                if (
+                    dgk in rhcos_tags
+                    or isinstance(build_inspector, RHCOSBuildInspector)
+                    or (image_meta and image_meta.is_payload and image_meta.get_payload_tag_info() in rhcos_tags)
+                ):
+                    # ART RHCOS is populated separately through rhcos.payload_tags.
+                    continue
             if build_inspector is None:
                 # There was no build for this image found associated with the assembly.
                 # In this case, don't put the tag_name into the imagestream. This is not good,
@@ -3458,7 +3692,7 @@ class PayloadGenerator:
                 # Resolve RHCOS through its configured source rather than the group's build records.
                 continue
 
-            if arch not in image_meta.get_arches():
+            if brew_arch not in image_meta.get_arches():
                 # If this image is not meant for this architecture
                 if tag_name not in members:
                     members[tag_name] = None  # We still need a placeholder in the tag mapping
@@ -3525,9 +3759,15 @@ class PayloadGenerator:
         payload_entries: Dict[str, PayloadEntry]
         issues: List[AssemblyIssue]
         registry_config = runtime.registry_config
-        payload_entries, issues = self.find_payload_entries(
-            assembly_inspector, arch, "", registry_config=registry_config
+        payload_entries = (
+            assembly_inspector.get_payload_entries(arch) if rhcos.is_rhcos_from_art(runtime.group_config) else None
         )
+        if payload_entries is None:
+            payload_entries, issues = self.find_payload_entries(
+                assembly_inspector, arch, "", registry_config=registry_config
+            )
+        else:
+            issues = []
         rhcos_container_configs = {tag.name: tag for tag in rhcos.get_container_configs(runtime)}
         for component_tag in release_info.references.spec.tags:  # For each tag in the imagestream
             payload_tag_name: str = component_tag.name  # e.g. "aws-ebs-csi-driver"

@@ -30,16 +30,693 @@ def as_multi_release_name(prefix):
 
 
 class TestGenPayloadCli(IsolatedAsyncioTestCase):
+    def _set_payload_builds(self, cli, builds):
+        entries = {}
+        for name, build in builds.items():
+            if build is None:
+                continue
+            meta = build.get_image_meta()
+            if meta.is_payload is False:
+                continue
+            meta.distgit_key = name
+            entries[name] = rgp_cli.PayloadEntry(
+                issues=[],
+                dest_pullspec=f'quay.io/payload@sha256:{name}',
+                image_meta=meta,
+                build_record_inspector=build,
+            )
+        cli.payload_entries_for_arch = {'x86_64': entries}
+
+    def _make_rhcos_validation_cli(self):
+        configs = [
+            Model({'name': name, 'rhel_version': version, 'primary': name == 'node9'})
+            for name, version in [('node9', '9.8'), ('ext9', '9.8'), ('node10', '10.2'), ('ext10', '10.2')]
+        ]
+        runtime = MagicMock(
+            group_config=Model({'rhcos': {'from_art': True, 'payload_tags': [c.primitive() for c in configs]}}),
+            registry_config='/tmp/registry.json',
+        )
+        cli = rgp_cli.GenPayloadCli(runtime)
+        inspector = MagicMock(runtime=runtime)
+        inspector.does_permit.return_value = False
+        inspector.get_group_release_images.return_value = {}
+        rhcos_build = inspector.get_rhcos_build.return_value
+        rhcos_build.get_container_pullspec.side_effect = lambda config: f'quay.io/rhcos@sha256:{config.name}'
+        pod = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'pod', 'pod')
+        self._set_payload_builds(cli, {'pod': pod})
+        cli.payload_generator._find_initial_payload_entries = Mock(return_value=cli.payload_entries_for_arch['x86_64'])
+        entries, issues = cli.payload_generator.find_payload_entries(inspector, 'x86_64', 'quay.io/destination')
+        self.assertEqual(issues, [])
+        cli.payload_entries_for_arch = {'x86_64': entries}
+        return cli, inspector
+
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    def test_rhcos_sibling_validation_uses_resolved_payload_images(self, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        commits = {'node9': 'aaa', 'ext9': 'aaa', 'node10': 'bbb', 'ext10': 'bbb'}
+        image_info.side_effect = lambda pullspec, *_args, **_kwargs: {
+            'config': {'config': {'Labels': {'io.openshift.build.commit.id': commits[pullspec.rsplit(':', 1)[-1]]}}}
+        }
+
+        cli.detect_mismatched_siblings(inspector)
+
+        self.assertEqual(cli.assembly_issues, [])
+        inspector.get_group_release_images.assert_not_called()
+        self.assertEqual(image_info.call_count, 4)
+        for tag in commits:
+            image_info.assert_any_call(f'quay.io/rhcos@sha256:{tag}', 'amd64', registry_config='/tmp/registry.json')
+
     @parameterized.expand(
         [
-            ('configured', ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions']),
-            ('custom', ['custom-node', 'custom-extensions']),
-            ('default', None),
+            ('matching', None, None),
+            ('kernel9', 'driver-toolkit', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT),
+            ('kernel10', 'driver-toolkit-rhel10', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT),
+            ('siblings', 'rhcos', AssemblyIssueCode.MISMATCHED_SIBLINGS),
+            ('rhcos-rpm', 'rhcos', AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED),
         ]
     )
-    def test_find_payload_entries_resolves_rhcos_without_inspecting_group_builds(self, _name, configured_tags):
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    async def test_assembly_checks_selected_rhcos_and_dtk(self, scenario, component, issue_code, image_info):
+        for assembly_type in (AssemblyTypes.STREAM, AssemblyTypes.STANDARD):
+            for private in (False, True):
+                with self.subTest(assembly_type=assembly_type, private=private):
+                    cli, inspector = self._make_rhcos_validation_cli()
+                    cli.runtime.build_system = 'konflux'
+                    cli.runtime.assembly_type = assembly_type
+                    cli.runtime.rpm_metas.return_value = []
+                    cli.runtime.group_config.rhcos.require_consistency = {
+                        'rhel-coreos': {'driver-toolkit': ['kernel']},
+                        'rhel-coreos-10': {'driver-toolkit-rhel10': ['kernel']},
+                    }
+                    entries = cli.payload_entries_for_arch['x86_64']
+                    selected_rhcos = entries['node9'].rhcos_build
+                    selected_rhcos.brew_arch = 'x86_64'
+                    selected_rhcos.get_os_metadata_rpm_list.return_value = [
+                        ('kernel-core', 0, '5.14.0', '100.el9', 'x86_64', 'rhel-coreos'),
+                        ('kernel-core', 0, '6.12.0', '200.el10', 'x86_64', 'rhel-coreos-10'),
+                    ]
+                    dtk_builds = {}
+                    for name, el, kernel in (
+                        ('driver-toolkit', 9, '5.14.0-100.el9'),
+                        ('driver-toolkit-rhel10', 10, '6.12.0-200.el10'),
+                    ):
+                        build = self._make_sibling_inspector(
+                            'https://github.com/openshift/driver-toolkit.git', 'selected', name, el_target=el
+                        )
+                        installed_kernel = (
+                            kernel.replace('100.el9', '101.el9').replace('200.el10', '201.el10')
+                            if component == name
+                            else kernel
+                        )
+                        build.get_build_obj.return_value.installed_rpms = [f'kernel-devel-{installed_kernel}']
+                        entries[name] = rgp_cli.PayloadEntry(
+                            issues=[],
+                            dest_pullspec=f'quay.io/dtk@sha256:{name}',
+                            image_meta=build.get_image_meta(),
+                            build_record_inspector=build,
+                        )
+                        dtk_builds[name] = build
+                    for entry in entries.values():
+                        if entry.build_record_inspector:
+                            entry.build_record_inspector.find_non_latest_rpms = AsyncMock(return_value={})
+                            entry.build_record_inspector.get_build_obj.return_value.hermetic = True
+                    cli.private_only = private
+                    cli.privacy_modes = [private]
+                    if private:
+                        cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
+                        cli.payload_entries_for_arch = {}
+                    inspector.check_rhcos_issues = AsyncMock(
+                        return_value=[AssemblyIssue('Selected RHCOS RPM mismatch', 'rhcos', issue_code)]
+                        if scenario == 'rhcos-rpm'
+                        else []
+                    )
+                    inspector.check_group_image_consistency = AsyncMock(return_value=[])
+                    inspector.check_installed_rpms_in_image.return_value = []
+                    inspector.does_permit_all.return_value = False
+                    cli._try_resolve_dtk_mismatch = AsyncMock(side_effect=lambda issues, *_args, **_kwargs: issues)
+                    cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+                    image_info.side_effect = lambda pullspec, *_args, **_kwargs: {
+                        'config': {
+                            'config': {
+                                'Labels': {
+                                    'io.openshift.build.commit.id': 'different'
+                                    if scenario == 'siblings' and pullspec.endswith('ext10')
+                                    else 'selected'
+                                }
+                            }
+                        }
+                    }
+                    with patch.object(
+                        cli.payload_generator,
+                        'validate_dtk_kernel_consistency',
+                        wraps=cli.payload_generator.validate_dtk_kernel_consistency,
+                    ) as kernel_check:
+                        permitted, _ = await cli.generate_assembly_issues_report(inspector)
+
+                    self.assertEqual(permitted, component is None)
+                    self.assertEqual(
+                        [(issue.component, issue.code) for issue in cli.assembly_issues],
+                        [(component, issue_code)] if component else [],
+                    )
+                    inspector.check_rhcos_issues.assert_awaited_once_with(selected_rhcos)
+                    inspector.get_group_release_images.assert_called()
+                    self.assertEqual(kernel_check.call_count, 2)
+                    for name, build in dtk_builds.items():
+                        self.assertTrue(
+                            any(call.args[:3] == (name, build, selected_rhcos) for call in kernel_check.call_args_list)
+                        )
+                    if assembly_type is AssemblyTypes.STREAM and scenario in ('kernel9', 'kernel10'):
+                        cli._try_resolve_dtk_mismatch.assert_awaited_once()
+                    else:
+                        cli._try_resolve_dtk_mismatch.assert_not_awaited()
+
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    def test_rhcos_sibling_validation_detects_actual_image_mismatch(self, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        cli.privacy_modes = [False, True]
+        cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
+        image_info.side_effect = lambda pullspec, *_args, **_kwargs: {
+            'config': {
+                'config': {'Labels': {'io.openshift.build.commit.id': 'old' if pullspec.endswith('ext10') else 'new'}}
+            }
+        }
+
+        cli.detect_mismatched_siblings(inspector)
+
+        self.assertEqual(len(cli.assembly_issues), 1)
+        issue = cli.assembly_issues[0]
+        self.assertEqual(issue.code, AssemblyIssueCode.MISMATCHED_SIBLINGS)
+        self.assertEqual(issue.component, 'rhcos')
+        for text in ('ext10', 'node10', 'old', 'new', 'x86_64'):
+            self.assertIn(text, issue.msg)
+        self.assertEqual(image_info.call_count, 4)
+
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    def test_rhcos_sibling_validation_checks_private_only_and_each_architecture(self, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        cli.privacy_modes = [True]
+        entries = cli.payload_entries_for_arch['x86_64']
+        cli.payload_entries_for_arch = {}
+        cli.private_payload_entries_for_arch = {'x86_64': entries, 'aarch64': entries}
+
+        def labels(pullspec, arch, **_kwargs):
+            commit = 'old' if arch == 'arm64' and pullspec.endswith('ext10') else 'new'
+            return {'config': {'config': {'Labels': {'io.openshift.build.commit.id': commit}}}}
+
+        image_info.side_effect = labels
+        cli.detect_mismatched_siblings(inspector)
+
+        self.assertEqual(len(cli.assembly_issues), 1)
+        self.assertIn('aarch64', cli.assembly_issues[0].msg)
+        self.assertEqual(image_info.call_count, 8)
+
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    def test_rhcos_sibling_validation_requires_source_commit_label(self, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        image_info.return_value = {'config': {'config': {'Labels': {}}}}
+
+        with self.assertRaisesRegex(DoozerFatalError, 'node9.*has no io.openshift.build.commit.id'):
+            cli.detect_mismatched_siblings(inspector)
+
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    def test_rhcos_sibling_validation_preserves_external_rhcos_support(self, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        cli.runtime.group_config.rhcos.from_art = False
+        inspector.get_group_release_images.side_effect = None
+        inspector.get_group_release_images.return_value = {}
+
+        cli.detect_mismatched_siblings(inspector)
+
+        self.assertEqual(cli.assembly_issues, [])
+        image_info.assert_not_called()
+
+    def test_sibling_validation_keeps_public_and_private_payloads_separate(self):
+        cli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({'rhcos': {'from_art': True}})))
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.does_permit.return_value = False
+        for private, commit in [(False, 'public'), (True, 'private')]:
+            builds = {
+                name: self._make_sibling_inspector('https://github.com/openshift/repo.git', commit, name)
+                for name in ('image-a', 'image-b')
+            }
+            for build in builds.values():
+                build.get_nvr.return_value += f'-{commit}'
+            self._set_payload_builds(cli, builds)
+            if private:
+                cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
+            else:
+                public_entries = cli.payload_entries_for_arch
+        cli.payload_entries_for_arch = public_entries
+        cli.privacy_modes = [False, True]
+
+        cli.detect_mismatched_siblings(inspector)
+
+        self.assertEqual(cli.assembly_issues, [])
+        inspector.get_group_release_images.assert_not_called()
+        self.assertEqual(len(cli._get_payload_build_inspectors()), 4)
+
+    @parameterized.expand(
+        [
+            ('dtk', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT),
+            ('rhcos-rpm', AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED),
+            ('cross-arch-rpm', AssemblyIssueCode.INCONSISTENT_RHCOS_RPMS),
+            ('kernel', AssemblyIssueCode.FAILED_CROSS_RPM_VERSIONS_REQUIREMENT),
+        ]
+    )
+    async def test_art_rhcos_checks_both_privacy_modes(self, scenario, code):
+        runtime = MagicMock(
+            assembly_type=AssemblyTypes.STREAM,
+            build_system='konflux',
+            group_config=Model({'rhcos': {'from_art': True, 'require_consistency': {'driver-toolkit': ['kernel']}}}),
+        )
+        runtime.rpm_metas.return_value = []
+        cli = rgp_cli.GenPayloadCli(runtime)
+        cli.privacy_modes = [False, True]
+        rhcos_builds = {}
+        dtk_builds = {}
+        for private in cli.privacy_modes:
+            payloads = cli.private_payload_entries_for_arch if private else cli.payload_entries_for_arch
+            for arch in ('x86_64', 'aarch64'):
+                rhcos_builds[private, arch] = Mock()
+                dtk = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'selected', 'driver-toolkit')
+                dtk.get_nvr.return_value += f'-{private}-{arch}'
+                dtk.get_build_obj.return_value.hermetic = True
+                dtk.find_non_latest_rpms = AsyncMock(return_value={})
+                dtk_builds[private, arch] = dtk
+                payloads[arch] = {
+                    'driver-toolkit': rgp_cli.PayloadEntry(
+                        issues=[],
+                        dest_pullspec=f'quay.io/dtk:{private}-{arch}',
+                        image_meta=dtk.get_image_meta(),
+                        build_record_inspector=dtk,
+                    ),
+                    'machine-os-content': rgp_cli.PayloadEntry(
+                        issues=[],
+                        dest_pullspec=f'quay.io/rhcos:{private}-{arch}',
+                        rhcos_build=rhcos_builds[private, arch],
+                    ),
+                }
+        affected = rhcos_builds[True, 'aarch64']
+        component = 'driver-toolkit' if scenario == 'dtk' else 'rhcos'
+        issue = AssemblyIssue('Private payload mismatch', component, code)
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.get_group_release_images.return_value = {}
+        inspector.check_group_image_consistency = AsyncMock(return_value=[])
+        inspector.check_installed_rpms_in_image.return_value = []
+        inspector.check_rhcos_issues = AsyncMock(
+            side_effect=lambda build: [issue] if scenario == 'rhcos-rpm' and build is affected else []
+        )
+        inspector.does_permit.return_value = False
+        inspector.does_permit_all.return_value = False
+        cli.detect_mismatched_siblings = Mock()
+        cli.detect_rpm_image_sibling_mismatch = Mock()
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+
+        def check_dtk(build, builds, *_args):
+            key = next(key for key, value in rhcos_builds.items() if value is build)
+            self.assertIs(builds['driver-toolkit'], dtk_builds[key])
+            return [issue] if scenario == 'dtk' and build is affected else []
+
+        cli.payload_generator.find_rhcos_payload_rpm_inconsistencies = Mock(side_effect=check_dtk)
+        cli._try_resolve_dtk_mismatch = AsyncMock(side_effect=lambda issues, *_args, **_kwargs: issues)
+        cli.payload_generator.find_rhcos_build_kernel_inconsistencies = Mock(
+            side_effect=lambda build: {'kernel': ['mismatch']} if scenario == 'kernel' and build is affected else {}
+        )
+        cli.payload_generator.find_rhcos_build_rpm_inconsistencies = Mock(
+            side_effect=lambda builds: (
+                {'rpm': ['mismatch']}
+                if scenario == 'cross-arch-rpm' and any(build is affected for build in builds)
+                else {}
+            )
+        )
+
+        permitted, _ = await cli.generate_assembly_issues_report(inspector)
+
+        self.assertFalse(permitted)
+        self.assertEqual([item.code for item in cli.assembly_issues], [code])
+        self.assertEqual(inspector.check_rhcos_issues.await_count, 4)
+        self.assertEqual(cli.payload_generator.find_rhcos_payload_rpm_inconsistencies.call_count, 4)
+        for arch, entries in cli.payload_entries_for_arch.items():
+            for entry in entries.values():
+                self.assertEqual(entry.issues, [], (arch, entry))
+        for arch, entries in cli.private_payload_entries_for_arch.items():
+            for entry in entries.values():
+                expected = entry.rhcos_build is not None and scenario == 'cross-arch-rpm'
+                expected = expected or (
+                    arch == 'aarch64' and (entry.image_meta is not None) == (component == 'driver-toolkit')
+                )
+                self.assertEqual([item.code for item in entry.issues], [code] if expected else [], (arch, entry))
+        if scenario == 'dtk':
+            cli._try_resolve_dtk_mismatch.assert_awaited_once()
+            self.assertEqual(cli._try_resolve_dtk_mismatch.await_args.kwargs, {'payload': ('aarch64', True)})
+        else:
+            cli._try_resolve_dtk_mismatch.assert_not_awaited()
+
+    @parameterized.expand(['inconsistent', 'installed', 'hermetic', 'outdated', 'sibling'])
+    async def test_art_image_issues_stay_with_selected_build_and_architecture(self, scenario):
+        runtime = MagicMock(
+            assembly_type=AssemblyTypes.STREAM,
+            build_system='konflux',
+            group_config=Model({'rhcos': {'from_art': True}}),
+        )
+        runtime.rpm_metas.return_value = []
+        cli = rgp_cli.GenPayloadCli(runtime)
+        cli.privacy_modes = [False, True]
+        builds = {}
+        for private in cli.privacy_modes:
+            build = self._make_sibling_inspector('https://github.com/openshift/image.git', 'same', 'image')
+            if private and scenario == 'sibling':
+                build.get_source_git_commit.return_value = 'different'
+            build.get_nvr.return_value += f'-{private}'
+            build.get_image_meta().get_konflux_network_mode.return_value = 'hermetic'
+            build.get_image_meta().is_rpm_exempt.return_value = (False, None)
+            build.get_build_obj.return_value.hermetic = not (private and scenario == 'hermetic')
+            build.find_non_latest_rpms = AsyncMock(
+                return_value={'aarch64': [('rpm-0:1-1.el9.aarch64', 'rpm-0:2-1.el9.aarch64', 'repo')]}
+                if private and scenario == 'outdated'
+                else {}
+            )
+            builds[private] = build
+            payload_builds = {}
+            if scenario == 'sibling':
+                sibling = self._make_sibling_inspector('https://github.com/openshift/image.git', 'same', 'sibling')
+                sibling.find_non_latest_rpms = AsyncMock(return_value={})
+                sibling.get_build_obj.return_value.hermetic = True
+                payload_builds['sibling'] = sibling
+            payload_builds['image'] = build
+            self._set_payload_builds(cli, payload_builds)
+            entries = cli.payload_entries_for_arch['x86_64']
+            cli.payload_entries_for_arch['aarch64'] = {tag: entry._replace(issues=[]) for tag, entry in entries.items()}
+            if private:
+                cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
+            else:
+                public_entries = cli.payload_entries_for_arch
+        cli.payload_entries_for_arch = public_entries
+        issue = AssemblyIssue('Private build mismatch', 'image', AssemblyIssueCode.IMPERMISSIBLE)
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.get_group_release_images.return_value = {}
+        inspector.check_group_image_consistency = AsyncMock(
+            side_effect=lambda build, _finder: [issue] if scenario == 'inconsistent' and build is builds[True] else []
+        )
+        inspector.check_installed_rpms_in_image = Mock(
+            side_effect=lambda _key, build, _finder: (
+                [issue] if scenario == 'installed' and build is builds[True] else []
+            )
+        )
+        inspector.does_permit.return_value = False
+        inspector.does_permit_all.return_value = False
+        cli.detect_extend_payload_entry_issues = AsyncMock()
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+
+        permitted, _ = await cli.generate_assembly_issues_report(inspector)
+
+        self.assertFalse(permitted)
+        self.assertEqual(len(cli.assembly_issues), 1)
+        for entries in cli.payload_entries_for_arch.values():
+            self.assertEqual(entries['image'].issues, [])
+        for arch, entries in cli.private_payload_entries_for_arch.items():
+            expected = scenario != 'outdated' or arch == 'aarch64'
+            self.assertEqual(entries['image'].issues, cli.assembly_issues if expected else [])
+
+    @parameterized.expand([('brew',), ('konflux',)])
+    async def test_art_image_validation_retains_non_payload_release_builds(self, system):
+        runtime = MagicMock(
+            build_system=system,
+            assembly='stream',
+            releases_config=Model({}),
+            group_config=Model({'rhcos': {'from_art': True}}),
+        )
+        cli = rgp_cli.GenPayloadCli(runtime)
+        selected = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'selected', 'pod')
+        candidate = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'latest', 'pod')
+        non_payload = self._make_sibling_inspector(
+            'https://github.com/openshift/other.git', 'latest', 'non-payload', is_payload=False
+        )
+        selected.find_non_latest_rpms = AsyncMock(return_value={})
+        selected.get_build_obj.return_value.hermetic = True
+        non_payload.find_non_latest_rpms = AsyncMock(
+            return_value={'x86_64': [('kernel-0:1-1.el9.x86_64', 'kernel-0:2-1.el9.x86_64', 'repo')]}
+        )
+        non_payload.get_image_meta().is_rpm_exempt.return_value = (False, None)
+        non_payload.get_image_meta().get_konflux_network_mode.return_value = 'hermetic'
+        non_payload.get_build_obj.return_value.hermetic = False
+        runtime.get_for_release_image_metas.return_value = [selected.get_image_meta(), non_payload.get_image_meta()]
+        self._set_payload_builds(cli, {'pod': selected})
+        cli.payload_entries_for_arch['aarch64'] = cli.payload_entries_for_arch['x86_64']
+        cli.payload_entries_for_arch['x86_64']['machine-os-content'] = rgp_cli.PayloadEntry(
+            issues=[],
+            dest_pullspec='quay.io/rhcos@sha256:selected',
+            rhcos_build=MagicMock(spec=rgp_cli.RHCOSBuildInspector),
+        )
+        inspector = AssemblyInspector(runtime)
+        inspector._release_build_record_inspectors = {'pod': candidate, 'non-payload': non_payload, 'missing': None}
+        inspector.set_payload_entries(cli.payload_entries_for_arch)
+        for arch in ('x86_64', 'aarch64'):
+            self.assertIs(inspector.get_group_release_images(arch)['non-payload'], non_payload)
+            self.assertIs(inspector.get_group_release_images(arch)['pod'], selected)
+        inconsistent = AssemblyIssue('Inconsistent dependency', 'non-payload', AssemblyIssueCode.IMPERMISSIBLE)
+        stop_ship = AssemblyIssue('Stop-ship RPM', 'non-payload', AssemblyIssueCode.UNSHIPPABLE_KERNEL)
+        inspector.check_group_image_consistency = AsyncMock(
+            side_effect=lambda build, _finder: [inconsistent] if build is non_payload else []
+        )
+        inspector.check_installed_rpms_in_image = Mock(
+            side_effect=lambda _name, build, _finder: [stop_ship] if build is non_payload else []
+        )
+
+        await cli.detect_non_latest_rpms(inspector)
+        await cli.detect_inconsistent_images(inspector)
+        cli.detect_installed_rpms_issues(inspector)
+        cli.detect_hermetic_mismatches(inspector)
+
+        for name, build in [('pod', selected), ('non-payload', non_payload)]:
+            build.find_non_latest_rpms.assert_awaited_once_with(
+                *(() if system == 'brew' else (cli.package_rpm_finder,))
+            )
+            inspector.check_group_image_consistency.assert_any_await(build, cli.package_rpm_finder)
+            inspector.check_installed_rpms_in_image.assert_any_call(name, build, cli.package_rpm_finder)
+        self.assertEqual(inspector.check_group_image_consistency.await_count, 2)
+        self.assertEqual(inspector.check_installed_rpms_in_image.call_count, 2)
+        candidate.find_non_latest_rpms.assert_not_called()
+        expected_codes = [AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD, inconsistent.code, stop_ship.code]
+        if system == 'konflux':
+            expected_codes.append(AssemblyIssueCode.MISMATCHED_NETWORK_MODE)
+        self.assertEqual([issue.code for issue in cli.assembly_issues], expected_codes)
+        self.assertEqual(cli._get_image_build_inspectors(inspector, payload_only=True), [('pod', selected)])
+        self.assertFalse(cli.summarize_issue_permits(inspector)[0])
+
+    async def test_image_validation_checks_selected_public_fallback_once(self):
+        cli = rgp_cli.GenPayloadCli(
+            runtime=MagicMock(build_system='konflux', group_config=Model({'rhcos': {'from_art': True}}))
+        )
+        selected = self._make_sibling_inspector('https://github.com/openshift/repo.git', 'public', 'image-a')
+        selected.get_build_obj.return_value.hermetic = True
+        selected.get_image_meta().get_konflux_network_mode.return_value = 'hermetic'
+        selected.find_non_latest_rpms = AsyncMock(return_value={})
+        self._set_payload_builds(cli, {'image-a': selected})
+        cli.payload_entries_for_arch['aarch64'] = cli.payload_entries_for_arch['x86_64']
+        inspector = MagicMock(spec=AssemblyInspector)
+        candidate = self._make_sibling_inspector('https://github.com/openshift/repo.git', 'latest', 'image-a')
+        inspector.get_group_release_images.return_value = {'image-a': candidate}
+        inspector.does_permit_all.return_value = False
+        inspector.check_group_image_consistency = AsyncMock(return_value=[])
+        inspector.check_installed_rpms_in_image.return_value = []
+
+        await cli.detect_non_latest_rpms(inspector)
+        await cli.detect_inconsistent_images(inspector)
+        cli.detect_installed_rpms_issues(inspector)
+        cli.detect_hermetic_mismatches(inspector)
+
+        selected.find_non_latest_rpms.assert_awaited_once_with(cli.package_rpm_finder)
+        inspector.check_group_image_consistency.assert_awaited_once_with(selected, cli.package_rpm_finder)
+        inspector.check_installed_rpms_in_image.assert_called_once_with('image-a', selected, cli.package_rpm_finder)
+        candidate.find_non_latest_rpms.assert_not_called()
+        self.assertEqual(cli.assembly_issues, [])
+
+    async def test_assembly_validation_inspects_dtk_replacement_and_attaches_issues(self):
+        runtime = MagicMock(
+            assembly_type=AssemblyTypes.STANDARD,
+            build_system='konflux',
+            group_config=Model({'rhcos': {'from_art': True}}),
+        )
+        runtime.rpm_metas.return_value = []
+        cli = rgp_cli.GenPayloadCli(runtime)
+        old = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'old', 'driver-toolkit')
+        new = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'new', 'driver-toolkit')
+        new.get_nvr.return_value = 'driver-toolkit-v1.0-2'
+        new.get_build_obj.return_value.hermetic = True
+        self._set_payload_builds(cli, {'driver-toolkit': old})
+        cli.detect_extend_payload_entry_issues = AsyncMock(
+            side_effect=lambda _inspector: self._set_payload_builds(cli, {'driver-toolkit': new})
+        )
+        issue = AssemblyIssue('Selected DTK RPM mismatch', 'driver-toolkit', AssemblyIssueCode.IMPERMISSIBLE)
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.get_group_release_images.return_value = {'driver-toolkit': old}
+        inspector.check_group_image_consistency = AsyncMock(return_value=[issue])
+        inspector.check_installed_rpms_in_image.return_value = []
+        inspector.does_permit.return_value = False
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+
+        permitted, _ = await cli.generate_assembly_issues_report(inspector)
+
+        self.assertFalse(permitted)
+        inspector.check_group_image_consistency.assert_awaited_once_with(new, cli.package_rpm_finder)
+        self.assertEqual(cli.payload_entries_for_arch['x86_64']['driver-toolkit'].issues, [issue])
+        old.find_non_latest_rpms.assert_not_called()
+
+    @parameterized.expand(
+        [
+            (f'{name}-{system}', config, system)
+            for name, config in [('missing', {}), ('unset', {'rhcos': {}}), ('false', {'rhcos': {'from_art': False}})]
+            for system in ('brew', 'konflux')
+        ]
+    )
+    async def test_legacy_image_validation_uses_group_builds(self, _name, config, system):
+        runtime = MagicMock(build_system=system, group_config=Model(config))
+        runtime.rpm_metas.return_value = []
+        cli = rgp_cli.GenPayloadCli(runtime)
+        group_builds = {}
+        for name, is_payload in [('payload-image', True), ('non-payload-image', False)]:
+            build = self._make_sibling_inspector(
+                'https://github.com/openshift/repo.git', 'group', name, is_payload=is_payload
+            )
+            build.get_image_meta().get_konflux_network_mode.return_value = 'hermetic'
+            build.get_build_obj.return_value.hermetic = False
+            build.find_non_latest_rpms = AsyncMock(
+                return_value={'x86_64': [('kernel-0:1-1.el9.x86_64', 'kernel-0:2-1.el9.x86_64', 'repo')]}
+            )
+            build.get_image_meta().is_rpm_exempt.return_value = (False, None)
+            group_builds[name] = build
+        selected = self._make_sibling_inspector('https://github.com/openshift/repo.git', 'selected', 'payload-image')
+        self._set_payload_builds(cli, {'payload-image': selected})
+        cli._iter_payload_entry_sets = Mock(side_effect=AssertionError('Legacy checks must use group builds'))
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.get_group_release_images.return_value = {**group_builds, 'missing-build': None}
+        inspector.does_permit_all.return_value = False
+        inspector.check_group_image_consistency = AsyncMock(return_value=[])
+        inspector.check_installed_rpms_in_image.return_value = []
+        cli.payload_generator.find_mismatched_siblings = Mock(return_value=[])
+
+        cli.detect_mismatched_siblings(inspector)
+        cli.detect_rpm_image_sibling_mismatch(inspector)
+        await cli.detect_non_latest_rpms(inspector)
+        await cli.detect_inconsistent_images(inspector)
+        cli.detect_installed_rpms_issues(inspector)
+        cli.detect_hermetic_mismatches(inspector)
+
+        cli.payload_generator.find_mismatched_siblings.assert_called_once_with([group_builds['payload-image']])
+        self.assertEqual(inspector.check_group_image_consistency.await_count, 2)
+        for name, build in group_builds.items():
+            build.find_non_latest_rpms.assert_awaited_once_with(
+                *(() if system == 'brew' else (cli.package_rpm_finder,))
+            )
+            inspector.check_group_image_consistency.assert_any_await(build, cli.package_rpm_finder)
+            inspector.check_installed_rpms_in_image.assert_any_call(name, build, cli.package_rpm_finder)
+        self.assertEqual(
+            [issue.component for issue in cli.assembly_issues],
+            list(group_builds) * (2 if system == 'konflux' else 1),
+        )
+
+    @parameterized.expand(
+        [
+            (f'{name}-{system}', config, system)
+            for name, config in [('missing', {}), ('unset', {'rhcos': {}}), ('false', {'rhcos': {'from_art': False}})]
+            for system in ('brew', 'konflux')
+        ]
+        + [('art-konflux', {'rhcos': {'from_art': True}}, 'konflux')]
+    )
+    async def test_assembly_validation_preserves_legacy_check_order(self, _name, config, system):
+        runtime = MagicMock(build_system=system, assembly_type=AssemblyTypes.STREAM, group_config=Model(config))
+        runtime.rpm_metas.return_value = []
+        cli = rgp_cli.GenPayloadCli(runtime)
+        inspector = MagicMock(spec=AssemblyInspector)
+        events = []
+        for name in (
+            'detect_mismatched_siblings',
+            'detect_rpm_image_sibling_mismatch',
+            'detect_installed_rpms_issues',
+            'detect_hermetic_mismatches',
+        ):
+            setattr(cli, name, Mock(side_effect=lambda _inspector, event=name: events.append(event)))
+        for name in ('detect_non_latest_rpms', 'detect_inconsistent_images', 'detect_extend_payload_entry_issues'):
+            setattr(cli, name, AsyncMock(side_effect=lambda _inspector, event=name: events.append(event)))
+        cli.collect_assembly_build_ids = Mock(return_value=set())
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+        cli.summarize_issue_permits = Mock(return_value=(True, {}))
+
+        await cli.generate_assembly_issues_report(inspector)
+
+        expected = [
+            'detect_mismatched_siblings',
+            'detect_rpm_image_sibling_mismatch',
+            'detect_non_latest_rpms',
+            'detect_inconsistent_images',
+            'detect_installed_rpms_issues',
+            'detect_hermetic_mismatches',
+        ]
+        if config.get('rhcos', {}).get('from_art', False):
+            expected.insert(0, 'detect_extend_payload_entry_issues')
+        else:
+            expected.append('detect_extend_payload_entry_issues')
+        self.assertEqual(events, expected)
+
+    @parameterized.expand([('missing', {}), ('unset', {'rhcos': {}}), ('false', {'rhcos': {'from_art': False}})])
+    async def test_legacy_dtk_resolution_uses_and_updates_group_build_map(self, _name, config):
+        config = {**config, 'rhcos': {**config.get('rhcos', {}), 'require_consistency': {'driver-toolkit': ['kernel']}}}
+        runtime = MagicMock(build_system='konflux', assembly_type=AssemblyTypes.STREAM, group_config=Model(config))
+        cli = rgp_cli.GenPayloadCli(runtime)
+        old_build, replacement = Mock(), Mock()
+        group_builds = {'driver-toolkit': old_build, 'missing-build': None}
+        inspector = MagicMock(spec=AssemblyInspector)
+        inspector.get_group_release_images.return_value = group_builds
+        selected = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'selected', 'driver-toolkit')
+        self._set_payload_builds(cli, {'driver-toolkit': selected})
+        rhcos_build = Mock()
+        cli.payload_entries_for_arch['x86_64']['machine-os-content'] = rgp_cli.PayloadEntry(
+            issues=[], dest_pullspec='quay.io/rhcos@sha256:legacy', rhcos_build=rhcos_build
+        )
+        issue = AssemblyIssue('kernel mismatch', 'driver-toolkit', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT)
+        cli.detect_rhcos_issues = AsyncMock()
+        cli.detect_rhcos_inconsistent_rpms = Mock()
+        cli.detect_rhcos_kernel_inconsistencies = Mock()
+        cli.payload_generator.find_rhcos_payload_rpm_inconsistencies = Mock(return_value=[issue])
+
+        async def replace_dtk(issues, build, builds, requirements):
+            self.assertIs(builds, group_builds)
+            builds['driver-toolkit'] = replacement
+            return []
+
+        cli._try_resolve_dtk_mismatch = AsyncMock(side_effect=replace_dtk)
+
+        await cli.detect_extend_payload_entry_issues(inspector)
+
+        self.assertIs(cli.payload_generator.find_rhcos_payload_rpm_inconsistencies.call_args.args[1], group_builds)
+        self.assertIs(inspector.get_group_release_images()['driver-toolkit'], replacement)
+        cli._try_resolve_dtk_mismatch.assert_awaited_once()
+        cli.detect_rhcos_issues.assert_awaited_once()
+        cli.detect_rhcos_kernel_inconsistencies.assert_called_once()
+        self.assertEqual(cli.assembly_issues, [])
+
+    @parameterized.expand(
+        [
+            (f'{name}-{source}', tags, from_art)
+            for name, tags in [
+                (
+                    'configured',
+                    ['rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions'],
+                ),
+                ('custom', ['custom-node', 'custom-extensions']),
+                ('default', None),
+            ]
+            for source, from_art in [('unset', None), ('false', False), ('art', True)]
+        ]
+    )
+    def test_find_payload_entries_resolves_rhcos_without_inspecting_group_builds(
+        self, _name, configured_tags, from_art
+    ):
         tags = configured_tags if configured_tags is not None else ['machine-os-content']
         group_config = {'rhcos': {'payload_tags': [{'name': tag} for tag in tags]}} if configured_tags else {}
+        if from_art is not None:
+            group_config.setdefault('rhcos', {})['from_art'] = from_art
         runtime = MagicMock(group_config=Model(group_config))
         inspector = MagicMock(runtime=runtime)
         builds = {}
@@ -56,7 +733,6 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         runtime.image_map = images
         inspector.get_group_release_images.return_value = builds
         rhcos_build = inspector.get_rhcos_build.return_value
-        rhcos_build.get_container_configs.return_value = [Model({'name': tag}) for tag in tags]
         rhcos_build.get_container_pullspec.side_effect = lambda container: f'quay.io/rhcos@sha256:{container.name}'
 
         entries, issues = rgp_cli.PayloadGenerator(runtime).find_payload_entries(
@@ -67,11 +743,67 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(issues, [])
         builds['image-pod'].get_image_inspector.assert_called_once_with('x86_64')
         self.assertIs(entries['pod'].image_inspector, builds['image-pod'].get_image_inspector.return_value)
+        inspector.get_group_release_images.assert_called_once_with(*(('x86_64',) if from_art else ()))
         inspector.get_rhcos_build.assert_called_once_with('x86_64', registry_config='/tmp/registry.json')
         for tag in tags:
             builds[f'image-{tag}'].get_image_inspector.assert_not_called()
             self.assertIs(entries[tag].rhcos_build, rhcos_build)
             self.assertEqual(entries[tag].dest_pullspec, f'quay.io/rhcos@sha256:{tag}')
+
+    @parameterized.expand(['amd64', 'arm64'])
+    @patch('doozerlib.cli.release_gen_payload.exectools.cmd_gather_async')
+    async def test_reference_nightly_preserves_selected_tags_and_excluded_arches(self, arch, command):
+        runtime = MagicMock(
+            assembly='rc.2',
+            build_system='konflux',
+            registry_config=None,
+            group_config=Model({'rhcos': {'from_art': True}}),
+            releases_config=Model({}),
+        )
+        runtime.get_minor_version.return_value = '5.1'
+        pod = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'pod', 'pod')
+        arm = self._make_sibling_inspector('https://github.com/openshift/arm.git', 'arm', 'arm-only')
+        pod.get_image_meta().get_payload_tag_info.return_value = 'pod'
+        pod.get_image_meta().get_arches.return_value = ['x86_64', 'aarch64']
+        arm.get_image_meta().get_payload_tag_info.return_value = 'arm-only'
+        arm.get_image_meta().get_arches.return_value = ['aarch64']
+        for build in (pod, arm):
+            image = build.get_image_inspector.return_value
+            image.get_digest.return_value = f'sha256:{build.get_image_meta().distgit_key}'
+            image.get_image_meta.return_value = build.get_image_meta()
+            image.get_build_inspector.return_value = build
+        runtime.image_map = {'pod': pod.get_image_meta(), 'arm-only': arm.get_image_meta()}
+        runtime.get_for_release_image_metas.return_value = list(runtime.image_map.values())
+        inspector = AssemblyInspector(runtime)
+        inspector._release_build_record_inspectors = {'pod': pod, 'arm-only': arm}
+        generator = rgp_cli.PayloadGenerator(runtime)
+        with patch.object(generator, '_find_rhcos_payload_entries', return_value=({}, [])):
+            entries, _ = generator.find_payload_entries(inspector, 'x86_64', '')
+            self.assertIs(entries['arm-only'], entries['pod'])
+            inspector.set_payload_entries({'x86_64': entries})
+            command.return_value = (
+                0,
+                json.dumps(
+                    {
+                        'references': {
+                            'spec': {
+                                'tags': [
+                                    {'name': tag, 'from': {'name': f'quay.io/reference@sha256:{digest}'}}
+                                    for tag, digest in [
+                                        ('pod', 'pod'),
+                                        ('arm-only', 'pod' if arch == 'amd64' else 'arm-only'),
+                                    ]
+                                ]
+                            }
+                        }
+                    }
+                ),
+                '',
+            )
+
+            issues = await generator._check_nightly_consistency(inspector, '5.1.0-0.nightly-2026-12-15-080847', arch)
+
+        self.assertEqual(issues, [])
 
     @patch('doozerlib.cli.release_gen_payload.exectools.cmd_gather_async')
     @patch.object(rgp_cli.PayloadGenerator, 'find_payload_entries')
@@ -242,10 +974,16 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         rhcos_build = MagicMock()
         assembly_inspector = MagicMock()
         assembly_inspector.get_rhcos_build.return_value = rhcos_build
-        rhcos_build.get_container_configs.return_value = [
-            Model(dict(name="spam", build_metadata_tag="eggs", primary=True)),
-            Model(dict(name="foo", build_metadata_tag="bar")),
-        ]
+        assembly_inspector.runtime.group_config = Model(
+            {
+                'rhcos': {
+                    'payload_tags': [
+                        dict(name="spam", build_metadata_tag="eggs", primary=True),
+                        dict(name="foo", build_metadata_tag="bar"),
+                    ]
+                }
+            }
+        )
 
         # test when a primary container is missing from rhcos build
         rhcos_build.get_container_pullspec.side_effect = [
@@ -545,7 +1283,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
-                assembly_inspector,
+                payload_bri,
                 cross_payload_requirements,
             )
 
@@ -624,7 +1362,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
-                assembly_inspector,
+                payload_bri,
                 cross_payload_requirements,
             )
 
@@ -697,7 +1435,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [other_issue, dtk_issue],
                 rhcos_build,
-                assembly_inspector,
+                payload_bri,
                 cross_payload_requirements,
             )
 
@@ -705,9 +1443,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(1, len(result))
         self.assertEqual("some-other-image", result[0].component)
 
-    async def test_try_resolve_dtk_mismatch_updates_pullspecs_and_inspector(self):
-        """When a DTK build is swapped, both public and private payload entries
-        must get updated pullspecs and image_inspector from the new build."""
+    @parameterized.expand([('legacy', None), ('public', ('x86_64', False)), ('private', ('x86_64', True))])
+    async def test_try_resolve_dtk_mismatch_updates_pullspecs_and_inspector(self, _name, payload):
+        """ART replacements affect one selected payload; legacy swaps update all payloads."""
         from artcommonlib.konflux.konflux_build_record import KonfluxBuildOutcome, KonfluxBuildRecord
 
         runtime = MagicMock()
@@ -741,8 +1479,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             build_record_inspector=MagicMock(),
             image_inspector=old_image_inspector,
         )
-        gpcli.payload_entries_for_arch = {"x86_64": {"driver-toolkit": old_pub_entry}}
-        gpcli.private_payload_entries_for_arch = {"x86_64": {"driver-toolkit": old_priv_entry}}
+        gpcli.payload_entries_for_arch = {arch: {"driver-toolkit": old_pub_entry} for arch in ('x86_64', 'aarch64')}
+        gpcli.private_payload_entries_for_arch = {
+            arch: {"driver-toolkit": old_priv_entry} for arch in ('x86_64', 'aarch64')
+        }
 
         dtk_issue = AssemblyIssue(
             "RHCOS and 'driver-toolkit' mismatch",
@@ -799,27 +1539,28 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
-                assembly_inspector,
+                payload_bri,
                 cross_payload_requirements,
+                payload=payload,
             )
 
         # DTK issue should be resolved
         self.assertEqual([], result)
 
-        # Public entry should have new pullspecs and image_inspector
-        pub = gpcli.payload_entries_for_arch["x86_64"]["driver-toolkit"]
-        self.assertIn("sha256-newdigest", pub.dest_pullspec)
-        self.assertIn("sha256-newmldigest", pub.dest_manifest_list_pullspec)
-        self.assertEqual(pub.image_inspector, new_image_inspector)
-        self.assertEqual(pub.build_record_inspector, mock_new_bri)
-        self.assertNotEqual(pub.dest_pullspec, old_pub_entry.dest_pullspec)
-
-        # Private entry should also have been updated
-        priv = gpcli.private_payload_entries_for_arch["x86_64"]["driver-toolkit"]
-        self.assertIn("sha256-newdigest", priv.dest_pullspec)
-        self.assertEqual(priv.image_inspector, new_image_inspector)
-        self.assertEqual(priv.build_record_inspector, mock_new_bri)
-        self.assertNotEqual(priv.dest_pullspec, old_priv_entry.dest_pullspec)
+        for private, entries_for_arch, original in (
+            (False, gpcli.payload_entries_for_arch, old_pub_entry),
+            (True, gpcli.private_payload_entries_for_arch, old_priv_entry),
+        ):
+            for arch, entries in entries_for_arch.items():
+                entry = entries['driver-toolkit']
+                if payload is not None and payload != (arch, private):
+                    self.assertIs(entry, original)
+                    continue
+                self.assertIn('sha256-newdigest', entry.dest_pullspec)
+                self.assertIn('sha256-newmldigest', entry.dest_manifest_list_pullspec)
+                self.assertIs(entry.image_inspector, new_image_inspector)
+                self.assertIs(entry.build_record_inspector, mock_new_bri)
+                self.assertIsNot(entry, original)
 
     async def test_try_resolve_dtk_mismatch_partial_arch_failure_aborts(self):
         """If any arch fails to resolve an image inspector, the entire swap
@@ -927,7 +1668,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             result = await gpcli._try_resolve_dtk_mismatch(
                 [dtk_issue],
                 rhcos_build,
-                assembly_inspector,
+                payload_bri,
                 cross_payload_requirements,
             )
 
@@ -1048,7 +1789,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         result = await gpcli._try_resolve_dtk_mismatch(
             [some_issue],
             rhcos_build,
-            assembly_inspector,
+            {},
             cross_payload_requirements,
         )
 
@@ -1221,6 +1962,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             build_retrying_koji_client=empty_arr,
             get_non_release_image_metas=empty_arr,
             get_for_release_image_metas=empty_arr,
+            group_config=Model({}),
         )
         gpcli = rgp_cli.GenPayloadCli(runtime=rt)
         assembly_inspector = AssemblyInspector(rt, rt.build_retrying_koji_client())
@@ -1310,7 +2052,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
     @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_mismatched_siblings")
     def test_detect_mismatched_siblings(self, fms_mock):
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
         payload_img = self._make_sibling_inspector(
             "https://github.com/openshift/repo.git", "aaa", "payload-img", is_payload=True
         )
@@ -1325,7 +2067,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
     @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_mismatched_siblings")
     def test_detect_mismatched_siblings_skips_non_payload(self, fms_mock):
         """Non-payload images should be excluded from the sibling mismatch check."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
         non_payload = self._make_sibling_inspector(
             "https://github.com/openshift/repo.git", "aaa", "non-payload-img", is_payload=False
         )
@@ -1437,6 +2179,39 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         self.assertEqual(gpcli.generate_id_tags_list(ai)[0][0], 1)
 
+    def test_gc_tags_include_all_selected_architectures_and_privacy_modes(self):
+        runtime = MagicMock(group_config=Model({'rhcos': {'from_art': True}}))
+        cli = rgp_cli.GenPayloadCli(runtime)
+        cli.privacy_modes = [False, True]
+        builds = {}
+        for component, build_id, payload in [('pod', 1, True), ('arm-only', 2, True), ('other', 3, False)]:
+            build = self._make_sibling_inspector('https://github.com/openshift/image.git', 'selected', component)
+            build.get_image_meta().is_payload = payload
+            build.get_build_id.return_value = build_id
+            build.get_image_meta().hotfix_brew_tag.return_value = 'hotfix'
+            builds[component] = build
+        self._set_payload_builds(cli, {'pod': builds['pod']})
+        cli.payload_entries_for_arch['x86_64']['arm-only'] = cli.payload_entries_for_arch['x86_64']['pod']
+        public_entries = cli.payload_entries_for_arch
+        self._set_payload_builds(cli, {'pod': builds['pod'], 'arm-only': builds['arm-only']})
+        public_entries['aarch64'] = cli.payload_entries_for_arch['x86_64']
+        private_build = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'private', 'pod')
+        private_build.get_nvr.return_value = 'pod-private'
+        private_build.get_build_id.return_value = 4
+        private_build.get_image_meta().hotfix_brew_tag.return_value = 'hotfix'
+        self._set_payload_builds(cli, {'pod': private_build})
+        cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
+        cli.payload_entries_for_arch = public_entries
+        runtime.get_for_release_image_metas.return_value = [build.get_image_meta() for build in builds.values()]
+        inspector = AssemblyInspector(runtime)
+        inspector._release_build_record_inspectors = builds
+        inspector.set_payload_entries(public_entries)
+
+        self.assertEqual(
+            set(cli.generate_id_tags_list(inspector)), {(1, 'hotfix'), (2, 'hotfix'), (3, 'hotfix'), (4, 'hotfix')}
+        )
+        self.assertEqual(len(cli.generate_id_tags_list(inspector)), 4)
+
     def test_collect_assembly_build_ids(self):
         rt = MagicMock(
             rpm_metas=lambda: [Mock(determine_rhel_targets=lambda *_: [8, 9])],
@@ -1471,7 +2246,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
     async def test_detect_non_latest_rpms(self):
         gpcli = rgp_cli.GenPayloadCli()
-        gpcli.runtime = MagicMock(build_system='brew')
+        gpcli.runtime = MagicMock(build_system='brew', group_config=Model({}))
         bbii = AsyncMock(BrewBuildRecordInspector)
         bbii.get_image_meta.return_value = Mock(ImageMetadata, is_rpm_exempt=Mock(return_value=(False, None)))
         bbii.find_non_latest_rpms.return_value = {
@@ -1502,7 +2277,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(gpcli.assembly_issues, [])
 
     async def test_detect_non_latest_rpms_checks_konflux_images_concurrently(self):
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         started = []
         both_started = asyncio.Event()
         images = {}
@@ -1576,24 +2351,34 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         )
         self.assertEqual(gpcli.assembly_issues, ["issues", "embargo_issues"])
 
+    @parameterized.expand([('unset', None), ('false', False), ('art', True)])
     @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_payload_entries")
-    async def test_generate_payload_entries_rhcos(self, pg_findpe_mock):
+    async def test_generate_payload_entries_rhcos(self, _name, from_art, pg_findpe_mock):
         """
         Build inspector does not exist, its RHCOS, add to public entry
         """
         gpcli = rgp_cli.GenPayloadCli(
             exclude_arch=[],
-            runtime=MagicMock(arches=["ppc64le"], assembly_type=AssemblyTypes.STREAM),
+            runtime=MagicMock(
+                arches=["ppc64le"],
+                assembly_type=AssemblyTypes.STREAM,
+                group_config=Model({} if from_art is None else {'rhcos': {'from_art': from_art}}),
+            ),
         )
 
         test_payload_entry = rgp_cli.PayloadEntry(
-            image_meta=Mock(distgit_key="image_1"), issues=[], dest_pullspec="pullspec_1"
+            rhcos_build=Mock(spec=rhcos.RHCOSBuildInspector), issues=[], dest_pullspec="pullspec_1"
         )
         pg_findpe_mock.return_value = (dict(tag1=test_payload_entry), [])
-        payload_entries = await gpcli.generate_payload_entries(Mock(AssemblyInspector))
+        inspector = Mock(AssemblyInspector)
+        payload_entries = await gpcli.generate_payload_entries(inspector)
         self.assertEqual(
             payload_entries, (dict(ppc64le=dict(tag1=test_payload_entry)), dict(ppc64le=dict(tag1=test_payload_entry)))
         )
+        if from_art:
+            inspector.set_payload_entries.assert_called_once_with(payload_entries[0])
+        else:
+            inspector.set_payload_entries.assert_not_called()
 
     @patch("doozerlib.cli.release_gen_payload.PayloadGenerator.find_payload_entries")
     async def test_generate_payload_no_embargo(self, pg_findpe_mock):
@@ -3105,7 +3890,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_configured_hermetic_built_non_hermetic(self):
         """Configured hermetic but built non-hermetically should produce an issue."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         bbii = self._make_bbii(configured_mode="hermetic", actual_hermetic=False, nvr="spam-1.0-1")
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"spam": bbii}
@@ -3120,7 +3905,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_configured_open_built_hermetic(self):
         """Configured open but built hermetically should NOT produce an issue."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         bbii = self._make_bbii(configured_mode="open", actual_hermetic=True, nvr="eggs-2.0-1")
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"eggs": bbii}
@@ -3131,7 +3916,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_match_hermetic(self):
         """Configured hermetic and built hermetically should produce no issues."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         bbii = self._make_bbii(configured_mode="hermetic", actual_hermetic=True, nvr="foo-1.0-1")
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"foo": bbii}
@@ -3142,7 +3927,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_match_open(self):
         """Configured open and built non-hermetically should produce no issues."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         bbii = self._make_bbii(configured_mode="open", actual_hermetic=False, nvr="bar-1.0-1")
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"bar": bbii}
@@ -3153,7 +3938,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_defaults_to_open(self):
         """Default network mode ('open') with non-hermetic build should produce no issues."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         bbii = self._make_bbii(configured_mode="open", actual_hermetic=False, nvr="default-1.0-1")
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"default-img": bbii}
@@ -3164,7 +3949,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_skips_none_bbii(self):
         """Images with no build record inspector (None) should be skipped."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         ai = Mock(AssemblyInspector)
         ai.get_group_release_images.return_value = {"missing-img": None}
 
@@ -3174,7 +3959,7 @@ manifests:
 
     def test_detect_hermetic_mismatches_multiple_images(self):
         """Only mismatched images produce issues; matched ones do not."""
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(build_system='konflux'))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), build_system='konflux'))
         good_bbii = self._make_bbii(configured_mode="hermetic", actual_hermetic=True, nvr="good-1.0-1")
         bad_bbii = self._make_bbii(configured_mode="hermetic", actual_hermetic=False, nvr="bad-1.0-1")
         ai = Mock(AssemblyInspector)
@@ -3307,7 +4092,7 @@ manifests:
         """
         RPM and image from the same repo at different commits should be flagged.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "openshift-enterprise-hyperkube"
@@ -3333,7 +4118,7 @@ manifests:
         """
         RPM and image from the same repo at the same commit should not be flagged.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "openshift-enterprise-hyperkube"
@@ -3357,7 +4142,7 @@ manifests:
         """
         RPM and image from different repos should not be compared.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "openshift-enterprise-hyperkube"
@@ -3375,7 +4160,7 @@ manifests:
         """
         RPM with no build available should be skipped without error.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "openshift-enterprise-hyperkube"
@@ -3394,7 +4179,7 @@ manifests:
         """
         RPM whose release field has no extractable commit should be skipped.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "openshift-enterprise-hyperkube"
@@ -3413,7 +4198,7 @@ manifests:
         """
         Non-payload images should be excluded from sibling comparison.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img = self._make_sibling_inspector(
             "git@github.com:openshift-priv/kubernetes.git",
@@ -3441,7 +4226,7 @@ manifests:
         When multiple payload images share the same repo, RPM should be compared
         against all of them. A mismatch with any sibling should be flagged.
         """
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="stream"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(group_config=Model({}), assembly="stream"))
 
         img_a = self._make_sibling_inspector("git@github.com:openshift-priv/kubernetes.git", "aaa1234abcdef", "image-a")
         img_b = self._make_sibling_inspector("git@github.com:openshift-priv/kubernetes.git", "bbb5678abcdef", "image-b")

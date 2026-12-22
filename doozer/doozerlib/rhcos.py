@@ -483,13 +483,6 @@ class RHCOSBuildInspector:
         """
         return rhcos.get_primary_container_conf(self.runtime)
 
-    def get_container_configs(self):
-        """
-        look up the group.yml-configured RHCOS containers and return their configs as a list
-        @return list(Model) with entries for name and 15:97build_metadata_key
-        """
-        return rhcos.get_container_configs(self.runtime)
-
     def get_container_pullspec(self, container_config: Model = None) -> str:
         """
         Determine the pullspec corresponding to the container config given (the
