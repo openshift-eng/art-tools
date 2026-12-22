@@ -247,8 +247,16 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             exclude_large_columns=True,
         )
 
-    async def test_build_rejects_exact_nvr_before_assembly_scoped_latest_check(self):
+    @parameterized.expand(
+        [
+            ("test-image", "test-component"),
+            ("rhcos-node-image-rhel10", "rhcos-node-image-rhel10-container"),
+            ("rhcos-node-extensions-rhel10", "rhcos-node-extensions-rhel10-container"),
+        ]
+    )
+    async def test_build_rejects_exact_nvr_before_assembly_scoped_latest_check(self, image, component):
         metadata = self._metadata()
+        metadata.distgit_key = image
         metadata.runtime.assembly = "4.17.1"
         metadata.runtime.assembly_basis_event = "2026-07-01T00:00:00Z"
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
@@ -268,7 +276,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             patch.object(
                 self.builder,
                 "_parse_dockerfile",
-                return_value=("test-uuid", "test-component", "1.0", "1.assembly.4.17.1"),
+                return_value=("test-uuid", component, "1.0", "1.assembly.4.17.1"),
             ),
             patch.object(
                 self.builder,
@@ -279,13 +287,58 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaisesRegex(
                 ValueError,
-                "Successful image NVR test-component-1.0-1.assembly.4.17.1 already exists in DB",
+                f"Successful image NVR {component}-1.0-1.assembly.4.17.1 already exists in DB",
             ):
                 await self.builder.build(metadata)
 
-        exact_nvr_lookup.assert_awaited_once_with(metadata, "test-component-1.0-1.assembly.4.17.1")
+        exact_nvr_lookup.assert_awaited_once_with(metadata, f"{component}-1.0-1.assembly.4.17.1")
         metadata.get_latest_build.assert_not_awaited()
         start_build.assert_not_awaited()
+
+    @parameterized.expand([("rhcos-node-image",), ("rhcos-node-extensions",)])
+    async def test_build_validates_rhcos_rhel10_component_rename(self, image):
+        metadata = self._metadata()
+        metadata.runtime.assembly = "stream"
+        metadata.distgit_key = f"{image}-rhel10"
+        metadata.config.ignore_incorrect_nvr = False
+        metadata.runtime.group_config.ignore_incorrect_nvr = False
+        dest_dir = self.builder._config.base_dir / metadata.qualified_key
+        dest_dir.mkdir(parents=True)
+        incoming_component = f"{image}-rhel10-container"
+        previous_component = f"{image}-container"
+
+        class NvrCheckComplete(Exception):
+            pass
+
+        cases = [
+            ("newer", metadata.distgit_key, incoming_component, previous_component, "1", NvrCheckComplete),
+            ("older", metadata.distgit_key, incoming_component, previous_component, "3", ValueError),
+            ("equal", metadata.distgit_key, incoming_component, previous_component, "2", ValueError),
+            ("unrelated_previous", metadata.distgit_key, incoming_component, "other-container", "1", ValueError),
+            ("unrelated_incoming", metadata.distgit_key, "other-container", previous_component, "1", ValueError),
+            ("reverse", metadata.distgit_key, previous_component, incoming_component, "1", ValueError),
+            ("other_image", "other-image", incoming_component, previous_component, "1", ValueError),
+        ]
+        for scenario, image_key, incoming, previous, previous_release, expected_error in cases:
+            with self.subTest(scenario=scenario):
+                metadata.distgit_key = image_key
+                metadata.get_latest_build.return_value = MagicMock(nvr=f"{previous}-v5.1.0-{previous_release}")
+                with (
+                    patch(
+                        "doozerlib.backend.konflux_image_builder.BuildRepo.from_local_dir",
+                        new=AsyncMock(return_value=MagicMock()),
+                    ),
+                    patch.object(self.builder, "_parse_dockerfile", return_value=("uuid", incoming, "v5.1.0", "2")),
+                    patch.object(self.builder, "_get_successful_image_build_by_nvr", new=AsyncMock(return_value=None)),
+                    patch.object(self.builder, "_wait_for_parent_members", new=AsyncMock(side_effect=NvrCheckComplete)),
+                    patch.object(self.builder, "_start_build", new_callable=AsyncMock) as start_build,
+                ):
+                    expected_message = ""
+                    if expected_error is ValueError:
+                        expected_message = "not greater than" if scenario in ("older", "equal") else "Package names"
+                    with self.assertRaisesRegex(expected_error, expected_message):
+                        await self.builder.build(metadata)
+                    start_build.assert_not_awaited()
 
     async def test_build_ignores_component_name_for_stream_golang_builder(self):
         metadata = self._metadata()
