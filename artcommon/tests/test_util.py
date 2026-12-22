@@ -1,6 +1,7 @@
 import asyncio
 import json
 import unittest
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
@@ -1788,7 +1789,7 @@ class TestGetInflight(unittest.TestCase):
             ]
         )
 
-        result = get_inflight('rc.4', 'openshift-4.22', date='2026-05-25')
+        result = get_inflight('4.22.5', 'openshift-4.22', date='2026-05-25')
 
         self.assertEqual(result, '4.21.16')
 
@@ -1807,7 +1808,7 @@ class TestGetInflight(unittest.TestCase):
             ]
         )
 
-        result = get_inflight('rc.4', 'openshift-4.22', date='2026-05-25')
+        result = get_inflight('4.22.5', 'openshift-4.22', date='2026-05-25')
 
         # 4.21.16 is 6 days before (outside 7-day window: 25-19=6, within 7)
         # 4.21.17 is 1 day AFTER — must be excluded
@@ -1828,7 +1829,7 @@ class TestGetInflight(unittest.TestCase):
             ]
         )
 
-        result = get_inflight('rc.4', 'openshift-4.22', date='2026-05-25')
+        result = get_inflight('4.22.5', 'openshift-4.22', date='2026-05-25')
 
         self.assertEqual(result, '4.21.16')
 
@@ -1848,7 +1849,7 @@ class TestGetInflight(unittest.TestCase):
             ]
         )
 
-        result = get_inflight('rc.4', 'openshift-4.22', date='2026-05-25')
+        result = get_inflight('4.22.5', 'openshift-4.22', date='2026-05-25')
 
         # 4.21.14: 15 days before (outside), 4.21.15: 8 days before (outside), 4.21.16: after
         self.assertIsNone(result)
@@ -1876,8 +1877,66 @@ class TestGetInflight(unittest.TestCase):
             ]
         )
 
-        result = get_inflight('rc.4', 'openshift-4.22', date='2026-05-25')
+        result = get_inflight('4.22.5', 'openshift-4.22', date='2026-05-25')
 
+        self.assertEqual(result, '4.21.16')
+
+    @patch('artcommonlib.util.get_assembly_release_date')
+    @patch('artcommonlib.util.requests_gssapi')
+    @patch('artcommonlib.util.requests.Session')
+    def test_ec_rc_assembly_anchors_on_today_ignoring_explicit_date(self, mock_session_cls, mock_gssapi, mock_get_date):
+        """For EC/RC assemblies, the explicit/fetched release date is never used as the anchor --
+        today's date is used instead, since EC/RC milestone dates are typically set far in advance
+        of the actual gen-assembly run."""
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 5, 25, tzinfo=tz)
+
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.return_value = self._mock_pp_response(
+            [
+                {'name': '4.21.16 in Fast Channel', 'date_start': '2026-05-24'},
+            ]
+        )
+
+        with patch('artcommonlib.util.datetime', FrozenDatetime):
+            result = get_inflight('rc.4', 'openshift-4.22', date='2027-01-19')
+
+        mock_get_date.assert_not_called()
+        self.assertEqual(result, '4.21.16')
+
+    @patch('artcommonlib.util.get_assembly_release_date')
+    @patch('artcommonlib.util.requests_gssapi')
+    @patch('artcommonlib.util.requests.Session')
+    def test_ec_assembly_excludes_release_only_scheduled_around_future_date(
+        self, mock_session_cls, mock_gssapi, mock_get_date
+    ):
+        """A Y-1 release scheduled around a far-future explicit date (but far from today) must NOT
+        be picked up for an EC assembly, since that date hasn't been reached yet
+        (the original ART-18958-style regression, for the ec.N naming pattern)."""
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 12, 17, tzinfo=tz)
+
+        mock_session = MagicMock()
+        mock_session_cls.return_value = mock_session
+        mock_session.get.return_value = self._mock_pp_response(
+            [
+                {'name': '4.21.16 in Fast Channel', 'date_start': '2026-12-10'},
+                # Scheduled around the far-future explicit date, not around today:
+                {'name': '4.21.30 in Fast Channel', 'date_start': '2027-01-18'},
+            ]
+        )
+
+        with patch('artcommonlib.util.datetime', FrozenDatetime):
+            result = get_inflight('ec.2', 'openshift-4.23', date='2027-01-19')
+
+        mock_get_date.assert_not_called()
         self.assertEqual(result, '4.21.16')
 
 

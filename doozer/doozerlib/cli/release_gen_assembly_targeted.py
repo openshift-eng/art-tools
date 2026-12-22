@@ -33,7 +33,7 @@ import click
 import koji
 import requests
 import semver
-from artcommonlib.assembly import assembly_group_config
+from artcommonlib.assembly import assembly_group_config, infer_assembly_type
 from artcommonlib.constants import BREW_HUB
 from artcommonlib.exectools import cmd_assert
 from artcommonlib.model import Missing
@@ -56,7 +56,6 @@ from doozerlib.cli import click_coroutine, pass_runtime
 from doozerlib.cli.release_gen_assembly import releases_gen_assembly
 from doozerlib.rhcos import RHCOSBuildFinder
 from doozerlib.runtime import Runtime
-from doozerlib.util import infer_assembly_type
 
 logger = logging.getLogger(__name__)
 

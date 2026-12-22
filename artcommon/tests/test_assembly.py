@@ -3,6 +3,7 @@ from unittest import TestCase
 
 import yaml
 from artcommonlib.assembly import (
+    AssemblyTypes,
     _merger,
     assembly_basis_event,
     assembly_config_struct,
@@ -15,6 +16,7 @@ from artcommonlib.assembly import (
     assembly_rhcos_config,
     assembly_targeted_fixes_only,
     assembly_validate_member_distgit_keys,
+    infer_assembly_type,
 )
 from artcommonlib.model import Missing, Model
 from parameterized import parameterized
@@ -1306,3 +1308,25 @@ class TestLegacyAssemblyKeyInheritance(TestCase):
             }
         )
         self.assertEqual(assembly_image_pins(releases, 'release'), {'quay-quay': new})
+
+
+class TestInferAssemblyType(TestCase):
+    def test_custom(self):
+        self.assertEqual(infer_assembly_type(True, 'anything'), AssemblyTypes.CUSTOM)
+        # custom takes precedence even over an rc/ec-shaped name
+        self.assertEqual(infer_assembly_type(True, 'rc.1'), AssemblyTypes.CUSTOM)
+
+    def test_candidate(self):
+        for name in ('rc.0', 'rc.4', 'fc.0', 'fc.12'):
+            with self.subTest(name=name):
+                self.assertEqual(infer_assembly_type(False, name), AssemblyTypes.CANDIDATE)
+
+    def test_preview(self):
+        for name in ('ec.0', 'ec.3'):
+            with self.subTest(name=name):
+                self.assertEqual(infer_assembly_type(False, name), AssemblyTypes.PREVIEW)
+
+    def test_standard(self):
+        for name in ('4.21.16', 'stream', 'art1234'):
+            with self.subTest(name=name):
+                self.assertEqual(infer_assembly_type(False, name), AssemblyTypes.STANDARD)

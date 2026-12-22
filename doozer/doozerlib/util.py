@@ -461,18 +461,6 @@ async def oc_image_extract_async(pullspec: str, path_specs: list[str], registry_
     await exectools.cmd_assert_async(cmd)
 
 
-def infer_assembly_type(custom, assembly_name):
-    # Infer assembly type
-    if custom:
-        return AssemblyTypes.CUSTOM
-    elif re.search(r'^[fr]c\.[0-9]+$', assembly_name):
-        return AssemblyTypes.CANDIDATE
-    elif re.search(r'^ec\.[0-9]+$', assembly_name):
-        return AssemblyTypes.PREVIEW
-    else:
-        return AssemblyTypes.STANDARD
-
-
 def get_konflux_build_priority(metadata, group, policy: BuildPriorityPolicy | None = None):
     """
     Get the Konflux build priority based on the precedence rules.
