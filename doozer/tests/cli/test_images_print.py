@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock
 
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
 from click.testing import CliRunner
@@ -36,6 +37,7 @@ class TestImagesPrintVariantMode(unittest.TestCase):
                 runtime.variant = variant
                 runtime.branch = 'openshift-5.1'
                 runtime.assembly = 'stream'
+                runtime.assembly_type = AssemblyTypes.STREAM
                 runtime.assembly_basis_event = None
                 runtime.group_config = Model({})
                 runtime.get_releases_config.return_value = Model({})

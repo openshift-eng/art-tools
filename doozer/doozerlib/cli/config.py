@@ -7,7 +7,7 @@ from typing import Dict, List
 import click
 import yaml
 from artcommonlib import gitdata
-from artcommonlib.assembly import assembly_resolved
+from artcommonlib.assembly import AssemblyTypes, assembly_resolved
 from artcommonlib.format_util import color_print, green_print, red_print, yellow_print
 from artcommonlib.github_auth import get_github_client_for_org
 from artcommonlib.metadata import CONFIG_MODES
@@ -165,6 +165,15 @@ def config_read_group(runtime, key, as_len, as_yaml, permit_missing_group, defau
             f.write(value)
 
     print(str(value))
+
+
+@cli.command('config:plashet-plan', short_help='Determine whether an overlay can reuse public stream plashets')
+@click_coroutine
+@pass_runtime
+async def config_plashet_plan(runtime):
+    runtime.initialize(config_only=True, clone_distgits=False, clone_source=False, build_system='konflux')
+    reuse = runtime.assembly_type is AssemblyTypes.OVERLAY and await runtime.overlay_plan.can_reuse_stream_plashets()
+    click.echo(yaml.safe_dump({'reuse_stream_plashets': reuse}))
 
 
 def get_releases(runtime) -> dict:

@@ -4,6 +4,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import yaml
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.konflux.konflux_build_record import Engine, KonfluxBuildOutcome, KonfluxBuildRecord
 from artcommonlib.model import Model
 from artcommonlib.variants import BuildVariant
@@ -14,6 +15,7 @@ from doozerlib.cli.scan_sources_konflux import (
 )
 from doozerlib.image import ImageMetadata
 from doozerlib.metadata import RebuildHint, RebuildHintCode
+from doozerlib.rpmcfg import RPMMetadata
 from doozerlib.runtime import Runtime
 
 CUTOFF = datetime(2026, 11, 16, tzinfo=timezone.utc)
@@ -40,6 +42,65 @@ class TestBuildCutoffOption(TestCase):
                 with config_scan_source_changes_konflux.make_context('scan', args) as ctx:
                     self.assertEqual(ctx.params['rebuild_before'], expected)
 
+    def test_skip_plashet_checks_option_reaches_scanner_and_defaults_off(self):
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                runtime = MagicMock(spec=Runtime)
+                runtime.variant = BuildVariant.OCP
+                with asyncio.Runner(), patch('doozerlib.cli.scan_sources_konflux.ConfigScanSources') as scanner:
+                    scanner.return_value.run = AsyncMock()
+                    args = ['--skip-plashet-checks'] if skip else []
+                    result = CliRunner().invoke(config_scan_source_changes_konflux, args, obj=runtime)
+                self.assertEqual(result.exit_code, 0, result.output)
+                self.assertEqual(scanner.call_args.kwargs['skip_plashet_checks'], skip)
+
+    def test_rpm_sources_are_not_resolved_before_scan_eligibility(self):
+        for assembly, assembly_type in [('stream', AssemblyTypes.STREAM), ('art27475', AssemblyTypes.OVERLAY)]:
+            with self.subTest(assembly=assembly):
+                runtime = MagicMock(spec=Runtime)
+                runtime.variant = BuildVariant.OCP
+                runtime.build_system = 'konflux'
+                runtime.assembly = assembly
+                runtime.assembly_type = assembly_type
+                runtime.assembly_basis_event = None
+                runtime.group_config = Model({})
+                runtime.get_releases_config.return_value = Model({})
+                runtime.source_resolver = MagicMock()
+                runtime.source_resolver.resolve_source.side_effect = ValueError(
+                    'openshift: basis source provenance is unavailable'
+                )
+                data = MagicMock(
+                    key='openshift',
+                    filename='openshift.yml',
+                    path='/build-data/rpms/openshift.yml',
+                    data={
+                        'name': 'openshift',
+                        'targets': ['rhaos-4.22-rhel-9-candidate'],
+                        'content': {
+                            'source': {
+                                'git': {
+                                    'url': 'https://github.com/openshift-priv/kubernetes',
+                                    'branch': {'target': 'release-4.22'},
+                                }
+                            }
+                        },
+                    },
+                )
+                loaded_rpms = []
+
+                def load_metadata(*, clone_source=True, **_kwargs):
+                    loaded_rpms.append(RPMMetadata(runtime, data, clone_source=clone_source))
+
+                runtime.initialize.side_effect = load_metadata
+                with asyncio.Runner(), patch('doozerlib.cli.scan_sources_konflux.ConfigScanSources') as scanner:
+                    scanner.return_value.run = AsyncMock()
+                    result = CliRunner().invoke(config_scan_source_changes_konflux, [], obj=runtime)
+                self.assertEqual(result.exit_code, 0, result.exception)
+                self.assertEqual([rpm.rpm_name for rpm in loaded_rpms], ['openshift'])
+                runtime.source_resolver.resolve_source.assert_not_called()
+                self.assertFalse(scanner.call_args.kwargs['skip_rpms'])
+                scanner.return_value.run.assert_awaited_once()
+
     def test_invalid_cutoff_fails_before_initialization(self):
         runtime = MagicMock(spec=Runtime)
         for value in ['yesterday', '2026-02-30', '2026-11-16T12:00:00']:
@@ -58,7 +119,7 @@ class TestBuildCutoffOption(TestCase):
             scanner_class.return_value.run = AsyncMock()
             result = CliRunner().invoke(config_scan_source_changes_konflux, ['--skip-rpms'], obj=runtime)
         self.assertEqual(result.exit_code, 0, result.output)
-        runtime.initialize.assert_called_once_with(mode='images', clone_distgits=False)
+        runtime.initialize.assert_called_once_with(mode='images', clone_distgits=False, clone_source=False)
         self.assertEqual(scanner_class.call_args.kwargs['rebuild_before'], CUTOFF)
         self.assertTrue(scanner_class.call_args.kwargs['skip_rpms'])
         scanner_class.return_value.run.assert_awaited_once()
@@ -67,6 +128,7 @@ class TestBuildCutoffOption(TestCase):
 class TestBuildCutoff(IsolatedAsyncioTestCase):
     def setUp(self):
         self.runtime = MagicMock(spec=Runtime)
+        self.runtime.assembly_type = AssemblyTypes.STREAM
         self.runtime.konflux_db = MagicMock()
         self.runtime.group = 'openshift-4.22'
         self.runtime.assembly = 'stream'

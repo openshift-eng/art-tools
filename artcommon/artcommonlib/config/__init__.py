@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 from artcommonlib.assembly import assembly_field
 from artcommonlib.gitdata import GitData
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.util import deep_merge
 from ruamel.yaml import YAML
 
@@ -197,11 +198,16 @@ class BuildDataLoader:
             if konflux_overrides:
                 group_config = deep_merge(group_config, konflux_overrides)
 
+        # Rollout controls belong to the group, not an individual assembly.
+        overlay_config = get_overlay_assembly_config(group_config.get('name'), group_config)
+
         # If assembly is specified, apply assembly-specific overrides
         if assembly:
             if releases_config is None:
                 releases_config = self.load_releases_config(config_file=None)
             group_config = assembly_field(releases_config, assembly, "group", group_config)
+            if get_overlay_assembly_config(group_config.get('name'), group_config) != overlay_config:
+                raise ValueError('overlay_assemblies rollout controls cannot be changed by an assembly')
         if variables:
             resolved_vars = group_config.get('vars')
             if 'vars' in group_config and not isinstance(resolved_vars, dict):

@@ -6,6 +6,7 @@ from pathlib import Path
 from threading import Event
 from unittest.mock import AsyncMock, MagicMock, call, create_autospec, patch
 
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.conforma import resolve_stage_policy
 from artcommonlib.constants import RHCOS_IMAGE_REPO
 from artcommonlib.konflux.konflux_build_record import (
@@ -70,6 +71,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         metadata.build_event = MagicMock()
         metadata.runtime = MagicMock()
         metadata.runtime.assembly = "test-assembly"
+        metadata.runtime.assembly_type = AssemblyTypes.STANDARD
         metadata.runtime.variant = BuildVariant.OCP
         metadata.runtime.konflux_db = MagicMock()
 
@@ -104,9 +106,18 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         report.finish_checks.assert_awaited_once()
         self.assertTrue(metadata.build_event.is_set())
 
-    @parameterized.expand([('base', True, False), ('embargoed_base', True, True), ('ordinary', False, False)])
-    async def test_declares_required_release_before_building(self, _name, base, embargoed):
+    @parameterized.expand(
+        [
+            ('base', True, False, False),
+            ('embargoed_base', True, True, False),
+            ('ordinary', False, False, False),
+            ('overlay_base', True, True, True),
+            ('overlay_ordinary', False, True, True),
+        ]
+    )
+    async def test_declares_required_release_before_building(self, _name, base, embargoed, overlay):
         metadata = self._metadata()
+        metadata.runtime.assembly_type = AssemblyTypes.OVERLAY if overlay else AssemblyTypes.STANDARD
         metadata.should_trigger_base_image_release.return_value = base
         dest_dir = self.builder._config.base_dir / metadata.qualified_key
         dest_dir.mkdir(parents=True)
@@ -126,13 +137,17 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 await self.builder.build(metadata)
         effective = report.configure_checks.await_args.args[0]
         self.assertEqual(report.configure_checks.await_args_list[0].kwargs['release_required'], None if base else False)
-        self.assertEqual(any(check['kind'] == 'release' for check in effective), base and not embargoed)
-        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], base and not embargoed)
+        required = base and (overlay or not embargoed)
+        self.assertEqual(any(check['kind'] == 'release' for check in effective), required)
+        self.assertEqual(report.configure_checks.await_args.kwargs['release_required'], required)
         report.observe.assert_not_awaited()
 
-    @parameterized.expand([('public', '1.p2', True), ('embargoed', '1.p3', False)])
-    async def test_release_applicability_survives_missing_uuid_tag(self, _name, release, required):
+    @parameterized.expand(
+        [('public', '1.p2', False, True), ('embargoed', '1.p3', False, False), ('overlay', '1.p3', True, True)]
+    )
+    async def test_release_applicability_survives_missing_uuid_tag(self, _name, release, overlay, required):
         metadata = self._metadata()
+        metadata.runtime.assembly_type = AssemblyTypes.OVERLAY if overlay else AssemblyTypes.STANDARD
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir / metadata.qualified_key
         dest_dir.mkdir(parents=True)
@@ -1534,8 +1549,12 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
     async def test_embargoed_base_image_build_succeeds_without_publication(self):
         await self._assert_base_image_build_outcome(embargoed=True)
 
-    async def _assert_base_image_build_outcome(self, *, embargoed):
+    async def test_overlay_base_image_build_requires_release(self):
+        await self._assert_base_image_build_outcome(embargoed=True, overlay=True)
+
+    async def _assert_base_image_build_outcome(self, *, embargoed, overlay=False):
         metadata = self._metadata()
+        metadata.runtime.assembly_type = AssemblyTypes.OVERLAY if overlay else AssemblyTypes.STANDARD
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
         dest_dir.mkdir(parents=True)
@@ -1605,7 +1624,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
         success_call_args = mock_update_db.await_args_list[1][0]
         self.assertEqual(success_call_args[3], KonfluxBuildOutcome.SUCCESS)
         success_call_kwargs = mock_update_db.await_args_list[1].kwargs
-        if embargoed:
+        if embargoed and not overlay:
             mock_trigger_release.assert_not_awaited()
             self.assertEqual(success_call_kwargs.get("release_pipeline"), "")
             self.assertEqual(success_call_kwargs.get("released_pullspec"), "")
@@ -1614,9 +1633,11 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(success_call_kwargs.get("release_pipeline"), "https://example.com/rel")
             self.assertEqual(success_call_kwargs.get("released_pullspec"), "registry.example/pull:test")
 
-    async def test_trigger_base_image_release_failure_flow(self):
+    @parameterized.expand([('public', '1.p2', False), ('overlay', '1.p3', True)])
+    async def test_trigger_base_image_release_failure_flow(self, _name, release, overlay):
         """Test base image release failure handling when _trigger_base_image_release returns None."""
         metadata = self._metadata()
+        metadata.runtime.assembly_type = AssemblyTypes.OVERLAY if overlay else AssemblyTypes.STANDARD
         metadata.should_trigger_base_image_release.return_value = True
         dest_dir = self.builder._config.base_dir.joinpath(metadata.qualified_key)
         dest_dir.mkdir(parents=True)
@@ -1650,7 +1671,7 @@ class TestKonfluxImageBuilder(unittest.IsolatedAsyncioTestCase):
                 new=AsyncMock(return_value=build_repo),
             ),
             patch.object(
-                self.builder, "_parse_dockerfile", return_value=("test-uuid", "test-component", "1.0", "1.p2")
+                self.builder, "_parse_dockerfile", return_value=("test-uuid", "test-component", "1.0", release)
             ),
             patch.object(self.builder, "_wait_for_parent_members", new=AsyncMock(return_value=[])),
             patch.object(self.builder, "_start_build", new=AsyncMock(return_value=initial_pipelinerun)),

@@ -111,6 +111,26 @@ class TestBuildSync(IsolatedAsyncioTestCase):
         pipeline._update_ci_rhcos_tags.assert_not_awaited()
         pipeline.slack_client.say.assert_not_called()
 
+    @patch('pyartcd.pipelines.build_sync.exectools.cmd_assert_async')
+    @patch('pyartcd.pipelines.build_sync.GroupRuntime.create')
+    @patch('pyartcd.pipelines.build_sync.load_releases_config')
+    async def test_overlay_sync_requires_multi_pipeline(self, releases, _group_runtime, execute):
+        releases.return_value = {
+            'releases': {
+                'art27474': {
+                    'assembly': {
+                        'type': 'overlay',
+                        'active': True,
+                        'visibility': 'private',
+                        'basis': {'assembly': 'stream'},
+                    }
+                }
+            }
+        }
+        with self.assertRaisesRegex(ValueError, 'must use build-sync-multi'):
+            await BuildSyncPipeline.create(**self.pipeline_args(assembly='art27474'))
+        execute.assert_not_awaited()
+
     @patch('pyartcd.pipelines.build_sync.GroupRuntime.create')
     @patch('pyartcd.pipelines.build_sync.load_releases_config')
     async def test_private_assembly_rejects_public_options(self, load_releases_config, _group_runtime):

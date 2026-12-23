@@ -8,6 +8,7 @@ import importlib.resources as importlib_resources
 import json
 
 from artcommonlib.image_version import get_image_build_ordering
+from artcommonlib.overlay_assemblies import get_overlay_assembly_config
 from artcommonlib.util import validate_bridge_release_basis_group
 from jsonschema import RefResolver, ValidationError
 from jsonschema.validators import validator_for
@@ -57,6 +58,9 @@ def validate(_, data):
     Return Value(s):
         str: Error message if validation fails, empty string otherwise
     """
+    for key in data:
+        if key != 'overlay_assemblies' and key.rstrip('!?-') == 'overlay_assemblies':
+            return 'overlay_assemblies does not support merge operators in group.yml'
     # Load Json schemas
     path = importlib_resources.files("validator") / "json_schemas"
     schemas = {source.name: json.load(open(source)) for source in path.iterdir() if source.name.endswith(".json")}
@@ -76,13 +80,14 @@ def validate(_, data):
     basis_group = bridge_release.get("basis_group")
     group_name = demerged_data.get("name")
     vars_map = demerged_data.get("vars") or {}
-    # Resolve group.yml names such as openshift-{MAJOR}.{MINOR} as Doozer does.
-    if group_name and "MAJOR" in vars_map and "MINOR" in vars_map:
-        group_name = replace_vars(group_name, vars_map)
-
     try:
+        if group_name and vars_map:
+            group_name = group_name.format(**vars_map)
         get_image_build_ordering(group_name, demerged_data)
-    except ValueError as error:
+        get_overlay_assembly_config(
+            group_name, {**demerged_data, 'overlay_assemblies': data.get('overlay_assemblies', {})}
+        )
+    except (KeyError, ValueError) as error:
         return str(error)
 
     if demerged_data.get("art_yaml_overrides_enabled") and group_name != "openshift-4.23":

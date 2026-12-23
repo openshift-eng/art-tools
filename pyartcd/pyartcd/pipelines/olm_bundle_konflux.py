@@ -390,6 +390,7 @@ async def olm_bundle_konflux(
     operator_nvrs = []
     operators_with_failed_bundles = []
     successful_bundles = []
+    rebuilt_bundles = 0
 
     record_log_path = Path(runtime.doozer_working, 'record.log')
     if record_log_path.exists():
@@ -401,6 +402,8 @@ async def olm_bundle_konflux(
             if record['status'] == '0':
                 operator_nvrs.append(record['operator_nvr'])
                 successful_bundles.append(record['bundle_nvr'])
+                if record.get('reused') != 'true':
+                    rebuilt_bundles += 1
             else:
                 operators_with_failed_bundles.append(record.get('operator_nvr', 'unknown'))
 
@@ -415,7 +418,7 @@ async def olm_bundle_konflux(
             raise doozer_error
 
     total_bundles = len(successful_bundles) + len(operators_with_failed_bundles)
-    bundles_were_built = total_bundles > 0
+    bundles_were_built = rebuilt_bundles > 0 or bool(operators_with_failed_bundles)
     if total_bundles == 0:
         if doozer_error:
             runtime.logger.error('No bundle builds were attempted')
@@ -527,6 +530,8 @@ async def olm_bundle_konflux(
                             dry_run=runtime.dry_run,
                             ocp_target_version=target_version,
                             force_build=True,
+                            doozer_data_path=data_path,
+                            doozer_data_gitref=data_gitref,
                             propagate_params=jenkins.get_propagatable_params(),
                         )
                     await asyncio.sleep(10)
@@ -558,6 +563,8 @@ async def olm_bundle_konflux(
                         assembly=assembly,
                         operator_nvrs=operator_nvrs,
                         dry_run=runtime.dry_run,
+                        doozer_data_path=data_path,
+                        doozer_data_gitref=data_gitref,
                         propagate_params=jenkins.get_propagatable_params(),
                     )
         else:
@@ -588,6 +595,8 @@ async def olm_bundle_konflux(
                     assembly=assembly,
                     operator_nvrs=operator_nvrs,
                     dry_run=runtime.dry_run,
+                    doozer_data_path=data_path,
+                    doozer_data_gitref=data_gitref,
                     propagate_params=jenkins.get_propagatable_params(),
                 )
 

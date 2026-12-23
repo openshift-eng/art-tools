@@ -14,6 +14,7 @@ from artcommonlib import constants as artlib_constants
 from artcommonlib import exectools
 from artcommonlib import util as artlib_util
 from artcommonlib.arch_util import go_arch_for_brew_arch
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_priority import BuildPriorityPolicy, resolve_image_build_priority
 from artcommonlib.build_visibility import is_release_embargoed
 from artcommonlib.image_version import (
@@ -212,6 +213,7 @@ class KonfluxImageBuilder:
                     for name in self._config.integration_test_scenarios
                 )
             release_candidate = metadata.should_trigger_base_image_release()
+            overlay_release = getattr(metadata.runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
             release_required = None if release_candidate else False
             await report.configure_checks(checks, release_required=release_required)
             if dest_dir.exists():
@@ -248,7 +250,7 @@ class KonfluxImageBuilder:
                 else None
             )
             if release_label:
-                release_required = not is_release_embargoed(release_label, 'konflux')
+                release_required = overlay_release or not is_release_embargoed(release_label, 'konflux')
                 if release_required:
                     checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
                 await report.configure_checks(checks, release_required=release_required)
@@ -257,7 +259,7 @@ class KonfluxImageBuilder:
             uuid_tag, component_name, version, release = self._parse_dockerfile(metadata.distgit_key, df_path)
             nvr = f"{component_name}-{version}-{release}"
             if release_candidate and release_required is None:
-                release_required = not is_release_embargoed(release, 'konflux')
+                release_required = overlay_release or not is_release_embargoed(release, 'konflux')
                 if release_required:
                     checks.append({'kind': 'release', 'name': 'Release', 'blocking': True})
                 await report.configure_checks(checks, release_required=release_required)
@@ -577,7 +579,7 @@ class KonfluxImageBuilder:
                     if (
                         outcome is KonfluxBuildOutcome.SUCCESS
                         and metadata.should_trigger_base_image_release()
-                        and not is_release_embargoed(release, 'konflux')
+                        and release_required
                         and definitive_image_pullspec is not None
                     ):
                         report_release = report.check_callback('release', blocking=True)
@@ -1353,7 +1355,9 @@ class KonfluxImageBuilder:
         df_path = build_repo.local_dir.joinpath("Dockerfile")
         df = DockerfileParser(str(df_path))
 
-        source_repo = df.labels['io.openshift.build.source-location']
+        source_repo = df.labels.get(
+            'io.openshift.build.source-pull-url', df.labels['io.openshift.build.source-location']
+        )
         commitish = df.labels['io.openshift.build.commit.id']
 
         component_name = df.labels['com.redhat.component']

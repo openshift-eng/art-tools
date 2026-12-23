@@ -4,6 +4,24 @@ from validator.schema import releases_schema
 
 
 class TestReleasesSchema(unittest.TestCase):
+    def test_overlay_top_level_merge_keys_are_rejected_like_the_runtime(self):
+        for field in ('type', 'active', 'visibility', 'basis', 'overlay', 'members'):
+            for suffix in ('!', '?', '-'):
+                with self.subTest(field=field, suffix=suffix):
+                    definition = {'type': 'overlay', 'basis': {'assembly': 'stream'}, field + suffix: {}}
+                    if field == 'active':
+                        definition[field + suffix] = True
+                    elif field == 'type':
+                        del definition['type']
+                        definition[field + suffix] = 'overlay'
+                    elif field == 'visibility':
+                        definition[field + suffix] = 'private'
+                    elif field == 'basis':
+                        del definition['basis']
+                        definition[field + suffix] = {'assembly': 'stream'}
+                    data = {'releases': {'art1': {'assembly': definition}}}
+                    self.assertIn('unsupported overlay assembly fields', releases_schema.validate('releases.yml', data))
+
     def test_art_yaml_overrides_switch_is_group_yml_only(self):
         for key in ('art_yaml_overrides_enabled', 'art_yaml_overrides_enabled!'):
             with self.subTest(key=key):
@@ -134,3 +152,32 @@ class TestReleasesSchema(unittest.TestCase):
         error = releases_schema.validate("releases.yml", invalid_data)
         self.assertIsNotNone(error)
         self.assertIn("123 is not of type 'string'", error)
+
+
+def test_non_overlay_assemblies_cannot_inherit_an_overlay():
+    for kind in ('standard', 'custom', 'candidate', 'preview'):
+        data = {
+            'releases': {
+                'art27474': {'assembly': {'type': 'overlay', 'basis': {'assembly': 'stream'}}},
+                '4.14.1': {'assembly': {'type': kind, 'basis': {'assembly': 'art27474'}}},
+            }
+        }
+        assert 'non-overlay assembly cannot directly inherit an overlay' in releases_schema.validate(
+            'releases.yml', data
+        )
+
+
+def test_overlay_branch_suffix_obeys_git_ref_rules():
+    for suffix in ('--fix..v2', '--fix.', '--fix.lock'):
+        data = {
+            'releases': {
+                'art27474': {
+                    'assembly': {
+                        'type': 'overlay',
+                        'basis': {'assembly': 'stream'},
+                        'overlay': {'branch_suffix': suffix},
+                    }
+                }
+            }
+        }
+        assert releases_schema.validate('releases.yml', data)

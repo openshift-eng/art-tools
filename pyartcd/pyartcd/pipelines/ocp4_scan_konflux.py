@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 
 import click
 import yaml
@@ -30,6 +31,7 @@ class Ocp4ScanPipeline:
         skip_rpms,
         rebuild_before=None,
         ci_kubeconfig=None,
+        skip_plashet_checks=False,
     ):
         self.runtime = runtime
         self.version = version
@@ -37,12 +39,16 @@ class Ocp4ScanPipeline:
         self.assembly = assembly
         self.data_gitref = data_gitref
         self.image_list = image_list
+        self.is_overlay = False
         self.skip_rpms = skip_rpms
+        self.skip_plashet_checks = skip_plashet_checks
         self.rebuild_before = rebuild_before
         self.ci_kubeconfig = ci_kubeconfig
 
         self.logger = logging.getLogger(__name__)
-        self._doozer_working = self.runtime.working_dir / "doozer_working"
+        self._doozer_working = self.runtime.working_dir / (
+            f'doozer_working-{assembly}' if assembly not in ('stream', 'test') else 'doozer_working'
+        )
         self._elliott_working = self.runtime.working_dir / "elliott_working"
         self.changes = {}
         self.report = {}
@@ -98,22 +104,56 @@ class Ocp4ScanPipeline:
             scan_info += f'@{self.data_gitref}'
         self.logger.info(scan_info)
 
+        if self.assembly not in ('stream', 'test'):
+            group_ref = f'openshift-{self.version}' + (f'@{self.data_gitref}' if self.data_gitref else '')
+            releases = await util.load_releases_config(group_ref, self.data_path)
+            if not isinstance(releases, dict):
+                raise ValueError(f'Unable to load assembly definition from {group_ref}')
+            definition = releases.get('releases', {}).get(self.assembly, {}).get('assembly', {})
+            self.is_overlay = definition.get('type') == 'overlay'
         self.check_params()
 
         # Scan for changes and RHCOS inconsistencies
         await self.get_changes()
-        await self.get_rhcos_inconsistencies()
-        await self.handle_bridge_bug_mirroring()
+        if not self.is_overlay:
+            await self.get_rhcos_inconsistencies()
+            await self.handle_bridge_bug_mirroring()
+
+        if self.is_overlay:
+            self._report_issues()
+            self._finalize()
+            if any(issue.get('blocking', True) for issue in self.issues):
+                raise RuntimeError('Overlay scan could not complete artifact selection. See scan-sources output.')
 
         # Handle image source changes
-        self.handle_source_changes()
+        build_dispatched = self.handle_source_changes()
 
         # Handle RHCOS changes or inconsistencies
-        await self.handle_rhcos_changes()
+        if not self.is_overlay:
+            await self.handle_rhcos_changes()
+        elif not build_dispatched and not self.runtime.dry_run:
+            # Inherited stream content can change without any overlay source rebuilds.
+            jenkins.start_build_sync_multi(
+                version=self.version,
+                assembly=self.assembly,
+                multi_model='',
+                doozer_data_path=self.data_path,
+                doozer_data_gitref=self.data_gitref,
+            )
+            if self.report.get('overlay_pins_changed'):
+                jenkins.start_olm_bundle_konflux(
+                    build_version=self.version,
+                    assembly=self.assembly,
+                    operator_nvrs=[],
+                    doozer_data_path=self.data_path,
+                    doozer_data_gitref=self.data_gitref,
+                    reconcile_overlay=True,
+                )
 
-        self._report_issues()
-        await self._handle_scan_issues()
-        self._finalize()
+        if not self.is_overlay:
+            self._report_issues()
+            await self._handle_scan_issues()
+            self._finalize()
 
     def check_params(self):
         """
@@ -121,9 +161,11 @@ class Ocp4ScanPipeline:
         """
 
         if not self.runtime.dry_run:
-            if self.assembly != 'stream':
+            if self.assembly != 'stream' and not self.is_overlay:
                 raise ValueError('non-stream assemblies are only allowed in dry-dun mode')
-            if self.data_path != constants.OCP_BUILD_DATA_URL or self.data_gitref:
+            pinned_overlay = self.is_overlay and bool(re.fullmatch(r'[0-9a-f]{40}', self.data_gitref or ''))
+            expected_path = constants.OCP_BUILD_DATA_PRIVATE_URL if self.is_overlay else constants.OCP_BUILD_DATA_URL
+            if self.data_path != expected_path or (self.data_gitref and not pinned_overlay):
                 raise ValueError('Custom data paths can only be used in dry-run mode')
 
     @start_as_current_span_async(TRACER, "ocp4-scan-konflux.get-changes")
@@ -142,11 +184,14 @@ class Ocp4ScanPipeline:
                 'beta:config:konflux:scan-sources',
                 '--yaml',
                 f'--ci-kubeconfig={self.ci_kubeconfig or os.environ["KUBECONFIG"]}',
-                '--rebase-priv',
             ]
         )
+        if not self.is_overlay:
+            cmd.append('--rebase-priv')
         if self.skip_rpms:
             cmd.append('--skip-rpms')
+        if self.skip_plashet_checks:
+            cmd.append('--skip-plashet-checks')
         if self.rebuild_before is not None:
             cmd.append(f'--rebuild-before={self.rebuild_before}')
         if self.runtime.dry_run:
@@ -174,6 +219,8 @@ class Ocp4ScanPipeline:
             raise ValueError('scan-sources output did not contain a YAML mapping')
 
         self.issues = self.report.get('issues', [])
+        if self.is_overlay and self.report.get('data_gitref'):
+            self.data_gitref = self.report['data_gitref']
         self.changes = util.get_changes(self.report)
         if self.changes:
             self.logger.info('Detected source changes:\n%s', yaml.safe_dump(self.changes))
@@ -194,6 +241,10 @@ class Ocp4ScanPipeline:
 
     def _report_issues(self):
         if not self.issues:
+            return
+
+        if self.is_overlay:
+            self._update_description('Overlay scan reported issues. Check scan-sources output<br/>')
             return
 
         image_names = sorted({issue.get('name') for issue in self.issues if issue.get('name')})
@@ -217,8 +268,8 @@ class Ocp4ScanPipeline:
         Failures are logged but do not fail the pipeline.
         """
 
-        if not self.issues:
-            return  # all good
+        if self.is_overlay or not self.issues:
+            return
 
         try:
             slack_client = self.runtime.new_slack_client()
@@ -265,9 +316,9 @@ class Ocp4ScanPipeline:
             span.set_attribute("rhcos_inconsistent", True)
             span.set_status(StatusCode.ERROR, str(e)[:500])
 
-    def handle_source_changes(self):
+    def handle_source_changes(self) -> bool:
         if not self.changes:
-            return
+            return False
 
         self.logger.info('Detected source changes')
 
@@ -278,11 +329,11 @@ class Ocp4ScanPipeline:
         # Note: OCP5 uses the same ocp4-konflux job as OCP4
         match major_version:
             case 5 | 4:
-                self.trigger_ocp4()
+                return self.trigger_ocp4()
             case _:
                 raise ValueError(f'Unsupported OCP major version: {major_version}')
 
-    def trigger_ocp4(self):
+    def trigger_ocp4(self) -> bool:
         changed_rpm = self.changes.get('rpms', [])
 
         # Filter out okd-only images (mode: disabled, okd.mode: enabled)
@@ -295,7 +346,7 @@ class Ocp4ScanPipeline:
 
         if not changed_ocp_images and not changed_rpm:
             self.logger.info('No OCP images/RPMs to build')
-            return
+            return False
 
         # Update Jenkins title and description
         self._update_title(' [SOURCE CHANGES]')
@@ -306,16 +357,19 @@ class Ocp4ScanPipeline:
 
         if self.runtime.dry_run:
             self.logger.info('Would have triggered a %s ocp4 build for %s', self.version, ','.join(changed_ocp_images))
-            return
+            return False
 
         # Trigger ocp4-konflux
         self.logger.info('Triggering a %s ocp4-konflux build with %d images', self.version, len(changed_ocp_images))
         jenkins.start_ocp4_konflux(
             build_version=self.version,
-            assembly='stream',
+            assembly=self.assembly,
             image_list=changed_ocp_images,
             rpm_list=changed_rpm,
+            data_path=self.data_path,
+            data_gitref=self.data_gitref,
         )
+        return True
 
     @start_as_current_span_async(TRACER, "ocp4-scan-konflux.handle-rhcos-changes")
     async def handle_rhcos_changes(self):
@@ -419,6 +473,7 @@ class Ocp4ScanPipeline:
 @click.option('--data-gitref', required=False, default='', help='Doozer data path git [branch / tag / sha] to use')
 @click.option('--image-list', required=False, help='Comma/space-separated list to of images to scan, empty to scan all')
 @click.option('--skip-rpms', is_flag=True, default=False, help='Skip RPM checks and only scan images')
+@click.option('--skip-plashet-checks', is_flag=True, help='Skip image and RHCOS RPM freshness checks')
 @click.option('--rebuild-before', help='Override the build invalidation cutoff used by Doozer scan-sources')
 @click.option('--ci-kubeconfig', envvar='KUBECONFIG', help='CI cluster credentials (defaults to KUBECONFIG)')
 @pass_runtime
@@ -433,6 +488,33 @@ async def ocp4_scan(
     skip_rpms: bool,
     rebuild_before: str,
     ci_kubeconfig: str,
+    skip_plashet_checks: bool = False,
+):
+    await run_scan(
+        runtime=runtime,
+        version=version,
+        assembly=assembly,
+        data_path=data_path,
+        data_gitref=data_gitref,
+        image_list=image_list,
+        skip_rpms=skip_rpms,
+        rebuild_before=rebuild_before,
+        ci_kubeconfig=ci_kubeconfig,
+        skip_plashet_checks=skip_plashet_checks,
+    )
+
+
+async def run_scan(
+    runtime: Runtime,
+    version: str,
+    assembly: str,
+    data_path: str,
+    data_gitref: str,
+    image_list: str,
+    skip_rpms: bool,
+    rebuild_before: str | None,
+    ci_kubeconfig: str | None,
+    skip_plashet_checks: bool = False,
 ):
     # Keep CI reads separate from the local artc service-account context.
     if not ci_kubeconfig:
@@ -451,6 +533,7 @@ async def ocp4_scan(
         skip_rpms=skip_rpms,
         rebuild_before=rebuild_before,
         ci_kubeconfig=ci_kubeconfig,
+        skip_plashet_checks=skip_plashet_checks,
     )
 
     if runtime.dry_run:
@@ -459,6 +542,8 @@ async def ocp4_scan(
     else:
         lock = Lock.SCAN_KONFLUX
         lock_name = lock.value.format(version=version)
+        if assembly != 'stream':
+            lock_name += ':' + assembly
         lock_identifier = locks.get_run_lock_owner()
 
         # Scheduled builds are already being skipped if the lock is already acquired.

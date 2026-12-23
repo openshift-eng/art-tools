@@ -19,6 +19,7 @@ import bashlex.errors
 import semver
 import yaml
 from artcommonlib import exectools, release_util
+from artcommonlib.assembly import AssemblyTypes
 from artcommonlib.build_visibility import BuildVisibility, get_visibility_suffix, is_release_embargoed
 from artcommonlib.constants import GIT_NO_PROMPTS, GOLANG_NVR_ENV, GOLANG_NVR_LABEL
 from artcommonlib.github_auth import get_github_git_auth_env
@@ -208,7 +209,12 @@ class KonfluxRebaser:
 
             # Clone the build repository
             build_repo = BuildRepo(
-                url=source.url, branch=dest_branch, local_dir=dest_dir, logger=self._logger, pull_url=source.pull_url
+                url=source.url,
+                branch=dest_branch,
+                local_dir=dest_dir,
+                logger=self._logger,
+                pull_url=None if source.managed_source else source.pull_url,
+                verify_remote=source.managed_source,
             )
             await build_repo.ensure_source(upcycle=self.upcycle)
 
@@ -280,7 +286,7 @@ class KonfluxRebaser:
 
         # Whether or not the source contains private fixes; None means we don't know yet
         private_fix = None
-        if self.force_private_bit:  # --embargoed is set, force private_fix to True
+        if self.force_private_bit or self._runtime.assembly_type.value == 'overlay':
             private_fix = True
 
         dest_dir = build_repo.local_dir
@@ -636,6 +642,7 @@ class KonfluxRebaser:
                 stream_config = self._runtime.resolve_stream(okd_alignment_config.resolve_as.stream)
                 return stream_config.image, False
 
+        overlay_release = getattr(self._runtime, 'assembly_type', None) is AssemblyTypes.OVERLAY
         private_fix = False
         if not parent_loaded:
             if not self._runtime.ignore_missing_base:
@@ -654,7 +661,7 @@ class KonfluxRebaser:
 
                 if not build:
                     raise IOError(f"A build of parent image {member} is not found.")
-                if not build.embargoed and parent_metadata.should_trigger_base_image_release():
+                if (overlay_release or not build.embargoed) and parent_metadata.should_trigger_base_image_release():
                     released_pullspec = (build.released_pullspec or "").strip()
                     if released_pullspec:
                         return released_pullspec, build.embargoed
@@ -695,7 +702,7 @@ class KonfluxRebaser:
                     "This indicates a bug in Doozer. Please report this issue.",
                 )
             private_fix = parent_metadata.private_fix
-            if not private_fix and parent_metadata.should_trigger_base_image_release():
+            if (overlay_release or not private_fix) and parent_metadata.should_trigger_base_image_release():
                 nvr_info = self._rebased_nvr_info.get(parent_metadata.distgit_key)
                 if not nvr_info:
                     raise IOError(
@@ -703,8 +710,8 @@ class KonfluxRebaser:
                         "expected a successful rebase_to for that image first."
                     )
                 version, release = nvr_info
-                private_fix = is_release_embargoed(release, 'konflux')
-                if not private_fix:
+                private_fix = private_fix or is_release_embargoed(release, 'konflux')
+                if overlay_release or not private_fix:
                     parent_nvr = f"{parent_metadata.get_component_name()}-{version}-{release}"
                     return util.rh_art_images_base_pullspec(parent_nvr), private_fix
             parent_image_repo = parent_metadata.get_konflux_image_repo(default=self.image_repo)
@@ -1081,6 +1088,8 @@ class KonfluxRebaser:
                 )
 
     async def _source_contains_private_fixes(self, source: SourceResolution, source_dir: Path) -> bool | None:
+        if source.managed_source:
+            return self._runtime.assembly_type.value == 'overlay' or source.source_origin == 'openshift-priv'
         if source.is_fork_build:
             if await SourceResolver.is_fork_commit_public(source, source_dir):
                 return None  # Keep the Dockerfile release and parent embargo checks.
@@ -1484,6 +1493,13 @@ class KonfluxRebaser:
         # set with new source if known, otherwise leave alone for a refresh
         srclab = self.source_labels['now']
         if source:
+            if source.managed_source:
+                dfp.labels['io.openshift.build.source-origin'] = source.source_origin
+                dfp.labels['io.openshift.build.source-pull-url'] = source.https_pull_url
+            else:
+                for label in ('io.openshift.build.source-origin', 'io.openshift.build.source-pull-url'):
+                    if label in dfp.labels:
+                        del dfp.labels[label]
             dfp.labels[srclab['sha']] = source.commit_hash
             if source.public_upstream_url:
                 dfp.labels[srclab['source']] = source.public_upstream_url
