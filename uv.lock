@@ -3380,7 +3380,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.32.5" },
     { name = "requests-gssapi", specifier = "~=1.2.3" },
     { name = "requests-kerberos", specifier = ">=0.15.0" },
-    { name = "rpm-lockfile-prototype", marker = "sys_platform == 'linux'", git = "https://github.com/konflux-ci/rpm-lockfile-prototype?tag=v0.30.0" },
+    { name = "rpm-lockfile-prototype", marker = "sys_platform == 'linux'", git = "https://github.com/konflux-ci/rpm-lockfile-prototype?tag=v0.31.0" },
     { name = "ruamel-yaml", specifier = ">=0.18.16" },
     { name = "schema", specifier = ">=0.7.8" },
     { name = "semver", specifier = "~=3.0.1" },
@@ -3421,8 +3421,8 @@ wheels = [
 
 [[package]]
 name = "rpm-lockfile-prototype"
-version = "0.30.0"
-source = { git = "https://github.com/konflux-ci/rpm-lockfile-prototype?tag=v0.30.0#1ee142e5d3d1b71a7385419c1325ba02fcc677af" }
+version = "0.31.0"
+source = { git = "https://github.com/konflux-ci/rpm-lockfile-prototype?tag=v0.31.0#f00029d350e0960f09764d9ba1687546cad64325" }
 dependencies = [
     { name = "dockerfile-parse" },
     { name = "jsonschema" },

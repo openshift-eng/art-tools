@@ -13,6 +13,11 @@ WORKDIR /home/dev
 COPY . .
 RUN uv pip install --python 3.11 --system -e .
 
+# Doozer invokes the resolver through system Python for its DNF bindings.
+RUN LOCKFILE_REV=$(grep -A2 '^name = "rpm-lockfile-prototype"' uv.lock | grep 'source = ' | sed -n 's/.*#\([0-9a-f]\{40\}\).*/\1/p') \
+    && test -n "$LOCKFILE_REV" \
+    && /usr/bin/python3 -m pip install --no-cache-dir --upgrade \
+       "rpm-lockfile-prototype @ git+https://github.com/konflux-ci/rpm-lockfile-prototype@${LOCKFILE_REV}"
 
 # Install check-payload tool for FIPS scanning, and copy to a location in PATH
 # They update the tool often, so lets keep in update for now
