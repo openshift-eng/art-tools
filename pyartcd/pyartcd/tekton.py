@@ -168,6 +168,7 @@ def start_pipeline_run(
     ``run_name`` uses a deterministic name and reuses a matching existing run on
     AlreadyExists. Other failures propagate; deduplication lasts while the run exists.
     ``scheduler_job`` records the triggering Kubernetes Job as ``namespace/name``.
+    ``pipeline_timeout`` sets an optional overall Tekton duration, such as ``20m``.
 
     ``pipeline_timeout`` overrides the cluster default PipelineRun timeout.
 
@@ -250,6 +251,8 @@ def start_pipeline_run(
     if run_name:
         pipeline_run['metadata'].pop('generateName')
         pipeline_run['metadata']['name'] = run_name
+    if pipeline_timeout:
+        pipeline_run['spec']['timeouts'] = {'pipeline': pipeline_timeout}
     oc_command = ['oc']
     if kubeconfig:
         oc_command.extend(['--kubeconfig', kubeconfig])
