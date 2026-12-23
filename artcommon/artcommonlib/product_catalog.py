@@ -175,6 +175,24 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         cpe_product_name="multicluster_engine",
     ),
     ProductConfig(
+        product_id=ProductId.GATEKEEPER,
+        build_data_group_prefix="gat",
+        namespace="art-acm-tenant",
+        kubeconfig_env="ACM_KONFLUX_SA_KUBECONFIG",
+        base_image_release=ReleaseTarget(
+            release_plan="acm-images-base-silent",
+            application="acm-images-base",
+        ),
+        conforma_stage_policies=ConformaPolicies(
+            image_policy="rhtap-releng-tenant/registry-art-acm-stage",
+            fbc_policy="rhtap-releng-tenant/fbc-art-acm-stage",
+        ),
+        fbc_stage_release_plans={
+            (3, 20): "gat-advisory-stage-auto-3-20",
+        },
+        cpe_product_name="gatekeeper",
+    ),
+    ProductConfig(
         aliases=("logging",),
         product_id=ProductId.LOGGING,
         build_data_group_prefix="logging",
