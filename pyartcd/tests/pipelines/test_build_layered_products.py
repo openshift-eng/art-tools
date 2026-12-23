@@ -40,6 +40,10 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
         self.mock_rebase_increment = self.rebase_increment_patcher.start()
         self.addCleanup(self.rebase_reset_patcher.stop)
         self.addCleanup(self.rebase_increment_patcher.stop)
+        self.real_sync_mintmaker = BuildLayeredProductsPipeline._sync_mintmaker
+        mintmaker_patcher = patch.object(BuildLayeredProductsPipeline, "_sync_mintmaker", new_callable=AsyncMock)
+        self.mintmaker_sync = mintmaker_patcher.start()
+        self.addCleanup(mintmaker_patcher.stop)
 
         with patch('pyartcd.pipelines.build_layered_products.jenkins.init_jenkins'):
             self.pipeline = BuildLayeredProductsPipeline(
@@ -1087,3 +1091,83 @@ class TestBuildLayeredProductsPipeline(IsolatedAsyncioTestCase):
             nvr=None,
             pipeline_url='https://example/build',
         )
+
+    @patch('pyartcd.pipelines.build_layered_products.jenkins.init_jenkins')
+    @patch(
+        'pyartcd.pipelines.build_layered_products.load_group_config',
+        return_value={'product': 'oadp', 'version': '1.4.9'},
+    )
+    async def test_run_syncs_mintmaker_after_the_build(self, _load_config, _jenkins):
+        with (
+            patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock),
+            patch.object(self.pipeline, 'trigger_bundle_build'),
+        ):
+            await self.pipeline.run()
+        self.mintmaker_sync.assert_awaited_once_with('oadp')
+
+    @patch('pyartcd.pipelines.build_layered_products.jenkins.init_jenkins')
+    @patch(
+        'pyartcd.pipelines.build_layered_products.load_group_config',
+        return_value={'product': 'oadp', 'version': '1.4.9'},
+    )
+    async def test_run_syncs_mintmaker_and_preserves_the_build_error(self, _load_config, _jenkins):
+        build_error = RuntimeError("rebase failed")
+        self.mintmaker_sync.side_effect = RuntimeError("sync failed")
+        with (
+            patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock, side_effect=build_error),
+            patch.object(self.pipeline, 'trigger_bundle_build'),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                await self.pipeline.run()
+        self.assertIs(ctx.exception, build_error)
+        self.mintmaker_sync.assert_awaited_once_with('oadp')
+
+    @patch('pyartcd.pipelines.build_layered_products.jenkins.init_jenkins')
+    @patch(
+        'pyartcd.pipelines.build_layered_products.load_group_config',
+        return_value={'product': 'oadp', 'version': '1.4.9'},
+    )
+    async def test_run_reports_mintmaker_sync_failure_when_the_build_succeeds(self, _load_config, _jenkins):
+        self.mintmaker_sync.side_effect = RuntimeError("sync failed")
+        with (
+            patch.object(self.pipeline, '_rebase_and_build', new_callable=AsyncMock),
+            patch.object(self.pipeline, 'trigger_bundle_build'),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "sync failed"):
+                await self.pipeline.run()
+
+    @patch('pyartcd.pipelines.build_layered_products.load_group_config', return_value={'version': 'auto'})
+    async def test_run_does_not_sync_mintmaker_when_version_resolution_fails(self, _load_config):
+        self.pipeline.group = 'acm-invalid'
+        self.pipeline.version = None
+        with self.assertRaises(ValueError):
+            await self.pipeline.run()
+        self.mintmaker_sync.assert_not_awaited()
+
+    async def test_sync_mintmaker_command_covers_the_whole_group(self):
+        self.pipeline.image_list = 'only-this-image'
+        self.pipeline.kubeconfig = '/kube/config'
+        self.runtime.dry_run = True
+        with (
+            patch(
+                'pyartcd.pipelines.build_layered_products.exectools.cmd_assert_async',
+                new_callable=AsyncMock,
+            ) as command,
+            patch(
+                'pyartcd.pipelines.build_layered_products.resolve_konflux_kubeconfig_by_product',
+                return_value='/kube/config',
+            ),
+            patch(
+                'pyartcd.pipelines.build_layered_products.resolve_konflux_namespace_by_product',
+                return_value='art-namespace',
+            ),
+        ):
+            await self.real_sync_mintmaker(self.pipeline, 'oadp')
+
+        args = command.await_args.args[0]
+        self.assertIn('mintmaker:sync', args)
+        self.assertNotIn('only-this-image', args)
+        self.assertFalse(any(arg.startswith('--images') for arg in args))
+        self.assertIn('--konflux-namespace=art-namespace', args)
+        self.assertIn('/kube/config', args)
+        self.assertIn('--dry-run', args)

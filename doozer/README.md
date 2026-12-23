@@ -84,6 +84,34 @@ This option does not affect Elliott
 release/advisory discovery, payload selection, assembly selection, base-only
 invariants, delivery configuration requirements, or task-bundle rebuild scans.
 
+### MintMaker
+
+`konflux.mintmaker` opts a group or an image into Konflux MintMaker dependency
+updates. Set it in `group.yml` or in an image configuration file. The image
+value wins, including `false`. When the key is absent, MintMaker stays disabled.
+
+```yaml
+# group.yml
+konflux:
+  mintmaker: true
+
+# images/example-image.yml
+konflux:
+  mintmaker: false
+```
+
+`doozer mintmaker:sync` keeps one Konflux Application, `mintmaker-<application>`,
+and one Component per public repository and branch. The Component name uses the
+`mintmaker-` prefix and points at that image's `public_upstream_url` and
+`public_upstream_branch`. Images that share a repository and branch share that
+Component. The command reads every image in the group, so removing an image
+deletes its Component only when no other image still uses the same repository
+and branch. `--images` does not limit the reconciliation. The build Component
+stays unchanged.
+
+Layered product builds run `mintmaker:sync` once at the end of the job, after
+rebase and image builds, including when those steps fail.
+
 ### Post-build ITS log storage
 
 Doozer captures all available container logs for post-build Conforma runs on
