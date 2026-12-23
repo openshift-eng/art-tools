@@ -312,11 +312,12 @@ async def calc_upgrade_sources_async(
 
     A brand-new release line has no build-suggestions entry yet (nobody has had a chance to add
     one). For the very first EC of such a line (an "X.Y.0-ec.0" target), this fabricates a single
-    source constraint for the previous release line -- using its lowest possible version as the
-    inclusive minimum -- and feeds it through the same machinery used for a real build-suggestions
-    entry (steps 2-5 above). That naturally picks up whatever the previous line has actually
-    produced so far: its GA/z-stream releases if it has already shipped, or just its pre-GA ec/rc
-    builds otherwise. Any other missing-build-suggestions case is still an error, since the owners
+    source constraint for the previous release line -- using its first rc as the inclusive
+    minimum -- and feeds it through the same machinery used for a real build-suggestions entry
+    (steps 2-5 above). That naturally picks up whatever the previous line has actually produced
+    from rc onward: its GA/z-stream releases if it has already shipped, or just its rc builds
+    otherwise. Its own early ec.* builds are excluded as too early/unvetted to be meaningful
+    upgrade sources. Any other missing-build-suggestions case is still an error, since the owners
     need to add one.
 
     :param version: Version string (e.g., "5.0.0-rc.0")
@@ -355,10 +356,10 @@ async def calc_upgrade_sources_async(
                 prev_major,
                 prev_minor,
             )
-            # Lowest possible version of the previous line: a bare numeric prerelease identifier
-            # sorts below any alphanumeric one (e.g. "ec.0", "rc.0") and below the GA release
-            # itself, so every version that line has ever produced meets this minimum.
-            constraints = [_SourceConstraint(min_version=f"{prev_major}.{prev_minor}.0-0")]
+            # rc.0 as the floor: includes every rc, z-stream, and GA release of the previous
+            # line, but excludes its own early ec.* builds as too early/unvetted to be
+            # meaningful upgrade sources.
+            constraints = [_SourceConstraint(min_version=f"{prev_major}.{prev_minor}.0-rc.0")]
         else:
             raise
     else:

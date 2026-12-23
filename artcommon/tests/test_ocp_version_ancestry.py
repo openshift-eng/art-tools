@@ -803,13 +803,14 @@ class TestCalcUpgradeSourcesAsync(unittest.IsolatedAsyncioTestCase):
     @patch("artcommonlib.ocp_version_ancestry.get_channel_versions_async")
     @patch("artcommonlib.ocp_version_ancestry.resolve_inflight_schedule_group")
     @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
-    async def test_ec0_fallback_includes_ga_and_early_prerelease_when_previous_line_has_shipped(
+    async def test_ec0_fallback_includes_ga_but_excludes_early_ec_when_previous_line_has_shipped(
         self, mock_suggestions, mock_resolve_group, mock_channel, mock_rc
     ):
         """If the previous release line has already shipped, the fabricated fallback must not
         discard its GA/z-stream versions (the bug the rc-only fallback used to have): since the
-        fabricated minimum is the lowest possible version of that line, everything it has ever
-        produced -- GA, z-stream, and even its own early ec builds -- comes back."""
+        fabricated minimum is the previous line's first rc, everything from rc onward -- rc, GA,
+        and z-stream -- comes back. Its own early ec.* builds are excluded as too
+        early/unvetted to be meaningful upgrade sources."""
         mock_suggestions.side_effect = httpx.HTTPStatusError(
             "404", request=MagicMock(), response=MagicMock(status_code=404)
         )
@@ -819,7 +820,8 @@ class TestCalcUpgradeSourcesAsync(unittest.IsolatedAsyncioTestCase):
 
         result = await calc_upgrade_sources_async("5.2.0-0.ec.0", "x86_64")
 
-        self.assertEqual(set(result), {"5.1.0-ec.0", "5.1.0-rc.0", "5.1.0", "5.1.1", "5.1.2"})
+        self.assertEqual(set(result), {"5.1.0-rc.0", "5.1.0", "5.1.1", "5.1.2"})
+        self.assertNotIn("5.1.0-ec.0", result)
 
     @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
     async def test_non_ec0_missing_build_suggestions_still_raises(self, mock_suggestions):
