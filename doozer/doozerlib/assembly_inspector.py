@@ -351,9 +351,12 @@ class AssemblyInspector:
                             f'RHCOS {build_id} ({rhcos_build.brew_arch}) has {installed_nvr} installed but assembly expects {assembly_nvr}; permitting this discrepancy because {package_name} is special'
                         )
                         continue
+                    image_description = (
+                        f'image build {image_nvr}' if image_nvr else f'{build_id}/{rhcos_build.brew_arch} image'
+                    )
                     issues.append(
                         AssemblyIssue(
-                            f'Expected {build_id}/{rhcos_build.brew_arch} image to contain assembly selected RPM build {assembly_nvr} but found {installed_nvr} installed',
+                            f'Expected {image_description} to contain assembly selected RPM build {assembly_nvr} but found {installed_nvr} installed',
                             component=component,
                             code=AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED,
                         )

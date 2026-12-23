@@ -1140,9 +1140,20 @@ class GenPayloadCli:
                         f'RHCOS payload image {tag} ({arch}, {entry.dest_pullspec}) '
                         'has no io.openshift.build.commit.id label'
                     )
-                rhel_version = configs[tag].rhel_version
-                if not rhel_version:
-                    raise DoozerFatalError(f'No rhel_version configured for ART RHCOS payload tag {tag}')
+                config = configs[tag]
+                if config.rhel_version:
+                    rhel_version = str(config.rhel_version)
+                else:
+                    image = entry.rhcos_build.for_image(config, entry.dest_pullspec)
+                    major = str(image.get_rhel_base_version())
+                    versions = {
+                        str(c.rhel_version)
+                        for c in configs.values()
+                        if c.rhel_version and str(c.rhel_version).split('.')[0] == major
+                    }
+                    if len(versions) > 1:
+                        raise DoozerFatalError(f'Ambiguous RHEL {major} version for ART RHCOS payload tag {tag}')
+                    rhel_version = next(iter(versions), major)
                 if rhel_version not in siblings:
                     siblings[rhel_version] = (tag, entry, commit)
                     continue
@@ -1980,7 +1991,7 @@ class GenPayloadCli:
         permitted_non_acknowledged_embargoed_issues = []
         payload_permitted = True
         assembly_issues_report: Dict[str, List[Dict]] = dict()
-        reported_issues = set()
+        reported_issues = {}
         for ai in self.assembly_issues:
             permitted = assembly_inspector.does_permit(ai)
 
@@ -1999,16 +2010,20 @@ class GenPayloadCli:
             # Public and private payloads can report the same issue independently.
             # Collapse identical report rows while retaining each payload's issues.
             issue_key = (ai.component, ai.code, ai.msg, permitted)
-            if issue_key in reported_issues:
-                continue
-            reported_issues.add(issue_key)
-            assembly_issues_report.setdefault(ai.component, []).append(
-                dict(
-                    code=ai.code.name,
-                    msg=ai.msg,
-                    permitted=permitted,
+            arches = reported_issues.setdefault(issue_key, set())
+            if ai.code == AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED:
+                arches.update(
+                    entry.rhcos_build.brew_arch
+                    for entry in self._payload_issue_entries.get(ai, [])
+                    if entry.rhcos_build
                 )
-            )
+
+        payload_arches = {arch for arch, _ in self._iter_payload_entry_sets()}
+        for (component, code, msg, permitted), arches in reported_issues.items():
+            # Keep matching conflicts compact, but identify the affected subset when they differ.
+            if arches and arches != payload_arches:
+                msg = f"{msg} ({', '.join(sorted(arches))})"
+            assembly_issues_report.setdefault(component, []).append(dict(code=code.name, msg=msg, permitted=permitted))
 
         if permitted_non_acknowledged_embargoed_issues:
             raise IOError(

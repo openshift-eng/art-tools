@@ -43,22 +43,19 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         pass
 
-    def _art_layered_build(self):
-        configs = [
-            Model({'name': tag, 'rhel_version': version, 'primary': tag == 'rhel-coreos'})
-            for tag, version in (
-                ('rhel-coreos', '9.8'),
-                ('rhel-coreos-extensions', '9.8'),
-                ('rhel-coreos-10', '10.2'),
-                ('rhel-coreos-10-extensions', '10.2'),
-            )
+    def _art_layered_build(self, configs=None):
+        tags = ('rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions')
+        configs = configs or [
+            Model({'name': tag, 'rhel_version': '10.2' if '-10' in tag else '9.8', 'primary': tag == 'rhel-coreos'})
+            for tag in tags
         ]
         self.runtime.group_config.rhcos = Model(
             {'from_art': True, 'layered_rhcos': True, 'payload_tags': [config.primitive() for config in configs]}
         )
-        pullspecs = {config.name: f'quay.io/rhcos:{config.name}' for config in configs}
+        pullspecs = {config.name: f'quay.io/rhcos:{tag}' for config, tag in zip(configs, tags, strict=True)}
 
         def metadata(pullspec, meta_type):
+            self.assertEqual(meta_type, 'meta' if pullspec.endswith('-extensions') else 'commitmeta')
             el = 10 if '-10' in pullspec else 9
             if meta_type == 'commitmeta':
                 return {'rpmostree.rpmdb.pkglist': [['openshift-clients', '0', '5.1', f'1.el{el}', 'x86_64']]}
@@ -84,8 +81,27 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(image.get_rpm_nvrs(), [expected])
                 self.assertEqual(image.get_rpm_nvras(), [f'{expected}.x86_64'])
                 self.assertEqual(image.get_rhel_base_version(), el)
-        self.assertIsNone(build._image_tag)
+        self.assertIsNone(build._image_config)
         self.assertEqual(len(build.get_os_metadata_rpm_list()), 4)
+
+    def test_art_layered_images_use_metadata_roles_for_custom_tags(self):
+        configs = [
+            Model({'name': 'custom-node', 'primary': True, 'meta_type': 'commitmeta'}),
+            Model({'name': 'extras', 'meta_type': 'meta'}),
+            Model({'name': 'alternate', 'meta_type': 'commitmeta', 'rhel_version': 10.2}),
+            Model({'name': 'alternate-extras', 'meta_type': 'meta', 'rhel_version': '10.2'}),
+        ]
+        build, _ = self._art_layered_build(configs)
+        for config, expected, el in (
+            (configs[0], 'openshift-clients-5.1-1.el9', 9),
+            (configs[1], 'qemu-img-1.0-1.el9', 9),
+            (configs[2], 'openshift-clients-5.1-1.el10', 10),
+            (configs[3], 'qemu-img-1.0-1.el10', 10),
+        ):
+            with self.subTest(tag=config.name):
+                image = build.for_image(config, build.get_container_pullspec(config))
+                self.assertEqual(image.get_rpm_nvrs(), [expected])
+                self.assertEqual(image.get_rhel_base_version(), el)
 
     @patch('doozerlib.rhcos.oc_image_info_for_arch')
     def test_art_image_nvr_uses_selected_digest_and_architecture(self, image_info):
@@ -291,6 +307,15 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
         self.assertIn("kernel-rt-core-4.18.0-372.32.1.rt7.189.el8_6.x86_64", rhcos_build.get_rpm_nvras())
         self.assertIn("kernel-rt-core-4.18.0-372.32.1.rt7.189.el8_6", rhcos_build.get_rpm_nvrs())
         self.assertIn("qemu-img-6.2.0-11.module+el8.6.0+16538+01ea313d.6", rhcos_build.get_rpm_nvrs())  # epoch stripped
+
+        node = rhcos_build.for_image(rhcos_build.get_primary_container_conf(), pullspecs['machine-os-content'])
+        extensions = rhcos_build.for_image(
+            Model({'name': 'extras', 'build_metadata_key': 'extensions-container'}), 'somereg/extensions@sha256:eggs'
+        )
+        self.assertEqual(node.get_rhel_base_version(), 8)
+        self.assertEqual({rpm[-1] for rpm in node.get_os_metadata_rpm_list()}, {'rhel-coreos'})
+        self.assertEqual({rpm[-1] for rpm in extensions.get_os_metadata_rpm_list()}, {'rhcos-coreos-extensions'})
+        self.assertEqual(extensions.get_rhel_base_version(), 8)
 
     @patch('artcommonlib.rhcos.oc_image_info__cached')
     @patch('doozerlib.rhcos.RHCOSBuildFinder.rhcos_build_meta')
