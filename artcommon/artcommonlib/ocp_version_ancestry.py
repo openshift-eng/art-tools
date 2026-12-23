@@ -10,17 +10,20 @@ Key components:
 - get_cincinnati_channels(): Get Cincinnati channel names for a version
 - get_release_controller_versions_async(): Fetch promoted versions from the release controller
 - calc_upgrade_sources_async(): Calculate which versions can upgrade to a target version
+- get_release_candidates_async(): Fetch rc builds for a release line (used by the ec.0 build-suggestions fallback)
 """
 
 import functools
 import logging
 import re
+from typing import Optional
 
 import httpx
 import semver
 import yaml
 from artcommonlib.arch_util import go_arch_for_brew_arch
-from artcommonlib.util import extract_version_fields
+from artcommonlib.ocp_version_lineage import resolve_inflight_schedule_group
+from artcommonlib.util import extract_version_fields, get_ocp_version_from_group
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
@@ -297,6 +300,7 @@ async def calc_upgrade_sources_async(
     graph_url: str = 'https://api.openshift.com/api/upgrades_info/v1/graph',
     suggestions_url: str = 'https://raw.githubusercontent.com/openshift/cincinnati-graph-data/master/build-suggestions/',
     release_controller_url: str = '',
+    in_flight: Optional[str] = None,
 ) -> list[str]:
     """
     Calculate which previous release versions can upgrade to the specified version.
@@ -309,16 +313,29 @@ async def calc_upgrade_sources_async(
     4. Filtering each release line based on its inclusive minimum
     5. Including eligible hotfix releases from the target release line
 
+    A brand-new release line has no build-suggestions entry yet (nobody has had a chance to add
+    one). For the very first EC of such a line (an "X.Y.0-ec.0" target) that also has no in-flight
+    release from the previous minor (the caller found no X.(Y-1) GA z-stream to use as an upgrade
+    source), there is no configured source release line to fall back on either, so this falls back
+    to the previous release line's own rc builds directly as upgrade sources, bypassing
+    build-suggestions entirely. Any other missing-build-suggestions case is still an error, since
+    the owners need to add one.
+
     :param version: Version string (e.g., "5.0.0-rc.0")
     :param arch: Architecture (brew arch name, e.g., "x86_64")
     :param graph_url: Cincinnati API endpoint
     :param suggestions_url: Base URL to Cincinnati build-suggestions directory
     :param release_controller_url: Base URL for the release controller. If empty, defaults to
         'https://{go_arch}.ocp.releases.ci.openshift.org'.
+    :param in_flight: The in-flight upgrade source already found by the caller (e.g. via
+        get_inflight()), if any. The ec.0 rc-fallback described above only applies when this is
+        falsy, since a non-empty in-flight release means the previous minor already has a usable
+        upgrade source and the owners should still be asked to add a build-suggestions entry.
     :return: Sorted list of version strings that can upgrade to the target version
     :raises IOError: If the version string cannot be parsed into major.minor fields
     :raises ValueError: If build-suggestions are invalid
-    :raises httpx.HTTPError: If Cincinnati or build-suggestions fetch fails
+    :raises httpx.HTTPError: If Cincinnati or build-suggestions fetch fails (except the ec.0
+        fallback case above)
     """
     # Parse version to extract major.minor
     major, minor = extract_version_fields(version, at_least=2)[:2]
@@ -327,7 +344,20 @@ async def calc_upgrade_sources_async(
     go_arch = go_arch_for_brew_arch(arch)
 
     # Fetch build-suggestions before querying channels because they define every source release line.
-    suggestions = await get_build_suggestions_async(major, minor, suggestions_url)
+    try:
+        suggestions = await get_build_suggestions_async(major, minor, suggestions_url)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404 and re.search(r'[.\-]ec\.0$', version) and not in_flight:
+            logger.info(
+                "No build-suggestions found for %s.%s and no in-flight release was found either; this is the "
+                "first EC of a new release line, falling back to the previous release line's rc builds as "
+                "upgrade sources.",
+                major,
+                minor,
+            )
+            prev_major, prev_minor = get_ocp_version_from_group(resolve_inflight_schedule_group(major, minor))
+            return await get_release_candidates_async(prev_major, prev_minor, arch, graph_url, release_controller_url)
+        raise
     constraints = suggestions.get_source_constraints()
 
     target_release_major_minor = (major, minor)
@@ -386,3 +416,39 @@ async def calc_upgrade_sources_async(
                 upgrade_from.add(hotfix_version)
 
     return sort_semver(list(upgrade_from))
+
+
+async def get_release_candidates_async(
+    major: int,
+    minor: int,
+    arch: str,
+    graph_url: str = 'https://api.openshift.com/api/upgrades_info/v1/graph',
+    release_controller_url: str = '',
+) -> list[str]:
+    """
+    Return every release-candidate (X.Y.0-rc.N) build found for the given release line,
+    combining Cincinnati's candidate channel with the release controller's streams (to
+    catch very recent rc's not yet reflected in Cincinnati).
+
+    Used as an upgrade-edge fallback for the first EC of a brand-new release line (ec.0):
+    when the previous minor has no GA z-stream yet to serve as an in-flight source (and no
+    build-suggestions entry exists yet for the brand-new line either), its own pre-GA rc
+    builds are still valid, tested upgrade sources.
+
+    :param major: Major version of the release line to query (e.g. 5)
+    :param minor: Minor version of the release line to query (e.g. 1)
+    :param arch: Architecture (brew arch name, e.g. "x86_64")
+    :param graph_url: Cincinnati API endpoint
+    :param release_controller_url: Base URL for the release controller. If empty, defaults to
+        'https://{go_arch}.ocp.releases.ci.openshift.org'.
+    :return: Sorted (descending) list of X.Y.0-rc.N version strings
+    """
+    go_arch = go_arch_for_brew_arch(arch)
+    candidate_channel = get_cincinnati_channels(major, minor)[0]
+    # Cincinnati channels include the whole upgrade-graph history (e.g. candidate-5.1 also
+    # contains 5.0 and 4.23 nodes), so the major.minor must be checked explicitly here.
+    channel_versions, _ = await get_channel_versions_async(candidate_channel, go_arch, graph_url)
+    rc_versions = await get_release_controller_versions_async(major, minor, go_arch, release_controller_url)
+    all_versions = sort_semver(list(set(channel_versions) | set(rc_versions)))
+    rc_pattern = re.compile(rf'^{major}\.{minor}\.\d+-rc\.\d+$')
+    return [v for v in all_versions if rc_pattern.match(v)]
