@@ -649,7 +649,7 @@ class GenAssemblyTargetedCli:
 
         for arch in arches:
             try:
-                sources = await calc_upgrade_sources_async(version, arch, in_flight=in_flight)
+                sources = await calc_upgrade_sources_async(version, arch)
                 all_sources.update(sources)
             except Exception as e:
                 raise RuntimeError(f"Failed to calculate upgrade sources for arch {arch}: {e}") from e

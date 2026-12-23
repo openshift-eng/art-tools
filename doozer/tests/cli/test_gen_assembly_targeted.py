@@ -613,8 +613,8 @@ class TestComputeUpgrades(IsolatedAsyncioTestCase):
         self.assertEqual(
             mock_sources.await_args_list,
             [
-                call("4.17.5", "x86_64", in_flight="4.16.42"),
-                call("4.17.5", "aarch64", in_flight="4.16.42"),
+                call("4.17.5", "x86_64"),
+                call("4.17.5", "aarch64"),
             ],
         )
         self.assertEqual(cli.upgrades, "4.16.40,4.16.42,4.17.3,4.17.4")

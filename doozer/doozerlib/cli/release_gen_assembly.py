@@ -797,7 +797,6 @@ class GenAssemblyCli:
                     arch,
                     graph_url=self.graph_url,
                     suggestions_url=self.suggestions_url,
-                    in_flight=self.in_flight,
                 )
 
             results = await asyncio.gather(*(_calc_for_arch(arch) for arch in self.runtime.arches))
