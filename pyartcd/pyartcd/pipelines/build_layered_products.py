@@ -28,6 +28,7 @@ from pyartcd.build_strategy import BuildStrategy
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.counter_models import BuildFailCounterContext, RebaseCounterContext
 from pyartcd.locks import Lock
+from pyartcd.lp_tracing import trace_pipeline, trace_stage
 from pyartcd.runtime import Runtime
 from pyartcd.util import (
     default_release_suffix,
@@ -260,7 +261,8 @@ class BuildLayeredProductsPipeline:
 
         image_repo = group_config.get('konflux', {}).get('image_repo') or KONFLUX_DEFAULT_IMAGE_REPO
         await self._rebase_and_build(product, image_repo)
-        self.trigger_bundle_build()
+        with trace_stage("trigger-bundle-build"):
+            self.trigger_bundle_build()
 
         if self.embargoed_operators_skipped:
             self._logger.warning(
@@ -320,7 +322,8 @@ class BuildLayeredProductsPipeline:
         excluded: List[str] = []
 
         if not self.skip_rebase:
-            excluded = await self._rebase(rebase_image_list, build_variant)
+            with trace_stage("rebase-images"):
+                excluded = await self._rebase(rebase_image_list, build_variant)
         else:
             self._logger.warning("Skipping rebase step because --skip-rebase flag is set")
 
@@ -342,7 +345,8 @@ class BuildLayeredProductsPipeline:
             )
 
         try:
-            await self._build(strategy, build_image_list, excluded, product, image_repo, build_variant)
+            with trace_stage("build-images"):
+                await self._build(strategy, build_image_list, excluded, product, image_repo, build_variant)
         finally:
             await self.update_build_fail_counters(build_variant)
             self._update_build_description()
@@ -633,6 +637,7 @@ class BuildLayeredProductsPipeline:
     help='Override the Pipeline Run template commit from openshift-priv/art-konflux-template; format: <owner>@<branch>',
 )
 @pass_runtime
+@trace_pipeline("build-layered-products")
 @click_coroutine
 async def build_layered_products(
     runtime: Runtime,
@@ -684,6 +689,7 @@ async def build_layered_products(
                 lock=Lock.LAYERED_PRODUCTS_BUILD,
                 lock_name=Lock.LAYERED_PRODUCTS_BUILD.value.format(group=group),
                 lock_id=lock_identifier,
+                acquire_context=trace_stage("wait-for-build-lock"),
             )
     except Exception as err:
         error_message = f"build-layered-products pipeline encountered error: {err}\n{traceback.format_exc()}"

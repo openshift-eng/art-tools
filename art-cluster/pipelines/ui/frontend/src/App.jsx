@@ -13,6 +13,7 @@ import { PreferencesDialog } from './UserPreferences';
 import { initialTenantView, isDefaultLanding, readDefaultTenant } from './preferences';
 import ReleaseStatus from './ReleaseStatus';
 import Components from './Components';
+import { traceHref } from './signoz';
 import Incidents from './Incidents';
 import IncidentBanner from './IncidentBanner';
 import TenantSelector from './TenantSelector';
@@ -301,7 +302,7 @@ function App() {
           request={request}
         />}
         {view.kind === 'pipeline' && <PipelineDetail view={view} csrfToken={session?.csrfToken} />}
-        {view.kind === 'run' && <RunDetail view={view} csrfToken={session?.csrfToken} />}
+        {view.kind === 'run' && <RunDetail view={view} session={session} csrfToken={session?.csrfToken} />}
         </>}
       </>}
     </main>
@@ -429,7 +430,7 @@ function PipelineDetail({ view, csrfToken }) {
   </>;
 }
 
-function RunDetail({ view, csrfToken }) {
+function RunDetail({ view, session, csrfToken }) {
   const [run, setRun] = useState(null);
   const [children, setChildren] = useState(null);
   const [childrenError, setChildrenError] = useState('');
@@ -568,6 +569,7 @@ function RunDetail({ view, csrfToken }) {
     const interval = window.setInterval(refreshChildren, 30000);
     return () => window.clearInterval(interval);
   }, [liveRun, refreshChildren]);
+  const traceUrl = traceHref(run, session);
   const refreshVisible = () => { refresh(); refreshChildren(); if (liveRun) setStreamKey((value) => value + 1); else load('logs', logsUrl, setLogs, (cause) => setLogsError(cause.message)); if (activeTab === 'events') refreshEvents(); };
   return <>
     <Button component="a" variant="link" className="back" href={viewHref({ kind: 'runs', filterNamespace: view.filterNamespace })}>← PipelineRuns</Button>
@@ -581,6 +583,7 @@ function RunDetail({ view, csrfToken }) {
             <Status value={run.status} />
             <span>Created {formatDate(run.created)}</span>
             {run.parentPipelineRun && <span>Parent PipelineRun: <a href={viewHref({ kind: 'run', namespace: run.namespace, name: run.parentPipelineRun, filterNamespace: view.filterNamespace })}>{run.parentPipelineRun}</a></span>}
+            {traceUrl && <a href={traceUrl} target="_blank" rel="noopener noreferrer">View trace in SigNoz</a>}
             {run.schedulerJob && <span>Scheduler Job <a href={openshiftResourceHref(run.schedulerJob.namespace, 'batch~v1~Job', run.schedulerJob.name)}>{run.schedulerJob.name}</a></span>}
             {run.rebuiltFrom && <span>Rebuilt from <a href={viewHref({ kind: 'run', namespace: run.namespace, name: run.rebuiltFrom.name, uid: run.rebuiltFrom.uid, filterNamespace: view.filterNamespace })}>{run.rebuiltFrom.name}</a></span>}
           </div>
