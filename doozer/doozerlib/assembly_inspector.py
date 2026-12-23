@@ -199,7 +199,9 @@ class AssemblyInspector:
         )
         return issues
 
-    async def check_rhcos_issues(self, rhcos_build: RHCOSBuildInspector) -> List[AssemblyIssue]:
+    async def check_rhcos_issues(
+        self, rhcos_build: RHCOSBuildInspector, *, component: str = 'rhcos', image_nvr: Optional[str] = None
+    ) -> List[AssemblyIssue]:
         """
         Analyzes an RHCOS build to check whether the installed packages are consistent with:
         1. package NVRs defined at the group dependency level
@@ -210,10 +212,14 @@ class AssemblyInspector:
         whether the installed packages meet the tagging requirements like "stop-ship" and "ship-ok".
 
         :param rhcos_build: The RHCOS build to analyze.
+        :param component: Image component for ART-managed RHCOS; rhcos for external builds.
+        :param image_nvr: Selected image NVR for ART-managed RHCOS diagnostics.
         :return: Returns a (potentially empty) list of inconsistencies in the build.
         """
         self.runtime.logger.info(f'Checking RHCOS build for consistency: {str(rhcos_build)}...')
 
+        build_id = image_nvr or rhcos_build.build_id
+        build_description = f'Image build {image_nvr}' if image_nvr else f'RHCOS build {build_id}'
         issues: List[AssemblyIssue] = []
         required_packages: Dict[str, str] = (
             dict()
@@ -231,7 +237,7 @@ class AssemblyInspector:
         # If rpm_deliveries is configured, check if the RHCOS build has rpms with the stop-ship/ship-ok tag
         issues.extend(
             self._check_installed_packages_for_rpm_delivery(
-                'rhcos', f'RHCOS build {rhcos_build.build_id} ({rhcos_build.brew_arch})', installed_packages
+                component, f'{build_description} ({rhcos_build.brew_arch})', installed_packages
             )
         )
 
@@ -293,13 +299,17 @@ class AssemblyInspector:
                 desired_packages[package_name] = nvr  # Override if something else was at the group level
 
         for package_name, desired_nvr in desired_packages.items():
-            if package_name in required_packages and package_name not in installed_packages:
+            if (
+                package_name in required_packages
+                and package_name not in installed_packages
+                and (not image_nvr or rhcos_build.is_required_package_missing(package_name))
+            ):
                 # If the dependency is specified in the 'rhcos' section of the assembly, we must find it or raise an issue.
                 # This is impermissible because it can simply be fixed in the assembly definition.
                 issues.append(
                     AssemblyIssue(
-                        f'Expected assembly defined rhcos dependency {desired_nvr} to be installed in {rhcos_build.build_id} ({rhcos_build.brew_arch}) but that package was not installed',
-                        component='rhcos',
+                        f'Expected assembly defined rhcos dependency {desired_nvr} to be installed in {build_id} ({rhcos_build.brew_arch}) but that package was not installed',
+                        component=component,
                     )
                 )
 
@@ -311,8 +321,8 @@ class AssemblyInspector:
                     # could not be effectively reproduced by the rebuild job.
                     issues.append(
                         AssemblyIssue(
-                            f'Expected {desired_nvr} to be installed in RHCOS build {rhcos_build.build_id} ({rhcos_build.brew_arch}) but found {installed_nvr}',
-                            component='rhcos',
+                            f'Expected {desired_nvr} to be installed in {build_description} ({rhcos_build.brew_arch}) but found {installed_nvr}',
+                            component=component,
                             code=AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY,
                         )
                     )
@@ -338,13 +348,13 @@ class AssemblyInspector:
                         # RHCOS consumes is not necessarily the latest build in the OCP build system.
                         # So we permit this discrepancy.
                         self.runtime.logger.warning(
-                            f'RHCOS {rhcos_build.build_id} ({rhcos_build.brew_arch}) has {installed_nvr} installed but assembly expects {assembly_nvr}; permitting this discrepancy because {package_name} is special'
+                            f'RHCOS {build_id} ({rhcos_build.brew_arch}) has {installed_nvr} installed but assembly expects {assembly_nvr}; permitting this discrepancy because {package_name} is special'
                         )
                         continue
                     issues.append(
                         AssemblyIssue(
-                            f'Expected {rhcos_build.build_id}/{rhcos_build.brew_arch} image to contain assembly selected RPM build {assembly_nvr} but found {installed_nvr} installed',
-                            component='rhcos',
+                            f'Expected {build_id}/{rhcos_build.brew_arch} image to contain assembly selected RPM build {assembly_nvr} but found {installed_nvr} installed',
+                            component=component,
                             code=AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED,
                         )
                     )
@@ -363,9 +373,9 @@ class AssemblyInspector:
                     issues.append(
                         AssemblyIssue(
                             f"Found outdated RPM ({installed_nvr}) "
-                            f"installed in {rhcos_build.build_id} ({rhcos_build.brew_arch})"
+                            f"installed in {build_id} ({rhcos_build.brew_arch})"
                             f" when {newest_nvr} is available in repo {repo}",
-                            component="rhcos",
+                            component=component,
                             code=AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
                         )
                     )

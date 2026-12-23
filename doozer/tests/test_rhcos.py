@@ -43,6 +43,78 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         pass
 
+    def _art_layered_build(self):
+        configs = [
+            Model({'name': tag, 'rhel_version': version, 'primary': tag == 'rhel-coreos'})
+            for tag, version in (
+                ('rhel-coreos', '9.8'),
+                ('rhel-coreos-extensions', '9.8'),
+                ('rhel-coreos-10', '10.2'),
+                ('rhel-coreos-10-extensions', '10.2'),
+            )
+        ]
+        self.runtime.group_config.rhcos = Model(
+            {'from_art': True, 'layered_rhcos': True, 'payload_tags': [config.primitive() for config in configs]}
+        )
+        pullspecs = {config.name: f'quay.io/rhcos:{config.name}' for config in configs}
+
+        def metadata(pullspec, meta_type):
+            el = 10 if '-10' in pullspec else 9
+            if meta_type == 'commitmeta':
+                return {'rpmostree.rpmdb.pkglist': [['openshift-clients', '0', '5.1', f'1.el{el}', 'x86_64']]}
+            return {'extensions': {'manifest': {'qemu-img': f'1.0-1.el{el}.x86_64'}}}
+
+        with (
+            patch('doozerlib.rhcos.get_build_id_from_rhcos_pullspec', return_value='5.1.9.8.build-id'),
+            patch.object(rhcos.RHCOSBuildFinder, 'rhcos_build_meta_layered', side_effect=metadata),
+            patch.object(rhcos.RHCOSBuildFinder, 'rhel_build_meta_layered', return_value=[]),
+        ):
+            build = rhcos.RHCOSBuildInspector(self.runtime, pullspecs, 'x86_64', registry_config='/tmp/auth.json')
+        return build, configs
+
+    def test_art_image_views_keep_rhel_and_extension_rpms_separate(self):
+        build, configs = self._art_layered_build()
+        for config in configs:
+            with self.subTest(tag=config.name):
+                image = build.for_image(config, f'quay.io/rhcos@sha256:{config.name}')
+                el = 10 if '-10' in config.name else 9
+                expected = (
+                    f'qemu-img-1.0-1.el{el}' if 'extensions' in config.name else f'openshift-clients-5.1-1.el{el}'
+                )
+                self.assertEqual(image.get_rpm_nvrs(), [expected])
+                self.assertEqual(image.get_rpm_nvras(), [f'{expected}.x86_64'])
+                self.assertEqual(image.get_rhel_base_version(), el)
+        self.assertIsNone(build._image_tag)
+        self.assertEqual(len(build.get_os_metadata_rpm_list()), 4)
+
+    @patch('doozerlib.rhcos.oc_image_info_for_arch')
+    def test_art_image_nvr_uses_selected_digest_and_architecture(self, image_info):
+        build, configs = self._art_layered_build()
+        image_info.return_value = {
+            'config': {
+                'config': {
+                    'Labels': {
+                        'com.redhat.component': 'rhcos-node-image-rhel10-container',
+                        'version': '5.1.0',
+                        'release': '20261223.assembly.stream.el10',
+                    }
+                }
+            }
+        }
+        image = build.for_image(configs[2], 'quay.io/rhcos@sha256:selected')
+        self.assertEqual(image.get_nvr(), 'rhcos-node-image-rhel10-container-5.1.0-20261223.assembly.stream.el10')
+        image_info.assert_called_once_with('quay.io/rhcos@sha256:selected', 'amd64', registry_config='/tmp/auth.json')
+        self.assertEqual(build.pullspec_for_tag['rhel-coreos-10'], 'quay.io/rhcos:rhel-coreos-10')
+
+    def test_art_missing_dependencies_still_apply_to_the_whole_build(self):
+        build, configs = self._art_layered_build()
+        with patch.object(build, 'get_package_build_objects', return_value={'qemu-img': {}}):
+            node = build.for_image(configs[0], 'quay.io/rhcos@sha256:node')
+            extensions = build.for_image(configs[1], 'quay.io/rhcos@sha256:extensions')
+            self.assertFalse(node.is_required_package_missing('qemu-img'))
+            self.assertTrue(node.is_required_package_missing('missing'))
+            self.assertFalse(extensions.is_required_package_missing('missing'))
+
     def test_get_primary_container_conf(self):
         # default is same as it's always been
         self.assertEqual(

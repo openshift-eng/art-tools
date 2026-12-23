@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import json
 import os
 import tempfile
@@ -13,6 +14,7 @@ from artcommonlib.constants import COREOS_RHEL10_STREAMS, RHCOS_RELEASES_BASE_UR
 from artcommonlib.model import Missing, Model
 from artcommonlib.release_util import isolate_el_version_in_release
 from artcommonlib.rhcos import get_build_id_from_rhcos_pullspec
+from artcommonlib.util import oc_image_info_for_arch
 from tenacity import retry, stop_after_attempt, wait_fixed
 
 from doozerlib import brew
@@ -282,6 +284,7 @@ class RHCOSBuildInspector:
         self.layered = self.runtime.group_config.rhcos.get("layered_rhcos", False)
         self._build_meta_10 = None
         self._os_commitmeta_10 = None
+        self._image_tag = None
 
         if self.layered:
             self.build_id = get_build_id_from_rhcos_pullspec(
@@ -332,6 +335,50 @@ class RHCOSBuildInspector:
 
     def __repr__(self):
         return f'RHCOSBuild:{self.brew_arch}:{self.build_id}'
+
+    def for_image(self, container_config: Model, pullspec: str) -> 'RHCOSBuildInspector':
+        """
+        Return a view of the selected image without merging sibling RPM inventories.
+        """
+        image = copy.copy(self)
+        image._image_tag = container_config.name
+        image._image_config = container_config
+        image._aggregate_build = self
+        image.pullspec_for_tag = {**self.pullspec_for_tag, container_config.name: pullspec}
+        return image
+
+    def is_required_package_missing(self, package_name: str) -> bool:
+        """
+        Report a missing assembly RHCOS dependency once, against the primary image.
+
+        These dependencies apply to the whole build, so a package installed in
+        extensions must not be reported as missing from the node image.
+        """
+        return (
+            bool(self._image_config.primary) and package_name not in self._aggregate_build.get_package_build_objects()
+        )
+
+    def get_image_labels(self, container_config: Model) -> Dict[str, str]:
+        """
+        Read build identity from the selected image, including its architecture.
+        """
+        info = oc_image_info_for_arch(
+            self.get_container_pullspec(container_config),
+            go_arch_for_brew_arch(self.brew_arch),
+            registry_config=self.registry_config,
+        )
+        return info['config']['config'].get('Labels') or {}
+
+    def get_nvr(self, container_config: Optional[Model] = None) -> str:
+        """
+        Return the NVR recorded on this image view's selected container.
+        """
+        config = container_config or next(
+            (c for c in rhcos.get_container_configs(self.runtime) if c.name == self._image_tag),
+            self.get_primary_container_conf(),
+        )
+        labels = self.get_image_labels(config)
+        return '-'.join(labels[key] for key in ('com.redhat.component', 'version', 'release'))
 
     def get_os_metadata(self) -> Dict:
         """
@@ -397,6 +444,11 @@ class RHCOSBuildInspector:
             except KeyError:
                 pass
 
+        if self._image_tag:
+            # Older extension metadata uses a different spelling for this stream.
+            stream = 'rhcos-coreos-extensions' if self._image_tag == 'rhel-coreos-extensions' else self._image_tag
+            entries = [entry for entry in entries if entry[-1] == stream]
+
         if exclude_rhel and self.layered:
             # for node image exclude rpms in rhel layer
             filtered_entries = []
@@ -415,7 +467,7 @@ class RHCOSBuildInspector:
         """
         rpm_nvrs: List[str] = list()
         for rpm_entry in self.get_os_metadata_rpm_list():
-            if rpm_entry[-1] in COREOS_RHEL10_STREAMS:
+            if not self._image_tag and rpm_entry[-1] in COREOS_RHEL10_STREAMS:
                 continue
             # Example entry ['NetworkManager', '1', '1.14.0', '14.el8', 'x86_64' ]
             # rpm_entry[1] is epoch.
@@ -431,7 +483,7 @@ class RHCOSBuildInspector:
         """
         rpm_nvras: List[str] = list()
         for rpm_entry in self.get_os_metadata_rpm_list():
-            if rpm_entry[-1] in COREOS_RHEL10_STREAMS:
+            if not self._image_tag and rpm_entry[-1] in COREOS_RHEL10_STREAMS:
                 continue
             # Example entry ['NetworkManager', '1', '1.14.0', '14.el8', 'x86_64' ]
             # rpm_entry[1] is epoch.
@@ -442,7 +494,7 @@ class RHCOSBuildInspector:
     def get_package_build_objects(self) -> Dict[str, Dict]:
         """
         :return: Returns a Dict containing records for package builds corresponding to
-                 RPMs used by this rhel9 RHCOS build.
+                 RPMs used by this image view, or RHEL 9 RPMs for an aggregate RHCOS build.
                  Maps package_name -> brew build dict for package.
         """
 
@@ -517,6 +569,8 @@ class RHCOSBuildInspector:
         """
         Determines whether this RHCOS is based on RHEL 8, 9, ...
         """
+        if self._image_tag and self._image_config.rhel_version:
+            return int(str(self._image_config.rhel_version).split('.')[0])
         # OS metadata has changed a bit over time (i.e. there may be newer/cleaner ways
         # to determine this), but one thing that seems backwards compatible
         # is finding 'el' information in RPM list.
