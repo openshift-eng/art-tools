@@ -1264,3 +1264,50 @@ class TestRepoAwareImageConsistency(IsolatedAsyncioTestCase):
         issues = await self.inspector.check_rhcos_issues(rhcos)
         rhcos.find_non_latest_rpms.assert_awaited_once()
         self.assertEqual([issue.code for issue in issues], [AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD])
+
+    async def test_art_rhcos_dependency_and_outdated_issues_use_image_identity(self):
+        self.runtime.group_config = Model({'vars': {'MAJOR': 5, 'MINOR': 1, 'RHCOS_EL_MAJOR': 9}})
+        self.runtime.get_group_config.return_value = Model({'dependencies': [{'el9': 'kernel-2-1'}]})
+        self.runtime.assembly_type = AssemblyTypes.STREAM
+        self.inspector.assembly_rhcos_config = Model({})
+        self.inspector._rpm_deliveries = {}
+        self.inspector._permits = Model({'permits': []}).permits
+        image = MagicMock(build_id='old-rhcos-build-id', brew_arch='x86_64')
+        image.get_rhel_base_version.return_value = 9
+        image.get_package_build_objects.return_value = {'kernel': self.installed}
+        image.find_non_latest_rpms = AsyncMock(return_value=[('kernel-1-1', 'kernel-2-1', 'rhel-9')])
+        nvr = 'rhcos-node-image-container-5.1.0-20261223.assembly.stream.el9'
+
+        issues = await self.inspector.check_rhcos_issues(image, component='rhcos-node-image', image_nvr=nvr)
+
+        self.assertEqual(
+            [issue.code for issue in issues],
+            [
+                AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY,
+                AssemblyIssueCode.OUTDATED_RPMS_IN_STREAM_BUILD,
+            ],
+        )
+        for issue in issues:
+            self.assertEqual(issue.component, 'rhcos-node-image')
+            self.assertIn(nvr, issue.msg)
+            self.assertNotIn(image.build_id, issue.msg)
+
+    async def test_external_rhcos_group_rpm_conflict_retains_build_id_and_architecture(self):
+        self.runtime.group_config = Model({'vars': {'MAJOR': 5, 'MINOR': 0, 'RHCOS_EL_MAJOR': 9}})
+        self.runtime.get_group_config.return_value = Model({})
+        self.runtime.assembly_type = AssemblyTypes.STANDARD
+        self.inspector.assembly_rhcos_config = Model({})
+        self.inspector._rpm_deliveries = {}
+        self.inspector.get_group_rpm_build_dicts.return_value = {
+            'kernel': {'package_name': 'kernel', 'nvr': 'kernel-2-1'}
+        }
+        image = MagicMock(build_id='5.0.9.8.202612161011-0', brew_arch='aarch64')
+        image.get_rhel_base_version.return_value = 9
+        image.get_package_build_objects.return_value = {'kernel': self.installed}
+
+        issues = await self.inspector.check_rhcos_issues(image)
+
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].component, 'rhcos')
+        self.assertEqual(issues[0].code, AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED)
+        self.assertIn('Expected 5.0.9.8.202612161011-0/aarch64 image', issues[0].msg)

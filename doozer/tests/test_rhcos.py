@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.error import URLError
 
 import yaml
+from artcommonlib.assembly import AssemblyIssueCode, AssemblyTypes
 from artcommonlib.model import Model
 from artcommonlib.rhcos import RhcosMissingContainerException
 from doozerlib import rhcos
+from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.repodata import Repodata, Rpm
 from doozerlib.repos import Repos
 
@@ -42,6 +44,133 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
 
     def tearDown(self):
         pass
+
+    def _art_layered_build(self, configs=None, primary='rhel-coreos'):
+        tags = ('rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions')
+        configs = configs or [
+            Model({'name': tag, 'rhel_version': '10.2' if '-10' in tag else '9.8', 'primary': tag == primary})
+            for tag in tags
+        ]
+        self.runtime.group_config.rhcos = Model(
+            {'from_art': True, 'layered_rhcos': True, 'payload_tags': [config.primitive() for config in configs]}
+        )
+        pullspecs = {config.name: f'quay.io/rhcos:{tag}' for config, tag in zip(configs, tags, strict=True)}
+
+        def metadata(pullspec, meta_type):
+            self.assertEqual(meta_type, 'meta' if pullspec.endswith('-extensions') else 'commitmeta')
+            el = 10 if '-10' in pullspec else 9
+            if meta_type == 'commitmeta':
+                return {'rpmostree.rpmdb.pkglist': [['openshift-clients', '0', '5.1', f'1.el{el}', 'x86_64']]}
+            return {'extensions': {'manifest': {'qemu-img': f'1.0-1.el{el}.x86_64'}}}
+
+        with (
+            patch('doozerlib.rhcos.get_build_id_from_rhcos_pullspec', return_value='5.1.9.8.build-id'),
+            patch.object(rhcos.RHCOSBuildFinder, 'rhcos_build_meta_layered', side_effect=metadata),
+            patch.object(rhcos.RHCOSBuildFinder, 'rhel_build_meta_layered', return_value=[]),
+        ):
+            build = rhcos.RHCOSBuildInspector(self.runtime, pullspecs, 'x86_64', registry_config='/tmp/auth.json')
+        return build, configs
+
+    def test_art_image_views_keep_rhel_and_extension_rpms_separate(self):
+        build, configs = self._art_layered_build()
+        for config in configs:
+            with self.subTest(tag=config.name):
+                image = build.for_image(config, f'quay.io/rhcos@sha256:{config.name}')
+                el = 10 if '-10' in config.name else 9
+                expected = (
+                    f'qemu-img-1.0-1.el{el}' if 'extensions' in config.name else f'openshift-clients-5.1-1.el{el}'
+                )
+                self.assertEqual(image.get_rpm_nvrs(), [expected])
+                self.assertEqual(image.get_rpm_nvras(), [f'{expected}.x86_64'])
+                self.assertEqual(image.get_rhel_base_version(), el)
+        self.assertIsNone(build._image_config)
+        self.assertEqual(len(build.get_os_metadata_rpm_list()), 4)
+
+    def test_art_layered_images_use_metadata_roles_for_custom_tags(self):
+        configs = [
+            Model({'name': 'custom-node', 'primary': True, 'meta_type': 'commitmeta'}),
+            Model({'name': 'extras', 'meta_type': 'meta'}),
+            Model({'name': 'alternate', 'meta_type': 'commitmeta', 'rhel_version': 10.2}),
+            Model({'name': 'alternate-extras', 'meta_type': 'meta', 'rhel_version': '10.2'}),
+        ]
+        build, _ = self._art_layered_build(configs)
+        for config, expected, el in (
+            (configs[0], 'openshift-clients-5.1-1.el9', 9),
+            (configs[1], 'qemu-img-1.0-1.el9', 9),
+            (configs[2], 'openshift-clients-5.1-1.el10', 10),
+            (configs[3], 'qemu-img-1.0-1.el10', 10),
+        ):
+            with self.subTest(tag=config.name):
+                image = build.for_image(config, build.get_container_pullspec(config))
+                self.assertEqual(image.get_rpm_nvrs(), [expected])
+                self.assertEqual(image.get_rhel_base_version(), el)
+
+    @patch('doozerlib.rhcos.oc_image_info_for_arch')
+    def test_art_image_nvr_uses_selected_digest_and_architecture(self, image_info):
+        build, configs = self._art_layered_build()
+        image_info.return_value = {
+            'config': {
+                'config': {
+                    'Labels': {
+                        'com.redhat.component': 'rhcos-node-image-rhel10-container',
+                        'version': '5.1.0',
+                        'release': '20261223.assembly.stream.el10',
+                    }
+                }
+            }
+        }
+        image = build.for_image(configs[2], 'quay.io/rhcos@sha256:selected')
+        self.assertEqual(image.get_nvr(), 'rhcos-node-image-rhel10-container-5.1.0-20261223.assembly.stream.el10')
+        image_info.assert_called_once_with('quay.io/rhcos@sha256:selected', 'amd64', registry_config='/tmp/auth.json')
+        self.assertEqual(build.pullspec_for_tag['rhel-coreos-10'], 'quay.io/rhcos:rhel-coreos-10')
+
+    def test_art_missing_dependencies_still_apply_to_the_whole_build(self):
+        build, configs = self._art_layered_build()
+        with patch.object(build, 'get_package_build_objects', return_value={'qemu-img': {}}):
+            node = build.for_image(configs[0], 'quay.io/rhcos@sha256:node')
+            extensions = build.for_image(configs[1], 'quay.io/rhcos@sha256:extensions')
+            self.assertFalse(node.is_required_package_missing('qemu-img'))
+            self.assertTrue(node.is_required_package_missing('missing'))
+            self.assertFalse(extensions.is_required_package_missing('missing'))
+
+    async def test_art_missing_dependencies_are_reported_once_per_rhel_version(self):
+        self.runtime.assembly = 'test'
+        self.runtime.assembly_type = AssemblyTypes.STANDARD
+        self.runtime.releases_config = Model({})
+        self.runtime.get_group_config = Mock(return_value=Model({}))
+        self.runtime.group_config.vars = {'MAJOR': 5, 'MINOR': 1, 'RHCOS_EL_MAJOR': 9}
+        multicall = self.koji_mock.multicall.return_value.__enter__.return_value
+        multicall.getRPM.side_effect = lambda nvra, *a, **kw: Mock(result={'build_id': nvra.rsplit('.', 1)[0]})
+        multicall.getBuild.side_effect = lambda nvr, *a, **kw: Mock(
+            result={'package_name': nvr.rsplit('-', 2)[0], 'nvr': nvr}
+        )
+        for primary in ('rhel-coreos', 'rhel-coreos-10'):
+            with self.subTest(primary=primary):
+                build, configs = self._art_layered_build(primary=primary)
+                # A package in the other RHEL stream must not satisfy a dependency.
+                build._build_meta_10['extensions']['manifest'] = {'other': '1.0-1.el10.x86_64'}
+                inspector = AssemblyInspector(self.runtime)
+                inspector.get_group_rpm_build_dicts = Mock(return_value={})
+                inspector.assembly_rhcos_config = Model(
+                    {
+                        'dependencies': [
+                            {'el9': 'qemu-img-1.0-1.el9', 'el10': 'qemu-img-1.0-1.el10'},
+                            {'el9': 'other-1.0-1.el9', 'el10': 'other-1.0-1.el10'},
+                        ]
+                    }
+                )
+                issues = []
+                for config in configs:
+                    image = build.for_image(config, build.get_container_pullspec(config))
+                    issues.extend(
+                        await inspector.check_rhcos_issues(
+                            image, component=config.name, image_nvr=f'{config.name}-5.1-1'
+                        )
+                    )
+                self.assertEqual([issue.component for issue in issues], ['rhel-coreos', 'rhel-coreos-10'])
+                self.assertTrue(all(issue.code == AssemblyIssueCode.IMPERMISSIBLE for issue in issues))
+                self.assertIn('other-1.0-1.el9', issues[0].msg)
+                self.assertIn('qemu-img-1.0-1.el10', issues[1].msg)
 
     def test_get_primary_container_conf(self):
         # default is same as it's always been
@@ -219,6 +348,15 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
         self.assertIn("kernel-rt-core-4.18.0-372.32.1.rt7.189.el8_6.x86_64", rhcos_build.get_rpm_nvras())
         self.assertIn("kernel-rt-core-4.18.0-372.32.1.rt7.189.el8_6", rhcos_build.get_rpm_nvrs())
         self.assertIn("qemu-img-6.2.0-11.module+el8.6.0+16538+01ea313d.6", rhcos_build.get_rpm_nvrs())  # epoch stripped
+
+        node = rhcos_build.for_image(rhcos_build.get_primary_container_conf(), pullspecs['machine-os-content'])
+        extensions = rhcos_build.for_image(
+            Model({'name': 'extras', 'build_metadata_key': 'extensions-container'}), 'somereg/extensions@sha256:eggs'
+        )
+        self.assertEqual(node.get_rhel_base_version(), 8)
+        self.assertEqual({rpm[-1] for rpm in node.get_os_metadata_rpm_list()}, {'rhel-coreos'})
+        self.assertEqual({rpm[-1] for rpm in extensions.get_os_metadata_rpm_list()}, {'rhcos-coreos-extensions'})
+        self.assertEqual(extensions.get_rhel_base_version(), 8)
 
     @patch('artcommonlib.rhcos.oc_image_info__cached')
     @patch('doozerlib.rhcos.RHCOSBuildFinder.rhcos_build_meta')

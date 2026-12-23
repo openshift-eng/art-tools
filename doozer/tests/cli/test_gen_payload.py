@@ -12,7 +12,7 @@ import openshift_client as oc
 import yaml
 from artcommonlib.assembly import AssemblyIssue, AssemblyIssueCode, AssemblyTypes
 from artcommonlib.model import Model
-from artcommonlib.rhcos import RhcosMissingContainerException
+from artcommonlib.rhcos import RhcosMissingContainerException, get_container_configs
 from doozerlib import rhcos
 from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.build_info import BrewBuildRecordInspector, KonfluxBuildRecordInspector
@@ -62,6 +62,19 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         inspector.get_group_release_images.return_value = {}
         rhcos_build = inspector.get_rhcos_build.return_value
         rhcos_build.get_container_pullspec.side_effect = lambda config: f'quay.io/rhcos@sha256:{config.name}'
+        images = {}
+        metas = []
+        for config in configs:
+            meta = Mock(distgit_key=f'rhcos-{config.name}', is_payload=True)
+            meta.get_payload_tag_info.return_value = config.name
+            metas.append(meta)
+            images[config.name] = Mock(
+                spec=rhcos.RHCOSBuildInspector, brew_arch='x86_64', build_id='unused-rhcos-build-id'
+            )
+            images[config.name].get_nvr.return_value = f'rhcos-{config.name}-container-5.1-1'
+            images[config.name].get_os_metadata_rpm_list.return_value = []
+        runtime.get_for_release_image_metas.return_value = metas
+        rhcos_build.for_image.side_effect = lambda config, _pullspec: images[config.name]
         pod = self._make_sibling_inspector('https://github.com/openshift/pod.git', 'pod', 'pod')
         self._set_payload_builds(cli, {'pod': pod})
         cli.payload_generator._find_initial_payload_entries = Mock(return_value=cli.payload_entries_for_arch['x86_64'])
@@ -69,6 +82,151 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(issues, [])
         cli.payload_entries_for_arch = {'x86_64': entries}
         return cli, inspector
+
+    @parameterized.expand(['matching-issues', 'different-image', 'different-rpm'])
+    async def test_art_rhcos_rpm_report_names_each_affected_image_and_nvr(self, scenario):
+        cli, _ = self._make_rhcos_validation_cli()
+        cli.runtime.assembly = 'stream'
+        cli.runtime.assembly_type = AssemblyTypes.STREAM
+        cli.runtime.releases_config = Model({})
+        cli.runtime.group_config.vars = {'MAJOR': 5, 'MINOR': 1, 'RHCOS_EL_MAJOR': 9}
+        cli.runtime.get_group_config.return_value = Model({})
+        components = {
+            'node9': 'rhcos-node-image',
+            'ext9': 'rhcos-node-image-extensions',
+            'node10': 'rhcos-node-image-rhel10',
+            'ext10': 'rhcos-node-image-extensions-rhel10',
+        }
+        for meta in cli.runtime.get_for_release_image_metas():
+            meta.distgit_key = components[meta.get_payload_tag_info()]
+        inspector = AssemblyInspector(cli.runtime)
+        inspector.assembly_rhcos_config = Model({})
+        inspector.get_group_rpm_build_dicts = Mock(
+            side_effect=lambda el_ver: {
+                'openshift-clients': {'package_name': 'openshift-clients', 'nvr': f'openshift-clients-5.1-2.el{el_ver}'}
+            }
+        )
+        template = cli.payload_entries_for_arch['x86_64']
+        cli.payload_entries_for_arch = {}
+        for arch in ('x86_64', 'aarch64', 's390x', 'ppc64le'):
+            aggregate = Mock(spec=rhcos.RHCOSBuildInspector, brew_arch=arch)
+            aggregate.get_os_metadata_rpm_list.return_value = []
+            images = {}
+            for tag in components:
+                image = Mock(spec=rhcos.RHCOSBuildInspector, brew_arch=arch, build_id='unused-rhcos-build-id')
+                el = 10 if '10' in tag else 9
+                variant = tag == 'node10' and arch == 'aarch64'
+                release = '2' if scenario == 'different-image' and variant else '1'
+                image.get_nvr.return_value = f'rhcos-{tag}-container-5.1-{release}'
+                image.get_rhel_base_version.return_value = el
+                rpm_release = '0' if scenario == 'different-rpm' and variant else '1'
+                image.get_package_build_objects.return_value = (
+                    {'openshift-clients': {'nvr': f'openshift-clients-5.1-{rpm_release}.el{el}'}}
+                    if tag.startswith('node')
+                    else {}
+                )
+                image.get_os_metadata_rpm_list.return_value = []
+                image.find_non_latest_rpms = AsyncMock(return_value=[])
+                images[tag] = image
+            aggregate.for_image.side_effect = lambda config, _pullspec, images=images: images[config.name]
+            cli.payload_entries_for_arch[arch] = {
+                tag: entry._replace(
+                    rhcos_build=aggregate,
+                    dest_pullspec=f'quay.io/rhcos@sha256:{tag}-{arch}',
+                    issues=[],
+                )
+                if entry.rhcos_build
+                else entry._replace(issues=[])
+                for tag, entry in template.items()
+            }
+
+        cli.privacy_modes = [False, True]
+        cli.private_payload_entries_for_arch = {
+            arch: {tag: entry._replace(issues=[]) for tag, entry in entries.items()}
+            for arch, entries in cli.payload_entries_for_arch.items()
+        }
+
+        await cli.detect_extend_payload_entry_issues(inspector)
+        permitted, report = cli.summarize_issue_permits(inspector)
+
+        self.assertFalse(permitted)
+        self.assertEqual(set(report), {'rhcos-node-image', 'rhcos-node-image-rhel10'})
+        self.assertEqual(len(cli.assembly_issues), 16)
+        self.assertEqual(len(report['rhcos-node-image']), 1)
+        self.assertNotIn('x86_64', report['rhcos-node-image'][0]['msg'])
+        rows = report['rhcos-node-image-rhel10']
+        self.assertEqual(len(rows), 1 if scenario == 'matching-issues' else 2)
+        if scenario == 'matching-issues':
+            self.assertNotIn('aarch64', rows[0]['msg'])
+        else:
+            self.assertTrue(rows[0]['msg'].endswith('(ppc64le, s390x, x86_64)'))
+            self.assertTrue(rows[1]['msg'].endswith('(aarch64)'))
+        if scenario == 'different-image':
+            self.assertIn('rhcos-node10-container-5.1-2', rows[1]['msg'])
+        if scenario == 'different-rpm':
+            self.assertIn('openshift-clients-5.1-0.el10', rows[1]['msg'])
+        for arch, entries in cli._iter_payload_entry_sets():
+            for tag in ('node9', 'node10'):
+                self.assertEqual(len(entries[tag].issues), 1)
+                issue = entries[tag].issues[0]
+                self.assertEqual(issue.code, AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED)
+                self.assertIn(f'image build rhcos-{tag}-container-5.1-', issue.msg)
+                self.assertNotIn(arch, issue.msg)
+                annotations = rgp_cli.PayloadGenerator.build_inconsistency_annotations(entries[tag].issues)
+                self.assertIn(issue.msg, annotations['release.openshift.io/inconsistency'])
+            for tag in ('ext9', 'ext10'):
+                self.assertEqual(entries[tag].issues, [])
+
+    def test_art_rhcos_kernel_issues_only_target_images_with_the_conflicting_rpms(self):
+        cli, _ = self._make_rhcos_validation_cli()
+        entries = cli.payload_entries_for_arch['x86_64']
+        build = entries['node9'].rhcos_build
+        inventories = {
+            'node9': [('kernel-core', 0, '5.14.0', '100.el9', 'x86_64', 'rhel-coreos')],
+            'ext9': [('kernel-rt-core', 0, '5.14.0', '101.rt1.1.el9', 'x86_64', 'rhcos-coreos-extensions')],
+            'node10': [('kernel-core', 0, '6.12.0', '200.el10', 'x86_64', 'rhel-coreos-10')],
+            'ext10': [('kernel-rt-core', 0, '6.12.0', '200.rt1.1.el10', 'x86_64', 'rhel-coreos-10-extensions')],
+        }
+        build.get_os_metadata_rpm_list.return_value = [rpm for rpms in inventories.values() for rpm in rpms]
+        for config in get_container_configs(cli.runtime):
+            image = build.for_image(config, entries[config.name].dest_pullspec)
+            image.get_os_metadata_rpm_list.return_value = inventories[config.name]
+
+        cli.detect_rhcos_kernel_inconsistencies({False: [build], True: []})
+
+        self.assertEqual([issue.component for issue in cli.assembly_issues], ['rhcos-node9', 'rhcos-ext9'])
+        self.assertEqual(entries['node10'].issues, [])
+        self.assertEqual(entries['ext10'].issues, [])
+
+    async def test_art_rhcos_cross_arch_rpm_issues_target_the_rhel10_image(self):
+        cli, inspector = self._make_rhcos_validation_cli()
+        for arch in ('aarch64', 's390x'):
+            other, _ = self._make_rhcos_validation_cli()
+            cli.payload_entries_for_arch[arch] = other.payload_entries_for_arch['x86_64']
+        for arch, entries in cli.payload_entries_for_arch.items():
+            config = next(config for config in get_container_configs(cli.runtime) if config.name == 'ext10')
+            image = entries['ext10'].rhcos_build.for_image(config, entries['ext10'].dest_pullspec)
+            image.brew_arch = arch
+            if arch == 's390x':
+                continue  # This image does not install qemu-img.
+            image.get_os_metadata_rpm_list.return_value = [
+                ('qemu-img', 0, '1.0', '1.el10' if arch == 'x86_64' else '2.el10', arch, 'rhel-coreos-10-extensions')
+            ]
+
+        cli.runtime.rpm_metas.return_value = []
+        cli.detect_mismatched_siblings = Mock()
+        cli.detect_rpm_image_sibling_mismatch = Mock()
+        inspector.check_rhcos_issues = AsyncMock(return_value=[])
+        inspector.check_group_image_consistency = AsyncMock(return_value=[])
+        inspector.check_installed_rpms_in_image.return_value = []
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+        await cli.generate_assembly_issues_report(inspector)
+
+        self.assertEqual([issue.component for issue in cli.assembly_issues], ['rhcos-ext10', 'rhcos-ext10'])
+        for arch, entries in cli.payload_entries_for_arch.items():
+            self.assertEqual(len(entries['ext10'].issues), 0 if arch == 's390x' else 1)
+            for tag in ('node9', 'ext9', 'node10'):
+                self.assertEqual(entries[tag].issues, [])
 
     @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
     def test_rhcos_sibling_validation_uses_resolved_payload_images(self, image_info):
@@ -91,8 +249,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             ('matching', None, None),
             ('kernel9', 'driver-toolkit', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT),
             ('kernel10', 'driver-toolkit-rhel10', AssemblyIssueCode.FAILED_CONSISTENCY_REQUIREMENT),
-            ('siblings', 'rhcos', AssemblyIssueCode.MISMATCHED_SIBLINGS),
-            ('rhcos-rpm', 'rhcos', AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED),
+            ('siblings', 'rhcos-ext10', AssemblyIssueCode.MISMATCHED_SIBLINGS),
+            ('rhcos-rpm', 'rhcos-node9', AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED),
         ]
     )
     @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
@@ -146,9 +304,11 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                         cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
                         cli.payload_entries_for_arch = {}
                     inspector.check_rhcos_issues = AsyncMock(
-                        return_value=[AssemblyIssue('Selected RHCOS RPM mismatch', 'rhcos', issue_code)]
-                        if scenario == 'rhcos-rpm'
-                        else []
+                        side_effect=lambda _image, **kwargs: (
+                            [AssemblyIssue('Selected RHCOS RPM mismatch', kwargs['component'], issue_code)]
+                            if scenario == 'rhcos-rpm' and kwargs['component'] == 'rhcos-node9'
+                            else []
+                        )
                     )
                     inspector.check_group_image_consistency = AsyncMock(return_value=[])
                     inspector.check_installed_rpms_in_image.return_value = []
@@ -159,9 +319,12 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                         'config': {
                             'config': {
                                 'Labels': {
+                                    'com.redhat.component': f"rhcos-{pullspec.rsplit(':', 1)[-1]}-container",
+                                    'version': '5.1',
+                                    'release': '1',
                                     'io.openshift.build.commit.id': 'different'
                                     if scenario == 'siblings' and pullspec.endswith('ext10')
-                                    else 'selected'
+                                    else 'selected',
                                 }
                             }
                         }
@@ -178,7 +341,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                         [(issue.component, issue.code) for issue in cli.assembly_issues],
                         [(component, issue_code)] if component else [],
                     )
-                    inspector.check_rhcos_issues.assert_awaited_once_with(selected_rhcos)
+                    self.assertEqual(inspector.check_rhcos_issues.await_count, 4)
+                    for call in inspector.check_rhcos_issues.await_args_list:
+                        self.assertTrue(call.kwargs['component'].startswith('rhcos-'))
+                        self.assertEqual(call.kwargs['image_nvr'], call.args[0].get_nvr())
                     inspector.get_group_release_images.assert_called()
                     self.assertEqual(kernel_check.call_count, 2)
                     for name, build in dtk_builds.items():
@@ -190,14 +356,28 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                     else:
                         cli._try_resolve_dtk_mismatch.assert_not_awaited()
 
+    @parameterized.expand(['configured', 'inferred', 'mixed'])
     @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
-    def test_rhcos_sibling_validation_detects_actual_image_mismatch(self, image_info):
+    def test_rhcos_sibling_validation_detects_actual_image_mismatch(self, scenario, image_info):
         cli, inspector = self._make_rhcos_validation_cli()
+        for config in get_container_configs(cli.runtime):
+            if scenario == 'inferred' or (scenario == 'mixed' and config.name == 'ext10'):
+                entry = cli.payload_entries_for_arch['x86_64'][config.name]
+                image = entry.rhcos_build.for_image(config, entry.dest_pullspec)
+                image.get_rhel_base_version.return_value = int(config.rhel_version.split('.')[0])
+                del config['rhel_version']
         cli.privacy_modes = [False, True]
         cli.private_payload_entries_for_arch = cli.payload_entries_for_arch
         image_info.side_effect = lambda pullspec, *_args, **_kwargs: {
             'config': {
-                'config': {'Labels': {'io.openshift.build.commit.id': 'old' if pullspec.endswith('ext10') else 'new'}}
+                'config': {
+                    'Labels': {
+                        'com.redhat.component': f"rhcos-{pullspec.rsplit(':', 1)[-1]}-container",
+                        'version': '5.1',
+                        'release': '1',
+                        'io.openshift.build.commit.id': 'old' if pullspec.endswith('ext10') else 'new',
+                    }
+                }
             }
         }
 
@@ -206,9 +386,10 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(len(cli.assembly_issues), 1)
         issue = cli.assembly_issues[0]
         self.assertEqual(issue.code, AssemblyIssueCode.MISMATCHED_SIBLINGS)
-        self.assertEqual(issue.component, 'rhcos')
-        for text in ('ext10', 'node10', 'old', 'new', 'x86_64'):
+        self.assertEqual(issue.component, 'rhcos-ext10')
+        for text in ('ext10', 'node10', 'old', 'new'):
             self.assertIn(text, issue.msg)
+        self.assertNotIn('x86_64', issue.msg)
         self.assertEqual(image_info.call_count, 4)
 
     @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
@@ -221,14 +402,84 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
         def labels(pullspec, arch, **_kwargs):
             commit = 'old' if arch == 'arm64' and pullspec.endswith('ext10') else 'new'
-            return {'config': {'config': {'Labels': {'io.openshift.build.commit.id': commit}}}}
+            return {
+                'config': {
+                    'config': {
+                        'Labels': {
+                            'com.redhat.component': f"rhcos-{pullspec.rsplit(':', 1)[-1]}-container",
+                            'version': '5.1',
+                            'release': '1',
+                            'io.openshift.build.commit.id': commit,
+                        }
+                    }
+                }
+            }
 
         image_info.side_effect = labels
         cli.detect_mismatched_siblings(inspector)
 
         self.assertEqual(len(cli.assembly_issues), 1)
-        self.assertIn('aarch64', cli.assembly_issues[0].msg)
+        self.assertIn('old', cli.assembly_issues[0].msg)
         self.assertEqual(image_info.call_count, 8)
+
+    @parameterized.expand(['matching-issues', 'different-commits', 'different-builds'])
+    @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
+    async def test_rhcos_sibling_report_combines_architectures(self, scenario, image_info):
+        cli, inspector = self._make_rhcos_validation_cli()
+        cli.runtime.assembly_type = AssemblyTypes.STANDARD
+        cli.runtime.rpm_metas.return_value = []
+        cli.privacy_modes = [False, True]
+        template = cli.payload_entries_for_arch['x86_64']
+        for private in cli.privacy_modes:
+            payloads = cli.private_payload_entries_for_arch if private else cli.payload_entries_for_arch
+            for arch in ('x86_64', 'aarch64', 's390x', 'ppc64le'):
+                payloads[arch] = {
+                    tag: entry._replace(dest_pullspec=f'quay.io/rhcos@sha256:{tag}-{arch}', issues=[])
+                    if entry.rhcos_build
+                    else entry._replace(issues=[])
+                    for tag, entry in template.items()
+                }
+
+        def labels(pullspec, arch, **_kwargs):
+            tag = pullspec.rsplit(':', 1)[-1].rsplit('-', 1)[0]
+            is_extensions = tag == 'ext10'
+            return {
+                'config': {
+                    'config': {
+                        'Labels': {
+                            'com.redhat.component': f'rhcos-{tag}-container',
+                            'version': '5.1',
+                            'release': '2'
+                            if scenario == 'different-builds' and is_extensions and arch == 'arm64'
+                            else '1',
+                            'io.openshift.build.commit.id': (
+                                'other-old' if scenario == 'different-commits' and arch == 'arm64' else 'old'
+                            )
+                            if is_extensions
+                            else 'new',
+                        }
+                    }
+                }
+            }
+
+        image_info.side_effect = labels
+        inspector.check_rhcos_issues = AsyncMock(return_value=[])
+        inspector.check_group_image_consistency = AsyncMock(return_value=[])
+        inspector.check_installed_rpms_in_image.return_value = []
+        cli.payload_generator.check_nightlies_consistency = AsyncMock(return_value=[])
+        cli.payload_generator.find_rhcos_build_kernel_inconsistencies = Mock(return_value=[])
+        cli.payload_generator.find_rhcos_build_rpm_inconsistencies = Mock(return_value={})
+
+        permitted, report = await cli.generate_assembly_issues_report(inspector)
+
+        self.assertFalse(permitted)
+        self.assertEqual(set(report), {'rhcos-ext10'})
+        self.assertEqual(len(report['rhcos-ext10']), 1 if scenario == 'matching-issues' else 2)
+        self.assertEqual(image_info.call_count, 16)
+        for _, entries in cli._iter_payload_entry_sets():
+            self.assertEqual(len(entries['ext10'].issues), 1)
+            for tag in ('node9', 'ext9', 'node10'):
+                self.assertEqual(entries[tag].issues, [])
 
     @patch('doozerlib.cli.release_gen_payload.oc_image_info_for_arch')
     def test_rhcos_sibling_validation_requires_source_commit_label(self, image_info):
@@ -289,6 +540,9 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             build_system='konflux',
             group_config=Model({'rhcos': {'from_art': True, 'require_consistency': {'driver-toolkit': ['kernel']}}}),
         )
+        meta = Mock(distgit_key='rhcos-node-image', is_payload=True)
+        meta.get_payload_tag_info.return_value = 'machine-os-content'
+        runtime.get_for_release_image_metas.return_value = [meta]
         runtime.rpm_metas.return_value = []
         cli = rgp_cli.GenPayloadCli(runtime)
         cli.privacy_modes = [False, True]
@@ -297,7 +551,12 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         for private in cli.privacy_modes:
             payloads = cli.private_payload_entries_for_arch if private else cli.payload_entries_for_arch
             for arch in ('x86_64', 'aarch64'):
-                rhcos_builds[private, arch] = Mock()
+                build = Mock(brew_arch=arch)
+                build.for_image.return_value = build
+                build.get_nvr.return_value = f'rhcos-node-image-container-5.1-{private}-{arch}'
+                release = '2.el9' if scenario == 'cross-arch-rpm' and private and arch == 'aarch64' else '1.el9'
+                build.get_os_metadata_rpm_list.return_value = [('kernel', 0, '1', release, arch, 'rhel-coreos')]
+                rhcos_builds[private, arch] = build
                 dtk = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'selected', 'driver-toolkit')
                 dtk.get_nvr.return_value += f'-{private}-{arch}'
                 dtk.get_build_obj.return_value.hermetic = True
@@ -317,14 +576,14 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                     ),
                 }
         affected = rhcos_builds[True, 'aarch64']
-        component = 'driver-toolkit' if scenario == 'dtk' else 'rhcos'
+        component = 'driver-toolkit' if scenario == 'dtk' else 'rhcos-node-image'
         issue = AssemblyIssue('Private payload mismatch', component, code)
         inspector = MagicMock(spec=AssemblyInspector)
         inspector.get_group_release_images.return_value = {}
         inspector.check_group_image_consistency = AsyncMock(return_value=[])
         inspector.check_installed_rpms_in_image.return_value = []
         inspector.check_rhcos_issues = AsyncMock(
-            side_effect=lambda build: [issue] if scenario == 'rhcos-rpm' and build is affected else []
+            side_effect=lambda build, **_kwargs: [issue] if scenario == 'rhcos-rpm' and build is affected else []
         )
         inspector.does_permit.return_value = False
         inspector.does_permit_all.return_value = False
@@ -340,20 +599,18 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         cli.payload_generator.find_rhcos_payload_rpm_inconsistencies = Mock(side_effect=check_dtk)
         cli._try_resolve_dtk_mismatch = AsyncMock(side_effect=lambda issues, *_args, **_kwargs: issues)
         cli.payload_generator.find_rhcos_build_kernel_inconsistencies = Mock(
-            side_effect=lambda build: {'kernel': ['mismatch']} if scenario == 'kernel' and build is affected else {}
-        )
-        cli.payload_generator.find_rhcos_build_rpm_inconsistencies = Mock(
-            side_effect=lambda builds: (
-                {'rpm': ['mismatch']}
-                if scenario == 'cross-arch-rpm' and any(build is affected for build in builds)
-                else {}
+            side_effect=lambda build: (
+                [{'kernel': 'kernel-1-1.el9'}] if scenario == 'kernel' and build is affected else {}
             )
         )
 
         permitted, _ = await cli.generate_assembly_issues_report(inspector)
 
         self.assertFalse(permitted)
-        self.assertEqual([item.code for item in cli.assembly_issues], [code])
+        self.assertEqual(
+            [item.code for item in cli.assembly_issues], [code] * (2 if scenario == 'cross-arch-rpm' else 1)
+        )
+        self.assertTrue(all(item.component != 'rhcos' for item in cli.assembly_issues))
         self.assertEqual(inspector.check_rhcos_issues.await_count, 4)
         self.assertEqual(cli.payload_generator.find_rhcos_payload_rpm_inconsistencies.call_count, 4)
         for arch, entries in cli.payload_entries_for_arch.items():
@@ -2554,7 +2811,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
             await gpcli.detect_extend_payload_entry_issues(None)
 
     async def test_detect_rhcos_issues(self):
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly_type=AssemblyTypes.STREAM))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly_type=AssemblyTypes.STREAM, group_config=Model({})))
         rhcos_issue = Mock(AssemblyIssue, component='rhcos')
         ai = flexmock(Mock(AssemblyInspector), check_rhcos_issues=AsyncMock(return_value=[rhcos_issue]))
         rhcos_build = flexmock(
@@ -2567,7 +2824,7 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertEqual(gpcli.assembly_issues[0], rhcos_entry.issues[0])
 
         # make the if statement false
-        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="standard"))
+        gpcli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly="standard", group_config=Model({})))
         await gpcli.detect_rhcos_issues(rhcos_entry, ai)
         self.assertEqual(gpcli.assembly_issues, [rhcos_issue])
 
@@ -2590,6 +2847,39 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         self.assertFalse(permitted)
         self.assertTrue(report["spam"][0]["permitted"])
         self.assertFalse(report["eggs"][0]["permitted"])
+
+    def test_summarize_issue_permits_deduplicates_only_identical_report_rows(self):
+        cli = rgp_cli.GenPayloadCli(runtime=MagicMock(assembly_type=AssemblyTypes.STREAM))
+        code = AssemblyIssueCode.CONFLICTING_GROUP_RPM_INSTALLED
+        other_code = AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY
+        cli.assembly_issues = [
+            AssemblyIssue('image-nvr/x86_64 RPM conflict', 'rhcos-node-image', code),
+            AssemblyIssue('image-nvr/x86_64 RPM conflict', 'rhcos-node-image', code),
+            AssemblyIssue('image-nvr/aarch64 RPM conflict', 'rhcos-node-image', code),
+            AssemblyIssue('other-image-nvr/x86_64 RPM conflict', 'rhcos-node-image', code),
+            AssemblyIssue('image-nvr/x86_64 RPM conflict', 'rhcos-node-image-rhel10', code),
+            AssemblyIssue('image-nvr/x86_64 RPM conflict', 'rhcos-node-image', other_code),
+        ]
+        inspector = Mock(spec=AssemblyInspector)
+        inspector.does_permit.side_effect = lambda issue: issue.code == other_code
+
+        permitted, report = cli.summarize_issue_permits(inspector)
+
+        self.assertFalse(permitted)
+        self.assertEqual(len(report['rhcos-node-image']), 4)
+        self.assertEqual(len(report['rhcos-node-image-rhel10']), 1)
+        self.assertEqual(
+            [row['msg'] for row in report['rhcos-node-image']],
+            [
+                'image-nvr/x86_64 RPM conflict',
+                'image-nvr/aarch64 RPM conflict',
+                'other-image-nvr/x86_64 RPM conflict',
+                'image-nvr/x86_64 RPM conflict',
+            ],
+        )
+        self.assertEqual([row['permitted'] for row in report['rhcos-node-image']], [False, False, False, True])
+        self.assertEqual(len(cli.assembly_issues), 6)
+        self.assertEqual(inspector.does_permit.call_count, 6)
 
     def test_summarize_issue_permits_embargo(self):
         """

@@ -1,5 +1,6 @@
 import copy
 import difflib
+import logging
 import re
 import typing
 from datetime import datetime, timezone
@@ -268,7 +269,9 @@ def assembly_permits(releases_config: Model, group_config: Model, assembly: typi
     :param group_config: The content of group.yml in Model form.
     :param assembly: The name of the assembly to assess
     Returns computed permits config model for a given assembly. If no
-    permits are defined ListModel([]) is returned.
+    permits are defined ListModel([]) is returned. ART-built RHCOS issues use
+    individual image components. A legacy rhcos permit never grants permission
+    to every ART-built image.
     """
 
     phase = group_config.software_lifecycle.phase
@@ -279,14 +282,20 @@ def assembly_permits(releases_config: Model, group_config: Model, assembly: typi
     else:
         defined_permits = assembly_config_struct(releases_config, assembly, 'permits', [])
 
-    guarded_rhcos_components = (
-        RHCOS_ART_IMAGE_KEYS if group_config.get('rhcos', {}).get('from_art', False) else {'rhcos'}
-    )
+    rhcos_from_art = group_config.get('rhcos', {}).get('from_art', False)
+    guarded_rhcos_components = RHCOS_ART_IMAGE_KEYS if rhcos_from_art else {'rhcos'}
     for permit in defined_permits:
         if permit.code == AssemblyIssueCode.IMPERMISSIBLE.name:
             raise ValueError(f'IMPERMISSIBLE cannot be permitted in any assembly (assembly: {assembly})')
         if permit.code not in ['*', *[aic.name for aic in AssemblyIssueCode]]:
             raise ValueError(f'Undefined permit code in assembly {assembly}: {permit.code}')
+        if rhcos_from_art and permit.component == 'rhcos':
+            logging.getLogger(__name__).warning(
+                'Assembly %s permit for %s on rhcos does not match ART-built RHCOS image issues. '
+                'Specify the affected image component, for example rhcos-node-image.',
+                assembly,
+                permit.code,
+            )
         if (
             permit.code == AssemblyIssueCode.CONFLICTING_INHERITED_DEPENDENCY.name
             and permit.component in guarded_rhcos_components
