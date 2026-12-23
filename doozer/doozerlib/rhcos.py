@@ -39,7 +39,7 @@ def _rpm_stream_for_image(config: Model) -> str:
     elif config.build_metadata_key:
         extensions = config.build_metadata_key == 'extensions-container'
     else:
-        extensions = not config.primary and config.name.endswith('-extensions')
+        extensions = config.name.endswith('-extensions')
 
     if config.rhel_version:
         rhel10 = str(config.rhel_version).split('.')[0] == '10'
@@ -377,14 +377,16 @@ class RHCOSBuildInspector:
 
     def is_required_package_missing(self, package_name: str) -> bool:
         """
-        Report a missing assembly RHCOS dependency once, against the primary image.
+        Report a missing assembly dependency once on the node for its RHEL version.
 
-        These dependencies apply to the whole build, so a package installed in
-        extensions must not be reported as missing from the node image.
+        The matching extensions can satisfy the dependency, but a package from
+        another RHEL version cannot. The payload primary can be either node.
         """
-        return (
-            bool(self._image_config.primary) and package_name not in self._aggregate_build.get_package_build_objects()
-        )
+        stream = _rpm_stream_for_image(self._image_config)
+        if stream not in (_NODE, _NODE_10):
+            return False
+        packages = self._aggregate_build.get_package_build_objects(node_stream=stream)
+        return package_name not in packages
 
     def get_image_labels(self, container_config: Model) -> Dict[str, str]:
         """
@@ -499,15 +501,18 @@ class RHCOSBuildInspector:
 
         return rpm_nvrs
 
-    def get_rpm_nvras(self) -> List[str]:
+    def get_rpm_nvras(self, *, node_stream: str = _NODE) -> List[str]:
         """
+        :param node_stream: Select the node and matching extensions for an aggregate build.
+                            Image views always use their own stream.
         :return: Returns a list of nvras that are installed in this build according to OS metadata.
                  Note that these are RPMs and not package brew builds. You cannot use koji.getBuild on
                  these NVRAs.
         """
         rpm_nvras: List[str] = list()
+        streams = COREOS_RHEL10_STREAMS if node_stream == _NODE_10 else (_NODE, _EXTENSIONS)
         for rpm_entry in self.get_os_metadata_rpm_list():
-            if not self._image_config and rpm_entry[-1] in COREOS_RHEL10_STREAMS:
+            if not self._image_config and rpm_entry[-1] not in streams:
                 continue
             # Example entry ['NetworkManager', '1', '1.14.0', '14.el8', 'x86_64' ]
             # rpm_entry[1] is epoch.
@@ -515,15 +520,15 @@ class RHCOSBuildInspector:
 
         return rpm_nvras
 
-    def get_package_build_objects(self) -> Dict[str, Dict]:
+    def get_package_build_objects(self, *, node_stream: str = _NODE) -> Dict[str, Dict]:
         """
         :return: Returns a Dict containing records for package builds corresponding to
-                 RPMs used by this image view, or RHEL 9 RPMs for an aggregate RHCOS build.
+                 RPMs used by this image view, or the selected RHEL version for an aggregate build.
                  Maps package_name -> brew build dict for package.
         """
 
         aggregate: Dict[str, Dict] = dict()
-        rpms = self.get_rpm_nvras()
+        rpms = self.get_rpm_nvras(node_stream=node_stream)
         with self.runtime.pooled_koji_client_session() as koji_api:
             self.runtime.logger.info("Getting %s rpm(s) from Brew...", len(rpms))
             tasks = []

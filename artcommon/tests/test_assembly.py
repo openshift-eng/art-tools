@@ -868,6 +868,17 @@ class TestAssemblyPermits(TestCase):
         'rhcos-node-extensions-rhel10',
     )
 
+    def test_legacy_rhcos_permit_warns_only_for_art_images(self):
+        permit = {'code': 'CONFLICTING_GROUP_RPM_INSTALLED', 'component': 'rhcos'}
+        releases = Model({'releases': {'test': {'assembly': {'permits': [permit]}}}})
+        with self.assertLogs('artcommonlib.assembly', level='WARNING') as logs:
+            permits = assembly_permits(releases, Model({'rhcos': {'from_art': True}}), 'test')
+        self.assertIn('Assembly test permit for CONFLICTING_GROUP_RPM_INSTALLED on rhcos', logs.output[0])
+        self.assertIn('rhcos-node-image', logs.output[0])
+        self.assertEqual(permits.primitive(), [permit])
+        with self.assertNoLogs('artcommonlib.assembly', level='WARNING'):
+            assembly_permits(releases, Model({'rhcos': {'from_art': False}}), 'test')
+
     @parameterized.expand(_rhcos_components)
     def test_rhcos_conflicting_inherited_dependency_forbidden(self, component):
         for phase, permit_key in (

@@ -1671,24 +1671,28 @@ class GenPayloadCli:
             for private in self.privacy_modes:
                 payloads = self.private_payload_entries_for_arch if private else self.payload_entries_for_arch
                 for tag, config in configs.items():
-                    entries = [entries[tag] for entries in payloads.values() if tag in entries]
-                    images = [entry.rhcos_build.for_image(config, entry.dest_pullspec) for entry in entries]
+                    entries = {arch: payload[tag] for arch, payload in payloads.items() if tag in payload}
+                    images = [entry.rhcos_build.for_image(config, entry.dest_pullspec) for entry in entries.values()]
                     inconsistencies = self.payload_generator.find_rhcos_build_rpm_inconsistencies(
                         images, include_rhel10=True
                     )
                     if inconsistencies:
+                        affected_arches = {
+                            arch
+                            for versions in inconsistencies.values()
+                            for arches in versions.values()
+                            for arch in arches
+                        }
                         self._record_art_rhcos_issue(
                             f'Inconsistent RPMs across architectures (private={private}): {inconsistencies}',
                             AssemblyIssueCode.INCONSISTENT_RHCOS_RPMS,
-                            [(tag, entry) for entry in entries],
+                            [(tag, entry) for arch, entry in entries.items() if arch in affected_arches],
                         )
             return
 
         for privacy_mode in self.privacy_modes:  # only for relevant modes
             rhcos_builds = targeted_rhcos_builds[privacy_mode]
-            rhcos_inconsistencies: Dict[str, List[str]] = self.payload_generator.find_rhcos_build_rpm_inconsistencies(
-                rhcos_builds
-            )
+            rhcos_inconsistencies = self.payload_generator.find_rhcos_build_rpm_inconsistencies(rhcos_builds)
             if rhcos_inconsistencies:
                 issue = AssemblyIssue(
                     f"Found RHCOS inconsistencies in builds {rhcos_builds} "
@@ -3141,15 +3145,14 @@ class PayloadGenerator:
     @staticmethod
     def find_rhcos_build_rpm_inconsistencies(
         rhcos_builds: List[RHCOSBuildInspector], *, include_rhel10: bool = False
-    ) -> Dict[str, List[str]]:
+    ) -> Dict[str, Dict[str, List[str]]]:
         """
         Looks through a set of RHCOS builds and finds if any of those builds contains a package version that
         is inconsistent with the same package in another RHCOS build.
-        :return: Returns Dict[inconsistent_rpm_name] -> [inconsistent_nvrs, ...]. The Dictionary will be empty
-                 if there are no inconsistencies detected.
+        :return: Maps each inconsistent RPM name to its NVRs and the architectures installing each NVR.
         """
 
-        rpm_uses: Dict[str, Set[str]] = {}
+        rpm_uses: Dict[str, Dict[str, List[str]]] = {}
 
         for rhcos_build in rhcos_builds:
             for name, epoch, version, release, arch, repo_name in rhcos_build.get_os_metadata_rpm_list():

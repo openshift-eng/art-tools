@@ -7,9 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.error import URLError
 
 import yaml
+from artcommonlib.assembly import AssemblyIssueCode, AssemblyTypes
 from artcommonlib.model import Model
 from artcommonlib.rhcos import RhcosMissingContainerException
 from doozerlib import rhcos
+from doozerlib.assembly_inspector import AssemblyInspector
 from doozerlib.repodata import Repodata, Rpm
 from doozerlib.repos import Repos
 
@@ -43,10 +45,10 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         pass
 
-    def _art_layered_build(self, configs=None):
+    def _art_layered_build(self, configs=None, primary='rhel-coreos'):
         tags = ('rhel-coreos', 'rhel-coreos-extensions', 'rhel-coreos-10', 'rhel-coreos-10-extensions')
         configs = configs or [
-            Model({'name': tag, 'rhel_version': '10.2' if '-10' in tag else '9.8', 'primary': tag == 'rhel-coreos'})
+            Model({'name': tag, 'rhel_version': '10.2' if '-10' in tag else '9.8', 'primary': tag == primary})
             for tag in tags
         ]
         self.runtime.group_config.rhcos = Model(
@@ -130,6 +132,45 @@ class TestRhcos(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(node.is_required_package_missing('qemu-img'))
             self.assertTrue(node.is_required_package_missing('missing'))
             self.assertFalse(extensions.is_required_package_missing('missing'))
+
+    async def test_art_missing_dependencies_are_reported_once_per_rhel_version(self):
+        self.runtime.assembly = 'test'
+        self.runtime.assembly_type = AssemblyTypes.STANDARD
+        self.runtime.releases_config = Model({})
+        self.runtime.get_group_config = Mock(return_value=Model({}))
+        self.runtime.group_config.vars = {'MAJOR': 5, 'MINOR': 1, 'RHCOS_EL_MAJOR': 9}
+        multicall = self.koji_mock.multicall.return_value.__enter__.return_value
+        multicall.getRPM.side_effect = lambda nvra, *a, **kw: Mock(result={'build_id': nvra.rsplit('.', 1)[0]})
+        multicall.getBuild.side_effect = lambda nvr, *a, **kw: Mock(
+            result={'package_name': nvr.rsplit('-', 2)[0], 'nvr': nvr}
+        )
+        for primary in ('rhel-coreos', 'rhel-coreos-10'):
+            with self.subTest(primary=primary):
+                build, configs = self._art_layered_build(primary=primary)
+                # A package in the other RHEL stream must not satisfy a dependency.
+                build._build_meta_10['extensions']['manifest'] = {'other': '1.0-1.el10.x86_64'}
+                inspector = AssemblyInspector(self.runtime)
+                inspector.get_group_rpm_build_dicts = Mock(return_value={})
+                inspector.assembly_rhcos_config = Model(
+                    {
+                        'dependencies': [
+                            {'el9': 'qemu-img-1.0-1.el9', 'el10': 'qemu-img-1.0-1.el10'},
+                            {'el9': 'other-1.0-1.el9', 'el10': 'other-1.0-1.el10'},
+                        ]
+                    }
+                )
+                issues = []
+                for config in configs:
+                    image = build.for_image(config, build.get_container_pullspec(config))
+                    issues.extend(
+                        await inspector.check_rhcos_issues(
+                            image, component=config.name, image_nvr=f'{config.name}-5.1-1'
+                        )
+                    )
+                self.assertEqual([issue.component for issue in issues], ['rhel-coreos', 'rhel-coreos-10'])
+                self.assertTrue(all(issue.code == AssemblyIssueCode.IMPERMISSIBLE for issue in issues))
+                self.assertIn('other-1.0-1.el9', issues[0].msg)
+                self.assertIn('qemu-img-1.0-1.el10', issues[1].msg)
 
     def test_get_primary_container_conf(self):
         # default is same as it's always been

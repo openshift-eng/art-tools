@@ -200,12 +200,15 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
 
     async def test_art_rhcos_cross_arch_rpm_issues_target_the_rhel10_image(self):
         cli, inspector = self._make_rhcos_validation_cli()
-        other, _ = self._make_rhcos_validation_cli()
-        cli.payload_entries_for_arch['aarch64'] = other.payload_entries_for_arch['x86_64']
+        for arch in ('aarch64', 's390x'):
+            other, _ = self._make_rhcos_validation_cli()
+            cli.payload_entries_for_arch[arch] = other.payload_entries_for_arch['x86_64']
         for arch, entries in cli.payload_entries_for_arch.items():
             config = next(config for config in get_container_configs(cli.runtime) if config.name == 'ext10')
             image = entries['ext10'].rhcos_build.for_image(config, entries['ext10'].dest_pullspec)
             image.brew_arch = arch
+            if arch == 's390x':
+                continue  # This image does not install qemu-img.
             image.get_os_metadata_rpm_list.return_value = [
                 ('qemu-img', 0, '1.0', '1.el10' if arch == 'x86_64' else '2.el10', arch, 'rhel-coreos-10-extensions')
             ]
@@ -220,8 +223,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         await cli.generate_assembly_issues_report(inspector)
 
         self.assertEqual([issue.component for issue in cli.assembly_issues], ['rhcos-ext10', 'rhcos-ext10'])
-        for entries in cli.payload_entries_for_arch.values():
-            self.assertEqual(len(entries['ext10'].issues), 1)
+        for arch, entries in cli.payload_entries_for_arch.items():
+            self.assertEqual(len(entries['ext10'].issues), 0 if arch == 's390x' else 1)
             for tag in ('node9', 'ext9', 'node10'):
                 self.assertEqual(entries[tag].issues, [])
 
@@ -551,7 +554,8 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
                 build = Mock(brew_arch=arch)
                 build.for_image.return_value = build
                 build.get_nvr.return_value = f'rhcos-node-image-container-5.1-{private}-{arch}'
-                build.get_os_metadata_rpm_list.return_value = [('kernel', 0, '1', '1.el9', arch, 'machine-os-content')]
+                release = '2.el9' if scenario == 'cross-arch-rpm' and private and arch == 'aarch64' else '1.el9'
+                build.get_os_metadata_rpm_list.return_value = [('kernel', 0, '1', release, arch, 'rhel-coreos')]
                 rhcos_builds[private, arch] = build
                 dtk = self._make_sibling_inspector('https://github.com/openshift/dtk.git', 'selected', 'driver-toolkit')
                 dtk.get_nvr.return_value += f'-{private}-{arch}'
@@ -597,13 +601,6 @@ class TestGenPayloadCli(IsolatedAsyncioTestCase):
         cli.payload_generator.find_rhcos_build_kernel_inconsistencies = Mock(
             side_effect=lambda build: (
                 [{'kernel': 'kernel-1-1.el9'}] if scenario == 'kernel' and build is affected else {}
-            )
-        )
-        cli.payload_generator.find_rhcos_build_rpm_inconsistencies = Mock(
-            side_effect=lambda builds, **_kwargs: (
-                {'rpm': ['mismatch']}
-                if scenario == 'cross-arch-rpm' and any(build is affected for build in builds)
-                else {}
             )
         )
 
