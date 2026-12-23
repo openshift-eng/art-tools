@@ -259,6 +259,23 @@ class TestBugTracker(unittest.TestCase):
 
 
 class TestJIRABugTracker(unittest.TestCase):
+    def test_get_bug_remote_link_urls_preserves_all_prs(self):
+        bug = JIRABug(flexmock(key="OCPBUGS-1"))
+        urls = [f"https://github.com/openshift/example/pull/{n}" for n in range(1, 4)]
+        client = flexmock()
+        client.should_receive("remote_links").with_args(bug.id).and_return(
+            [
+                flexmock(relationship="Pull Request", object=flexmock(url=urls[0])),
+                flexmock(relationship="Pull Request", object=flexmock(url=urls[1])),
+                flexmock(object=flexmock(url=urls[2])),
+            ]
+        )
+        flexmock(JIRABugTracker).should_receive("login").and_return(client)
+        flexmock(JIRABugTracker).should_receive("_init_fields")
+        tracker = JIRABugTracker({"project": "OCPBUGS", "server": JIRA_SERVER_URL})
+
+        self.assertEqual(tracker.get_bug_remote_link_urls(bug), urls)
+
     def test_get_config(self):
         config = {"foo": 1, "jira_config": {"bar": 2}}
         vars_mock = flexmock(MAJOR="4", MINOR="9")
@@ -411,6 +428,30 @@ class TestJIRABugTracker(unittest.TestCase):
             ],
         }
 
+    @parameterized.expand(
+        [
+            ("2026-12-10T12:52:49.000+0000", "On QA", True),
+            ("2026-12-10T12:52:48.000+0000", "ON_QA", False),
+        ]
+    )
+    def test_on_qa_at_cutoff_uses_exact_transition_time(self, verified_at, previous_status, expected):
+        client = flexmock()
+        flexmock(JIRABugTracker).should_receive("login").and_return(client)
+        flexmock(JIRABugTracker).should_receive("_init_fields")
+        tracker = JIRABugTracker({"project": "OCPBUGS", "server": JIRA_SERVER_URL})
+        bug = JIRABug(flexmock(key="OCPBUGS-141913", fields=flexmock(status=flexmock(name="Verified"))))
+        self.assertFalse(bug.was_on_qa_at_cutoff)
+        flexmock(tracker).should_receive("_search").and_return([bug])
+        client.should_receive("_get_json").once().and_return(
+            self._changelog_page([(verified_at, previous_status, "Verified")])
+        )
+        cutoff = datetime(2026, 12, 10, 12, 52, 48, tzinfo=timezone.utc).timestamp()
+
+        qualified = tracker.filter_bugs_by_cutoff_event([bug], {"ON_QA", "VERIFIED"}, cutoff)
+
+        self.assertEqual([bug], qualified)
+        self.assertEqual(qualified[0].was_on_qa_at_cutoff, expected)
+
     def test_filter_bugs_by_cutoff_event_no_regression(self):
         # ART-25075: the Jira cutoff filter must mirror the Bugzilla no-regression guard. A bug that was ON_QA at
         # the cutoff and is VERIFIED now with no regression is swept in; a bug that was ON_QA at the cutoff but
@@ -452,6 +493,7 @@ class TestJIRABugTracker(unittest.TestCase):
             [bug_ok, bug_regressed], {"ON_QA", "VERIFIED"}, sweep_cutoff_timestamp
         )
         self.assertEqual(["OCPBUGS-101"], [bug.id for bug in actual])
+        self.assertTrue(actual[0].was_on_qa_at_cutoff)
 
     def test_filter_bugs_by_cutoff_event_verified_then_regressed_excluded(self):
         # ART-25075 (Joep's case): a bug that was VERIFIED at the cutoff, regressed to ASSIGNED after the
