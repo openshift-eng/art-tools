@@ -9,6 +9,7 @@ from artcommonlib.build_priority import BuildPriorityPolicy
 from artcommonlib.model import Model
 from artcommonlib.oc_image_info import oc_image_info__cached__lru, oc_image_info__cached_async__lru
 from doozerlib import util
+from semver import VersionInfo
 
 
 class TestUtil(unittest.TestCase):
@@ -112,20 +113,63 @@ class TestUtil(unittest.TestCase):
         self.assertEqual(actual, expected)
 
         actual = util.get_release_name_for_assembly("openshift-4.12", releases_config, "art0000")
-        expected = "4.12.99-assembly.art0000"
+        expected = "4.12.99+assembly.art0000"
         self.assertEqual(actual, expected)
 
         actual = util.get_release_name_for_assembly("openshift-4.12", releases_config, "art0001")
-        expected = "4.12.99-assembly.art0001"
+        expected = "4.12.99+assembly.art0001"
         self.assertEqual(actual, expected)
 
         actual = util.get_release_name_for_assembly("openshift-4.12", releases_config, "art0002")
-        expected = "4.12.23-assembly.art0002"
+        expected = "4.12.23+assembly.art0002"
         self.assertEqual(actual, expected)
 
         actual = util.get_release_name_for_assembly("openshift-4.12", releases_config, "art0003")
-        expected = "4.12.23-assembly.art0003"
+        expected = "4.12.23+assembly.art0003"
         self.assertEqual(actual, expected)
+
+        # CVO's rollback guard must not see a hotfix as older than its GA basis.
+        hotfix = util.get_release_name_for_assembly("openshift-4.12", releases_config, "art0000")
+        self.assertEqual(VersionInfo.parse(hotfix).compare('4.12.99'), 0)
+        self.assertLess(VersionInfo.parse(hotfix), VersionInfo.parse('4.12.100'))
+
+    def test_non_hotfix_release_names_unchanged(self):
+        releases_config = Model(
+            {
+                'releases': {
+                    'stream': {'assembly': {'type': 'stream'}},
+                    'rc.0': {'assembly': {'type': 'candidate'}},
+                    'ec.0': {'assembly': {'type': 'preview'}},
+                    'timestamp': {
+                        'assembly': {
+                            'type': 'custom',
+                            'basis': {'time': '2026-12-03T00:00:00Z', 'patch_version': 1},
+                        }
+                    },
+                    'from-stream': {
+                        'assembly': {
+                            'type': 'custom',
+                            'basis': {'assembly': 'stream', 'patch_version': 1},
+                        }
+                    },
+                    'from-rc': {
+                        'assembly': {
+                            'type': 'custom',
+                            'basis': {'assembly': 'rc.0', 'patch_version': 0},
+                        }
+                    },
+                }
+            }
+        )
+        for name, expected in [
+            ('rc.0', '5.0.0-rc.0'),
+            ('ec.0', '5.0.0-ec.0'),
+            ('timestamp', '5.0.1-assembly.timestamp'),
+            ('from-stream', '5.0.1-assembly.from-stream'),
+            ('from-rc', '5.0.0-assembly.from-rc'),
+        ]:
+            with self.subTest(assembly=name):
+                self.assertEqual(util.get_release_name_for_assembly('openshift-5.0', releases_config, name), expected)
 
     @patch("artcommonlib.exectools.cmd_gather")
     def test_oc_image_info_show_multiarch(self, gather_mock):
