@@ -774,6 +774,89 @@ class TestCalcUpgradeSourcesAsync(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('4.17.1', result)
         self.assertNotIn('4.17.0', result)
 
+    @patch("artcommonlib.ocp_version_ancestry.get_release_controller_versions_async", new_callable=AsyncMock)
+    @patch("artcommonlib.ocp_version_ancestry.get_channel_versions_async")
+    @patch("artcommonlib.ocp_version_ancestry.resolve_inflight_schedule_group")
+    @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
+    async def test_ec0_falls_back_to_previous_line_rcs_when_never_shipped(
+        self, mock_suggestions, mock_resolve_group, mock_channel, mock_rc
+    ):
+        """The first EC of a brand-new release line has no build-suggestions entry yet. Fabricate
+        a single-source constraint for the previous release line instead of failing; since that
+        line has never shipped a GA release, only its rc builds come back."""
+        mock_suggestions.side_effect = httpx.HTTPStatusError(
+            "404", request=MagicMock(), response=MagicMock(status_code=404)
+        )
+        mock_resolve_group.return_value = "openshift-5.1"
+        mock_channel.return_value = (["5.1.0-rc.2", "5.1.0-rc.1", "5.1.0-rc.0"], {})
+        mock_rc.return_value = []
+
+        result = await calc_upgrade_sources_async("5.2.0-0.ec.0", "x86_64")
+
+        mock_resolve_group.assert_called_once_with(5, 2)
+        mock_channel.assert_awaited_once_with(
+            "candidate-5.1", "amd64", "https://api.openshift.com/api/upgrades_info/v1/graph"
+        )
+        self.assertEqual(result, ["5.1.0-rc.2", "5.1.0-rc.1", "5.1.0-rc.0"])
+
+    @patch("artcommonlib.ocp_version_ancestry.get_release_controller_versions_async", new_callable=AsyncMock)
+    @patch("artcommonlib.ocp_version_ancestry.get_channel_versions_async")
+    @patch("artcommonlib.ocp_version_ancestry.resolve_inflight_schedule_group")
+    @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
+    async def test_ec0_fallback_includes_ga_but_excludes_early_ec_when_previous_line_has_shipped(
+        self, mock_suggestions, mock_resolve_group, mock_channel, mock_rc
+    ):
+        """If the previous release line has already shipped, the fabricated fallback must not
+        discard its GA/z-stream versions (the bug the rc-only fallback used to have): since the
+        fabricated minimum is the previous line's first rc, everything from rc onward -- rc, GA,
+        and z-stream -- comes back. Its own early ec.* builds are excluded as too
+        early/unvetted to be meaningful upgrade sources."""
+        mock_suggestions.side_effect = httpx.HTTPStatusError(
+            "404", request=MagicMock(), response=MagicMock(status_code=404)
+        )
+        mock_resolve_group.return_value = "openshift-5.1"
+        mock_channel.return_value = (["5.1.0-ec.0", "5.1.0-rc.0", "5.1.0"], {})
+        mock_rc.return_value = ["5.1.1", "5.1.2"]
+
+        result = await calc_upgrade_sources_async("5.2.0-0.ec.0", "x86_64")
+
+        self.assertEqual(set(result), {"5.1.0-rc.0", "5.1.0", "5.1.1", "5.1.2"})
+        self.assertNotIn("5.1.0-ec.0", result)
+
+    @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
+    async def test_non_ec0_missing_build_suggestions_still_raises(self, mock_suggestions):
+        """A missing build-suggestions file for anything other than ec.0 is still an error."""
+        mock_suggestions.side_effect = httpx.HTTPStatusError(
+            "404", request=MagicMock(), response=MagicMock(status_code=404)
+        )
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            await calc_upgrade_sources_async("5.2.0-rc.0", "x86_64")
+
+    @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
+    async def test_non_first_ec_versions_still_raise(self, mock_suggestions):
+        """Only the literal first EC of a new line (X.Y.0-ec.0 / X.Y.0-0.ec.0) triggers the
+        fallback. A version that merely ends in 'ec.0' through its patch or build metadata
+        must still raise, since it isn't actually the first EC."""
+        mock_suggestions.side_effect = httpx.HTTPStatusError(
+            "404", request=MagicMock(), response=MagicMock(status_code=404)
+        )
+
+        for version in ("5.2.1-ec.0", "5.2.0-rc.0+build.ec.0"):
+            with self.subTest(version=version):
+                with self.assertRaises(httpx.HTTPStatusError):
+                    await calc_upgrade_sources_async(version, "x86_64")
+
+    @patch("artcommonlib.ocp_version_ancestry.get_build_suggestions_async")
+    async def test_non_404_error_still_raises_even_for_ec0(self, mock_suggestions):
+        """Only a 404 (missing file) triggers the fallback; other errors must still propagate."""
+        mock_suggestions.side_effect = httpx.HTTPStatusError(
+            "503", request=MagicMock(), response=MagicMock(status_code=503)
+        )
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            await calc_upgrade_sources_async("5.2.0-0.ec.0", "x86_64")
+
 
 if __name__ == "__main__":
     unittest.main()

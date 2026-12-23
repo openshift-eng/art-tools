@@ -610,7 +610,13 @@ class TestComputeUpgrades(IsolatedAsyncioTestCase):
         cli = _make_cli(release_date="2026-Dec-16")
         await cli._compute_upgrades()
         mock_inflight.assert_called_once_with("4.17.5", "openshift-4.17", "2026-Dec-16")
-        self.assertEqual(mock_sources.await_args_list, [call("4.17.5", "x86_64"), call("4.17.5", "aarch64")])
+        self.assertEqual(
+            mock_sources.await_args_list,
+            [
+                call("4.17.5", "x86_64"),
+                call("4.17.5", "aarch64"),
+            ],
+        )
         self.assertEqual(cli.upgrades, "4.16.40,4.16.42,4.17.3,4.17.4")
 
     @patch("doozerlib.cli.release_gen_assembly_targeted.get_inflight")

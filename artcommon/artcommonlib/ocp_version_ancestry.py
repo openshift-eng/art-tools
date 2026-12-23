@@ -20,7 +20,8 @@ import httpx
 import semver
 import yaml
 from artcommonlib.arch_util import go_arch_for_brew_arch
-from artcommonlib.util import extract_version_fields
+from artcommonlib.ocp_version_lineage import resolve_inflight_schedule_group
+from artcommonlib.util import extract_version_fields, get_ocp_version_from_group
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 logger = logging.getLogger(__name__)
@@ -309,6 +310,16 @@ async def calc_upgrade_sources_async(
     4. Filtering each release line based on its inclusive minimum
     5. Including eligible hotfix releases from the target release line
 
+    A brand-new release line has no build-suggestions entry yet (nobody has had a chance to add
+    one). For the very first EC of such a line (an "X.Y.0-ec.0" target), this fabricates a single
+    source constraint for the previous release line -- using its first rc as the inclusive
+    minimum -- and feeds it through the same machinery used for a real build-suggestions entry
+    (steps 2-5 above). That naturally picks up whatever the previous line has actually produced
+    from rc onward: its GA/z-stream releases if it has already shipped, or just its rc builds
+    otherwise. Its own early ec.* builds are excluded as too early/unvetted to be meaningful
+    upgrade sources. Any other missing-build-suggestions case is still an error, since the owners
+    need to add one.
+
     :param version: Version string (e.g., "5.0.0-rc.0")
     :param arch: Architecture (brew arch name, e.g., "x86_64")
     :param graph_url: Cincinnati API endpoint
@@ -318,22 +329,46 @@ async def calc_upgrade_sources_async(
     :return: Sorted list of version strings that can upgrade to the target version
     :raises IOError: If the version string cannot be parsed into major.minor fields
     :raises ValueError: If build-suggestions are invalid
-    :raises httpx.HTTPError: If Cincinnati or build-suggestions fetch fails
+    :raises httpx.HTTPError: If Cincinnati or build-suggestions fetch fails (except the ec.0
+        fallback case above)
     """
     # Parse version to extract major.minor
     major, minor = extract_version_fields(version, at_least=2)[:2]
 
     # Convert brew arch to Go arch (Cincinnati uses Go arch names)
     go_arch = go_arch_for_brew_arch(arch)
+    is_ec0 = bool(re.fullmatch(r'\d+\.\d+\.0-(?:0\.)?ec\.0', version))
 
     # Fetch build-suggestions before querying channels because they define every source release line.
-    suggestions = await get_build_suggestions_async(major, minor, suggestions_url)
-    constraints = suggestions.get_source_constraints()
+    used_fallback = False
+    try:
+        suggestions = await get_build_suggestions_async(major, minor, suggestions_url)
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code == 404 and is_ec0:
+            used_fallback = True
+            prev_major, prev_minor = get_ocp_version_from_group(resolve_inflight_schedule_group(major, minor))
+            logger.info(
+                "No build-suggestions found for %s.%s; this is the first EC of a new release line, "
+                "falling back to the previous release line %s.%s's own release history as the "
+                "upgrade source.",
+                major,
+                minor,
+                prev_major,
+                prev_minor,
+            )
+            # rc.0 as the floor: includes every rc, z-stream, and GA release of the previous
+            # line, but excludes its own early ec.* builds as too early/unvetted to be
+            # meaningful upgrade sources.
+            constraints = [_SourceConstraint(min_version=f"{prev_major}.{prev_minor}.0-rc.0")]
+        else:
+            raise
+    else:
+        constraints = suggestions.get_source_constraints()
 
     target_release_major_minor = (major, minor)
     source_release_lines = [constraint.major_minor for constraint in constraints]
     target_constraint_count = source_release_lines.count(target_release_major_minor)
-    if target_constraint_count != 1:
+    if target_constraint_count != 1 and not used_fallback:
         raise ValueError(
             f"Build-suggestions must include exactly one constraint for target release line {major}.{minor}; "
             f"found {target_constraint_count}."
