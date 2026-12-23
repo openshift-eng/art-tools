@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import ssl
 from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -14,15 +15,16 @@ from tempfile import TemporaryFile
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
+import asyncpg
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import AnyHttpUrl, BaseModel, Field, ValidationError, field_validator, model_validator
 
-from . import build_health, build_history, konflux_activity, loki
+from . import build_health, build_history, konflux_activity, loki, resource_usage
 from .build_query_cache import BuildQueryCache
-from .cluster import Gateway, UpstreamError
+from .cluster import RESULTS_CA, Gateway, UpstreamError
 from .components import component_details
 from .documentation import pipeline_documentation
 from .gitlab_read import GitLabReader, GitLabReadError, service_token
@@ -49,6 +51,7 @@ from .releases import (
     release_detail,
     scoped_releases,
 )
+from .resource_averages import run_sample
 from .run_cache import RUN_FIELDS, TENANT_CONCURRENCY, TENANT_TIMEOUT, SharedRunCache
 
 NAMESPACES = tuple(
@@ -1025,6 +1028,11 @@ async def session(request: Request, response: Response):
         "csrfToken": csrf,
         "user": user["metadata"]["name"],
         "isArtMember": "art-members" in user.get("groups", []) and not group,
+        **(
+            {"resourceDashboard": True}
+            if resource_usage.deployment_enabled() and "art-members" in user.get("groups", []) and not group
+            else {}
+        ),
         "canImpersonate": bool(groups),
         "impersonationGroups": list(groups),
         "impersonatingGroup": group,
@@ -1188,6 +1196,144 @@ async def konflux_shared_load(request: Request, response: Response, access_names
                     raise
     except TimeoutError:
         raise UpstreamError(503, "Shared cluster load exceeded its request deadline") from None
+
+
+async def require_observability_member(request: Request):
+    # Use the original session and disable access while impersonating a tenant.
+    headers = {"Cache-Control": "no-store"}
+    token = user_token(request)
+    if request.cookies.get(IMPERSONATION_COOKIE):
+        raise HTTPException(403, "Resource usage is available only to ART members", headers=headers)
+    async with Gateway(token) as gateway:
+        user = await gateway.kube_json("GET", "/apis/user.openshift.io/v1/users/~")
+    groups = user.get("groups") if isinstance(user, dict) else None
+    if not isinstance(groups, list) or "art-members" not in groups:
+        raise HTTPException(403, "Resource usage is available only to ART members", headers=headers)
+    if not resource_usage.deployment_enabled():
+        raise HTTPException(503, "Observability is unavailable", headers=headers)
+
+
+async def resource_usage_pool(request: Request):
+    await require_observability_member(request)
+    headers = {"Cache-Control": "no-store"}
+    cache = getattr(request.app.state, "health_cache", None)
+    if not isinstance(cache, SharedHealthCache):
+        raise HTTPException(503, "Resource usage archive is unavailable", headers=headers)
+    return cache.pool
+
+
+@app.get("/api/resource-usage")
+async def pipeline_resource_usage(
+    request: Request,
+    response: Response,
+    namespace: str = "",
+    pipeline: Annotated[str, Query(max_length=253)] = "",
+    mode: Literal["normal", "dry-run", "mock", "all"] = "normal",
+    days: Annotated[int, Query(ge=1, le=90)] = 30,
+    before: datetime | None = None,
+    before_uid: UUID | None = None,
+):
+    response.headers["Cache-Control"] = "no-store"
+    pool = await resource_usage_pool(request)
+    if namespace:
+        allowed_namespace(namespace)
+    if (before is None) != (before_uid is None) or (before and before.utcoffset() is None):
+        raise HTTPException(
+            400, "A timestamp with a time zone and a run UID are required", headers={"Cache-Control": "no-store"}
+        )
+    scope = [namespace] if namespace else list(NAMESPACES)
+    try:
+        async with pool.acquire() as connection, connection.transaction(isolation="repeatable_read", readonly=True):
+            daily = await connection.fetch(
+                """SELECT day, namespace, pipeline, mode, outcome, runs, covered,
+                    cpu_request_pct, cpu_limit_pct, memory_request_pct, memory_limit_pct, oom_runs, averages
+                FROM pipeline_resource_daily WHERE namespace=ANY($1::text[])
+                    AND day >= (now() AT TIME ZONE 'UTC')::date - ($4::int - 1)
+                    AND ($2='' OR pipeline=$2) AND ($3='all' OR mode=$3)
+                ORDER BY day, namespace, pipeline, mode, outcome""",
+                scope,
+                pipeline,
+                mode,
+                days,
+            )
+            runs = await connection.fetch(
+                """SELECT uid, namespace, pipeline, completed, outcome, mode,
+                    jsonb_build_object('name', summary->'name', 'coverage', summary->'coverage',
+                        'group', summary->'group', 'cpuRequestPct', summary->'cpuRequestPct',
+                        'cpuLimitPct', summary->'cpuLimitPct', 'memoryRequestPct', summary->'memoryRequestPct',
+                        'memoryLimitPct', summary->'memoryLimitPct', 'oom', summary->'oom') AS summary
+                FROM pipeline_resource_runs WHERE namespace=ANY($1::text[]) AND ($2='' OR pipeline=$2)
+                    AND ($3='all' OR mode=$3)
+                    AND completed >= (((now() AT TIME ZONE 'UTC')::date - (least($4::int, 30) - 1))::timestamp
+                                      AT TIME ZONE 'UTC')
+                    AND ($5::timestamptz IS NULL OR (completed, uid) < ($5, $6::text))
+                ORDER BY completed DESC, uid DESC LIMIT 100""",
+                scope,
+                pipeline,
+                mode,
+                days,
+                before,
+                str(before_uid) if before_uid else None,
+            )
+            collected = await connection.fetchval(
+                """SELECT max(summary->>'averageCollectedAt') FROM pipeline_resource_runs
+                WHERE namespace=ANY($1::text[]) AND ($2='' OR pipeline=$2)
+                    AND ($3='all' OR mode=$3)""",
+                scope,
+                pipeline,
+                mode,
+            )
+            samples = (
+                await connection.fetch(
+                    """SELECT uid, namespace, pipeline, completed, outcome,
+                    jsonb_build_object('name',summary->'name','pods',
+                        (SELECT jsonb_agg(jsonb_build_object('startedAt',pod->'startedAt',
+                            'finishedAt',pod->'finishedAt','average',pod->'average'))
+                         FROM jsonb_array_elements(summary->'pods') pod)) AS summary
+                FROM pipeline_resource_runs WHERE namespace=ANY($1::text[])
+                    AND ($2='' OR pipeline=$2) AND ($3='all' OR mode=$3)
+                    AND completed >= (((now() AT TIME ZONE 'UTC')::date - ($4::int - 1))::timestamp
+                                      AT TIME ZONE 'UTC')
+                ORDER BY completed DESC, uid DESC LIMIT 5001""",
+                    scope,
+                    pipeline,
+                    mode,
+                    days,
+                )
+                if days <= 30
+                else []
+            )
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        raise HTTPException(
+            503, "Resource usage archive is temporarily unavailable", headers={"Cache-Control": "no-store"}
+        ) from None
+    return {
+        "averageCollectedAt": collected,
+        "samples": [run_sample(row) for row in samples[:5000]],
+        "samplesTruncated": len(samples) > 5000,
+        "daily": [{**dict(row), "averages": json.loads(row["averages"])} for row in daily],
+        "runs": [{**dict(row), "summary": json.loads(row["summary"])} for row in runs],
+    }
+
+
+@app.get("/api/resource-usage/runs/{uid}")
+async def pipeline_resource_run(request: Request, response: Response, uid: UUID):
+    response.headers["Cache-Control"] = "no-store"
+    pool = await resource_usage_pool(request)
+    try:
+        row = await pool.fetchrow(
+            """SELECT * FROM pipeline_resource_runs WHERE uid=$1 AND namespace=ANY($2::text[])
+               AND completed >= (((now() AT TIME ZONE 'UTC')::date - 29)::timestamp AT TIME ZONE 'UTC')""",
+            str(uid),
+            list(NAMESPACES),
+        )
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        raise HTTPException(
+            503, "Resource usage archive is temporarily unavailable", headers={"Cache-Control": "no-store"}
+        ) from None
+    if not row:
+        raise HTTPException(404, "Resource summary is unavailable", headers={"Cache-Control": "no-store"})
+    return {**dict(row), "summary": json.loads(row["summary"])}
 
 
 @app.get("/api/build-history")
@@ -1709,6 +1855,102 @@ async def create_run(request: Request, body: CreateRun):
             "POST", f"/apis/tekton.dev/v1/namespaces/{body.namespace}/pipelineruns", json=manifest
         )
     return run_summary(created, "live")
+
+
+@app.get("/api/resource-usage/runs/{uid}/timeline")
+async def pipeline_resource_timeline(request: Request, response: Response, uid: UUID, pod: str):
+    response.headers["Cache-Control"] = "no-store"
+    pool = await resource_usage_pool(request)
+    row = await pool.fetchrow(
+        "SELECT namespace, summary FROM pipeline_resource_runs WHERE uid=$1 AND namespace=ANY($2::text[]) "
+        "AND completed >= (((now() AT TIME ZONE 'UTC')::date - 29)::timestamp AT TIME ZONE 'UTC')",
+        str(uid),
+        list(NAMESPACES),
+    )
+    if not row:
+        raise HTTPException(404, "Resource summary is unavailable")
+    summary = json.loads(row["summary"])
+    index = next((index for index, item in enumerate(summary["pods"]) if item["name"] == pod), None)
+    if index is None:
+        raise HTTPException(404, "Pod is unavailable for this run")
+    selected = summary["pods"][index]
+    if selected.get("timeline", {}).get("version") == 2 and selected["timeline"].get("samples"):
+        return selected["timeline"]
+    if not selected.get("startedAt") or not selected.get("finishedAt"):
+        return {"samples": [], "reason": "Execution timestamps are unavailable for this archived pod."}
+    token = Path(os.environ["RESOURCE_MONITORING_TOKEN_FILE"]).read_text().strip()
+    try:
+        async with httpx.AsyncClient(
+            base_url=os.environ["RESOURCE_MONITORING_URL"],
+            headers={"Authorization": "Bearer " + token},
+            verify=ssl.create_default_context(cafile=os.getenv("RESOURCE_MONITORING_CA", RESULTS_CA)),
+            timeout=25,
+        ) as client:
+            timeline = await resource_usage.read_timeline(client, row["namespace"], selected)
+    except (httpx.HTTPError, ValueError, OSError):
+        raise HTTPException(503, "Pod usage history is temporarily unavailable") from None
+    if timeline["samples"]:
+        # Keep the live timeline usable if the optional cache is full or temporarily unavailable.
+        try:
+            async with pool.acquire() as connection, connection.transaction():
+                if await resource_usage.archive_write_allowed(connection):
+                    await connection.execute(
+                        "UPDATE pipeline_resource_runs SET summary=jsonb_set(summary,$2::text[],$3::jsonb) "
+                        "WHERE uid=$1 AND octet_length(jsonb_set(summary,$2::text[],$3::jsonb)::text)<=131072",
+                        str(uid),
+                        ["pods", str(index), "timeline"],
+                        json.dumps(timeline),
+                    )
+        except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError) as error:
+            logger.warning("Skipped optional timeline cache write (%s)", type(error).__name__)
+    else:
+        timeline["reason"] = "No samples remain in monitoring for this pod."
+    return timeline
+
+
+@app.get("/api/observability/nodes")
+async def observability_nodes(request: Request, response: Response):
+    return await cluster_observability_snapshot(request, response, "nodes")
+
+
+@app.get("/api/observability/scaling")
+async def observability_scaling(request: Request, response: Response):
+    return await cluster_observability_snapshot(request, response, "scaling")
+
+
+@app.get("/api/observability/rightsizing")
+async def observability_rightsizing(
+    request: Request,
+    response: Response,
+    namespace: str = "",
+    pipeline: Annotated[str, Query(max_length=253)] = "",
+    days: Annotated[int, Query(ge=1, le=30)] = 30,
+):
+    from . import resource_rightsizing
+
+    pool = await resource_usage_pool(request)
+    response.headers["Cache-Control"] = "no-store"
+    if namespace:
+        allowed_namespace(namespace)
+    try:
+        return await resource_rightsizing.load(pool, [namespace] if namespace else list(NAMESPACES), pipeline, days)
+    except (asyncpg.PostgresError, OSError, TimeoutError):
+        raise HTTPException(
+            503, "Rightsizing evidence is temporarily unavailable", headers={"Cache-Control": "no-store"}
+        ) from None
+
+
+async def cluster_observability_snapshot(request: Request, response: Response, kind: str):
+    from . import cluster_observability
+
+    await require_observability_member(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await cluster_observability.snapshot(kind, NAMESPACES)
+    except (OSError, KeyError, ValueError, httpx.HTTPError, UpstreamError):
+        raise HTTPException(
+            503, "Cluster observability is temporarily unavailable", headers={"Cache-Control": "no-store"}
+        ) from None
 
 
 static_dir = Path(os.getenv("STATIC_DIR", Path(__file__).resolve().parents[2] / "frontend" / "dist"))
