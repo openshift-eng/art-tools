@@ -104,7 +104,7 @@ PRODUCT_CATALOG: tuple[ProductConfig, ...] = (
         ),
         conforma_stage_policies=ConformaPolicies(
             image_policy="rhtap-releng-tenant/registry-art-coo-stage",
-            fbc_policy="rhtap-releng-tenant/fbc-art-coo-stage",
+            fbc_policy="rhtap-releng-tenant/fbc-stage",
             unified_fbc_policy="rhtap-releng-tenant/fbc-art-coo-stage",
         ),
         fbc_stage_release_plans={(1, 5): "coo-advisory-stage-auto-1-5"},
