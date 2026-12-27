@@ -7,7 +7,7 @@ import click
 from artcommonlib import exectools, redis
 from artcommonlib.util import isolate_major_minor_in_group
 
-from pyartcd import constants
+from pyartcd import constants, locks, tekton, util
 from pyartcd.cli import cli, click_coroutine, pass_runtime
 from pyartcd.jenkins import get_build_url
 from pyartcd.runtime import Runtime
@@ -56,7 +56,10 @@ class TagRPMsPipeline:
                 if untagged:
                     message += "Builds were untagged because they were tagged into the stop-ship tags. Notify ota-monitor on Slack channel #forum-release if a release contains this build is already promoted.\n"
                     message += "May need to manually trigger builds of kernel carryin images like `driver-toolkit` and `ironic-rhcos-downloader`.\n\n"
-                    await self.slack_client.say(f":alert-siren: Hi,\n{message}")
+                    if self._runtime.dry_run:
+                        self.logger.info("[DRY RUN] Would notify Slack:\n%s", message)
+                    else:
+                        await self.slack_client.say(f":alert-siren: Hi,\n{message}")
             if report["tagged"]:
                 for tag, nvrs in report["tagged"].items():
                     if not nvrs:
@@ -68,7 +71,10 @@ class TagRPMsPipeline:
                     message += f"To revert, run `brew untag {tag} {' '.join(nvrs)}`.\n"
                 if tagged:
                     message += "If you untag a build manually, it will not be re-tagged by this job again.\n\n"
-                    await self.slack_client.say(f":white_check_mark: New rpm tagged! \n{message}")
+                    if self._runtime.dry_run:
+                        self.logger.info("[DRY RUN] Would notify Slack:\n%s", message)
+                    else:
+                        await self.slack_client.say(f":white_check_mark: New rpm tagged! \n{message}")
         except Exception as err:
             error_message = f"Error running tag-rpms: {err}\n {traceback.format_exc()}"
             self.logger.error(error_message)
@@ -131,15 +137,62 @@ class TagRPMsPipeline:
     required=True,
     help="The group of components on which to operate. e.g. openshift-4.12",
 )
+@click.option("--scheduled", is_flag=True, help="Apply scheduled freeze policy to this Tekton run")
 @pass_runtime
 @click_coroutine
-async def tag_rpms_cli(runtime: Runtime, data_path: Optional[str], group: str):
+async def tag_rpms_cli(runtime: Runtime, data_path: Optional[str], group: str, scheduled: bool) -> None:
     pipeline = TagRPMsPipeline(runtime=runtime, data_path=data_path, group=group)
 
+    if not tekton.is_tekton_context():
+        await _run_and_report(pipeline, runtime)
+        return
+
+    await _run_from_tekton(pipeline, runtime, scheduled)
+
+
+async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, scheduled: bool) -> None:
+    """
+    Serialize Tekton runs for the same OCP version and check freeze before writing to Brew.
+    """
+    major, minor = isolate_major_minor_in_group(pipeline.group)
+    lock = locks.Lock.TAG_RPMS
+    manager = locks.LockManager.from_lock(lock)
+    try:
+        async with await manager.lock(
+            resource=lock.value.format(version=f'{major}.{minor}'), lock_identifier=locks.get_run_lock_owner()
+        ):
+            data_path = pipeline.data_path or os.getenv('DOOZER_DATA_PATH') or constants.OCP_BUILD_DATA_URL
+            try:
+                freeze = await util.get_freeze_automation(
+                    group=pipeline.group, doozer_data_path=data_path, doozer_working=runtime.doozer_working
+                )
+            except ChildProcessError:
+                await _record_failure(pipeline, runtime)
+                raise
+            if not util.is_freeze_state_build_permitted(freeze, is_manual=not scheduled):
+                action = 'Would skip' if runtime.dry_run else 'Skipping'
+                runtime.logger.info('%s tag-rpms for %s due to freeze_automation=%s', action, pipeline.group, freeze)
+                return
+            await _run_and_report(pipeline, runtime)
+    finally:
+        await manager.destroy()
+
+
+async def _record_failure(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
+    if not runtime.dry_run:
+        await pipeline.handle_failure()
+
+
+async def _run_and_report(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
+    """
+    Run the tagger and record production outcomes in the existing failure counter.
+
+    Dry-run executions leave the production success/failure counter untouched.
+    """
     try:
         await pipeline.run()
-        await pipeline.handle_success()
-
     except ChildProcessError:
-        await pipeline.handle_failure()
+        await _record_failure(pipeline, runtime)
         raise
+    if not runtime.dry_run:
+        await pipeline.handle_success()

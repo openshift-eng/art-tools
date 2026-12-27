@@ -134,6 +134,14 @@ def test_pipeline_timeout_is_forwarded_without_changing_default():
         assert 'timeouts' not in json.loads(oc.call_args.kwargs['input'])['spec']
 
 
+def test_service_account_is_forwarded_without_changing_default():
+    with patch.object(tekton.subprocess, 'run', return_value=MagicMock(stdout='okd-123 created')) as oc:
+        tekton.start_pipeline_run('okd', {'version': '5.2'}, service_account='pipeline')
+        assert json.loads(oc.call_args.kwargs['input'])['spec']['taskRunTemplate'] == {'serviceAccountName': 'pipeline'}
+        tekton.start_pipeline_run('okd', {'version': '5.2'})
+        assert 'taskRunTemplate' not in json.loads(oc.call_args.kwargs['input'])['spec']
+
+
 class TestPipelineWarnings:
     @pytest.fixture(autouse=True)
     def context(self, monkeypatch):

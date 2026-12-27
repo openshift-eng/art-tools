@@ -61,6 +61,7 @@ class Lock(enum.Enum):
     SCAN_OKD = 'lock:scan-okd:{version}'
     SCAN_PLASHET_RPMS = 'lock:scan-plashet-rpms:{assembly}:{group}'
     SCAN_OPERATOR = 'lock:scan-operator:{version}'
+    TAG_RPMS = 'lock:tag-rpms:{version}'
     SYNC_CI_IMAGES = 'lock:sync-ci-images:{version}'
     MIRROR_IMAGES_TO_CI = 'lock:mirror-images-to-ci:{version}'
     SYNC_CI_BUILDCONFIGS = 'lock:sync-ci-buildconfigs:{version}'
@@ -182,6 +183,12 @@ LOCK_POLICY = {
         'retry_delay_min': 0.1,
         'lock_timeout': DEFAULT_LOCK_TIMEOUT,
     },
+    Lock.TAG_RPMS: {
+        'retry_count': 300,
+        'retry_delay_min': 1,
+        'retry_delay_max': 1,
+        'lock_timeout': 20 * 60,
+    },
     Lock.SCAN_PLASHET_RPMS: {
         'retry_count': 36000,
         'retry_delay_min': 0.1,
@@ -245,6 +252,7 @@ class LockManager(Aioredlock):
         lock_policy = {
             'retry_count': int,
             'retry_delay_min': float,
+            'retry_delay_max': float,
             'lock_timeout': float
         }
 
@@ -254,6 +262,8 @@ class LockManager(Aioredlock):
         - retry_count is the number of attempts to acquire the lock.
           If exceeded, the lock operation will throw an Exception
         - retry_delay is the delay time in seconds between two consecutive attempts to acquire a resource
+        - retry_delay_max is optional; when omitted, it defaults to at least retry_delay_min
+          and the aioredlock default of 0.3 seconds.
 
         Altogether, if the resource cannot be acquired in (retry_count * retry_delay), the lock operation will fail.
         """
@@ -264,6 +274,7 @@ class LockManager(Aioredlock):
             internal_lock_timeout=lock_policy['lock_timeout'],
             retry_count=lock_policy['retry_count'],
             retry_delay_min=lock_policy['retry_delay_min'],
+            retry_delay_max=lock_policy.get('retry_delay_max', max(lock_policy['retry_delay_min'], 0.3)),
         )
 
     async def lock(self, resource, *args, **kwargs):

@@ -149,6 +149,7 @@ def start_pipeline_run(
     run_name: Optional[str] = None,
     scheduler_job: Optional[str] = None,
     pipeline_timeout: Optional[str] = None,
+    service_account: Optional[str] = None,
 ) -> Optional[str]:
     """Create a Tekton PipelineRun to trigger a downstream pipeline.
 
@@ -168,8 +169,8 @@ def start_pipeline_run(
     ``run_name`` uses a deterministic name and reuses a matching existing run on
     AlreadyExists. Other failures propagate; deduplication lasts while the run exists.
     ``scheduler_job`` records the triggering Kubernetes Job as ``namespace/name``.
-
     ``pipeline_timeout`` overrides the cluster default PipelineRun timeout.
+    ``service_account`` sets the TaskRun service account for the child PipelineRun.
 
     Returns the created PipelineRun name, or None if it could not be parsed.
     """
@@ -246,6 +247,8 @@ def start_pipeline_run(
 
     if pipeline_timeout:
         pipeline_run['spec']['timeouts'] = {'pipeline': pipeline_timeout}
+    if service_account:
+        pipeline_run['spec']['taskRunTemplate'] = {'serviceAccountName': service_account}
 
     if run_name:
         pipeline_run['metadata'].pop('generateName')
