@@ -162,9 +162,13 @@ async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, schedule
             resource=lock.value.format(version=f'{major}.{minor}'), lock_identifier=locks.get_run_lock_owner()
         ):
             data_path = pipeline.data_path or os.getenv('DOOZER_DATA_PATH') or constants.OCP_BUILD_DATA_URL
-            freeze = await util.get_freeze_automation(
-                group=pipeline.group, doozer_data_path=data_path, doozer_working=runtime.doozer_working
-            )
+            try:
+                freeze = await util.get_freeze_automation(
+                    group=pipeline.group, doozer_data_path=data_path, doozer_working=runtime.doozer_working
+                )
+            except ChildProcessError:
+                await _record_failure(pipeline, runtime)
+                raise
             if not util.is_freeze_state_build_permitted(freeze, is_manual=not scheduled):
                 action = 'Would skip' if runtime.dry_run else 'Skipping'
                 runtime.logger.info('%s tag-rpms for %s due to freeze_automation=%s', action, pipeline.group, freeze)
@@ -172,6 +176,11 @@ async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, schedule
             await _run_and_report(pipeline, runtime)
     finally:
         await manager.destroy()
+
+
+async def _record_failure(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
+    if not runtime.dry_run:
+        await pipeline.handle_failure()
 
 
 async def _run_and_report(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
@@ -183,8 +192,7 @@ async def _run_and_report(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
     try:
         await pipeline.run()
     except ChildProcessError:
-        if not runtime.dry_run:
-            await pipeline.handle_failure()
+        await _record_failure(pipeline, runtime)
         raise
     if not runtime.dry_run:
         await pipeline.handle_success()

@@ -61,6 +61,19 @@ class TestTagRpmSchedule(IsolatedAsyncioTestCase):
             ['4.9', '4.22', '5.2', '5.10'],
         )
 
+    @patch.object(scheduler.tekton, 'start_pipeline_run')
+    async def test_zero_padded_versions_are_rejected(self, start: MagicMock) -> None:
+        with self.assertRaisesRegex(click.UsageError, '4.09'):
+            await scheduler._schedule_tag_rpms(MagicMock(dry_run=False), ('4.9', '4.09'), 'art', 'tag-rpms-1')
+        start.assert_not_called()
+
+    @patch.object(scheduler.tekton, 'start_pipeline_run')
+    @patch.object(scheduler, '_wait_for_terminal_run', side_effect=click.ClickException('unknown'))
+    async def test_poll_failure_stops_remaining_versions(self, _wait: AsyncMock, start: MagicMock) -> None:
+        with self.assertRaises(click.ClickException):
+            await scheduler._schedule_tag_rpms(MagicMock(dry_run=False), ('4.22', '5.0'), 'art', 'tag-rpms-1')
+        start.assert_called_once()
+
     @patch.object(scheduler.asyncio, 'sleep')
     @patch.object(scheduler.exectools, 'cmd_gather_async')
     async def test_wait_ignores_missing_and_nonterminal_conditions(self, get_run: AsyncMock, sleep: AsyncMock) -> None:
@@ -72,3 +85,26 @@ class TestTagRpmSchedule(IsolatedAsyncioTestCase):
 
         self.assertFalse(await scheduler._wait_for_terminal_run('art', 'tag-rpms-1-4-22'))
         self.assertEqual(sleep.await_count, 2)
+
+    @patch.object(scheduler.asyncio, 'sleep')
+    @patch.object(scheduler.exectools, 'cmd_gather_async')
+    async def test_wait_retries_failed_status_polls(self, get_run: AsyncMock, sleep: AsyncMock) -> None:
+        get_run.side_effect = [
+            ChildProcessError('temporary API failure'),
+            (0, json.dumps({'status': {'conditions': [{'type': 'Succeeded', 'status': 'True'}]}}), ''),
+        ]
+
+        self.assertTrue(await scheduler._wait_for_terminal_run('art', 'tag-rpms-1-4-22'))
+        self.assertEqual(get_run.await_count, 2)
+        sleep.assert_awaited_once_with(scheduler.STATUS_POLL_BACKOFF_SECONDS)
+
+    @patch.object(scheduler.asyncio, 'sleep')
+    @patch.object(scheduler.exectools, 'cmd_gather_async')
+    async def test_wait_fails_after_bounded_poll_retries(self, get_run: AsyncMock, sleep: AsyncMock) -> None:
+        get_run.side_effect = ChildProcessError('API unavailable')
+
+        with self.assertRaisesRegex(click.ClickException, 'after 6 attempts'):
+            await scheduler._wait_for_terminal_run('art', 'tag-rpms-1-4-22')
+
+        self.assertEqual(get_run.await_count, scheduler.STATUS_POLL_RETRIES + 1)
+        self.assertEqual(sleep.await_count, scheduler.STATUS_POLL_RETRIES)
