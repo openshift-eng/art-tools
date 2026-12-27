@@ -3,7 +3,6 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import click
-
 from pyartcd.pipelines.scheduled import schedule_tag_rpms as scheduler
 
 
@@ -28,6 +27,7 @@ class TestTagRpmSchedule(IsolatedAsyncioTestCase):
                     run_name='tag-rpms-1-4-22',
                     scheduler_job='art/tag-rpms-1',
                     pipeline_timeout='20m',
+                    service_account='pipeline',
                 ),
                 call.wait('art', 'tag-rpms-1-4-22'),
                 call.start(
@@ -37,6 +37,7 @@ class TestTagRpmSchedule(IsolatedAsyncioTestCase):
                     run_name='tag-rpms-1-5-0',
                     scheduler_job='art/tag-rpms-1',
                     pipeline_timeout='20m',
+                    service_account='pipeline',
                 ),
                 call.wait('art', 'tag-rpms-1-5-0'),
             ],
@@ -47,6 +48,18 @@ class TestTagRpmSchedule(IsolatedAsyncioTestCase):
         await scheduler._schedule_tag_rpms(MagicMock(dry_run=True), ('4.22',), 'art', 'tag-rpms-1')
 
         start.assert_not_called()
+
+    @patch.object(scheduler, '_wait_for_terminal_run', return_value=True)
+    @patch.object(scheduler.tekton, 'start_pipeline_run')
+    async def test_versions_are_processed_in_numeric_order(self, start: MagicMock, _wait: AsyncMock) -> None:
+        await scheduler._schedule_tag_rpms(
+            MagicMock(dry_run=False), ('5.10', '4.9', '5.2', '4.22'), 'art', 'tag-rpms-1'
+        )
+
+        self.assertEqual(
+            [call.args[1]['version'] for call in start.call_args_list],
+            ['4.9', '4.22', '5.2', '5.10'],
+        )
 
     @patch.object(scheduler.asyncio, 'sleep')
     @patch.object(scheduler.exectools, 'cmd_gather_async')

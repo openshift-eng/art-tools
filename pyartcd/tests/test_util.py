@@ -269,6 +269,21 @@ class TestUtil(IsolatedAsyncioTestCase):
                 self.assertEqual(await util.get_freeze_automation(group='openshift-4.15'), global_state)
                 cmd_gather_async.assert_not_awaited()
 
+    def test_freeze_state_accepts_explicit_manual_override(self):
+        with patch('pyartcd.util.is_manual_build') as manual_build:
+            self.assertTrue(util.is_freeze_state_build_permitted('scheduled', is_manual=True))
+            self.assertFalse(util.is_freeze_state_build_permitted('scheduled', is_manual=False))
+            manual_build.assert_not_called()
+
+        with patch('pyartcd.util.get_weekday', return_value='Wednesday'):
+            self.assertTrue(util.is_freeze_state_build_permitted('weekdays', is_manual=True))
+            self.assertFalse(util.is_freeze_state_build_permitted('weekdays', is_manual=False))
+
+        with patch('pyartcd.util.get_weekday', return_value='Saturday'):
+            self.assertTrue(util.is_freeze_state_build_permitted('weekdays', is_manual=False))
+
+        self.assertFalse(util.is_freeze_state_build_permitted('yes', is_manual=True))
+
     @patch('pyartcd.util.get_weekday', return_value='Wednesday')
     @patch('pyartcd.util.is_manual_build', return_value=False)
     @patch('pyartcd.util.get_global_freeze_automation', new_callable=AsyncMock, return_value='no')

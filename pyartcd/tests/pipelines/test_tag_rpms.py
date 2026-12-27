@@ -16,7 +16,7 @@ class TestTagRpms(IsolatedAsyncioTestCase):
         manager.lock = AsyncMock(return_value=MagicMock())
         manager.destroy = AsyncMock()
         pipeline = MagicMock(group='openshift-4.22', data_path='build-data')
-        runtime = MagicMock(doozer_working='/tmp/doozer-working')
+        runtime = MagicMock(dry_run=False, doozer_working='/tmp/doozer-working')
 
         await tag_rpms._run_from_tekton(pipeline, runtime, scheduled=True)
 
@@ -55,3 +55,47 @@ class TestTagRpms(IsolatedAsyncioTestCase):
             await tag_rpms._run_and_report(pipeline, runtime)
 
         pipeline.handle_failure.assert_not_awaited()
+
+    @patch.object(tag_rpms, '_run_and_report')
+    @patch.object(tag_rpms.util, 'get_freeze_automation', return_value='no')
+    @patch.object(tag_rpms.locks, 'get_run_lock_owner', return_value='a-tekton-run')
+    @patch.object(tag_rpms.locks.LockManager, 'from_lock')
+    async def test_tekton_dry_run_uses_lock_and_freeze(
+        self, from_lock: MagicMock, _lock_owner: MagicMock, _freeze: AsyncMock, run: AsyncMock
+    ) -> None:
+        manager = from_lock.return_value
+        manager.lock = AsyncMock(return_value=MagicMock())
+        manager.destroy = AsyncMock()
+        pipeline = MagicMock(group='openshift-4.22', data_path='build-data')
+        runtime = MagicMock(dry_run=True, doozer_working='/tmp/doozer-working')
+
+        await tag_rpms._run_from_tekton(pipeline, runtime, scheduled=False)
+
+        manager.lock.assert_awaited_once_with(resource='lock:tag-rpms:4.22', lock_identifier='a-tekton-run')
+        run.assert_awaited_once_with(pipeline, runtime)
+
+    async def test_dry_run_does_not_send_slack_notifications(self) -> None:
+        pipeline = object.__new__(tag_rpms.TagRPMsPipeline)
+        pipeline._runtime = MagicMock(dry_run=True)
+        pipeline.group = 'openshift-4.22'
+        pipeline.logger = MagicMock()
+        pipeline.slack_client = MagicMock()
+        pipeline.slack_client.say = AsyncMock()
+        pipeline.tag_rpms = AsyncMock(return_value={'tagged': {'target': ['foo-1.0-1']}, 'untagged': {}})
+
+        await pipeline.run()
+
+        pipeline.slack_client.say.assert_not_awaited()
+
+    async def test_live_run_sends_slack_notifications(self) -> None:
+        pipeline = object.__new__(tag_rpms.TagRPMsPipeline)
+        pipeline._runtime = MagicMock(dry_run=False)
+        pipeline.group = 'openshift-4.22'
+        pipeline.logger = MagicMock()
+        pipeline.slack_client = MagicMock()
+        pipeline.slack_client.say = AsyncMock()
+        pipeline.tag_rpms = AsyncMock(return_value={'tagged': {'target': ['foo-1.0-1']}, 'untagged': {}})
+
+        await pipeline.run()
+
+        pipeline.slack_client.say.assert_awaited_once()

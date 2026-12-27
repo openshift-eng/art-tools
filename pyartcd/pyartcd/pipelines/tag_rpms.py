@@ -56,7 +56,10 @@ class TagRPMsPipeline:
                 if untagged:
                     message += "Builds were untagged because they were tagged into the stop-ship tags. Notify ota-monitor on Slack channel #forum-release if a release contains this build is already promoted.\n"
                     message += "May need to manually trigger builds of kernel carryin images like `driver-toolkit` and `ironic-rhcos-downloader`.\n\n"
-                    await self.slack_client.say(f":alert-siren: Hi,\n{message}")
+                    if self._runtime.dry_run:
+                        self.logger.info("[DRY RUN] Would notify Slack:\n%s", message)
+                    else:
+                        await self.slack_client.say(f":alert-siren: Hi,\n{message}")
             if report["tagged"]:
                 for tag, nvrs in report["tagged"].items():
                     if not nvrs:
@@ -68,7 +71,10 @@ class TagRPMsPipeline:
                     message += f"To revert, run `brew untag {tag} {' '.join(nvrs)}`.\n"
                 if tagged:
                     message += "If you untag a build manually, it will not be re-tagged by this job again.\n\n"
-                    await self.slack_client.say(f":white_check_mark: New rpm tagged! \n{message}")
+                    if self._runtime.dry_run:
+                        self.logger.info("[DRY RUN] Would notify Slack:\n%s", message)
+                    else:
+                        await self.slack_client.say(f":white_check_mark: New rpm tagged! \n{message}")
         except Exception as err:
             error_message = f"Error running tag-rpms: {err}\n {traceback.format_exc()}"
             self.logger.error(error_message)
@@ -137,7 +143,7 @@ class TagRPMsPipeline:
 async def tag_rpms_cli(runtime: Runtime, data_path: Optional[str], group: str, scheduled: bool) -> None:
     pipeline = TagRPMsPipeline(runtime=runtime, data_path=data_path, group=group)
 
-    if not tekton.is_tekton_context() or runtime.dry_run:
+    if not tekton.is_tekton_context():
         await _run_and_report(pipeline, runtime)
         return
 
@@ -160,7 +166,8 @@ async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, schedule
                 group=pipeline.group, doozer_data_path=data_path, doozer_working=runtime.doozer_working
             )
             if not util.is_freeze_state_build_permitted(freeze, is_manual=not scheduled):
-                runtime.logger.info('Skipping tag-rpms for %s due to freeze_automation=%s', pipeline.group, freeze)
+                action = 'Would skip' if runtime.dry_run else 'Skipping'
+                runtime.logger.info('%s tag-rpms for %s due to freeze_automation=%s', action, pipeline.group, freeze)
                 return
             await _run_and_report(pipeline, runtime)
     finally:
@@ -170,6 +177,8 @@ async def _run_from_tekton(pipeline: TagRPMsPipeline, runtime: Runtime, schedule
 async def _run_and_report(pipeline: TagRPMsPipeline, runtime: Runtime) -> None:
     """
     Run the tagger and record production outcomes in the existing failure counter.
+
+    Dry-run executions leave the production success/failure counter untouched.
     """
     try:
         await pipeline.run()

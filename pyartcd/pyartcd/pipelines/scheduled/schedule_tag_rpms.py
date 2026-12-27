@@ -34,12 +34,16 @@ async def _wait_for_terminal_run(namespace: str, run_name: str) -> bool:
         await asyncio.sleep(5)
 
 
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split('.'))
+
+
 async def _schedule_tag_rpms(runtime: Runtime, versions: tuple[str, ...], namespace: str, job_name: str) -> None:
     """
     Submit one PipelineRun at a time and fail the scheduler after any failed child.
     """
     failed_versions = []
-    for version in sorted(set(versions)):
+    for version in sorted(set(versions), key=_version_key):
         if runtime.dry_run:
             runtime.logger.info('[%s] Would submit tag-rpms in %s', version, namespace)
             continue
@@ -53,6 +57,7 @@ async def _schedule_tag_rpms(runtime: Runtime, versions: tuple[str, ...], namesp
             run_name=run_name,
             scheduler_job=f'{namespace}/{job_name}',
             pipeline_timeout='20m',
+            service_account='pipeline',
         )
         success = await _wait_for_terminal_run(namespace, run_name)
         runtime.logger.info('[%s] %s %s', version, run_name, 'succeeded' if success else 'failed')

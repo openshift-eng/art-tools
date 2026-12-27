@@ -36,6 +36,13 @@ class TestLocks(TestCase):
         lock_name = lock.value.format(version='4.14')
         self.assertEqual(lock_name, 'lock:build:4.14')
 
+    def test_tag_rpms_lock_policy_has_valid_retry_bounds(self):
+        policy = LOCK_POLICY[Lock.TAG_RPMS]
+        self.assertEqual(policy['retry_count'], 300)
+        self.assertEqual(policy['retry_delay_min'], 1)
+        self.assertEqual(policy['retry_delay_max'], 1)
+        self.assertEqual(policy['lock_timeout'], 20 * 60)
+
     @patch("artcommonlib.redis.redis_url", return_value='fake_url')
     @patch("aioredlock.algorithm.Aioredlock.__attrs_post_init__")
     def test_lock_manager(self, *_):
@@ -44,8 +51,16 @@ class TestLocks(TestCase):
         lm = LockManager.from_lock(lock)
         self.assertEqual(lm.retry_count, policy['retry_count'])
         self.assertEqual(lm.retry_delay_min, policy['retry_delay_min'])
+        self.assertEqual(lm.retry_delay_max, max(policy['retry_delay_min'], 0.3))
         self.assertEqual(lm.internal_lock_timeout, policy['lock_timeout'])
         self.assertEqual(lm.redis_connections, ['fake_url'])
+
+    @patch("artcommonlib.redis.redis_url", return_value='fake_url')
+    @patch("aioredlock.algorithm.Aioredlock.__attrs_post_init__")
+    def test_tag_rpms_lock_manager_uses_explicit_retry_delay_max(self, *_):
+        lm = LockManager.from_lock(Lock.TAG_RPMS)
+        self.assertEqual(lm.retry_delay_min, 1)
+        self.assertEqual(lm.retry_delay_max, 1)
 
 
 class TestLockWaitLogging(IsolatedAsyncioTestCase):

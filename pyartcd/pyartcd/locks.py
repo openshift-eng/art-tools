@@ -184,9 +184,10 @@ LOCK_POLICY = {
         'lock_timeout': DEFAULT_LOCK_TIMEOUT,
     },
     Lock.TAG_RPMS: {
-        'retry_count': 60,
+        'retry_count': 300,
         'retry_delay_min': 1,
-        'lock_timeout': 30 * 60,
+        'retry_delay_max': 1,
+        'lock_timeout': 20 * 60,
     },
     Lock.SCAN_PLASHET_RPMS: {
         'retry_count': 36000,
@@ -251,6 +252,7 @@ class LockManager(Aioredlock):
         lock_policy = {
             'retry_count': int,
             'retry_delay_min': float,
+            'retry_delay_max': float,
             'lock_timeout': float
         }
 
@@ -260,6 +262,8 @@ class LockManager(Aioredlock):
         - retry_count is the number of attempts to acquire the lock.
           If exceeded, the lock operation will throw an Exception
         - retry_delay is the delay time in seconds between two consecutive attempts to acquire a resource
+        - retry_delay_max is optional; when omitted, it defaults to at least retry_delay_min
+          and the aioredlock default of 0.3 seconds.
 
         Altogether, if the resource cannot be acquired in (retry_count * retry_delay), the lock operation will fail.
         """
@@ -270,6 +274,7 @@ class LockManager(Aioredlock):
             internal_lock_timeout=lock_policy['lock_timeout'],
             retry_count=lock_policy['retry_count'],
             retry_delay_min=lock_policy['retry_delay_min'],
+            retry_delay_max=lock_policy.get('retry_delay_max', max(lock_policy['retry_delay_min'], 0.3)),
         )
 
     async def lock(self, resource, *args, **kwargs):
